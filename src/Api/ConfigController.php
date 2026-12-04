@@ -74,7 +74,8 @@ final class ConfigController extends RestController {
 		/**
 		 * Filter the permission of the edge-worker config endpoint (default true, public read).
 		 *
-		 * Return false, a WP_Error or a current_user_can() result to restrict it.
+		 * Return false, a WP_Error or a current_user_can() result to restrict it; any other type denies the request.
+		 * A standard filter chain: each callback receives the previous answer and the last answer decides.
 		 *
 		 * @hook perflocale/edge_worker/config_permission_callback
 		 * @param bool|\WP_Error   $allowed Default true.
@@ -86,20 +87,25 @@ final class ConfigController extends RestController {
 			$request
 		);
 
-		// A return that is not bool or WP_Error is a developer bug: report it and keep the documented public default.
+		// A return that is not bool or WP_Error is a developer bug: report it and deny, as a broken restriction never grants.
 		if ( ! is_bool( $allowed ) && ! ( $allowed instanceof \WP_Error ) ) {
 			_doing_it_wrong(
 				'apply_filters( "perflocale/edge_worker/config_permission_callback", ... )',
 				esc_html(
 					sprintf(
 						/* translators: %s is the offending return type. */
-						__( 'A hook on perflocale/edge_worker/config_permission_callback returned %s - must be bool or WP_Error. Falling back to the default public-read permission.', 'perflocale' ),
+						__( 'A hook on perflocale/edge_worker/config_permission_callback returned %s instead of bool or WP_Error, so this request was denied.', 'perflocale' ),
 						get_debug_type( $allowed )
 					)
 				),
 				'1.0.0'
 			);
-			$allowed = true;
+
+			return new \WP_Error(
+				'rest_forbidden',
+				__( 'You do not have permission to perform this action.', 'perflocale' ),
+				[ 'status' => rest_authorization_required_code() ]
+			);
 		}
 
 		return $allowed;
@@ -230,6 +236,7 @@ final class ConfigController extends RestController {
 		$payload = [
 			'version'             => PERFLOCALE_VERSION,
 			'url_mode'            => $settings->get_url_mode(),
+			'query_var'           => \PerfLocale\Router\UrlConverter::query_var(),
 			'url_prefix_type'     => $settings->get_url_prefix_type(),
 			'default_slug'        => $default_slug,
 			'hide_default_prefix' => $settings->hide_default_prefix(),

@@ -464,11 +464,16 @@ final class Runtime {
 			$mode     = $settings->get_url_mode();
 			$default  = self::str( $router->get_default_language()->slug ?? '' );
 			$host     = LanguageRouter::normalize_host( $home['host'] ?? '' );
-			$hosts    = [ $host => $default ];
+			// Domain mode: the map request detection reads, so both pick one language per host.
+			if ( $mode === 'domain' ) {
+				require_once dirname( __DIR__ ) . '/HostMap.php';
+			}
 
-			foreach ( in_array( $mode, [ 'subdomain', 'domain' ], true ) ? $router->get_active_languages() : [] as $language ) {
+			$hosts = $mode === 'domain' ? \PerfLocale\Router\HostMap::hosts() : [ $host => $default ];
+
+			foreach ( $mode === 'subdomain' ? $router->get_active_languages() : [] as $language ) {
 				$slug = self::str( $language->slug ?? '' );
-				$name = LanguageRouter::normalize_host( $mode === 'domain' ? $settings->get_language_domain( $slug ) : $slug . '.' . $host );
+				$name = LanguageRouter::normalize_host( $slug . '.' . $host );
 
 				if ( $name !== '' ) {
 					$hosts += [ $name => $slug ];

@@ -40,7 +40,7 @@ if ( ! defined( 'ABSPATH' ) ) {
  * @api Stable addon-facing API surface: the type, the arguments and the result keys are semver-bound.
  *
  * @phpstan-type Args array{mode: string, source_ids: list<int>, language_ids: list<int>, query: array{post_types: list<string>, outdated: bool, missing: bool, record_in_sync: bool}, fill: string, only_outdated: bool, machine: bool, trigger: string, run_id: string, dry_run: bool, mt_budget: int|null, own_post: int}
- * @phpstan-type RunState array{started_at: int, cursor: int, current: int, done: list<int>, starts: array<string, int>, counts: array<string, mixed>, total: int}
+ * @phpstan-type RunState array{started_at: int, cursor: int, current: int, done: list<int>, starts: array<string, int>, counts: array<string, mixed>, total: int, waits: int}
  * @phpstan-import-type StateRow from \PerfLocale\Database\Repository\ResyncRepository
  * @phpstan-type PageLink array{translation_id: int, status: string, empty: bool, state: bool, narrow: StateRow|null, drift: bool}
  */
@@ -91,7 +91,7 @@ final class ContentResyncJob extends AbstractJob {
 	/** Sources per selection page. */
 	public const PAGE_SOURCES = 100;
 
-	/** Pairs between two runtime-cache releases under WP-CLI. */
+	/** Pairs between two runtime-cache releases in the foreground WP-CLI lane. */
 	public const RELEASE_EVERY_PAIRS = 50;
 
 	/**
@@ -111,6 +111,9 @@ final class ContentResyncJob extends AbstractJob {
 	/** Pair outcomes the result lists, at most. */
 	public const ITEMS_MAX = 100;
 
+	/** Provider waits in a row (open breaker, rate limit) a background run takes before the pair fails and the run stops. */
+	public const MAX_PROVIDER_WAITS = 12;
+
 	/** Seconds between two progress reports. */
 	private const TICK_SECONDS = 2.0;
 
@@ -125,6 +128,7 @@ final class ContentResyncJob extends AbstractJob {
 	public const STAGE_FILL     = 'fill';
 	public const STAGE_CONFIRM  = 'confirm';
 	public const STAGE_ESTIMATE = 'estimate';
+	public const STAGE_WAIT     = 'mt_wait';
 
 	/** Outcome statuses and the result key each is counted under. */
 	private const STATUS_KEYS = [
@@ -190,11 +194,25 @@ final class ContentResyncJob extends AbstractJob {
 	private array $run;
 
 	/**
+	 * Unix time the next slice may send to the provider again (a provider wait); 0 for none.
+	 *
+	 * @var int
+	 */
+	private int $continue_at = 0;
+
+	/**
 	 * The job id of a background run, '' inline.
 	 *
 	 * @var string
 	 */
 	private string $job_id = '';
+
+	/**
+	 * A background run in the foreground WP-CLI lane (`wp perflocale jobs run`): no slice budget.
+	 *
+	 * @var bool
+	 */
+	private bool $foreground = false;
 
 	/**
 	 * The progress callback.
@@ -265,6 +283,13 @@ final class ContentResyncJob extends AbstractJob {
 	 * @var ?JobCanceledException
 	 */
 	private ?JobCanceledException $canceled = null;
+
+	/**
+	 * Whether load_run() began the run (inline, or the background slice that stored its state first).
+	 *
+	 * @var bool
+	 */
+	private bool $began_run = false;
 
 	/**
 	 * Set when the off switch stopped the run before a pair.
@@ -546,9 +571,9 @@ final class ContentResyncJob extends AbstractJob {
 
 	/**
 	 * A background slice's budget before its filter: 15 s, or half a smaller `max_execution_time`, never below 5 s;
-	 * none under WP-CLI.
+	 * none in the foreground WP-CLI lane.
 	 *
-	 * @param bool $cli                Whether the run is a WP-CLI process.
+	 * @param bool $cli                Whether the run is the foreground WP-CLI lane.
 	 * @param int  $max_execution_time The PHP limit, 0 when none.
 	 * @return int
 	 */
@@ -649,6 +674,18 @@ final class ContentResyncJob extends AbstractJob {
 	}
 
 	/**
+	 * Whether a run only records up-to-date translations (the dialog with only that ticked, or ReSync just turned on):
+	 * its pairs write a state row and nothing else.
+	 *
+	 * @param array<string, mixed> $args Normalised arguments.
+	 * @phpstan-param Args $args
+	 * @return bool
+	 */
+	public static function record_only( array $args ): bool {
+		return self::MODE_QUERY === $args['mode'] && $args['query']['record_in_sync'] && ! $args['query']['outdated'] && ! $args['query']['missing'];
+	}
+
+	/**
 	 * A result with every key at its start value.
 	 *
 	 * @return array<string, mixed>
@@ -673,6 +710,7 @@ final class ContentResyncJob extends AbstractJob {
 			'skipped_permission' => 0,
 			'busy'               => 0,
 			'deferred'           => 0,
+			'waits'              => 0,
 			'too_slow'           => 0,
 			'no_base'            => 0,
 			'unsupported'        => 0,
@@ -801,6 +839,7 @@ final class ContentResyncJob extends AbstractJob {
 		$this->read_error  = false;
 		$this->off         = false;
 		$this->switch_read = 0.0;
+		$this->continue_at = 0;
 
 		$this->began_memory = memory_get_usage( true );
 
@@ -828,7 +867,12 @@ final class ContentResyncJob extends AbstractJob {
 		}
 
 		$this->run = $this->load_run( null !== $slice ? $slice : [] );
-		$this->clock( null !== $slice, $budget );
+
+		// A run handed on from an inline press carries its run id: it began there.
+		if ( $this->began_run && ! $args['dry_run'] && '' === $args['run_id'] && has_action( 'perflocale/resync/started' ) ) {
+			\PerfLocale\Resync\RunStarted::fire( Scalar::str( $this->result['run_id'] ), $args );
+		}
+		$this->clock( $slice, $budget );
 		$per_post      = self::per_post( $args, self::per_post_needs_group( $args ) ? self::group_of( $args['source_ids'][0] ) : [] );
 		$this->options = [
 			'machine'         => $args['machine'],
@@ -837,6 +881,7 @@ final class ContentResyncJob extends AbstractJob {
 			'per_post'        => $per_post,
 			'own_lock'        => self::own_lock_post( $args, null !== $slice, $per_post ),
 			'query_mode'      => self::MODE_QUERY === $args['mode'],
+			'record_only'     => self::record_only( $args ),
 			'trigger'         => $args['trigger'],
 			'job_id'          => Scalar::str( $this->result['run_id'] ),
 			'mt_budget'       => $args['mt_budget'],
@@ -861,18 +906,31 @@ final class ContentResyncJob extends AbstractJob {
 		\PerfLocale\Database\Repository\TranslationGroupWrites::begin_deferred_link_invalidation();
 		$more = false;
 
+		// A background slice continues a provider wait at its time, so the provider stops it instead of sleeping.
+		$resumes = \PerfLocale\MachineTranslation\CallDeadline::resumes( '' !== $this->job_id && ! $args['dry_run'] );
+
 		try {
 			$more = $this->loop();
 		} catch ( JobCanceledException $e ) {
+			// A lost lease writes nothing more: the run state may be the new owner's.
+			if ( $e instanceof \PerfLocale\Background\JobLeaseLostException ) {
+				throw $e;
+			}
 				// The worker raises this for a queue pause too and re-queues the job as running: keep the run option
 				// so the resumed slice continues at the cursor.
-			if ( $this->canceled_for_good() ) {
+			$for_good = $this->canceled_for_good();
+
+			if ( $for_good ) {
 				$this->forget_run();
 			} else {
 				$this->save_run();
 			}
 
 			$e->set_result( $this->public_result() );
+
+			if ( $for_good && ! $args['dry_run'] && has_action( 'perflocale/resync/finished' ) ) {
+				\PerfLocale\Resync\RunFinished::fire( [ 'stopped' => 'canceled' ] + $this->public_result(), $args );
+			}
 
 			throw $e;
 		} finally {
@@ -886,6 +944,7 @@ final class ContentResyncJob extends AbstractJob {
 			$this->page_split  = [];
 			$this->page_bound  = PHP_INT_MAX;
 
+			\PerfLocale\MachineTranslation\CallDeadline::resumes( $resumes );
 			\PerfLocale\Database\Repository\TranslationGroupWrites::end_deferred_link_invalidation();
 			TranslationGroupRepository::resume_eager_link_map();
 
@@ -904,12 +963,16 @@ final class ContentResyncJob extends AbstractJob {
 	/**
 	 * The budget and pair cap of this call.
 	 *
-	 * @param bool       $background Whether the call is a worker slice.
-	 * @param float|null $budget     A dry run's budget, null otherwise.
+	 * @param array<mixed>|null $slice  The worker's slice key, null inline.
+	 * @param float|null        $budget A dry run's budget, null otherwise.
 	 * @return void
 	 */
-	private function clock( bool $background, ?float $budget ): void {
-		$cli = 'cli' === PHP_SAPI;
+	private function clock( ?array $slice, ?float $budget ): void {
+		$background       = null !== $slice;
+		$this->foreground = $background && ! empty( $slice['foreground'] );
+
+		// A background slice is time-boxed in every SAPI except the foreground lane; an inline run under WP-CLI is not.
+		$cli = $background ? $this->foreground : 'cli' === PHP_SAPI;
 
 		if ( null !== $budget ) {
 			$this->budget    = max( 0.0, $budget );
@@ -947,26 +1010,33 @@ final class ContentResyncJob extends AbstractJob {
 
 		/**
 		 * Filters the budget of one background slice of a resync run, in seconds.
-		 * On a web request 0 or less keeps the default; under WP-CLI it means no budget.
+		 * On a web request 0 or less keeps the default; in the foreground WP-CLI lane it means no budget. Outside that
+		 * lane never past 90 s (CallDeadline::WEB_SLICE_LIMIT_SECONDS), as every scheduled slice.
 		 *
 		 * @hook perflocale/jobs/content_resync/slice_seconds
 		 * @since 1.0.8
 		 *
-		 * @param float $seconds Default 15, or half of a smaller max_execution_time, never below 5; 0 under WP-CLI.
+		 * @param float $seconds Default 15, or half of a smaller max_execution_time, never below 5; 0 in the foreground WP-CLI lane.
 		 */
 		$this->budget = self::filtered_seconds( apply_filters( 'perflocale/jobs/content_resync/slice_seconds', $seconds ), $seconds, $cli );
 
+		// A scheduled slice stays inside the job lease and Action Scheduler's failure period (no raise for this type).
+		if ( ! $cli ) {
+			$this->budget = min( $this->budget, \PerfLocale\MachineTranslation\CallDeadline::WEB_SLICE_LIMIT_SECONDS );
+		}
+
 		/**
 		 * Filters the most pairs one background slice of a resync run runs.
-		 * On a web request 0 or less keeps the default; under WP-CLI it means no cap.
+		 * On a web request 0 keeps the default; in the foreground WP-CLI lane 0 means no cap.
+		 * A value that is not a whole number of 0 or more keeps the default.
 		 *
 		 * @internal Not public: the slice's seconds budget already bounds it.
 		 * @hook perflocale/jobs/content_resync/slice_max_pairs
 		 * @since 1.0.8
 		 *
-		 * @param int $pairs Default 200 on web requests, 0 under WP-CLI.
+		 * @param int $pairs Default 200; 0 in the foreground WP-CLI lane.
 		 */
-		$this->max_pairs = self::filtered_pairs( apply_filters( 'perflocale/jobs/content_resync/slice_max_pairs', $pairs ), $pairs, $cli );
+		$this->max_pairs = self::filtered_pairs( \PerfLocale\Util\FilterCount::clamp( apply_filters( 'perflocale/jobs/content_resync/slice_max_pairs', $pairs ), $pairs, true ), $pairs, $cli );
 	}
 
 	/**
@@ -1272,7 +1342,7 @@ final class ContentResyncJob extends AbstractJob {
 				return $this->stop( $source_id );
 			}
 
-			$outcome = $this->pair( $source, $source_id, $language_id, $kind );
+			$outcome = $this->counted_wait( $this->pair( $source, $source_id, $language_id, $kind ) );
 
 			if ( self::OFF === $outcome->status ) {
 				$this->off = true;
@@ -1285,8 +1355,17 @@ final class ContentResyncJob extends AbstractJob {
 			}
 
 			if ( 'deferred' === $outcome->status ) {
-				// Stopped before a provider request and any write; it keeps its outputs and runs first next call.
-				$this->result['deferred']    = Scalar::int( $this->result['deferred'] ) + 1;
+				// Stopped before a provider request and any write; it keeps its outputs and runs first next call. A
+				// provider wait continues at the provider's time.
+				if ( 'provider_wait' === $outcome->reason ) {
+					$this->result['waits'] = Scalar::int( $this->result['waits'] ) + 1;
+					$this->continue_at     = max( $this->continue_at, $outcome->retry_at );
+
+					$this->report( true, self::STAGE_WAIT );
+				} else {
+					$this->result['deferred'] = Scalar::int( $this->result['deferred'] ) + 1;
+				}
+
 				$this->result['mt_chars']    = Scalar::int( $this->result['mt_chars'] ) + $outcome->mt_chars;
 				$this->result['mt_requests'] = Scalar::int( $this->result['mt_requests'] ) + $outcome->mt_requests;
 
@@ -1304,6 +1383,7 @@ final class ContentResyncJob extends AbstractJob {
 			++$this->pairs_done;
 
 			$this->run['done'][] = $language_id;
+			$this->run['waits']  = 0;
 
 			// A cancel stops the run here too when the pair did not defer (outputs not kept).
 			if ( null !== $this->canceled ) {
@@ -1335,6 +1415,12 @@ final class ContentResyncJob extends AbstractJob {
 					: sprintf( __( 'The translation of post %d was not written: an import ran during this run. Run Update translations again.', 'perflocale' ), $source_id );
 			}
 
+			// Nothing of the pair was written: its revision history could not be read.
+			if ( 'busy' === $outcome->status && 'revision_read' === $outcome->reason && '' === Scalar::str( $this->result['first_error'] ) ) {
+				/* translators: %d: translation post id */
+				$this->result['first_error'] = sprintf( __( 'Translation %d was not updated: its revision history could not be read. Run Update translations again.', 'perflocale' ), $outcome->translation_id );
+			}
+
 			if ( 'failed' === $outcome->status && '' === Scalar::str( $this->result['first_error'] ) ) {
 				$this->result['first_error'] = $outcome->translation_id > 0
 					? sprintf(
@@ -1351,7 +1437,7 @@ final class ContentResyncJob extends AbstractJob {
 					);
 			}
 
-			if ( 'cli' === PHP_SAPI && '' !== $this->job_id && 0 === $this->pairs_done % self::RELEASE_EVERY_PAIRS ) {
+			if ( $this->foreground && '' !== $this->job_id && 0 === $this->pairs_done % self::RELEASE_EVERY_PAIRS ) {
 				MigrationCacheHelper::release_batch_memory( true );
 				$this->restore_page_posts();
 			}
@@ -1360,6 +1446,21 @@ final class ContentResyncJob extends AbstractJob {
 		}
 
 		return null;
+	}
+
+	/**
+	 * Count a provider wait in a row; the one that reaches MAX_PROVIDER_WAITS fails the pair as provider_unavailable
+	 * (the run stops). A tallied pair resets the count; the site's own pacing is not counted.
+	 *
+	 * @param Outcome $outcome The pair's outcome.
+	 * @return Outcome
+	 */
+	private function counted_wait( Outcome $outcome ): Outcome {
+		if ( 'deferred' !== $outcome->status || 'provider_wait' !== $outcome->reason || in_array( 'pacing', $outcome->flags, true ) || ++$this->run['waits'] < self::MAX_PROVIDER_WAITS ) {
+			return $outcome;
+		}
+
+		return new Outcome( 'failed', 'provider_unavailable', $outcome->translation_id, 0, '', [], [], $outcome->mt_chars, $outcome->mt_requests );
 	}
 
 	/**
@@ -1807,7 +1908,8 @@ final class ContentResyncJob extends AbstractJob {
 			mt_budget: null === $o['mt_budget'] ? null : Scalar::int( $o['mt_budget'] ),
 			dry_run: (bool) $o['dry_run'],
 			before_request: $clock,
-			post_bound: $this->page_bound
+			post_bound: $this->page_bound,
+			record_only: ! empty( $o['record_only'] )
 		);
 	}
 
@@ -2022,10 +2124,11 @@ final class ContentResyncJob extends AbstractJob {
 	 * Report progress at most every TICK_SECONDS, always when forced: the only place cancel and pause are probed
 	 * and the locks refreshed.
 	 *
-	 * @param bool $force Report whatever the time.
+	 * @param bool   $force Report whatever the time.
+	 * @param string $stage The stage shown instead of the run's ('' for the run's).
 	 * @return void
 	 */
-	private function report( bool $force ): void {
+	private function report( bool $force, string $stage = '' ): void {
 		$now = microtime( true );
 
 		if ( ! $force && $now - $this->ticked < self::TICK_SECONDS ) {
@@ -2038,7 +2141,7 @@ final class ContentResyncJob extends AbstractJob {
 			$this->processed,
 			$this->run['total'] < 0 ? 0 : max( $this->processed, $this->run['total'] ),
 			[
-				'stage' => Scalar::str( $this->result['stage'] ),
+				'stage' => '' !== $stage ? $stage : Scalar::str( $this->result['stage'] ),
 			]
 		);
 	}
@@ -2056,6 +2159,12 @@ final class ContentResyncJob extends AbstractJob {
 			$this->save_run();
 			$result['__perflocale_continue'] = true;
 
+			// Waiting for the provider: the slice is scheduled then, and the Jobs screen and `jobs get` show until when.
+			if ( $this->continue_at > time() ) {
+				$result['__perflocale_continue_at'] = $this->continue_at;
+				$result['waiting_until']            = $this->continue_at;
+			}
+
 			return $result;
 		}
 
@@ -2066,8 +2175,18 @@ final class ContentResyncJob extends AbstractJob {
 			\PerfLocale\Util\ResyncOff::reread_done();
 		}
 
+		// A record-only run did what a failed switch-on could not queue.
+		if ( ! $this->args['dry_run'] && self::record_only( $this->args ) && false !== get_option( \PerfLocale\Resync\StartPoints::FAILED_OPTION, false ) ) {
+			delete_option( \PerfLocale\Resync\StartPoints::FAILED_OPTION );
+		}
+
 		if ( '' === Scalar::str( $result['first_error'] ?? '' ) ) {
 			$result['first_error'] = self::not_processed_text( $result );
+		}
+
+		// A run handed on to a background job ends with that job.
+		if ( ! $this->args['dry_run'] && '' === Scalar::str( $result['continued'] ?? '' ) && has_action( 'perflocale/resync/finished' ) ) {
+			\PerfLocale\Resync\RunFinished::fire( $result, $this->args );
 		}
 
 		return $result;
@@ -2121,6 +2240,10 @@ final class ContentResyncJob extends AbstractJob {
 		$result['run_failed']  = true;
 		$result['first_error'] = $reason;
 
+		if ( ! $this->args['dry_run'] && has_action( 'perflocale/resync/finished' ) ) {
+			\PerfLocale\Resync\RunFinished::fire( $result, $this->args );
+		}
+
 		return $result;
 	}
 
@@ -2164,7 +2287,8 @@ final class ContentResyncJob extends AbstractJob {
 	 * @throws \RuntimeException When the run option cannot be read.
 	 */
 	private function load_run( array $slice ): array {
-		$fresh = [
+		$this->began_run = false;
+		$fresh           = [
 			'started_at' => time(),
 			'cursor'     => 0,
 			'current'    => 0,
@@ -2172,10 +2296,12 @@ final class ContentResyncJob extends AbstractJob {
 			'starts'     => [],
 			'counts'     => [],
 			'total'      => 0,
+			'waits'      => 0,
 		];
 
 		if ( '' === $this->job_id ) {
-			$fresh['total'] = $this->total() ?? -1;
+			$fresh['total']  = $this->total() ?? -1;
+			$this->began_run = true;
 
 			return $fresh;
 		}
@@ -2189,6 +2315,8 @@ final class ContentResyncJob extends AbstractJob {
 			$created        = self::create_run( $name, $fresh );
 
 			if ( true === $created ) {
+				$this->began_run = true;
+
 				return $fresh;
 			}
 
@@ -2226,6 +2354,7 @@ final class ContentResyncJob extends AbstractJob {
 			'starts'     => $starts,
 			'counts'     => $this->prior,
 			'total'      => Scalar::int( $stored['total'] ?? 0 ) < 0 ? ( $this->total() ?? -1 ) : Scalar::int( $stored['total'] ?? 0 ),
+			'waits'      => max( 0, Scalar::int( $stored['waits'] ?? 0 ) ),
 		];
 	}
 

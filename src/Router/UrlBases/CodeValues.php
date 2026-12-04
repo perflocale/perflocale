@@ -50,21 +50,68 @@ final class CodeValues {
 	private array $report = [];
 
 	/**
-	 * Ask the callbacks for each key that is on, in each active non-default language, under that language's locale.
+	 * Ask the callbacks for each key that is on, in each active non-default language, under that language's locale;
+	 * the suggestion filter first (every non-derived key), in the same loop.
 	 *
-	 * @param array<string, Work>                  $work      Keys with rules.
-	 * @param array<string, array<string, string>> $derived   Shop-derived values by key.
-	 * @param list<Lang>                           $languages Language rows.
-	 * @param ValueSet                             $values    Stored values.
+	 * @param array<string, Work>                                   $work      Keys with rules.
+	 * @param array<string, array<string, string>>                  $derived   Shop-derived values by key.
+	 * @param list<Lang>                                            $languages Language rows.
+	 * @param ValueSet                                              $values    Stored values.
+	 * @param Suggestions|null                                      $sugg      Suggestions of this compile.
+	 * @param (callable(string, string, string): list<string>)|null $previous The context's `previous` of a key, language and value.
 	 * @return array<string, array<string, string>> key => lang => parsed answer ('' = the registered base).
 	 */
-	public function ask( array $work, array $derived, array $languages, array $values ): array {
-		if ( self::$asking ) {
+	public function ask( array $work, array $derived, array $languages, array $values, ?Suggestions $sugg = null, ?callable $previous = null ): array {
+		$out    = [];
+		$blog   = get_current_blog_id();
+		$valued = has_filter( self::HOOK );
+		$hit    = self::sandbox(
+			$work,
+			$languages,
+			function ( string $key, array $w, array $lang ) use ( &$out, $derived, $values, $sugg, $previous, $valued, $blog ): void {
+				$stored = $values['keys'][ $key ]['tr'][ $lang['slug'] ] ?? '';
+
+				if ( null !== $sugg && ! isset( $derived[ $key ] ) ) {
+					$sugg->ask( $key, $w, $lang, $stored, $blog );
+				}
+
+				if ( $valued && $w['on'] ) {
+					$this->ask_one( $out, $key, $w, $lang, $derived[ $key ] ?? null, $stored, $blog, $sugg, $previous );
+				}
+			}
+		);
+
+		if ( null === $hit ) {
 			return [];
 		}
 
+		if ( [] !== $hit ) {
+			// None of its answers is trusted, suggestions included.
+			$this->report = [ $hit[0] => [ $hit[1] => self::cell( '', 'refused', 'code_switched', '' ) ] ];
+			$sugg?->drop_code();
+
+			return [];
+		}
+
+		return $out;
+	}
+
+	/**
+	 * Run `$cell( key, work row, language )` for every key in each active non-default language, under that language's
+	 * locale; a callback that compiles again gets nothing (no recursion).
+	 *
+	 * @param array<string, Work>                $work      Keys with rules.
+	 * @param list<Lang>                         $languages Language rows.
+	 * @param callable(string, Work, Lang): void $cell      One key in one language.
+	 * @return array{0: string, 1: string}|array{}|null null when re-entered; [ key, lang ] where a callback left another
+	 *                                                  site current or a switch open (restored); [] otherwise.
+	 */
+	public static function sandbox( array $work, array $languages, callable $cell ): ?array {
+		if ( self::$asking ) {
+			return null;
+		}
+
 		self::$asking = true;
-		$out          = [];
 		$blog         = get_current_blog_id();
 		$depth        = self::depth();
 
@@ -79,9 +126,7 @@ final class CodeValues {
 
 				try {
 					foreach ( $work as $key => $w ) {
-						if ( $w['on'] ) {
-							$this->ask_one( $out, $key, $w, $lang, $derived[ $key ] ?? null, $values['keys'][ $key ]['tr'][ $lang['slug'] ] ?? '', $blog );
-						}
+						$cell( $key, $w, $lang );
 
 						// A callback left another site current or a switch open (ms_is_switched() would skip the shutdown compile).
 						if ( get_current_blog_id() !== $blog || self::depth() !== $depth ) {
@@ -93,10 +138,7 @@ final class CodeValues {
 								switch_to_blog( $blog );
 							}
 
-							// None of its answers is trusted.
-							$this->report = [ $key => [ $lang['slug'] => self::cell( '', 'refused', 'code_switched', '' ) ] ];
-
-							return [];
+							return [ $key, $lang['slug'] ];
 						}
 					}
 				} finally {
@@ -109,7 +151,7 @@ final class CodeValues {
 			self::$asking = false;
 		}
 
-		return $out;
+		return [];
 	}
 
 	/**
@@ -124,16 +166,18 @@ final class CodeValues {
 	/**
 	 * Ask for one key in one language and record the answer.
 	 *
-	 * @param array<string, array<string, string>> $out     Answers so far.
-	 * @param string                               $key     Key.
-	 * @param Work                                 $w       Work row.
-	 * @param Lang                                 $lang    Language row.
-	 * @param array<string, string>|null           $derived The key's shop-derived values, or null.
-	 * @param string                               $stored  Stored value (norm form, '' none).
-	 * @param int                                  $blog    Blog id.
+	 * @param array<string, array<string, string>>                  $out     Answers so far.
+	 * @param string                                                $key     Key.
+	 * @param Work                                                  $w       Work row.
+	 * @param Lang                                                  $lang    Language row.
+	 * @param array<string, string>|null                            $derived The key's shop-derived values, or null.
+	 * @param string                                                $stored  Stored value (norm form, '' none).
+	 * @param int                                                   $blog    Blog id.
+	 * @param Suggestions|null                                      $sugg     Suggestions of this compile.
+	 * @param (callable(string, string, string): list<string>)|null $previous Earlier values of a key, language and value.
 	 * @return void
 	 */
-	private function ask_one( array &$out, string $key, array $w, array $lang, ?array $derived, string $stored, int $blog ): void {
+	private function ask_one( array &$out, string $key, array $w, array $lang, ?array $derived, string $stored, int $blog, ?Suggestions $sugg, ?callable $previous ): void {
 		$slug   = $lang['slug'];
 		$stored = null !== $derived ? $derived[ $slug ] ?? '' : $stored;
 		$shown  = rawurldecode( $stored );
@@ -153,6 +197,9 @@ final class CodeValues {
 					'stored'     => $shown,
 					'derived'    => null !== $derived,
 					'blog_id'    => $blog,
+					'object'     => $w['desc']['object'],
+					'suggestion' => null === $derived && null !== $sugg ? $sugg->for_context( $key, $slug ) : '',
+					'previous'   => null !== $previous ? $previous( $key, $slug, $stored ) : [],
 				]
 			);
 		} catch ( \Throwable $e ) {
@@ -217,7 +264,9 @@ final class CodeValues {
 		 *
 		 * @param string               $value   The value without code, as typed ('' none).
 		 * @param array<string, mixed> $context key, lang, locale, group, kind (single, archive, term, attribute,
-		 *                                      derived), registered, stored, derived, blog_id.
+		 *                                      derived), registered, stored (the typed value), derived, blog_id; from
+		 *                                      1.0.8.1 object, suggestion (decoded, '' none), previous (earlier values
+		 *                                      that still redirect, decoded).
 		 * @return string|null A value ('' = the registered base); null or $value keeps the value without code.
 		 */
 		return apply_filters( self::HOOK, $value, $context ); // phpcs:ignore WordPress.NamingConventions.PrefixAllGlobals.DynamicHooknameFound -- self::HOOK is perflocale/url_bases/value.
@@ -226,8 +275,8 @@ final class CodeValues {
 	/**
 	 * Rules 1-5 on a set of answers at once, so the result does not depend on key order; refused ones are dropped.
 	 *
-	 * @param array<string, array<string, string>>                                   $set   key => lang => answer.
-	 * @param callable(string, string): array{0: string, 1: string, 2: list<string>} $check Compiler::check() of a key and value.
+	 * @param array<string, array<string, string>>                                           $set   key => lang => answer.
+	 * @param callable(string, string, string): array{0: string, 1: string, 2: list<string>} $check Compiler::check() of a key, language and value.
 	 * @return array<string, array<string, string>> The accepted answers.
 	 */
 	public function validate( array $set, callable $check ): array {
@@ -235,7 +284,7 @@ final class CodeValues {
 
 		foreach ( $set as $key => $by_lang ) {
 			foreach ( $by_lang as $lang => $value ) {
-				$why = '' !== $value ? $check( $key, $value ) : [ '', '', [] ];
+				$why = '' !== $value ? $check( $key, (string) $lang, $value ) : [ '', '', [] ];
 
 				if ( '' !== $why[0] ) {
 					$refused[] = [ $key, $lang, $value, $why[0], $why[1] ];
@@ -355,7 +404,7 @@ final class CodeValues {
 	 * @param array{grp: string, role: string, object: string} $desc Key descriptor.
 	 * @return string
 	 */
-	private static function kind( array $desc ): string {
+	public static function kind( array $desc ): string {
 		if ( 'taxonomy' !== $desc['role'] ) {
 			return $desc['role'];
 		}

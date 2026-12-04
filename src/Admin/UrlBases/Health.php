@@ -46,11 +46,12 @@ final class Health {
 			return self::result( 'critical', __( 'The URL bases map cannot be read', 'perflocale' ), esc_html__( 'Links and redirects use the bases of Settings > Permalinks. Open PerfLocale > Settings > URL & Routing > URL Bases and save to rebuild it.', 'perflocale' ) );
 		}
 
-		$build  = Publication::dry_run();
-		$report = $build['report'];
-		$issues = self::issues( $report );
-		$dirty  = Publication::dirty();
-		$info   = [];
+		$build   = Publication::dry_run();
+		$report  = $build['report'];
+		$issues  = self::issues( $report );
+		$clashes = self::clashes( $report, $build['map'] );
+		$dirty   = Publication::dirty();
+		$info    = [];
 
 		// Over the size cap no update comes, so none is promised (the cap_size issue says why).
 		if ( [] !== $dirty['reasons'] ) {
@@ -99,6 +100,10 @@ final class Health {
 			$desc .= '<ul>' . implode( '', array_map( static fn( string $l ): string => '<li>' . esc_html( $l ) . '</li>', $issues ) ) . '</ul>';
 		}
 
+		if ( [] !== $clashes ) {
+			$desc .= '<ul>' . implode( '', array_map( static fn( string $l ): string => '<li>' . esc_html( $l ) . '</li>', $clashes ) ) . '</ul>';
+		}
+
 		if ( [] !== $info ) {
 			$desc .= '<p>' . esc_html__( 'Plugin routes PerfLocale cannot check against the bases; the plugin route wins when both match:', 'perflocale' ) . '</p><ul>' . implode( '', array_map( static fn( string $r ): string => '<li><code>' . esc_html( $r ) . '</code></li>', $info ) ) . '</ul>';
 		}
@@ -113,6 +118,10 @@ final class Health {
 
 		if ( [] !== $issues ) {
 			return self::result( 'recommended', __( 'Some translated URL bases are not in use', 'perflocale' ), $desc, $action );
+		}
+
+		if ( [] !== $clashes ) {
+			return self::result( 'recommended', __( 'Some translated URL bases share an address with other content', 'perflocale' ), $desc, $action );
 		}
 
 		return self::result( 'good', __( 'Translated URL bases are in use', 'perflocale' ), $desc, $action );
@@ -144,7 +153,7 @@ final class Health {
 			foreach ( $by_lang as $lang => $cell ) {
 				if ( 'suspended' === $cell['status'] && 'ok' === ( $report['keys'][ $key ]['status'] ?? '' ) ) {
 					/* translators: 1: URL base label, 2: language code, 3: value, 4: reason */
-					$out[] = sprintf( __( '%1$s in %2$s, "%3$s": %4$s.', 'perflocale' ), $report['keys'][ $key ]['label'], $lang, rawurldecode( $cell['value'] ), Validator::reason_text( $cell['reason'], $cell['detail'] ) );
+					$out[] = sprintf( __( '%1$s in %2$s, "%3$s": %4$s.', 'perflocale' ), $report['keys'][ $key ]['label'], $lang, rawurldecode( $cell['value'] ), Validator::reason_text( $cell['reason'], $cell['detail'] ) ) . ( isset( $cell['was_live'] ) ? ' ' . Validator::lost_text() : '' );
 				}
 			}
 		}
@@ -172,6 +181,34 @@ final class Health {
 
 		foreach ( $report['errors'] as $code ) {
 			$out[] = Validator::reason_text( $code, number_format_i18n( $report['caps']['max_bytes'] / 1024 ) . ' KB' );
+		}
+
+		return $out;
+	}
+
+	/**
+	 * Plain-text lines of the bases kept against content that claims their address (W23 F1).
+	 *
+	 * @param array                     $report Report.
+	 * @param array<string, mixed>|null $map    The dry run's map.
+	 * @return list<string>
+	 * @phpstan-param Report $report
+	 */
+	public static function clashes( array $report, ?array $map ): array {
+		$out = [];
+
+		foreach ( \PerfLocale\Router\UrlBases\Compiler::clashes( $report, $map ) as $c ) {
+			$k     = $report['keys'][ $c['key'] ] ?? null;
+			$label = $k['label'] ?? $c['key'];
+			$text  = Validator::clash_text( $c['reason'], $c['detail'], 'current' === $c['kind'] && ( $k['bare'] ?? false ) );
+			$out[] = '*' === $c['lang']
+				/* translators: 1: URL base label, 2: old base, 3: what shares its address */
+				? sprintf( __( '%1$s, old base "%2$s": %3$s', 'perflocale' ), $label, rawurldecode( $c['value'] ), $text )
+				: ( 'current' === $c['kind']
+					/* translators: 1: URL base label, 2: language code, 3: value, 4: what shares its address */
+					? sprintf( __( '%1$s in %2$s, "%3$s": %4$s', 'perflocale' ), $label, $c['lang'], rawurldecode( $c['value'] ), $text )
+					/* translators: 1: URL base label, 2: language code, 3: old value, 4: what shares its address */
+					: sprintf( __( '%1$s in %2$s, old address "%3$s": %4$s', 'perflocale' ), $label, $c['lang'], rawurldecode( $c['value'] ), $text ) );
 		}
 
 		return $out;

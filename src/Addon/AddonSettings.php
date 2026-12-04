@@ -64,6 +64,13 @@ final class AddonSettings {
 	private static string $last_failure = '';
 
 	/**
+	 * Whether this request's memo read of the row failed (it then reads as empty).
+	 *
+	 * @var bool
+	 */
+	private static bool $read_failed = false;
+
+	/**
 	 * Read a single setting for an addon; a malformed id returns $default.
 	 *
 	 * @param string $addon_id The addon's get_id() value.
@@ -189,6 +196,70 @@ final class AddonSettings {
 	}
 
 	/**
+	 * Write $values over one addon's stored entry, decided from the read under the lock.
+	 *
+	 * @internal Default seeding.
+	 *
+	 * @param string               $addon_id      The addon's get_id() value.
+	 * @param array<string, mixed> $values        Settings to write; other stored keys stay.
+	 * @param bool                 $only_if_empty Seeding: write only when the stored entry is missing or empty.
+	 * @return bool|null Null when $only_if_empty found a stored entry; else as set_addon().
+	 */
+	public static function merge_addon( string $addon_id, array $values, bool $only_if_empty = false ): ?bool {
+		if ( ! AddonSchemaManager::validate_addon_id( $addon_id ) ) {
+			self::$last_failure = '';
+			self::log_rejection( 'merge_addon', $addon_id, 'invalid_addon_id' );
+			return false;
+		}
+
+		$kept  = false;
+		$saved = self::persist_with_mutator(
+			static function ( array $all ) use ( $addon_id, $values, $only_if_empty, &$kept ): ?array {
+				$entry = $all[ $addon_id ] ?? null;
+
+				if ( $only_if_empty && is_array( $entry ) && [] !== $entry ) {
+					$kept = true;
+					return null;
+				}
+
+				$all[ $addon_id ] = array_merge( is_array( $entry ) ? $entry : [], $values );
+				return $all;
+			},
+			$addon_id
+		);
+
+		return $kept ? null : $saved;
+	}
+
+	/**
+	 * Store an addon's declared defaults when its entry is missing or empty, decided from the read under the lock.
+	 *
+	 * @internal AddonRegistry's first-boot seeding.
+	 *
+	 * @param string               $addon_id The addon's get_id() value.
+	 * @param array<string, mixed> $defaults Declared defaults.
+	 * @return bool False when the read or the write failed (retried on the next boot).
+	 */
+	public static function seed_addon( string $addon_id, array $defaults ): bool {
+		$seeded = self::merge_addon( $addon_id, $defaults, true );
+
+		if ( true === $seeded ) {
+			/**
+			 * Fires after an addon's declared defaults are seeded on its first successful boot.
+			 *
+			 * For one-shot first-activation work; it fires again only when the addon's settings entry is removed or emptied.
+			 *
+			 * @hook perflocale/addon/seeded Fires after auto-seed on first boot.
+			 * @param string                $addon_id Addon's get_id() value.
+			 * @param array<string, mixed>  $defaults The defaults that were seeded.
+			 */
+			do_action( 'perflocale/addon/seeded', $addon_id, $defaults );
+		}
+
+		return false !== $seeded;
+	}
+
+	/**
 	 * Drop everything stored for an addon.
 	 *
 	 * @param string $addon_id The addon's get_id() value.
@@ -211,10 +282,10 @@ final class AddonSettings {
 	}
 
 	/**
-	 * Coerce a raw POST value into the type declared by the field.
+	 * Coerce a POST value into the type declared by the field; takes unslashed input.
 	 *
 	 * @param array<string, mixed> $field     Field definition from get_settings_fields().
-	 * @param mixed                $raw       Raw POST value (always string or array of strings).
+	 * @param mixed                $raw       POST value, already unslashed (string or array of strings).
 	 * @param string               $addon_id  Addon the field belongs to; a 'password' field
 	 *                                        needs it to keep its stored value.
 	 * @param string               $field_key The field's key in get_settings_fields().
@@ -231,12 +302,12 @@ final class AddonSettings {
 				return is_numeric( $raw ) ? (int) $raw : 0;
 
 			case 'textarea':
-				return is_string( $raw ) ? sanitize_textarea_field( wp_unslash( $raw ) ) : '';
+				return is_string( $raw ) ? sanitize_textarea_field( $raw ) : '';
 
 			case 'password':
 				// The form renders a password field empty, so an empty submission
 				// keeps the stored value (the field's default when none is stored).
-				$value = is_string( $raw ) ? sanitize_text_field( wp_unslash( $raw ) ) : '';
+				$value = is_string( $raw ) ? sanitize_text_field( $raw ) : '';
 
 				if ( $value === '' && $addon_id !== '' && $field_key !== '' ) {
 					return self::get( $addon_id, $field_key, $field['default'] ?? '' );
@@ -246,12 +317,12 @@ final class AddonSettings {
 
 			case 'select':
 				$options = (array) ( $field['options'] ?? [] );
-				$value   = is_string( $raw ) ? sanitize_text_field( wp_unslash( $raw ) ) : '';
+				$value   = is_string( $raw ) ? sanitize_text_field( $raw ) : '';
 				// Only a declared option: the POST value is untrusted.
 				return array_key_exists( $value, $options ) ? $value : ( $field['default'] ?? '' );
 
 			case 'custom':
-				// The addon's callback reads its own POST keys (a field can span several); without one the stored value stays.
+				// The addon's callback reads its own POST keys (a field can span several) and stored state through get(); without one the stored value stays.
 				$cb = $field['sanitize_callback'] ?? null;
 				if ( is_callable( $cb ) ) {
 					return $cb( $addon_id, $field_key, $field, $raw );
@@ -260,7 +331,7 @@ final class AddonSettings {
 
 			case 'text':
 			default:
-				return is_string( $raw ) ? sanitize_text_field( wp_unslash( $raw ) ) : '';
+				return is_string( $raw ) ? sanitize_text_field( $raw ) : '';
 		}
 	}
 
@@ -382,6 +453,7 @@ final class AddonSettings {
 		<form method="post" action="<?php echo esc_url( $form_action ); ?>" data-perflocale-addon-form="<?php echo esc_attr( $addon_id ); ?>">
 			<input type="hidden" name="action" value="perflocale_save_addon_settings">
 			<input type="hidden" name="addon_id" value="<?php echo esc_attr( $addon_id ); ?>">
+			<input type="hidden" name="perflocale_state" value="<?php echo esc_attr( \PerfLocale\Admin\AddonSettingsSave::token( $values ) ); ?>">
 			<?php wp_nonce_field( 'perflocale_save_addon_settings_' . $addon_id ); ?>
 
 			<table class="form-table" role="presentation">
@@ -414,7 +486,7 @@ final class AddonSettings {
 					}
 					?>
 					<tr data-perflocale-field-key="<?php echo esc_attr( $field_key ); ?>"
-						<?php if ( ! empty( $field_def['show_if'] ) ) : ?> data-perflocale-show-if="<?php echo esc_attr( (string) wp_json_encode( $field_def['show_if'] ) ); ?>"<?php endif; ?>
+						<?php if ( ! empty( $field_def['show_if'] ) ) : ?> data-perflocale-show-if="<?php echo esc_attr( \PerfLocale\Admin\Assets::attr_json( $field_def['show_if'] ) ); ?>"<?php endif; ?>
 						<?php if ( ! $visible ) : ?> hidden<?php endif; ?>>
 						<th scope="row">
 							<label for="<?php echo esc_attr( $input_id ); ?>"><?php echo esc_html( $field_label ); ?></label>
@@ -425,7 +497,7 @@ final class AddonSettings {
 							<?php elseif ( $field_type === 'textarea' ) : ?>
 								<textarea id="<?php echo esc_attr( $input_id ); ?>" name="<?php echo esc_attr( $input_name ); ?>" data-perflocale-field-name="<?php echo esc_attr( $field_key ); ?>" rows="3" class="large-text"><?php echo esc_textarea( (string) $field_value ); ?></textarea>
 							<?php elseif ( $field_type === 'number' ) : ?>
-								<input type="number" id="<?php echo esc_attr( $input_id ); ?>" name="<?php echo esc_attr( $input_name ); ?>" data-perflocale-field-name="<?php echo esc_attr( $field_key ); ?>" value="<?php echo esc_attr( (string) $field_value ); ?>" class="small-text">
+								<input type="number" id="<?php echo esc_attr( $input_id ); ?>" name="<?php echo esc_attr( $input_name ); ?>" data-perflocale-field-name="<?php echo esc_attr( $field_key ); ?>" value="<?php echo esc_attr( (string) $field_value ); ?>" class="perflocale-number perflocale-number--10">
 								<?php
 							elseif ( $field_type === 'select' ) :
 								$opts = (array) ( $field_def['options'] ?? [] );
@@ -460,11 +532,26 @@ final class AddonSettings {
 	 * @return void
 	 */
 	public static function reset_static_caches(): void {
-		self::$cache = null;
+		self::$cache       = null;
+		self::$read_failed = false;
 	}
 
 	/**
-	 * Why the last write stored nothing: 'busy', 'too_large', 'database', 'unchanged', or '' (written, or a bad id).
+	 * Whether this request's read of the stored settings failed; a form built or saved from it must not write.
+	 *
+	 * @since 1.0.8.1
+	 *
+	 * @param string $addon_id Also true when this addon's stored entry is present but not an array.
+	 */
+	public static function read_failed( string $addon_id = '' ): bool {
+		$all   = self::all();
+		$entry = $all[ $addon_id ] ?? null;
+
+		return self::$read_failed || ( '' !== $addon_id && array_key_exists( $addon_id, $all ) && ! is_array( $entry ) );
+	}
+
+	/**
+	 * Why the last write stored nothing: 'busy', 'too_large', 'database', 'unchanged', 'unreadable', or '' (written, or a bad id).
 	 *
 	 * @since 1.0.7.5
 	 */
@@ -479,7 +566,19 @@ final class AddonSettings {
 	 */
 	private static function all(): array {
 		if ( self::$cache === null ) {
-			self::$cache = (array) get_option( self::OPTION, [] );
+			global $wpdb;
+
+			$value = get_option( self::OPTION, [] );
+			// get_option() returns the default for a failed SELECT too; the error and statement stay on the connection.
+			$failed = $wpdb instanceof \wpdb && '' !== $wpdb->last_error && str_contains( (string) $wpdb->last_query, self::OPTION );
+
+			// Core cached the failed read in `notoptions` as absent; unlisted, the next request reads the row again.
+			if ( $failed ) {
+				\PerfLocale\Database\NotOptions::unlist( [ self::OPTION ] );
+			}
+
+			self::$read_failed = $failed || ! is_array( $value );
+			self::$cache       = (array) $value;
 		}
 
 		return self::$cache;
@@ -490,11 +589,13 @@ final class AddonSettings {
 	 *
 	 * The read inside the lock bypasses the memo and the object cache, or a stale copy would drop another request's write.
 	 *
-	 * @param callable $mutator   Takes the current array, returns the new one.
+	 * @internal This class and Admin\AddonSettingsSave.
+	 *
+	 * @param callable $mutator   Takes the current array, returns the new one (null: write nothing).
 	 * @param string   $addon_id  The addon whose entry is mutated (size cap, log line).
-	 * @return bool True when written or unchanged; false for the size cap, a refused write or a held lock.
+	 * @return bool True when written or unchanged; false for the size cap, a failed read, a refused write or a held lock.
 	 */
-	private static function persist_with_mutator( callable $mutator, string $addon_id ): bool {
+	public static function persist_with_mutator( callable $mutator, string $addon_id ): bool {
 		self::$last_failure = '';
 
 		$result = Lock::with(
@@ -511,10 +612,26 @@ final class AddonSettings {
 					\PerfLocale\Database\NotOptions::unlist( [ self::OPTION ] );
 				}
 
-				$current   = (array) get_option( self::OPTION, [] );
-				$old_entry = (array) ( $current[ $addon_id ] ?? [] );
+				$row     = \PerfLocale\Database\OptionRead::of( self::OPTION, true );
+				$current = null !== $row->bytes ? maybe_unserialize( $row->bytes ) : [];
 
-				$next      = (array) $mutator( $current );
+				// A failed or unreadable read is not "nothing stored": writing over it drops every other addon (CODING-RULES A).
+				if ( $row->failed || ! is_array( $current ) ) {
+					self::$last_failure = 'unreadable';
+					self::log_rejection( 'persist', $addon_id, 'read_failed' );
+					return false;
+				}
+
+				$old_entry = (array) ( $current[ $addon_id ] ?? [] );
+				$next      = $mutator( $current );
+
+				// Nothing to write: the next read refetches, past a failed memo read.
+				if ( null === $next ) {
+					self::reset_static_caches();
+					return true;
+				}
+
+				$next      = (array) $next;
 				$new_entry = (array) ( $next[ $addon_id ] ?? [] );
 
 				// Per-addon cap: an oversized entry is refused whole, not truncated.
@@ -561,7 +678,8 @@ final class AddonSettings {
 					self::log_rejection( 'persist', $addon_id, 'write_refused' . ( '' !== $code && defined( 'WP_DEBUG_LOG' ) && WP_DEBUG_LOG ? ' - ' . $code : '' ) );
 					return false;
 				}
-				self::$cache = $next;
+				self::$cache       = $next;
+				self::$read_failed = false;
 
 				/**
 				 * Fires inside the storage lock after the option is written or found unchanged; not after a refused write.
@@ -592,12 +710,14 @@ final class AddonSettings {
 	/**
 	 * Log a rejected write under WP_DEBUG only, so a misbehaving addon cannot fill the log.
 	 *
+	 * @internal This class and Admin\AddonSettingsSave.
+	 *
 	 * @param string $op       Method name that rejected the write.
 	 * @param string $addon_id Addon id involved (may be malformed).
 	 * @param string $detail   Short reason code.
 	 * @return void
 	 */
-	private static function log_rejection( string $op, string $addon_id, string $detail ): void {
+	public static function log_rejection( string $op, string $addon_id, string $detail ): void {
 		if ( ! defined( 'WP_DEBUG' ) || ! WP_DEBUG ) {
 			return;
 		}

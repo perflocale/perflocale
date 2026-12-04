@@ -51,6 +51,13 @@ final class ExternalAgencyProvider extends AbstractProvider {
 	/**
 	 * {@inheritDoc}
 	 */
+	protected function pace_key(): string {
+		return 'mt_agency_chars_per_minute';
+	}
+
+	/**
+	 * {@inheritDoc}
+	 */
 	public function get_name(): string {
 		return 'External Agency';
 	}
@@ -83,8 +90,10 @@ final class ExternalAgencyProvider extends AbstractProvider {
 		}
 
 		/** This filter is documented in src/MachineTranslation/Provider/DeepLProvider.php */
-		$text = (string) apply_filters( 'perflocale/machine_translation/text_before_send', $text, 'external_agency', $target_lang );
-		$this->guard_send( \PerfLocale\Util\Utf8::length( $text ) );
+		$text = (string) $this->before_send( $text, 'external_agency', $target_lang );
+
+		$chars = \PerfLocale\Util\Utf8::length( $text );
+		$this->guard_send( $chars );
 
 		// Dash form ('en-us', not 'en_US'): the BCP 47 shape an agency most likely accepts.
 		$request_id = wp_generate_uuid4();
@@ -107,7 +116,7 @@ final class ExternalAgencyProvider extends AbstractProvider {
 			$headers['Authorization'] = 'Bearer ' . $api_key;
 		}
 
-		$response = $this->make_request(
+		$response = $this->sized_request(
 			$url,
 			[
 				'method'  => 'POST',
@@ -116,7 +125,9 @@ final class ExternalAgencyProvider extends AbstractProvider {
 				'timeout' => 30,
 			],
 			3,
-			$fast_fail
+			$fast_fail,
+			$chars,
+			'text'
 		);
 
 		// Settled below: success with a translation (the agency's or the async filter's), a failure without one.
@@ -199,17 +210,19 @@ final class ExternalAgencyProvider extends AbstractProvider {
 	 * @return int
 	 */
 	public function batch_max_chars(): int {
-		$chars = $this->max_chars();
+		$chars   = $this->max_chars();
+		$default = $chars > 0 ? $chars : self::BATCH_MAX_CHARS;
 
 		/**
 		 * Filter the most characters the External Agency provider sends in one batch request; a longer text goes alone.
+		 * A value that is not a whole number of 1 or more keeps the default.
 		 *
 		 * @hook  perflocale/mt/agency_batch_max_chars
 		 * @since 1.0.7.5
 		 *
 		 * @param int $max_chars Default: the "Maximum characters per request" setting, else 20000.
 		 */
-		return max( 1, (int) apply_filters( 'perflocale/mt/agency_batch_max_chars', $chars > 0 ? $chars : self::BATCH_MAX_CHARS ) );
+		return \PerfLocale\Util\FilterCount::clamp( apply_filters( 'perflocale/mt/agency_batch_max_chars', $default ), $default, false );
 	}
 
 	/**
@@ -268,7 +281,7 @@ final class ExternalAgencyProvider extends AbstractProvider {
 
 		foreach ( $texts as $text ) {
 			/** This filter is documented in src/MachineTranslation/Provider/DeepLProvider.php */
-			$sent       = apply_filters( 'perflocale/machine_translation/text_before_send', $text, 'external_agency', $target_lang );
+			$sent       = $this->before_send( $text, 'external_agency', $target_lang );
 			$filtered[] = is_string( $sent ) ? $sent : $text;
 		}
 
@@ -276,13 +289,14 @@ final class ExternalAgencyProvider extends AbstractProvider {
 
 		/**
 		 * Filter the most texts the External Agency provider sends in one batch request.
+		 * A value that is not a whole number of 1 or more keeps the default.
 		 *
 		 * @hook  perflocale/mt/agency_batch_max_texts
 		 * @since 1.0.7.5
 		 *
 		 * @param int $max_texts Default 50.
 		 */
-		$max_texts = max( 1, (int) apply_filters( 'perflocale/mt/agency_batch_max_texts', self::BATCH_MAX_TEXTS ) );
+		$max_texts = \PerfLocale\Util\FilterCount::clamp( apply_filters( 'perflocale/mt/agency_batch_max_texts', self::BATCH_MAX_TEXTS ), self::BATCH_MAX_TEXTS, false );
 
 		$max_chars = $this->batch_max_chars();
 
@@ -307,8 +321,7 @@ final class ExternalAgencyProvider extends AbstractProvider {
 		$results  = [];
 
 		foreach ( $chunks as $positions ) {
-			$list          = array_map( static fn( int $i ): string => $filtered[ $i ], $positions );
-			$this->sending = (int) array_sum( array_map( [ \PerfLocale\Util\Utf8::class, 'length' ], $list ) );
+			$list = array_map( static fn( int $i ): string => $filtered[ $i ], $positions );
 
 			try {
 				$answers = $this->send_list( $url, $list, $source_lang, $target_lang, $fast_fail, $format );
@@ -359,7 +372,7 @@ final class ExternalAgencyProvider extends AbstractProvider {
 			$headers['Authorization'] = 'Bearer ' . $api_key;
 		}
 
-		$response = $this->make_request(
+		$response = $this->sized_request(
 			$url,
 			[
 				'method'  => 'POST',
@@ -368,7 +381,9 @@ final class ExternalAgencyProvider extends AbstractProvider {
 				'timeout' => 60,
 			],
 			3,
-			$fast_fail
+			$fast_fail,
+			(int) array_sum( array_map( [ \PerfLocale\Util\Utf8::class, 'length' ], $texts ) ),
+			'texts'
 		);
 
 		// Success is settled only once the list is usable: an unusable 2xx answer counts as a breaker failure.
@@ -452,14 +467,15 @@ final class ExternalAgencyProvider extends AbstractProvider {
 			$headers['Authorization'] = 'Bearer ' . $api_key;
 		}
 
-		$response = $this->make_request(
+		$response = $this->poll_request(
 			$url,
 			[
 				'method'  => 'GET',
 				'headers' => $headers,
 				'timeout' => 10,
 			],
-			1
+			1,
+			false
 		);
 
 		// The probe never parses the body, so it settles the armed success itself.

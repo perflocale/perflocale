@@ -30,7 +30,7 @@ final class XliffImportJob extends AbstractJob {
 	/**
 	 * Wall-clock budget of one web slice, in seconds: margin under a 30 s limit.
 	 */
-	private const SLICE_SECONDS = 20;
+	public const SLICE_SECONDS = 20;
 
 	/**
 	 * Most posts one web slice applies: a backstop for posts so fast that the clock never binds.
@@ -420,7 +420,7 @@ final class XliffImportJob extends AbstractJob {
 	/**
 	 * {@inheritDoc}
 	 *
-	 * Applies whole posts until the slice budget runs out (none under WP-CLI); deletes the file once the result is
+	 * Applies whole posts until the slice budget runs out (none in the foreground WP-CLI lane); deletes the file once the result is
 	 * stored, refused or canceled.
 	 *
 	 * @param array<string, mixed> $args     `file`, and the worker's slice.
@@ -434,7 +434,7 @@ final class XliffImportJob extends AbstractJob {
 		$from  = null !== $slice && is_array( $slice['resume'] ?? null ) ? \PerfLocale\Background\JobResume::keyed( $slice['resume'] ) : [];
 
 		if ( null === $path ) {
-			return self::refused( $from, __( 'The server could not read its folder of XLIFF files waiting to be imported, so nothing more was imported. Retry this job in a moment.', 'perflocale' ) );
+			return self::kept( $from, __( 'The server could not read its folder of XLIFF files waiting to be imported, so nothing more was imported. Retry this job in a moment.', 'perflocale' ) );
 		}
 
 		if ( '' === $path ) {
@@ -443,16 +443,26 @@ final class XliffImportJob extends AbstractJob {
 
 		$importer = new XliffImporter();
 
+		// One byte over the limit is enough for load() to refuse it.
+		$raw = file_get_contents( $path, false, null, 0, XliffImporter::MAX_BYTES + 1 ); // phpcs:ignore WordPress.WP.AlternativeFunctions.file_get_contents_file_get_contents -- A local file in the hardened temp folder.
+
+		// A failed read is no malformed file: the staged file stays for the retry (CODING-RULES A).
+		if ( false === $raw ) {
+			return self::kept( $from, __( 'The server could not read the XLIFF file of this import, so nothing more was imported. Retry this job in a moment.', 'perflocale' ) );
+		}
+
 		try {
-			// One byte over the limit is enough for load() to refuse it.
-			[ $dom, $target_slug ] = $importer->load( (string) file_get_contents( $path, false, null, 0, XliffImporter::MAX_BYTES + 1 ) ); // phpcs:ignore WordPress.WP.AlternativeFunctions.file_get_contents_file_get_contents -- A local file in the hardened temp folder.
+			[ $dom, $target_slug ] = $importer->load( $raw );
 		} catch ( XliffFormatException $e ) {
 			self::discard( $key );
 
 			return self::refused( $from, $e->getMessage() );
+		} catch ( \RuntimeException $e ) {
+			// The server's fault (languages unread, a missing PHP extension): the file is not proven bad.
+			return self::kept( $from, $e->getMessage() );
 		}
 
-		$web   = null !== $slice && 'cli' !== PHP_SAPI;
+		$web   = null !== $slice && empty( $slice['foreground'] );
 		$began = microtime( true );
 		$ran   = 0;
 		$last  = $from;
@@ -546,6 +556,26 @@ final class XliffImportJob extends AbstractJob {
 		return $report + [
 			'run_failed'  => true,
 			'first_error' => $message,
+		];
+	}
+
+	/**
+	 * A failed run that keeps the staged file: a resumed run returns its stored checkpoint, so Retry goes on from there
+	 * and never applies earlier posts again over later edits.
+	 *
+	 * @param array<string, mixed> $from    The stored state, or [].
+	 * @param string               $message Why.
+	 * @return array<string, mixed>
+	 */
+	private static function kept( array $from, string $message ): array {
+		if ( [] === $from ) {
+			return self::refused( $from, $message );
+		}
+
+		return $from + [
+			'run_failed'                 => true,
+			'__perflocale_checkpoint'    => true,
+			'__perflocale_failed_reason' => $message,
 		];
 	}
 

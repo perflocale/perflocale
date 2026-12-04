@@ -56,13 +56,13 @@ final class DataExportJob extends AbstractJob {
 	/**
 	 * {@inheritDoc}
 	 *
-	 * The rows of the tables the chosen sections export: a settings-only export counts 0.
+	 * The rows of the tables the chosen sections export: a settings-only export counts 0; an unread count is above any cap.
 	 */
 	protected function args_size( array $args ): int {
 		$sections = isset( $args['sections'] ) && is_array( $args['sections'] ) ? \PerfLocale\Admin\Typed::strs( $args['sections'] ) : [];
 		$groups   = isset( $args['addon_groups'] ) && is_array( $args['addon_groups'] ) ? \PerfLocale\Admin\Typed::strs( $args['addon_groups'] ) : null;
 
-		return ( new DataExporter() )->row_count( $sections, $groups );
+		return ( new DataExporter() )->row_count( $sections, $groups ) ?? self::SIZE_UNKNOWN;
 	}
 
 	/**

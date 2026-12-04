@@ -27,8 +27,9 @@ if ( ! defined( 'ABSPATH' ) ) {
 
 /**
  * The review of one held post change (`admin.php?page=perflocale-review-update&change=<id>`, no menu entry).
- * An id the viewer may not decide answers the same 404 as a missing one. The forms come before the diffs, so they
- * stay reachable however long the diffs are; source-language text shows only to a viewer who can read the source.
+ * An id the viewer may not see answers the same 404 as a missing one; a viewer who is no approver sees the proposal
+ * without the decision forms. The forms come before the diffs, so they stay reachable however long the diffs are;
+ * source-language text shows only to a viewer who can read the source.
  *
  * @phpstan-import-type ChangeRow from Repo
  * @phpstan-import-type LiveRead from PostTarget
@@ -44,12 +45,25 @@ final class ReviewUpdatePage {
 	/** Id of the warning that the viewer's HTML rules would change the proposal. */
 	private const KSES_NOTICE_ID = 'perflocale-review-kses';
 
+	/** Id of the line that says what Mark as up to date does. */
+	private const KEEP_HELP_ID = 'perflocale-review-keep-help';
+
+	/** Id of the line that says what Reject does. */
+	private const REJECT_HELP_ID = 'perflocale-review-reject-help';
+
 	/**
 	 * The work budget of this screen's diffs.
 	 *
 	 * @var DiffBudget
 	 */
 	private DiffBudget $budget;
+
+	/**
+	 * Whether the viewer may decide held updates ({@see ChangeService::decision_refusal()}).
+	 *
+	 * @var bool
+	 */
+	private bool $decides = false;
 
 	/** Start with a full diff budget. */
 	public function __construct() {
@@ -73,10 +87,12 @@ final class ReviewUpdatePage {
 
 		$row = $id > 0 && ChangeService::available() ? ( new Repo() )->find( $id ) : null;
 
-		// A change the viewer may not decide gets the answer of a missing one, so the answer never tells them apart.
-		if ( null === $row || 'post' !== $row['object_type'] || ! ChangeService::may_decide( $row, 'approve' ) ) {
+		// A change the viewer may not see gets the answer of a missing one, so the answer never tells them apart.
+		if ( null === $row || 'post' !== $row['object_type'] || ! ChangeService::may_act_on( $row, 'approve' ) ) {
 			wp_die( esc_html__( 'The change no longer exists.', 'perflocale' ), '', [ 'response' => 404 ] );
 		}
+
+		$this->decides = ChangeService::may_decide( $row, 'approve' );
 
 		$translation_id = $row['object_id'];
 		$source_id      = $row['source_id'];
@@ -98,7 +114,7 @@ final class ReviewUpdatePage {
 		} elseif ( Repo::STATUS_APPLIED === $row['status'] ) {
 			$this->applied( $row, $keys, $read );
 		} else {
-			echo '<p>' . esc_html( ChangeService::status_label( $row['status'] ) ) . '</p>';
+			echo '<p>' . esc_html( ChangeService::row_status_label( $row ) ) . '</p>';
 		}
 
 		echo '</div>';
@@ -117,7 +133,7 @@ final class ReviewUpdatePage {
 		}
 
 		$result  = ChangeService::outcome( $outcome );
-		$class   = $result['ok'] ? 'notice-success' : 'notice-error';
+		$class   = 'kept_outdated' === $outcome ? 'notice-warning' : ( $result['ok'] ? 'notice-success' : 'notice-error' );
 		$message = $result['message'];
 
 		if ( 'post_locked' === $outcome ) {
@@ -170,7 +186,7 @@ final class ReviewUpdatePage {
 		}
 
 		echo '</td></tr>';
-		echo '<tr><th scope="row">' . esc_html__( 'Status', 'perflocale' ) . '</th><td>' . esc_html( ChangeService::status_label( Scalar::str( $row['status'] ) ) );
+		echo '<tr><th scope="row">' . esc_html__( 'Status', 'perflocale' ) . '</th><td>' . esc_html( ChangeService::row_status_label( $row ) );
 
 		// Why a waiting update is held, on its own line; a decided row shows its status only.
 		if ( Repo::STATUS_PENDING === $row['status'] && '' !== Scalar::str( $row['reason'] ) && 'policy' !== $row['reason'] && 'approved' !== $row['reason'] ) {
@@ -200,7 +216,18 @@ final class ReviewUpdatePage {
 	private function pending( array $row, array $summary, array $keys, ?array $read, ?\WP_Post $source, bool $can_read_src, bool $unfinished ): void {
 		$id      = $row['id'];
 		$payload = Repo::decode( $row['payload'] );
-		$clean   = $source instanceof \WP_Post && null !== $read ? PostPayload::validate( $payload, PostPayload::approvable_keys( $source, $row['object_id'], $keys ) ) : null;
+		$allowed = $source instanceof \WP_Post && null !== $read ? PostPayload::approvable_keys( $source, $row['object_id'], $keys ) : false;
+		$clean   = false === $allowed ? null : PostPayload::validate( $payload, $allowed );
+
+		$unplaced = \PerfLocale\Resync\OwnershipProof::guard( $row['payload'], $row['summary'] );
+
+		if ( false === $unplaced ) {
+			echo '<div class="notice notice-error inline"><p>' . esc_html__( 'This update can\'t be applied because its saved data is incomplete. Mark the translation as up to date, or reject the update.', 'perflocale' ) . '</p></div>';
+		} elseif ( $unplaced > 0 ) {
+			/* translators: %d: number of source changes. */
+			echo '<div class="notice notice-warning inline"><p>' . esc_html( sprintf( _n( '%d source change could not be placed next to a person\'s text. Translate it in the editor, then Mark as up to date.', '%d source changes could not be placed next to a person\'s text. Translate them in the editor, then Mark as up to date.', $unplaced, 'perflocale' ), $unplaced ) ) . '</p></div>';
+			self::withheld_line( $summary );
+		}
 
 		$parts = self::summary_parts( $summary );
 
@@ -209,20 +236,33 @@ final class ReviewUpdatePage {
 		}
 
 		$flags = Scalar::strings( $summary['flags'] ?? [] );
+		// The Status row already says why the update is held.
+		$shown = array_values( array_diff( $flags, [ Scalar::str( $row['reason'] ) ] ) );
 
-		if ( [] !== $flags ) {
+		if ( [] !== $shown ) {
 			echo '<ul class="perflocale-review__flags">';
 
-			foreach ( self::flag_texts( $flags ) as $flag => $text ) {
-				echo '<li><code>' . esc_html( $flag ) . '</code> ' . esc_html( $text ) . '</li>';
+			foreach ( array_unique( self::flag_texts( $shown ) ) as $text ) {
+				echo '<li>' . esc_html( $text ) . '</li>';
 			}
 
 			echo '</ul>';
 		}
 
+		// A guarded row holds no content to apply (ChangeBuilder): Mark as up to date or Reject only.
+		if ( 0 !== $unplaced && null !== $read && $source instanceof \WP_Post ) {
+			$this->reject_form( $id, true );
+			$this->keep_form( $id );
+			$this->help_lines();
+			$this->approver_line();
+
+			return;
+		}
+
 		if ( null === $read || ! $source instanceof \WP_Post || null === $clean ) {
 			echo '<div class="notice notice-error inline"><p>' . esc_html( null === $clean && null !== $read && $source instanceof \WP_Post ? ChangeService::outcome( 'invalid_payload' )['message'] : ChangeService::outcome( 'target_gone' )['message'] ) . '</p></div>';
 			$this->reject_form( $id );
+			$this->approver_line();
 
 			return;
 		}
@@ -231,7 +271,10 @@ final class ReviewUpdatePage {
 		// (approve refuses it the same way).
 		if ( ! $can_read_src && PostPayload::holds_source_text( $clean['parts'], $summary, $clean['parts_complete'] ) ) {
 			echo '<div class="notice notice-warning inline"><p>' . esc_html__( 'This update keeps text from a source you cannot read. Only a user who can read the source can review and apply it.', 'perflocale' ) . '</p></div>';
-			$this->reject_form( $id );
+			$this->reject_form( $id, true );
+			$this->keep_form( $id );
+			$this->help_lines();
+			$this->approver_line();
 
 			return;
 		}
@@ -293,6 +336,48 @@ final class ReviewUpdatePage {
 
 		// The decision comes before the parts and diffs: on the page before any diff is computed.
 		$described = implode( ' ', $describe );
+
+		if ( ! $this->decides ) {
+			$this->approver_line();
+		} else {
+			$this->decision_forms( $id, $kses_ok, $edited, $described );
+		}
+
+		$plugin      = \PerfLocale\Plugin::get_instance();
+		$source_lang = $can_read_src ? ( new \PerfLocale\Translation\PostTranslationManager( $plugin->cache(), $plugin->settings() ) )->detect_post_language( $row['source_id'] ) : null;
+		$this->parts_table(
+			$clean['parts'],
+			$can_read_src,
+			$plugin->lang_repo()->find( $row['language_id'] ),
+			$source_lang
+		);
+
+		$post     = $read['post'];
+		$proposed = Scalar::str( $clean['post_content'] );
+		self::editor_links( $post, $source, $can_read_src );
+		$this->diff( __( 'Title', 'perflocale' ), $post->post_title, is_string( $clean['post_title'] ) ? $clean['post_title'] : $post->post_title );
+		// The original's text only for a viewer who may read the source, as in the Parts table.
+		$source_name = is_object( $source_lang ) ? \PerfLocale\Admin\LanguageLabel::get( $source_lang ) : ( $can_read_src ? __( 'source', 'perflocale' ) : '' );
+		( new \PerfLocale\Admin\ReviewBlocks( \Closure::fromCallable( [ $this, 'texts' ] ) ) )->with_parts( $clean['parts'], $source_name )->render( $post->post_content, $proposed, __( 'Now', 'perflocale' ), __( 'Proposed', 'perflocale' ), \PerfLocale\Admin\ReviewBlocks::previewable( $proposed, $stored['fields']['post_content'] ?? null, $flags ) );
+		$this->diff( __( 'Excerpt', 'perflocale' ), $post->post_excerpt, is_string( $clean['post_excerpt'] ) ? $clean['post_excerpt'] : $post->post_excerpt );
+
+		foreach ( $clean['meta'] as $key => $value ) {
+			$current = $read['fields'][ $key ] ?? null;
+			/* translators: %s: custom field key */
+			$this->diff( sprintf( __( 'Field %s', 'perflocale' ), $key ), null === $current ? '' : $current, null === $value ? '' : $value, null === $value );
+		}
+	}
+
+	/**
+	 * The Apply, Reject and Mark as up to date forms.
+	 *
+	 * @param int    $id        Change id.
+	 * @param bool   $kses_ok   Whether Apply carries the acknowledgement of the viewer's save filters.
+	 * @param bool   $edited    Whether the translation changed since the proposal (Apply disabled).
+	 * @param string $described Ids of the notices that describe Apply.
+	 * @return void
+	 */
+	private function decision_forms( int $id, bool $kses_ok, bool $edited, string $described ): void {
 		self::actions_open( __( 'Decide on this update', 'perflocale' ) );
 		echo '<form method="post" action="' . esc_url( admin_url( 'admin-post.php' ) ) . '" class="perflocale-review__form">';
 		echo '<input type="hidden" name="action" value="perflocale_review_apply">';
@@ -306,26 +391,51 @@ final class ReviewUpdatePage {
 		echo '<button type="submit" class="button button-primary"' . ( $edited ? ' disabled' : '' ) . ( '' === $described ? '' : ' aria-describedby="' . esc_attr( $described ) . '"' ) . '>' . esc_html__( 'Apply', 'perflocale' ) . '</button> ';
 		echo '<button type="submit" class="button" name="edit" value="1"' . ( $edited ? ' disabled' : '' ) . ( '' === $described ? '' : ' aria-describedby="' . esc_attr( $described ) . '"' ) . '>' . esc_html__( 'Apply and edit', 'perflocale' ) . '</button>';
 		echo '</form>';
-		$this->reject_form( $id );
+		$this->reject_form( $id, true );
+		$this->keep_form( $id );
+		$this->help_lines();
 		echo '</div>';
+	}
 
-		$plugin = \PerfLocale\Plugin::get_instance();
-		$this->parts_table(
-			$clean['parts'],
-			$can_read_src,
-			$plugin->lang_repo()->find( $row['language_id'] ),
-			$can_read_src ? ( new \PerfLocale\Translation\PostTranslationManager( $plugin->cache(), $plugin->settings() ) )->detect_post_language( $row['source_id'] ) : null
+	/**
+	 * The line shown instead of the decision forms to a viewer who is no approver.
+	 *
+	 * @return void
+	 */
+	private function approver_line(): void {
+		if ( ! $this->decides ) {
+			echo '<p class="perflocale-review__approver">' . esc_html__( 'An editor or administrator approves this update. You can still edit the translation.', 'perflocale' ) . '</p>';
+		}
+	}
+
+	/**
+	 * The line naming the title, excerpt and field changes a guarded row leaves out; a summary without the list (a
+	 * partial read) gets the general line, never none.
+	 *
+	 * @param array<mixed> $summary The row's summary.
+	 * @return void
+	 */
+	private static function withheld_line( array $summary ): void {
+		$withheld = $summary['withheld'] ?? null;
+
+		if ( ! is_array( $withheld ) ) {
+			echo '<p class="perflocale-review__withheld">' . esc_html__( 'This update also leaves out any title, excerpt and field changes from the source.', 'perflocale' ) . '</p>';
+
+			return;
+		}
+
+		$names = array_map(
+			static fn ( string $name ): string => match ( $name ) {
+				'title'   => __( 'Title', 'perflocale' ),
+				'excerpt' => __( 'Excerpt', 'perflocale' ),
+				default   => $name,
+			},
+			Scalar::strings( $withheld )
 		);
 
-		$post = $read['post'];
-		$this->diff( __( 'Title', 'perflocale' ), $post->post_title, is_string( $clean['post_title'] ) ? $clean['post_title'] : $post->post_title );
-		$this->diff( __( 'Content', 'perflocale' ), $post->post_content, Scalar::str( $clean['post_content'] ) );
-		$this->diff( __( 'Excerpt', 'perflocale' ), $post->post_excerpt, is_string( $clean['post_excerpt'] ) ? $clean['post_excerpt'] : $post->post_excerpt );
-
-		foreach ( $clean['meta'] as $key => $value ) {
-			$current = $read['fields'][ $key ] ?? null;
-			/* translators: %s: custom field key */
-			$this->diff( sprintf( __( 'Field %s', 'perflocale' ), $key ), null === $current ? '' : $current, null === $value ? '' : $value, null === $value );
+		if ( [] !== $names ) {
+			/* translators: %s: comma-separated list such as "Title, Excerpt, subtitle". */
+			echo '<p class="perflocale-review__withheld">' . esc_html( sprintf( __( 'This update also leaves out the source\'s changes to: %s. Translate them in the editor, then Mark as up to date.', 'perflocale' ), implode( ', ', $names ) ) ) . '</p>';
 		}
 	}
 
@@ -343,16 +453,54 @@ final class ReviewUpdatePage {
 	/**
 	 * The Reject form.
 	 *
-	 * @param int $id Change id.
+	 * @param int  $id   Change id.
+	 * @param bool $help Whether the Reject help line is shown next to it.
 	 * @return void
 	 */
-	private function reject_form( int $id ): void {
+	private function reject_form( int $id, bool $help = false ): void {
+		if ( ! $this->decides ) {
+			return;
+		}
+
 		echo '<form method="post" action="' . esc_url( admin_url( 'admin-post.php' ) ) . '" class="perflocale-review__form">';
 		echo '<input type="hidden" name="action" value="perflocale_review_reject">';
 		echo '<input type="hidden" name="change" value="' . esc_attr( (string) $id ) . '">';
 		wp_nonce_field( 'perflocale_review_reject_' . $id );
-		echo '<button type="submit" class="button">' . esc_html__( 'Reject', 'perflocale' ) . '</button>';
+		echo '<button type="submit" class="button"' . ( $help ? ' aria-describedby="' . esc_attr( self::REJECT_HELP_ID ) . '"' : '' ) . '>' . esc_html__( 'Reject', 'perflocale' ) . '</button>';
 		echo '</form>';
+	}
+
+	/**
+	 * The Mark as up to date form (action `perflocale_review_keep`).
+	 *
+	 * @param int $id Change id.
+	 * @return void
+	 */
+	private function keep_form( int $id ): void {
+		if ( ! $this->decides ) {
+			return;
+		}
+
+		echo '<form method="post" action="' . esc_url( admin_url( 'admin-post.php' ) ) . '" class="perflocale-review__form">';
+		echo '<input type="hidden" name="action" value="perflocale_review_keep">';
+		echo '<input type="hidden" name="change" value="' . esc_attr( (string) $id ) . '">';
+		wp_nonce_field( 'perflocale_review_keep_' . $id );
+		echo '<button type="submit" class="button" aria-describedby="' . esc_attr( self::KEEP_HELP_ID ) . '">' . esc_html__( 'Mark as up to date', 'perflocale' ) . '</button>';
+		echo '</form>';
+	}
+
+	/**
+	 * What Reject and Mark as up to date do, below the buttons.
+	 *
+	 * @return void
+	 */
+	private function help_lines(): void {
+		if ( ! $this->decides ) {
+			return;
+		}
+
+		echo '<p class="description perflocale-review__help" id="' . esc_attr( self::REJECT_HELP_ID ) . '"><strong>' . esc_html__( 'Reject:', 'perflocale' ) . '</strong> ' . esc_html__( 'Writes nothing. The translation stays marked Needs update.', 'perflocale' ) . '</p>';
+		echo '<p class="description perflocale-review__help" id="' . esc_attr( self::KEEP_HELP_ID ) . '"><strong>' . esc_html__( 'Mark as up to date:', 'perflocale' ) . '</strong> ' . esc_html__( 'Writes nothing. The translation stays as it is and is no longer marked Needs update.', 'perflocale' ) . '</p>';
 	}
 
 	/**
@@ -389,10 +537,12 @@ final class ReviewUpdatePage {
 			return;
 		}
 
-		$post = $read['post'];
+		$post   = $read['post'];
+		$source = get_post( $row['source_id'] );
 		echo '<h2>' . esc_html__( 'Before and now', 'perflocale' ) . '</h2>';
+		self::editor_links( $post, $source, $source instanceof \WP_Post && \PerfLocale\Util\ObjectPermission::read_text( $source ) );
 		$this->diff( __( 'Title', 'perflocale' ), Scalar::str( $previous['post_title'] ), $post->post_title, false, __( 'Before', 'perflocale' ), __( 'Now', 'perflocale' ) );
-		$this->diff( __( 'Content', 'perflocale' ), Scalar::str( $previous['post_content'] ), $post->post_content, false, __( 'Before', 'perflocale' ), __( 'Now', 'perflocale' ) );
+		( new \PerfLocale\Admin\ReviewBlocks( \Closure::fromCallable( [ $this, 'texts' ] ) ) )->render( Scalar::str( $previous['post_content'] ), $post->post_content );
 		$this->diff( __( 'Excerpt', 'perflocale' ), Scalar::str( $previous['post_excerpt'] ), $post->post_excerpt, false, __( 'Before', 'perflocale' ), __( 'Now', 'perflocale' ) );
 
 		$meta = is_array( $previous['meta'] ?? null ) ? $previous['meta'] : [];
@@ -404,6 +554,24 @@ final class ReviewUpdatePage {
 			/* translators: %s: custom field key */
 			$this->diff( sprintf( __( 'Field %s', 'perflocale' ), $key ), $before, null === $now ? '' : $now, false, __( 'Before', 'perflocale' ), __( 'Now', 'perflocale' ) );
 		}
+	}
+
+	/**
+	 * "Open in the editor" links for the translation and, for a viewer who may read it, the source; each only for a
+	 * user who may edit that post.
+	 *
+	 * @param \WP_Post      $post         The translation.
+	 * @param \WP_Post|null $source       The source.
+	 * @param bool          $can_read_src Whether the viewer may read the source.
+	 * @return void
+	 */
+	private static function editor_links( \WP_Post $post, ?\WP_Post $source, bool $can_read_src ): void {
+		\PerfLocale\Admin\ReviewBlocks::links(
+			[
+				__( 'Open the translation in the editor', 'perflocale' ) => ObjectLinks::edit_url( $post->ID ),
+				__( 'Open the source in the editor', 'perflocale' )      => $source instanceof \WP_Post && $can_read_src ? ObjectLinks::edit_url( $source->ID ) : '',
+			]
+		);
 	}
 
 	/**
@@ -442,8 +610,8 @@ final class ReviewUpdatePage {
 			}
 
 			echo '<tr>';
-			echo '<td>' . esc_html( trim( Scalar::str( $part['role'] ?? '' ) . ' ' . Scalar::str( $part['block'] ?? '' ) ) ) . '</td>';
-			echo '<td>' . esc_html( Scalar::str( $part['status'] ?? '' ) ) . '</td>';
+			echo '<td>' . esc_html( self::part_label( $part ) ) . '</td>';
+			echo '<td>' . esc_html( self::part_status( $part ) ) . ( true === ( $part['machine'] ?? null ) ? '<br><span class="description">' . esc_html__( 'Machine translated', 'perflocale' ) . '</span>' : '' ) . '</td>';
 
 			if ( $can_read_src ) {
 				echo wp_kses( '<td' . $source . '>', $tags ) . esc_html( Scalar::str( $part['source'] ?? '' ) ) . '</td>';
@@ -461,14 +629,71 @@ final class ReviewUpdatePage {
 	}
 
 	/**
+	 * A part's name for people: the block's title ("Paragraph"), Title, Excerpt, or the custom field.
+	 *
+	 * @param array<mixed> $part A stored part.
+	 * @return string
+	 */
+	public static function part_label( array $part ): string {
+		$role  = Scalar::str( $part['role'] ?? '' );
+		$block = \PerfLocale\Admin\ReviewBlocks::label( Scalar::str( $part['block'] ?? '' ) );
+
+		if ( 'title' === $role ) {
+			return __( 'Title', 'perflocale' );
+		}
+
+		if ( 'excerpt' === $role ) {
+			return __( 'Excerpt', 'perflocale' );
+		}
+
+		if ( str_starts_with( $role, 'meta:' ) ) {
+			/* translators: %s: custom field key */
+			return sprintf( __( 'Field %s', 'perflocale' ), substr( $role, 5 ) );
+		}
+
+		if ( str_starts_with( $role, 'text:' ) ) {
+			$attribute = substr( $role, 5 );
+			/* translators: 1: block name ("Image"), 2: which text of it ("alt text"). */
+			return sprintf( __( '%1$s, %2$s', 'perflocale' ), $block, 'alt' === $attribute ? __( 'alt text', 'perflocale' ) : $attribute );
+		}
+
+		return $block;
+	}
+
+	/**
+	 * A part's status for people.
+	 *
+	 * @param array<mixed> $part A stored part.
+	 * @return string
+	 */
+	public static function part_status( array $part ): string {
+		return match ( Scalar::str( $part['status'] ?? '' ) ) {
+			'new'     => __( 'New', 'perflocale' ),
+			'fuzzy'   => __( 'Near match', 'perflocale' ),
+			'removed' => __( 'Removed', 'perflocale' ),
+			default   => __( 'Changed', 'perflocale' ),
+		};
+	}
+
+	/**
 	 * The label of a part whose current text a person wrote or changed (not ReSync's last output), whatever the
-	 * setting for such blocks; '' otherwise.
+	 * setting for such blocks; '' otherwise. Text outside blocks has no marks yet, so its label says "may".
 	 *
 	 * @param array<mixed> $part A stored part.
 	 * @return string
 	 */
 	public static function part_note( array $part ): string {
-		return true === ( $part['person'] ?? null ) ? __( 'Written or changed outside ReSync; this update replaces it.', 'perflocale' ) : '';
+		if ( true !== ( $part['person'] ?? null ) ) {
+			return '';
+		}
+
+		$role = Scalar::str( $part['role'] ?? '' );
+
+		if ( '' === ( $part['block'] ?? null ) && ! in_array( $role, [ 'title', 'excerpt' ], true ) && ! str_starts_with( $role, 'meta:' ) ) {
+			return __( 'Text outside blocks that may have been changed outside ReSync; this update replaces it.', 'perflocale' );
+		}
+
+		return __( 'Written or changed outside ReSync; this update replaces it.', 'perflocale' );
 	}
 
 	/**
@@ -489,9 +714,19 @@ final class ReviewUpdatePage {
 
 		echo '<h2>' . esc_html( $title ) . ( $removed ? ' <span class="description">' . esc_html__( '(removed)', 'perflocale' ) . '</span>' : '' ) . '</h2>';
 
-		$left_t  = '' === $left_t ? __( 'Now', 'perflocale' ) : $left_t;
-		$right_t = '' === $right_t ? __( 'Proposed', 'perflocale' ) : $right_t;
+		$this->texts( $left, $right, '' === $left_t ? __( 'Now', 'perflocale' ) : $left_t, '' === $right_t ? __( 'Proposed', 'perflocale' ) : $right_t );
+	}
 
+	/**
+	 * A text diff (wp_text_diff()) under the screen's diff budget; over it, both texts in full.
+	 *
+	 * @param string $left    Left text.
+	 * @param string $right   Right text.
+	 * @param string $left_t  Left column title.
+	 * @param string $right_t Right column title.
+	 * @return void
+	 */
+	private function texts( string $left, string $right, string $left_t, string $right_t ): void {
 		if ( ! $this->budget->take( $left, $right ) ) {
 			self::plain( $left, $right, $left_t, $right_t );
 
@@ -578,8 +813,8 @@ final class ReviewUpdatePage {
 	}
 
 	/**
-	 * What the screen says about a pending hold: the later-edit warning, or for an untouched `human_edit` hold the
-	 * first-resync explanation (no automatic write recorded yet; Apply records one); '' otherwise.
+	 * What the screen says about a pending hold: the later-edit warning, or for an untouched `human_edit` hold what Apply
+	 * and later updates do (the Status row gives the cause); '' otherwise.
 	 *
 	 * @param string $reason The row's reason.
 	 * @param bool   $edited Whether the live hash or field digest moved since the proposal.
@@ -590,8 +825,9 @@ final class ReviewUpdatePage {
 			return __( 'The translation was changed after this update was computed. Apply will refuse it; reject it and run the resync again to get a proposal built on the current text.', 'perflocale' );
 		}
 
+		// The Status row says why it is held; this says what follows.
 		if ( 'human_edit' === $reason ) {
-			return __( 'Held for review because this translation or one of its fields was changed outside ReSync, or no automatic write is recorded for it. Apply writes the proposal and records it; later updates follow the policy and the Content ReSync setting for blocks changed outside ReSync.', 'perflocale' );
+			return __( 'Apply writes this update and records it. Later updates follow the setting "When a translation was edited outside ReSync" under Settings > Translation > Content ReSync.', 'perflocale' );
 		}
 
 		return '';
@@ -636,7 +872,7 @@ final class ReviewUpdatePage {
 	}
 
 	/**
-	 * One explanation per distinct flag; an unknown flag shows its name.
+	 * One explanation per distinct flag; an unknown flag gets a general one, never its code.
 	 *
 	 * @param array<int, string> $flags Flags.
 	 * @return array<string, string> Keyed by flag.
@@ -647,13 +883,13 @@ final class ReviewUpdatePage {
 			'structure'        => __( 'The translation\'s structure differs from the source\'s in a way that could not be merged.', 'perflocale' ),
 			'anchor'           => __( 'A block that exists only in the translation could not be placed next to its neighbour. It was put at the end of its container, or left out where the update has no place for it.', 'perflocale' ),
 			'exceptions'       => __( 'A per-language exception (a block or removal only in the translation) was kept next to a changed source.', 'perflocale' ),
-			'ambiguous'        => __( 'Blocks could not be matched one to one between the versions.', 'perflocale' ),
+			'ambiguous'        => __( 'Content ReSync is not sure that each block of the translation was matched to the right block of the original, for example because the original has a paragraph the translation does not have. Check that each change is in the right place.', 'perflocale' ),
 			'heuristic_base'   => __( 'The earlier source version was guessed from a revision.', 'perflocale' ),
 			'protected_source' => __( 'The source is private or password protected.', 'perflocale' ),
 			'mt_quality'       => __( 'A machine translation failed its quality check and the part kept the source text.', 'perflocale' ),
 			'stored_differs'   => __( 'The stored bytes differed from the written ones.', 'perflocale' ),
 			'human_edit'       => __( 'This translation or one of its fields was changed outside ReSync, or no automatic write is recorded for it.', 'perflocale' ),
-			'person_block'     => __( 'The update changes or removes a block that was written or changed outside ReSync in this translation. The Content ReSync settings hold such updates for review.', 'perflocale' ),
+			'person_block'     => __( 'The update changes or removes a block or text outside blocks that was written or changed outside ReSync in this translation. The Content ReSync settings hold such updates for review.', 'perflocale' ),
 			'revisions_unread' => __( 'This translation has too many revisions to read them all, so the text of the last automatic update is not known. Every block counts as changed outside ReSync. Check each change before you apply it.', 'perflocale' ),
 			'post_locked'      => __( 'Another user was editing the translation.', 'perflocale' ),
 			'missed_schedule'  => __( 'The translation is scheduled to publish within two minutes or its date has passed.', 'perflocale' ),
@@ -667,7 +903,7 @@ final class ReviewUpdatePage {
 			$flag = Scalar::str( $flag );
 
 			if ( '' !== $flag ) {
-				$out[ $flag ] = $texts[ $flag ] ?? $flag;
+				$out[ $flag ] = $texts[ $flag ] ?? __( 'Something in this update needs a check before you apply it.', 'perflocale' );
 			}
 		}
 

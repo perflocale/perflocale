@@ -27,20 +27,36 @@ if ( ! defined( 'ABSPATH' ) ) {
 final class BlockToolbarAssets {
 
 	/**
-	 * Enqueue the toolbar script, style and data for a translator editing a translatable post type.
+	 * `enqueue_block_assets` in admin: the canvas style. This hook also reaches the iframed canvas; the editor-assets one does not.
 	 *
 	 * @return void
 	 */
-	public static function enqueue(): void {
+	public static function enqueue_canvas_style(): void {
+		if ( self::loads() ) {
+			wp_enqueue_style(
+				'perflocale-block-toolbar-editor',
+				PERFLOCALE_URL . 'assets/css/block-toolbar-editor.css',
+				[],
+				PERFLOCALE_VERSION
+			);
+		}
+	}
+
+	/**
+	 * Whether the extension loads: a translator editing a translatable post type, the filter allowing.
+	 *
+	 * @return bool
+	 */
+	private static function loads(): bool {
 		if ( ! current_user_can( 'perflocale_translate' ) ) {
-			return;
+			return false;
 		}
 
 		// Skip the Site, Widgets and Pattern editors and untranslatable types, as EditorSidebar does.
 		$screen = function_exists( 'get_current_screen' ) ? get_current_screen() : null;
 
 		if ( ! $screen instanceof \WP_Screen || 'post' !== $screen->base ) {
-			return;
+			return false;
 		}
 
 		$plugin       = Plugin::get_instance();
@@ -49,7 +65,7 @@ final class BlockToolbarAssets {
 		: [];
 
 		if ( ! in_array( $screen->post_type, $translatable, true ) ) {
-			return;
+			return false;
 		}
 
 		/**
@@ -58,9 +74,20 @@ final class BlockToolbarAssets {
 		 * @hook perflocale/block_toolbar/enabled
 		 * @param bool $enabled Default true.
 		 */
-		if ( ! apply_filters( 'perflocale/block_toolbar/enabled', true ) ) {
+		return (bool) apply_filters( 'perflocale/block_toolbar/enabled', true );
+	}
+
+	/**
+	 * Enqueue the toolbar script and data for a translator editing a translatable post type.
+	 *
+	 * @return void
+	 */
+	public static function enqueue(): void {
+		if ( ! self::loads() ) {
 			return;
 		}
+
+		$plugin = Plugin::get_instance();
 
 		wp_enqueue_script(
 			'perflocale-block-toolbar',
@@ -72,13 +99,6 @@ final class BlockToolbarAssets {
 
 		// Without this the script's wp.i18n strings never load their JSON language pack.
 		wp_set_script_translations( 'perflocale-block-toolbar', 'perflocale' );
-
-		wp_enqueue_style(
-			'perflocale-block-toolbar-editor',
-			PERFLOCALE_URL . 'assets/css/block-toolbar-editor.css',
-			[],
-			PERFLOCALE_VERSION
-		);
 
 		// One LanguageRepository serves the language list and the sibling check below.
 		$has_cache = $plugin->has( 'cache' );
@@ -99,6 +119,7 @@ final class BlockToolbarAssets {
 					// The Language object shape the JavaScript hooks pass.
 					'nativeName' => is_string( $lang->native_name ?? null ) && '' !== $lang->native_name ? $lang->native_name : ( is_string( $lang->name ?? null ) ? $lang->name : '' ),
 					'isDefault'  => ! empty( $lang->is_default ),
+					'label'      => LanguageLabel::get( $lang ),
 				],
 				$lang_repo->get_active()
 			);
@@ -140,7 +161,7 @@ final class BlockToolbarAssets {
 		}
 
 		// The setup link opens the MT subtab, or Settings > Connectors for an AI Client site without a provider.
-		$mt_settings_url = admin_url( 'admin.php?page=perflocale-settings&tab=addons&subtab=machine-translation' );
+		$mt_settings_url = admin_url( 'admin.php?page=perflocale-settings&tab=integrations&subtab=machine-translation' );
 
 		if ( $mt_service !== null && ! $mt_ready ) {
 			$mt_settings_url = $mt_service->setup_url( $mt_settings_url );

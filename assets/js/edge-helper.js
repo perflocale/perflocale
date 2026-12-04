@@ -32,14 +32,35 @@ const CACHE_TTL_MS = 10 * 60 * 1000; // Refresh config at most every 10 min.
 
 // --- Config fetcher (single-flight, edge-cached) ---------------------------
 
+const RETRY_MS = 60 * 1000; // After a failed fetch, ask again at most every minute.
+
 let cachedConfig = null;
 let cachedConfigExp = 0;
+let retryAt = 0;
 let inflightRequest = null;
 
+const WITHDRAWN = new Set( [ 401, 403, 404, 410 ] );
+const optString = ( v ) => v === undefined || v === null || typeof v === 'string';
+const optArray = ( v ) => v === undefined || v === null || Array.isArray( v );
+
+// Every field the worker reads has the type it is read as; anything else would throw on an ordinary request.
+function usableConfig( cfg ) {
+	return !! cfg && typeof cfg === 'object' && Array.isArray( cfg.languages )
+		&& cfg.languages.every( ( l ) => !! l && typeof l === 'object' && typeof l.slug === 'string' && l.slug !== ''
+			&& optString( l.locale ) && optString( l.prefix ) && optString( l.domain ) )
+		&& optString( cfg.url_mode ) && optString( cfg.default_slug ) && optString( cfg.home_path ) && optString( cfg.query_var )
+		&& optArray( cfg.excluded_paths ) && optArray( cfg.redirect_order ) && optArray( cfg.detection_order );
+}
+
+// The config, the last good one when a fetch fails, or null (callers then pass the request through).
 async function loadConfig() {
 	const now = Date.now();
 
 	if ( cachedConfig && now < cachedConfigExp ) {
+		return cachedConfig;
+	}
+
+	if ( now < retryAt ) {
 		return cachedConfig;
 	}
 
@@ -52,15 +73,26 @@ async function loadConfig() {
 		cf: { cacheEverything: true, cacheTtl: 600 } // Cloudflare hint.
 	} )
 		.then( ( r ) => {
+			// The site closed or removed the endpoint: the old config no longer applies.
+			if ( WITHDRAWN.has( r.status ) ) {
+				cachedConfig = null;
+			}
 			if ( ! r.ok ) {
 				throw new Error( 'PerfLocale config fetch failed: ' + r.status );
 			}
 			return r.json();
 		} )
 		.then( ( cfg ) => {
+			if ( ! usableConfig( cfg ) ) {
+				throw new Error( 'PerfLocale config unreadable' );
+			}
 			cachedConfig = cfg;
 			cachedConfigExp = Date.now() + CACHE_TTL_MS;
 			return cfg;
+		} )
+		.catch( () => {
+			retryAt = Date.now() + RETRY_MS;
+			return cachedConfig;
 		} )
 		.finally( () => { inflightRequest = null; } );
 
@@ -304,15 +336,10 @@ function matchAcceptLanguage( header, config ) {
 function pickLanguage( request, config, facts = {} ) {
 	const slugs = config.languages.map( ( l ) => l.slug );
 
-	// 1. Honour an explicit ?lang=xx override (useful for testing).
-	const url = new URL( request.url );
-	const q = url.searchParams.get( 'lang' );
+	// ?lang= is honoured only in query mode, where isAlreadyRouted() passes it through: elsewhere a cache keyed
+	// without the query string would store the steered answer for the plain URL.
 
-	if ( q && slugs.indexOf( q ) !== -1 ) {
-		return q;
-	}
-
-	// 2. A perflocale_lang cookie means RETURNING visitor: WordPress set it
+	// 1. A perflocale_lang cookie means RETURNING visitor: WordPress set it
 	// on their first routed request, and its own redirect features treat
 	// its presence as "already chose - never steer again". The worker must
 	// mirror that and stop steering entirely (return null = pass through,
@@ -328,7 +355,7 @@ function pickLanguage( request, config, facts = {} ) {
 		return null;
 	}
 
-	// 3. One decision, in the site's redirect order (config.redirect_order, the plugin's redirect_priority_order):
+	// 2. One decision, in the site's redirect order (config.redirect_order, the plugin's redirect_priority_order):
 	// the browser's languages first unless geo is ordered before them, the country only when the first one has none.
 	const browser = acceptLanguage( request.headers.get( 'accept-language' ) || '', config );
 	const country = countryLanguage( request, config, browser.blocked, slugs );
@@ -438,9 +465,11 @@ function pathMatchesExcluded( path, needles ) {
 function isAlreadyRouted( url, config, rel ) {
 	const mode = config.url_mode || 'subdirectory';
 
+	// The last value, as PHP's $_GET has it; empty is no language (detect_from_query_param()). Any other value is
+	// WordPress's call: it also reads the locale form and any case.
 	if ( mode === 'query' ) {
-		const q = url.searchParams.get( 'lang' );
-		return !! ( q && config.languages.some( ( l ) => l.slug === q ) );
+		const values = url.searchParams.getAll( config.query_var || 'lang' );
+		return values.length > 0 && values[ values.length - 1 ] !== '';
 	}
 
 	if ( mode === 'subdomain' || mode === 'domain' ) {
@@ -503,6 +532,11 @@ async function varied( pending, byCountry = false ) {
 
 async function handle( request ) {
 	const config = await loadConfig();
+
+	if ( ! config ) {
+		return fetch( request );
+	}
+
 	const url = new URL( request.url );
 
 	// The path below the site's home path (a subfolder install keeps its folder in front of the prefix).
@@ -529,7 +563,7 @@ async function handle( request ) {
 			const mode = config.url_mode || 'subdirectory';
 
 			if ( mode === 'query' ) {
-				url.searchParams.set( 'lang', target.slug );
+				url.searchParams.set( config.query_var || 'lang', target.slug );
 				return vary( fetch( new Request( url.toString(), request ) ) );
 			}
 

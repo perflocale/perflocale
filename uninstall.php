@@ -28,9 +28,13 @@ $perflocale_includes = [
 	__DIR__ . '/src/Database/DataRegistry.php',
 	// SiteCleanup's three-state reads (a failed read is never absent).
 	__DIR__ . '/src/Database/OptionRead.php',
+	// OptionRead's statement proof.
+	__DIR__ . '/src/Database/Readback.php',
 	// OptionRead's locking read takes its suffix from it.
 	__DIR__ . '/src/Database/ConnectionGuard.php',
 	__DIR__ . '/src/Database/SiteCleanup.php',
+	// SiteCleanup::consents() reads the delete choice as a strict boolean.
+	__DIR__ . '/src/Util/WriteText.php',
 	__DIR__ . '/src/Addon/AddonInterface.php',
 	// The whole closure of AddonUninstaller::purge(), dependencies first: a missing class throws inside SiteCleanup's
 	// catch and silently leaves addon data behind.
@@ -44,6 +48,9 @@ $perflocale_includes = [
 	__DIR__ . '/src/Addon/AddonManifestWriter.php',
 	__DIR__ . '/src/Addon/PurgePlan.php',
 	__DIR__ . '/src/Addon/PurgeResult.php',
+	// The upgrade lock purge() takes: a schema request still running at deactivation must not race the DROP.
+	__DIR__ . '/src/Helper.php',
+	__DIR__ . '/src/Concurrency/Lock.php',
 	__DIR__ . '/src/Addon/AddonUninstaller.php',
 ];
 

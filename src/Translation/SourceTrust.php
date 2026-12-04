@@ -23,12 +23,13 @@ final class SourceTrust {
 	/**
 	 * Whether a post's stored markup may be kept as written.
 	 *
-	 * @param int      $post_id The post the value comes from.
-	 * @param int|null $actor   The acting user (null: the current one; 0: nobody, so only the post's writers count).
+	 * @param int           $post_id The post the value comes from.
+	 * @param int|null      $actor   The acting user (null: the current one; 0: nobody, so only the post's writers count).
+	 * @param \WP_Post|null $row     The post as read from its row (writers()); null: the cached post.
 	 * @return bool
 	 */
-	public static function trusted( int $post_id, ?int $actor = null ): bool {
-		return self::trusted_writers( self::writers( $post_id ), $actor ?? get_current_user_id() );
+	public static function trusted( int $post_id, ?int $actor = null, ?\WP_Post $row = null ): bool {
+		return self::trusted_writers( self::writers( $post_id, $row ), $actor ?? get_current_user_id() );
 	}
 
 	/**
@@ -63,21 +64,32 @@ final class SourceTrust {
 	/**
 	 * A post's author and last editor (0: no `_edit_last` row), read after a meta load checked for a database error.
 	 * Null when the post, the load or the row is unreadable, or the row is not one user id: such a post is untrusted.
+	 * With $row (the post read from its row) `_edit_last` is read from its rows too: no cache takes part.
 	 *
-	 * @param int $post_id Post id.
+	 * @param int           $post_id Post id.
+	 * @param \WP_Post|null $row     The post as read from its row; null: the cached post.
 	 * @return array{int, int}|null
 	 */
-	public static function writers( int $post_id ): ?array {
+	public static function writers( int $post_id, ?\WP_Post $row = null ): ?array {
 		global $wpdb;
 
-		$post = $post_id > 0 ? get_post( $post_id ) : null;
+		$post = $row ?? ( $post_id > 0 ? get_post( $post_id ) : null );
 
 		if ( ! $post instanceof \WP_Post || ! is_object( $wpdb ) ) {
 			return null;
 		}
 
-		wp_cache_delete( $post_id, 'post_meta' );
-		$rows = get_post_meta( $post_id, '_edit_last', false );
+		if ( null !== $row ) {
+			if ( ! $wpdb instanceof \wpdb ) {
+				return null;
+			}
+
+			$read = self::stored_rows( $wpdb->prepare( "SELECT meta_value FROM %i WHERE post_id = %d AND meta_key = '_edit_last'", $wpdb->postmeta, $post_id ) );
+			$rows = null === $read ? null : array_column( $read, 'meta_value' );
+		} else {
+			wp_cache_delete( $post_id, 'post_meta' );
+			$rows = get_post_meta( $post_id, '_edit_last', false );
+		}
 
 		if ( ! empty( $wpdb->last_error ) || ! is_array( $rows ) ) {
 			wp_cache_delete( $post_id, 'post_meta' );
@@ -92,6 +104,36 @@ final class SourceTrust {
 		$last = 1 === count( $rows ) ? $rows[0] : null;
 
 		return is_string( $last ) && 1 === preg_match( '/^[1-9][0-9]{0,18}$/', $last ) ? [ (int) $post->post_author, (int) $last ] : null;
+	}
+
+	/**
+	 * The rows of a read past every cache, or null when it failed: through query(), whose int return is the only proof
+	 * it ran (a `query` filter answering '' leaves the previous rows in last_result, which get_row() and get_col() return).
+	 *
+	 * @param string|null $sql The prepare() result.
+	 * @return list<array<string, mixed>>|null
+	 */
+	public static function stored_rows( ?string $sql ): ?array {
+		global $wpdb;
+
+		if ( ! $wpdb instanceof \wpdb || ! is_string( $sql ) || '' === $sql ) {
+			return null;
+		}
+
+		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.NotPrepared, PluginCheck.Security.DirectDB.UnescapedDBParameter -- $sql is the prepare() result; the rows as stored now.
+		$read = $wpdb->query( $sql );
+
+		if ( ! is_int( $read ) || '' !== (string) $wpdb->last_error ) {
+			return null;
+		}
+
+		$rows = [];
+
+		foreach ( (array) $wpdb->last_result as $row ) {
+			$rows[] = array_combine( array_map( 'strval', array_keys( (array) $row ) ), array_values( (array) $row ) );
+		}
+
+		return $rows;
 	}
 
 	/**
@@ -115,21 +157,31 @@ final class SourceTrust {
 	 * A meta row from an untrusted post as a user without `unfiltered_html` may store it: strings through KSES, arrays
 	 * leaf by leaf. Null when a structured string (JSON) or an object would change: the row is then not copied.
 	 *
-	 * @param mixed $value Row as read (unslashed).
-	 * @param int   $depth Nesting depth.
+	 * Inside an array such a string leaf becomes '' and the rest of the array is kept ($cut set): a builder tree loses
+	 * one setting, not the whole layout. Objects and over-deep arrays still refuse the row.
+	 *
+	 * @param mixed $value   Row as read (unslashed).
+	 * @param int   $depth   Nesting depth.
+	 * @param bool  $cut     Set to true when a leaf was emptied.
+	 * @param bool  $changed Set to true when KSES changed a string (kept cleaned, emptied or refused).
 	 * @return mixed
 	 */
-	public static function least_row( mixed $value, int $depth = 0 ): mixed {
+	public static function least_row( mixed $value, int $depth = 0, bool &$cut = false, bool &$changed = false ): mixed {
 		if ( is_array( $value ) ) {
 			if ( $depth > 32 ) {
 				return null;
 			}
 
 			foreach ( $value as $k => $leaf ) {
-				$clean = self::least_row( $leaf, $depth + 1 );
+				$clean = self::least_row( $leaf, $depth + 1, $cut, $changed );
 
 				if ( null === $clean && null !== $leaf ) {
-					return null;
+					if ( ! is_string( $leaf ) ) {
+						return null;
+					}
+
+					$clean = '';
+					$cut   = true;
 				}
 
 				$value[ $k ] = $clean;
@@ -151,6 +203,8 @@ final class SourceTrust {
 		if ( self::lone_amp( $value ) === $clean ) {
 			return $value;
 		}
+
+		$changed = true;
 
 		// KSES would rewrite the escaping of JSON or builder data: not copied rather than corrupted.
 		$start = ltrim( $value )[0] ?? '';

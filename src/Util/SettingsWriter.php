@@ -42,11 +42,25 @@ final class SettingsWriter {
 	private static array $refused_rates = [];
 
 	/**
+	 * Why the last update() left out url_mode and language_domains (DomainGuard reasons); [] when it did not.
+	 *
+	 * @var array<int, string>
+	 */
+	private static array $domain_refusal = [];
+
+	/**
 	 * Auto-sync state the sanitized wc_currencies rows are judged by: this update's value, else the stored one.
 	 *
 	 * @var bool
 	 */
 	private bool $auto_sync = false;
+
+	/**
+	 * The URL mode and domain map the last write_row() stored after the filters; null when it settled none.
+	 *
+	 * @var array<string, mixed>|null
+	 */
+	private ?array $settled = null;
 
 	/**
 	 * Bind the writer to one Settings instance.
@@ -66,8 +80,10 @@ final class SettingsWriter {
 	 * @return array{ok: bool, noop: bool, merged: array<string, mixed>, current: array<string, mixed>, refused: array<int, string>}|null Null when another save held the lock.
 	 */
 	public function update( array $sanitized ): ?array {
+		self::$domain_refusal = [];
+
 		// Locked read-modify-write: concurrent saves would overwrite each other's keys.
-		return \PerfLocale\Concurrency\Lock::with(
+		$result = \PerfLocale\Concurrency\Lock::with(
 			'settings_update',
 			10,
 			function () use ( $sanitized ): array {
@@ -79,12 +95,34 @@ final class SettingsWriter {
 					wp_cache_delete( self::OPTION_KEY, 'options' );
 					wp_cache_delete( 'alloptions', 'options' );
 
-					$current               = ( $this->load )();
+					$current = ( $this->load )();
+
+					// A retry merges onto the row it compares against: a filtered URL mode or domain map is never written.
+					if ( false !== $expected ) {
+						$current = $this->with_row_host_keys( $current, $expected );
+					}
+
 					[ $applied, $refused ] = \PerfLocale\Util\OutboundUrl::provider_address_rules( $this->settings, $current, $sanitized );
-					$merged                = array_merge( $current, $applied );
+
+					// A new GeoIP database path is checked again here: its file may have changed since the caller's check.
+					if ( isset( $applied['geo_database_path'] ) && $applied['geo_database_path'] !== ( $current['geo_database_path'] ?? '' ) ) {
+						require_once __DIR__ . '/../Router/Geo/GeoFileCheck.php';
+						$applied = \PerfLocale\Router\Geo\GeoFileCheck::at_write( $applied, $current );
+					}
+
+					// A changed domain map or URL mode (any caller), or the form's rows: judged on what is stored now.
+					$pending              = class_exists( \PerfLocale\Admin\DomainRows::class, false ) ? \PerfLocale\Admin\DomainRows::pending() : [];
+					self::$domain_refusal = [];
+
+					if ( [] !== $pending || self::host_change( $current, $applied ) ) {
+						require_once __DIR__ . '/../Admin/DomainGuard.php';
+						[ $applied, self::$domain_refusal ] = \PerfLocale\Admin\DomainGuard::at_write( $current, $applied, $pending );
+					}
+
+					$merged = array_merge( $current, $applied );
 
 					// Later attempts compare against the row itself: a filtered value costs one attempt only.
-					$written = $this->write_row( $merged, $expected );
+					$written = $this->write_row( $merged, $expected, $current );
 
 					if ( null !== $written || $attempt + 1 >= self::WRITE_ATTEMPTS ) {
 						break;
@@ -94,6 +132,11 @@ final class SettingsWriter {
 				}
 
 				$saved = true === $written;
+
+				// The stored URL mode and domain map, in place (key order is part of the stored bytes).
+				foreach ( $saved && null !== $this->settled ? $this->settled : [] as $key => $value ) {
+					$merged[ $key ] = $value;
+				}
 
 				// Memo only what is stored: a failed write must not leave get() ahead of the database.
 				if ( (bool) $saved ) {
@@ -117,6 +160,95 @@ final class SettingsWriter {
 				];
 			}
 		);
+
+		// The form's domain rows apply to this write only: a later update in the request keeps its own map.
+		if ( class_exists( \PerfLocale\Admin\DomainRows::class, false ) ) {
+			\PerfLocale\Admin\DomainRows::written( self::$domain_refusal );
+		}
+
+		if ( is_array( $result ) && true === ( $result['ok'] ?? null ) && is_array( $result['current'] ?? null ) && is_array( $result['merged'] ?? null ) && self::host_change( $result['current'], $result['merged'] ) ) {
+			$mode = $result['merged']['url_mode'] ?? '';
+
+			/**
+			 * Fires after a stored change of the language domains or of a host URL mode (domain or subdomain), once the
+			 * settings lock is released: for DNS, certificate and CDN automation.
+			 *
+			 * @hook perflocale/language_domains/changed
+			 * @since 1.0.8.1
+			 * @param array<string, string> $new  Slug => domain now stored.
+			 * @param array<string, string> $old  Slug => domain before.
+			 * @param string                $mode URL mode now stored.
+			 */
+			do_action( 'perflocale/language_domains/changed', self::domains( $result['merged'] ), self::domains( $result['current'] ), is_string( $mode ) ? $mode : '' );
+		}
+
+		// Content ReSync stored on by this write: its starting points are queued after the lock is released.
+		if ( is_array( $result ) && true === $result['ok'] && is_array( $result['current'] ) && empty( $result['current']['resync_enabled'] ) && is_array( $result['merged'] ) && ! empty( $result['merged']['resync_enabled'] ) ) {
+			\PerfLocale\Resync\StartPoints::after_switch_on( $result['current'] );
+		}
+
+		return $result;
+	}
+
+	/**
+	 * Why the last update() left out the URL mode and the language domains; [] when it did not.
+	 *
+	 * @return array<int, string>
+	 */
+	public static function last_domain_refusal(): array {
+		return self::$domain_refusal;
+	}
+
+	/**
+	 * Slug => domain of these settings, string values only.
+	 *
+	 * @param array<mixed> $settings Settings.
+	 * @return array<string, string>
+	 */
+	private static function domains( array $settings ): array {
+		$out = [];
+
+		foreach ( is_array( $settings['language_domains'] ?? null ) ? $settings['language_domains'] : [] as $slug => $host ) {
+			if ( is_string( $host ) ) {
+				$out[ (string) $slug ] = $host;
+			}
+		}
+
+		return $out;
+	}
+
+	/**
+	 * Whether these values change the language domains, or switch the URL mode to or from a host mode.
+	 *
+	 * @param array<mixed> $before Settings before.
+	 * @param array<mixed> $after  Values written (keys absent: unchanged).
+	 * @return bool
+	 */
+	private static function host_change( array $before, array $after ): bool {
+		$old = $before['url_mode'] ?? null;
+		$new = array_key_exists( 'url_mode', $after ) ? $after['url_mode'] : $old;
+
+		return ( array_key_exists( 'language_domains', $after ) && $after['language_domains'] !== ( $before['language_domains'] ?? null ) )
+			|| ( $new !== $old && ( in_array( $new, [ 'domain', 'subdomain' ], true ) || in_array( $old, [ 'domain', 'subdomain' ], true ) ) );
+	}
+
+	/**
+	 * These settings with url_mode and language_domains as these row bytes hold them (absent: the default).
+	 *
+	 * @param array<string, mixed> $current Settings as loaded.
+	 * @param string|null          $bytes   The row's bytes; null: no row.
+	 * @return array<string, mixed>
+	 */
+	private function with_row_host_keys( array $current, ?string $bytes ): array {
+		$row      = null === $bytes ? [] : maybe_unserialize( $bytes );
+		$row      = is_array( $row ) ? $row : [];
+		$defaults = $this->settings->get_defaults();
+
+		foreach ( [ 'url_mode', 'language_domains' ] as $key ) {
+			$current[ $key ] = array_key_exists( $key, $row ) ? $row[ $key ] : ( $defaults[ $key ] ?? null );
+		}
+
+		return $current;
 	}
 
 	/**
@@ -143,17 +275,66 @@ final class SettingsWriter {
 	 * @param array<string, mixed> $merged   Settings to store.
 	 * @param string|false|null    $expected The row's bytes the merge was built from; false: the
 	 *                                       value get_option() serves, serialized; null: no row.
+	 * @param array<string, mixed> $current  Settings the merge was built on.
 	 * @return bool|null True when written; false when there was nothing to write; null when the
 	 *                   row did not hold $expected (or the write failed).
 	 */
-	private function write_row( array $merged, $expected ): ?bool {
-		$old_value = get_option( self::OPTION_KEY );
+	private function write_row( array $merged, $expected, array $current ): ?bool {
+		$old_value     = get_option( self::OPTION_KEY );
+		$this->settled = null;
 
 		if ( false === $expected ) {
 			$expected = false === $old_value ? null : \PerfLocale\Database\OptionWriter::bytes( $old_value );
 		}
 
-		return \PerfLocale\Database\OptionWriter::compare_and_set( self::OPTION_KEY, $merged, $old_value, $expected, true );
+		return \PerfLocale\Database\OptionWriter::compare_and_set( self::OPTION_KEY, $merged, $old_value, $expected, true, false, '', fn( mixed $value ): ?array => $this->settle( $value, $merged, $current ) );
+	}
+
+	/**
+	 * The value the pre_update_option filters return, with a URL mode and domain map they changed judged again: kept
+	 * when as judged, as stored or allowed by DomainGuard, else back to the stored ones. Null (no write) for a non-array.
+	 *
+	 * @param mixed                $value   Value after the filters.
+	 * @param array<string, mixed> $merged  Value before the filters.
+	 * @param array<string, mixed> $current Settings the merge was built on.
+	 * @return array<mixed>|null
+	 */
+	private function settle( mixed $value, array $merged, array $current ): ?array {
+		if ( ! is_array( $value ) ) {
+			return null;
+		}
+
+		$pair = $this->host_pair( $value );
+
+		if ( $pair !== $this->host_pair( $merged ) && $pair !== $this->host_pair( $current ) ) {
+			require_once __DIR__ . '/../Admin/DomainGuard.php';
+			[ , $why ] = \PerfLocale\Admin\DomainGuard::at_write( $current, $pair, [] );
+
+			if ( [] !== $why ) {
+				self::$domain_refusal = $why;
+				$pair                 = $this->host_pair( $current );
+				$value                = array_replace( $value, $pair );
+			}
+		}
+
+		$this->settled = $pair;
+
+		return $value;
+	}
+
+	/**
+	 * The url_mode and language_domains of these settings, in that order (absent: the default the next load gives).
+	 *
+	 * @param array<mixed> $settings Settings.
+	 * @return array<string, mixed>
+	 */
+	private function host_pair( array $settings ): array {
+		$defaults = $this->settings->get_defaults();
+
+		return [
+			'url_mode'         => array_key_exists( 'url_mode', $settings ) ? $settings['url_mode'] : ( $defaults['url_mode'] ?? null ),
+			'language_domains' => array_key_exists( 'language_domains', $settings ) ? $settings['language_domains'] : ( $defaults['language_domains'] ?? null ),
+		];
 	}
 
 
@@ -237,6 +418,7 @@ final class SettingsWriter {
 			$sanitized[ $key ] = match ( true ) {
 				$is_nested_array => $this->sanitize_nested_array( $key, (array) $value ),
 				'mt_agency_max_chars' === $key => \PerfLocale\MachineTranslation\Provider\ExternalAgencyProvider::max_chars_value( $value ),
+				str_starts_with( $key, 'mt_' ) && str_ends_with( $key, '_chars_per_minute' ) => self::pace_value( $value ),
 				is_bool( $defaults[ $key ] ) => (bool) $value,
 				is_int( $defaults[ $key ] ) => absint( $value ),
 				is_array( $defaults[ $key ] ) => $this->sanitize_flat_array( (array) $value ),
@@ -247,6 +429,18 @@ final class SettingsWriter {
 		}
 
 		return $sanitized;
+	}
+
+	/**
+	 * A characters-per-minute value as ProviderPace stores it (a cold class outside the classmap, owner 10-31).
+	 *
+	 * @param mixed $value Raw value.
+	 * @return int
+	 */
+	private static function pace_value( mixed $value ): int {
+		require_once __DIR__ . '/../MachineTranslation/ProviderPace.php';
+
+		return \PerfLocale\MachineTranslation\ProviderPace::value( $value );
 	}
 
 	/**
@@ -421,6 +615,7 @@ final class SettingsWriter {
 
 		// The stored rows: a refused rate keeps the stored rate of its row.
 		$stored = (array) $this->settings->get( 'wc_currencies', [] );
+		$base   = strtoupper( \PerfLocale\Util\Scalar::str( get_option( 'woocommerce_currency', '' ) ) );
 
 		foreach ( $raw as $slug => $data ) {
 			$slug = sanitize_key( (string) $slug );
@@ -441,9 +636,14 @@ final class SettingsWriter {
 			$position = sanitize_key( (string) ( $data['position'] ?? 'default' ) );
 			$manual   = ! empty( $data['manual_rate'] );
 			$rate     = \PerfLocale\WooCommerce\MultiCurrency::rate_to_store( $data['exchange_rate'] ?? 1.0, $stored[ $slug ] ?? null, $code );
+			// The store currency needs no rate.
+			$rate = null === $rate && $code === $base ? 1.0 : $rate;
 
 			// No usable rate, and none will come (manual, or auto-sync off): refused whole, as 1.0 would price 100 USD as 100 AED.
-			if ( null === $rate && ( $manual || ! $this->auto_sync ) ) {
+			// So is a changed row of another currency at 1 without Manual; a row kept as stored is not refused again.
+			$kept = isset( $stored[ $slug ] ) && $stored[ $slug ] === $data;
+
+			if ( ( null === $rate && ( $manual || ! $this->auto_sync ) ) || ( ! $kept && ! \PerfLocale\WooCommerce\MultiCurrency::meant_rate( $rate, $manual, $this->auto_sync, $code, $base ) ) ) {
 				self::$refused_rates[] = $slug . ' (' . $code . ')';
 
 				if ( isset( $stored[ $slug ] ) && is_array( $stored[ $slug ] ) ) {
@@ -455,13 +655,20 @@ final class SettingsWriter {
 
 			$out[ $slug ] = [
 				'currency_code' => $code,
-				// The 1.0 placeholder is never priced while auto-sync has no rate for it (MultiCurrency::load_currencies()).
+				// The 1.0 placeholder is never priced without Manual (MultiCurrency::load_currencies()).
 				'exchange_rate' => $rate ?? 1.0,
 				// Pins this currency's rate against auto-sync.
 				'manual_rate'   => $manual,
 				'display'       => in_array( $display, [ 'symbol', 'code' ], true ) ? $display : 'symbol',
 				'position'      => in_array( $position, [ 'default', 'left', 'left_space', 'right', 'right_space' ], true ) ? $position : 'default',
 			];
+
+			// The store currency the rate is for: a given one (a stored or imported row), else the store currency now.
+			$row_base = isset( $data['base_currency'] ) && is_string( $data['base_currency'] ) && 1 === preg_match( '/^[A-Z]{3}$/', $data['base_currency'] ) ? $data['base_currency'] : $base;
+
+			if ( '' !== $row_base ) {
+				$out[ $slug ]['base_currency'] = $row_base;
+			}
 		}
 
 		return $out;

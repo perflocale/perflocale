@@ -25,12 +25,20 @@
 ( function () {
 	'use strict';
 
-	if ( ! ( wp && wp.plugins && wp.editPost && wp.element && wp.i18n ) ) {
+	if ( ! ( wp && wp.plugins && wp.element && wp.i18n ) ) {
+		return;
+	}
+
+	// wp.editor's panel since 6.6; reading wp.editPost's copy there logs a deprecation.
+	var PluginDocumentSettingPanel =
+		( wp.editor && wp.editor.PluginDocumentSettingPanel ) ||
+		( wp.editPost && wp.editPost.PluginDocumentSettingPanel );
+
+	if ( ! PluginDocumentSettingPanel ) {
 		return;
 	}
 
 	var registerPlugin             = wp.plugins.registerPlugin;
-	var PluginDocumentSettingPanel = wp.editPost.PluginDocumentSettingPanel;
 	var el                         = wp.element.createElement;
 	var useState                   = wp.element.useState;
 	var __                         = wp.i18n.__;

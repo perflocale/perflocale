@@ -12,6 +12,7 @@ namespace PerfLocale\Resync;
 use PerfLocale\Background\Jobs\ContentResyncJob;
 use PerfLocale\Database\Schema;
 use PerfLocale\Helper;
+use PerfLocale\MachineTranslation\BuilderLayout;
 use PerfLocale\MachineTranslation\ContextSettings;
 use PerfLocale\MachineTranslation\CostEstimator;
 use PerfLocale\MachineTranslation\TranslationService;
@@ -309,6 +310,17 @@ final class Estimator {
 				$chars = $ce->chars_by_post( $page, $fields );
 			}
 
+			// Pairs whose page builder holds the layout are refused by the run (PairRunner): no proposal, nothing sent.
+			$link_ids = [];
+
+			foreach ( $links as $by_lang ) {
+				foreach ( $by_lang as $l ) {
+					$link_ids[] = $l['translation_id'];
+				}
+			}
+
+			$builder_owned = BuilderLayout::owners_by_post( array_merge( $page, $link_ids ) );
+
 			$groups = self::checked_posts( $args, $page, $links, $langs );
 			$bound  = PostReads::post_bound( $ceiling );
 			$room   = PostReads::budget( $ceiling );
@@ -365,13 +377,17 @@ final class Estimator {
 							++$totals['fills'];
 
 							if ( ContentResyncJob::FILL_MACHINE === $fill ) {
-								$totals['fill_chars'] += $chars[ $source_id ] ?? 0;
+								// An empty translation whose builder holds the layout: the fill sends no content (Filler).
+								$out                   = $translation_id > 0 && isset( $builder_owned[ $translation_id ] ) && ! isset( $builder_owned[ $source_id ] );
+								$totals['fill_chars'] += $out ? ( $ce->chars_by_post( [ $source_id ], $fields, [ $source_id ] )[ $source_id ] ?? 0 ) : ( $chars[ $source_id ] ?? 0 );
 								++$items;
 							}
 						} elseif ( 'missing' === $kind ) {
 							++$totals['missing'];
 						} elseif ( 'confirm' === $kind ) {
 							++$totals['confirmed'];
+						} elseif ( isset( $builder_owned[ $source_id ] ) || isset( $builder_owned[ $translation_id ] ) ) {
+							++$totals['unsupported'];
 						} else {
 							++$totals['proposals'];
 

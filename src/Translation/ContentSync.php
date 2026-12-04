@@ -64,9 +64,11 @@ final class ContentSync {
 		}
 
 		foreach ( $rows as $i => $row ) {
-			$clean = SourceTrust::least_row( $row );
+			$cut   = false;
+			$clean = SourceTrust::least_row( $row, 0, $cut );
 
-			if ( null === $clean && null !== $row ) {
+			// An emptied leaf refuses the key: a sibling never gets a partly blanked tree, and no notice reaches it.
+			if ( $cut || ( null === $clean && null !== $row ) ) {
 				return null;
 			}
 
@@ -105,6 +107,11 @@ final class ContentSync {
 	 * Most posts one per-request state array tracks; past it the oldest entry is dropped, or synced at once (deferred writes).
 	 */
 	private const DEFERRED_CAP = 200;
+
+	/**
+	 * Gating user of a scheduled publish that may write no sibling (ScheduledPublish::gate()).
+	 */
+	public const SCHEDULE_REFUSED = -1;
 
 	/**
 	 * Most rounds of one change or delete of a post's stale mark.
@@ -201,9 +208,9 @@ final class ContentSync {
 
 	/**
 	 * Scheduled posts WordPress publishes in this request without a person, from `future_to_publish` to the end of
-	 * that save ("{blog_id}:{post_id}" => author id and the resolved gating user, 0 for none).
+	 * that save ("{blog_id}:{post_id}" => author, ScheduledPublish::who() record, gating user, open save_post depth).
 	 *
-	 * @var array<string, array{author: int, user: int|null}>
+	 * @var array<string, array{author: int, by: int|false|null, user: int|null, depth: int}>
 	 */
 	private static array $scheduled_publishes = [];
 
@@ -357,9 +364,12 @@ final class ContentSync {
 		// names the mark, for the meta-box requests sent after its saves.
 		add_action( 'block_editor_meta_box_hidden_fields', [ $this, 'render_held_field' ], 10, 1 );
 
-		// A scheduled post that goes live without a person publishing it
-		// syncs with its author's rights until its save is complete.
+		// A scheduled post that goes live without a person publishing it syncs with the rights of the user who
+		// scheduled it until its save, nested saves included, is complete.
+		add_filter( 'wp_insert_post_data', [ $this, 'capture_schedule' ], PHP_INT_MAX, 2 );
+		add_action( 'transition_post_status', [ $this, 'note_schedule_change' ], 10, 3 );
 		add_action( 'future_to_publish', [ $this, 'note_scheduled_publish' ], 10, 1 );
+		add_action( 'save_post', [ $this, 'count_scheduled_save' ], PHP_INT_MIN, 1 );
 		add_action( 'wp_after_insert_post', [ $this, 'forget_scheduled_publish' ], PHP_INT_MAX, 1 );
 
 		// A changed post password reaches the translations that held the
@@ -1270,10 +1280,53 @@ final class ContentSync {
 	}
 
 	/**
+	 * `wp_insert_post_data`: remember the text of a scheduled save of a translatable post (ScheduledPublish::capture()).
+	 *
+	 * @param mixed $data    Slashed post data.
+	 * @param mixed $postarr The save's $postarr: its ID names the post (none: core inserts one).
+	 * @return mixed The data, unchanged.
+	 */
+	public function capture_schedule( mixed $data = [], mixed $postarr = [] ): mixed {
+		if ( is_array( $data ) && 'future' === ( $data['post_status'] ?? '' )
+			&& in_array( $data['post_type'] ?? '', $this->settings->get_translatable_post_types(), true ) ) {
+			ScheduledPublish::capture( $data, is_array( $postarr ) && is_numeric( $postarr['ID'] ?? null ) ? max( 0, (int) $postarr['ID'] ) : 0 );
+		}
+
+		return $data;
+	}
+
+	/**
+	 * `transition_post_status`: record who schedules a translatable post, or who saves it still scheduled. Leaving
+	 * `future` keeps the record: it covers only that scheduled text, and a later publish needs a scheduled save first.
+	 *
+	 * @param mixed $new_status New status.
+	 * @param mixed $old_status Old status.
+	 * @param mixed $post       Post.
+	 * @return void
+	 */
+	public function note_schedule_change( mixed $new_status = '', mixed $old_status = '', mixed $post = null ): void {
+		$future = 'future' === $new_status;
+		$kept   = $future && 'future' === $old_status;
+
+		if ( ! $future || ! $post instanceof \WP_Post || ( $kept && get_current_user_id() <= 0 )
+			|| ! in_array( $post->post_type, $this->settings->get_translatable_post_types(), true ) ) {
+			return;
+		}
+
+		// Kept scheduled: a saver who may edit it replaces the record (least trusted of writer and actor, L-8944).
+		if ( $kept && ! \PerfLocale\Helper::user_can_edit_object( (int) $post->ID ) ) {
+			return;
+		}
+
+		ScheduledPublish::note( $post, 'new' === $old_status );
+	}
+
+	/**
 	 * `future_to_publish`: note a scheduled post WordPress publishes without a person (cron, or a visitor's request).
 	 *
-	 * Its Sync Fields are then gated as its author's save (scheduled_publish_user()); a save with no editing user is
-	 * otherwise ungated. A person who may edit the post is gated as that person; WP-CLI outside cron stays ungated.
+	 * Its Sync Fields are then gated as the save of the user who scheduled it (scheduled_publish_user()); a save with no
+	 * editing user is otherwise ungated. A person who may edit the post is gated as that person; WP-CLI outside cron
+	 * stays ungated.
 	 *
 	 * @param \WP_Post|mixed $post Post being published.
 	 * @return void
@@ -1283,7 +1336,7 @@ final class ContentSync {
 			return;
 		}
 
-		if ( ! wp_doing_cron()
+		if ( ! ScheduledPublish::by_cron( 'future' )
 			&& ( ( defined( 'WP_CLI' ) && WP_CLI )
 				|| ( get_current_user_id() > 0 && \PerfLocale\Helper::user_can_edit_object( $post->ID ) ) ) ) {
 			return;
@@ -1297,15 +1350,15 @@ final class ContentSync {
 
 		self::$scheduled_publishes[ $key ] = [
 			'author' => (int) $post->post_author,
+			'by'     => ScheduledPublish::who( $post ),
 			'user'   => null,
+			'depth'  => 0,
 		];
 	}
 
 	/**
-	 * The user gating a scheduled publish without a person, 0 for none; null when this save is not one.
-	 *
-	 * Default: the author when the author may edit the post, else 0, so a Contributor's post an Editor scheduled still
-	 * mirrors to the whole group. Resolved once per publish.
+	 * The user gating a scheduled publish without a person, 0 for none, SCHEDULE_REFUSED for no sibling; null when
+	 * this save is not one. Resolved once per publish.
 	 *
 	 * @param int $post_id Post being published.
 	 * @return int|null
@@ -1322,28 +1375,45 @@ final class ContentSync {
 			return $entry['user'];
 		}
 
-		$author  = $entry['author'];
-		$default = $author > 0 && \PerfLocale\Helper::user_can_edit_object( $post_id, $author ) ? $author : 0;
+		$author = $entry['author'];
+		$by     = $entry['by'];
+		// No record (scheduled before 1.0.8.1): the author rule; an unreadable record offers the author, refused if kept.
+		$default = null === $by
+			? ( $author > 0 && \PerfLocale\Helper::user_can_edit_object( $post_id, $author ) ? $author : 0 )
+			: ( false === $by ? $author : $by );
 
 		/**
 		 * Filters the user whose rights gate the Sync Fields of a scheduled post WordPress publishes without a person.
 		 *
-		 * Sync Fields and a changed password then reach only the translations this user may edit; 0 reaches every one.
-		 * Runs once per such publish that syncs; a return that is not an integer of 0 or more keeps the default.
+		 * Sync Fields and a changed password then reach only the translations this user may edit (0: every one). The
+		 * filter can only narrow: returning the value it received keeps it; any other return refuses the publish's sync
+		 * (reason 'filtered'). A user who is missing or has no role on the site, and an unreadable record, sync
+		 * nothing whatever it returns. Runs once per such publish that syncs; a return that is not an integer of 0 or
+		 * more keeps the default.
 		 *
 		 * @hook  perflocale/sync/scheduled_publish_user
 		 * @since 1.0.7.1
 		 *
-		 * @param int $user_id User whose rights gate the publish, 0 for none.
-		 *                     Default: the author when the author may edit the post, otherwise 0.
+		 * @param int $user_id User whose rights gate the publish, 0 for none. Default: the user who scheduled the post,
+		 *                     0 when none did; scheduled before 1.0.8.1: the author when the author may edit the post,
+		 *                     otherwise 0.
 		 * @param int $post_id Post being published.
 		 */
-		$user = self::user_id_or( apply_filters( 'perflocale/sync/scheduled_publish_user', $default, $post_id ), $default );
+		$filtered = self::user_id_or( apply_filters( 'perflocale/sync/scheduled_publish_user', $default, $post_id ), $default );
 
-		self::$scheduled_publishes[ $key ] = [
-			'author' => $author,
-			'user'   => $user,
-		];
+		// The filter only narrows: another user, or 0 for a recorded user, refuses; it never substitutes rights.
+		if ( false === $by ) {
+			$user = ScheduledPublish::gate( $post_id, $default, true );
+		} elseif ( $filtered !== $default ) {
+			$user = ScheduledPublish::gate( $post_id, $filtered, false, 'filtered' );
+		} elseif ( $default > 0 && null !== $by ) {
+			$user = ScheduledPublish::gate( $post_id, $default, false );
+		} else {
+			$user = $default;
+		}
+
+		$entry['user']                     = $user;
+		self::$scheduled_publishes[ $key ] = $entry;
 
 		return $user;
 	}
@@ -1361,14 +1431,40 @@ final class ContentSync {
 	}
 
 	/**
-	 * The save of a scheduled post published without a person is complete.
+	 * `save_post`: one more open save of a scheduled post published without a person (a nested save re-enters).
+	 *
+	 * @param int|mixed $post_id Post ID.
+	 * @return void
+	 */
+	public function count_scheduled_save( mixed $post_id = 0 ): void {
+		if ( self::$scheduled_publishes === [] || ! is_numeric( $post_id ) ) {
+			return;
+		}
+
+		$key = $this->state_key( (int) $post_id );
+
+		if ( isset( self::$scheduled_publishes[ $key ] ) ) {
+			++self::$scheduled_publishes[ $key ]['depth'];
+		}
+	}
+
+	/**
+	 * One save of a scheduled post published without a person is complete; the entry goes with the outermost.
 	 *
 	 * @param int|mixed $post_id Post ID.
 	 * @return void
 	 */
 	public function forget_scheduled_publish( mixed $post_id = 0 ): void {
-		if ( self::$scheduled_publishes !== [] && is_numeric( $post_id ) ) {
-			unset( self::$scheduled_publishes[ $this->state_key( (int) $post_id ) ] );
+		if ( self::$scheduled_publishes === [] || ! is_numeric( $post_id ) ) {
+			return;
+		}
+
+		$key = $this->state_key( (int) $post_id );
+
+		if ( ( self::$scheduled_publishes[ $key ]['depth'] ?? 0 ) > 1 ) {
+			--self::$scheduled_publishes[ $key ]['depth'];
+		} else {
+			unset( self::$scheduled_publishes[ $key ] );
 		}
 	}
 
@@ -1480,7 +1576,7 @@ final class ContentSync {
 
 			$gate ??= $this->write_gate( $source_id );
 
-			if ( $gate[0] && ! \PerfLocale\Helper::user_can_edit_object( $translated_id, $gate[1] ) ) {
+			if ( $gate[0] && ( self::SCHEDULE_REFUSED === $gate[1] || ! \PerfLocale\Helper::user_can_edit_object( $translated_id, $gate[1] ) ) ) {
 				continue;
 			}
 
@@ -2076,6 +2172,18 @@ final class ContentSync {
 	}
 
 	/**
+	 * `perflocale/resync/source_changed` (reason `sync_fields`) for a translation this request just marked Outdated.
+	 *
+	 * @param int $post_id The translation marked.
+	 * @return void
+	 */
+	private static function announce_stale( int $post_id ): void {
+		if ( has_action( 'perflocale/resync/source_changed' ) ) {
+			\PerfLocale\Resync\SourceChange::fire_for_translation( $post_id, 'sync_fields' );
+		}
+	}
+
+	/**
 	 * Mark a translation stale and set its link to "needs update"; the mark stores the status read and the new write time.
 	 *
 	 * The link write is a compare-and-set on the cached status: a content flag that landed first stays and the mark
@@ -2150,6 +2258,8 @@ final class ContentSync {
 				self::write_stale_mark( $post_id, $status, null !== $live && $needs === $live['status'] ? $live['updated_at'] : '' );
 			}
 
+			self::announce_stale( $post_id );
+
 			return;
 		}
 
@@ -2169,6 +2279,7 @@ final class ContentSync {
 		if ( $repo->update_link_status( $post_id, $lang_id, $needs, '', \PerfLocale\Enum\ObjectType::Post, $live['status'] ) ) {
 			$written = $repo->get_link_state( $post_id, $lang_id, \PerfLocale\Enum\ObjectType::Post );
 			self::write_stale_mark( $post_id, $live['status'], null !== $written && $needs === $written['status'] ? $written['updated_at'] : '' );
+			self::announce_stale( $post_id );
 			return;
 		}
 
@@ -2578,6 +2689,20 @@ final class ContentSync {
 
 		// A group without its default-language member (source deleted) has no hierarchy to copy: nothing moves.
 		return ( $translations[ $default_slug ] ?? 0 ) === $post_id;
+	}
+
+	/**
+	 * Whether a translated parent may take a child of $post_type: present, same type, not trashed or an auto-draft (a
+	 * trashed parent keeps its link and its `__trashed` slug, which the child's URL would inherit).
+	 *
+	 * @param int    $parent_id Translated parent.
+	 * @param string $post_type The child's post type.
+	 * @return bool
+	 */
+	public static function usable_parent( int $parent_id, string $post_type ): bool {
+		$parent = $parent_id > 0 ? get_post( $parent_id ) : null;
+
+		return $parent instanceof \WP_Post && $parent->post_type === $post_type && ! in_array( $parent->post_status, [ 'trash', 'auto-draft' ], true );
 	}
 
 	/**
@@ -3098,7 +3223,7 @@ final class ContentSync {
 	private function write_gate( int $post_id ): array {
 		$gate_user = $this->scheduled_publish_user( $post_id );
 		$gated     = null !== $gate_user
-			? $gate_user > 0
+			? 0 !== $gate_user
 			: ( ! wp_doing_cron() && get_current_user_id() > 0 && \PerfLocale\Helper::user_can_edit_object( $post_id ) );
 
 		return [ $gated, $gate_user ];
@@ -3136,7 +3261,7 @@ final class ContentSync {
 				continue;
 			}
 
-			if ( $gated && ! \PerfLocale\Helper::user_can_edit_object( $translated_id, $gate_user ) ) {
+			if ( $gated && ( self::SCHEDULE_REFUSED === $gate_user || ! \PerfLocale\Helper::user_can_edit_object( $translated_id, $gate_user ) ) ) {
 				$skipped[ $translated_id ] = (string) $lang_slug;
 				continue;
 			}
@@ -3404,8 +3529,9 @@ final class ContentSync {
 					$parent_translations = $this->manager->get_translations( $source_parent );
 					$translated_parent   = $parent_translations[ $target_lang_slug ] ?? 0;
 
-					if ( $translated_parent === 0 ) {
-						continue; // Skip post_parent for this sibling, keep other fields.
+					// No usable translated parent: skip post_parent for this sibling, keep other fields.
+					if ( ! self::usable_parent( $translated_parent, $source->post_type ) ) {
+						continue;
 					}
 
 					$update[ $prop ] = $translated_parent;
@@ -3663,18 +3789,12 @@ final class ContentSync {
 					continue;
 				}
 
-				$mirrored_meta_keys[] = $field;
+				// New rows first, the old ones by id once the copy reads back complete; emptied only on proof the source has
+				// no rows. Only a verified key is announced.
+				require_once __DIR__ . '/MirrorRows.php';
 
-				if ( $source_lacks ) {
-					delete_post_meta( $target_id, $field );
-				} else {
-					delete_post_meta( $target_id, $field );
-					foreach ( $values as $meta_value ) {
-						// wp_slash counteracts add_post_meta()'s internal wp_unslash(); the value came
-							// unslashed from get_post_meta(), so without it backslash-bearing builder
-							// JSON (_elementor_data, Bricks/Oxygen/Beaver) is corrupted on the sibling.
-							add_post_meta( $target_id, $field, \PerfLocale\Helper::deep_slash( $meta_value ) );
-					}
+				if ( $source_lacks ? MirrorRows::clear( $source_id, $target_id, (string) $field ) : MirrorRows::replace( $target_id, (string) $field, $values ) ) {
+					$mirrored_meta_keys[] = $field;
 				}
 			}
 		}

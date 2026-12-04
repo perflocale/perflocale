@@ -133,6 +133,13 @@ final class DashboardWidget {
 		// Language chips, each linked to its edit screen.
 		if ( ! empty( $s['lang_chips'] ) ) {
 			echo '<div class="perflocale-dashwidget__langs">';
+			// Names in the viewer's language at render time: the chips are cached for all users.
+			$labels = [];
+
+			foreach ( Plugin::get_instance()->has( 'lang_repo' ) ? Plugin::get_instance()->lang_repo()->get_active() : [] as $lang ) {
+				$labels[ \PerfLocale\Util\Scalar::str( \PerfLocale\Util\Scalar::prop( $lang, 'slug' ) ) ] = LanguageLabel::get( $lang );
+			}
+
 			foreach ( $s['lang_chips'] as $chip ) {
 				$id = (int) ( $chip['id'] ?? 0 );
 
@@ -149,7 +156,7 @@ final class DashboardWidget {
 					printf( '<span class="perflocale-dashwidget__flag">%s</span> ', esc_html( $chip['flag'] ) );
 				}
 
-				echo esc_html( $chip['name'] );
+				echo esc_html( $labels[ $chip['slug'] ] ?? $chip['name'] );
 				echo $id > 0 ? '</a>' : '</span>';
 			}
 			echo '</div>';

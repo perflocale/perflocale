@@ -55,6 +55,10 @@ final class ChangeService {
 	/** The reason of a write that stopped because it lost its target lock. */
 	private const LOCK_LOST = 'lock_lost';
 
+	/** The reasons of a write refused because the state row moved since its producer read it, or was not read. */
+	private const STATE_MOVED  = 'state_moved';
+	private const STATE_UNREAD = 'state_read';
+
 	/** A settled string intent: the decision goes on from the state read. */
 	private const SETTLED_CLEAR = 'clear';
 
@@ -90,6 +94,13 @@ final class ChangeService {
 	 * @var array<string, int>
 	 */
 	private static array $writing_posts = [];
+
+	/**
+	 * Target locks hold() dispatches under, inline_key() => true (false while an inline decision runs).
+	 *
+	 * @var array<string, bool>
+	 */
+	private static array $dispatching = [];
 
 	/**
 	 * Blogs whose pending count changed since the last end_batch().
@@ -296,9 +307,11 @@ final class ChangeService {
 	 *
 	 * @param array<string, mixed> $change  Change row with its payload.
 	 * @param array<string, mixed> $options `import_generation`: the producer's import_fence(); an import since refuses the hold.
+	 *                                      `state` (posts): the state row the producer read (null: none); a row moved since is stale.
 	 * @return array{status: string, id: int, reason?: string} status: held, busy (the target is locked; reason `import`
 	 *                                        when an import ran or runs), stale (a post change computed from a source
-	 *                                        saved since), failed, target_gone (its language was deleted) or unavailable.
+	 *                                        saved since, or reason `state` from a state row moved since), failed,
+	 *                                        target_gone (its language was deleted) or unavailable.
 	 */
 	public static function hold( array $change, array $options = [] ): array {
 		if ( ! self::available() ) {
@@ -309,6 +322,7 @@ final class ChangeService {
 		}
 
 		$fence = self::fence_option( $options );
+		$bound = self::state_option( $options );
 
 		// Read before the target lock too: on SQLite that lock waits on an import's writer lock instead of answering.
 		if ( false !== $fence ? self::import_moved( $fence ) : self::import_running() ) {
@@ -331,7 +345,7 @@ final class ChangeService {
 		$ran    = Lock::with(
 			self::lock_name( $type, $object, $lang ),
 			'post' === $type ? self::target_lock_ttl() : self::LOCK_TTL,
-			static function () use ( $change, $type, $object, $lang, $fence, &$result ): bool {
+			static function () use ( $change, $type, $object, $lang, $fence, $bound, &$result ): bool {
 				// During an import (a Replace wipe locks the rows a hold writes) the hold is refused, not left waiting; a
 				// fenced hold asks inside its transaction instead.
 				if ( false === $fence && self::import_running() ) {
@@ -367,6 +381,19 @@ final class ChangeService {
 					return true;
 				}
 
+				// Nor one computed from a state row that moved since (a failed read never grants).
+				$drift = 'post' === $type && false !== $bound ? self::state_moved( $object, $bound ) : '';
+
+				if ( '' !== $drift ) {
+					$result = [
+						'status' => self::STATE_MOVED === $drift ? 'stale' : 'busy',
+						'id'     => 0,
+						'reason' => self::STATE_MOVED === $drift ? 'state' : self::STATE_UNREAD,
+					];
+
+					return true;
+				}
+
 				// The new row and the supersede of the older one land together or not at all; an import counted since
 				// the producer's read refuses it inside that transaction (one that starts later waits for it).
 				$moved = false;
@@ -397,6 +424,12 @@ final class ChangeService {
 					'id'     => $id,
 				];
 
+				// A post's events go out under this lock, so no other request decides the row during them.
+				if ( 'post' === $type ) {
+					self::mark_badge_dirty();
+					self::dispatch_held( $repo, $id, $change, $object, $lang );
+				}
+
 				return true;
 			}
 		);
@@ -412,7 +445,7 @@ final class ChangeService {
 			];
 		}
 
-		if ( 'held' === $result['status'] ) {
+		if ( 'held' === $result['status'] && 'post' !== $type ) {
 			self::mark_badge_dirty();
 
 			if ( has_action( 'perflocale/automation/held' ) ) {
@@ -421,6 +454,57 @@ final class ChangeService {
 		}
 
 		return $result;
+	}
+
+	/**
+	 * Fire held, then approval_needed while the row is still pending, under hold()'s target lock; a listener's
+	 * decide() on this target runs inline ({@see decide()}).
+	 *
+	 * @param Repo                 $repo   Repository.
+	 * @param int                  $id     The held row.
+	 * @param array<string, mixed> $change The change as held.
+	 * @param int                  $object The translation.
+	 * @param int                  $lang   Its language.
+	 * @return void
+	 */
+	private static function dispatch_held( Repo $repo, int $id, array $change, int $object, int $lang ): void {
+		$name = self::lock_name( 'post', $object, $lang );
+		$key  = self::inline_key( $name );
+
+		self::$dispatching[ $key ] = true;
+
+		try {
+			if ( has_action( 'perflocale/automation/held' ) ) {
+				self::fire( 'held', $repo->find( $id ) );
+			}
+
+			if ( $object <= 0 || ! in_array( Scalar::str( $change['area'] ?? '' ), self::RESYNC_AREAS, true ) || ! has_action( 'perflocale/resync/approval_needed' ) ) {
+				return;
+			}
+
+			// A held listener that outlasted the TTL let other requests in: then nothing proves the row undecided.
+			$ttl = self::target_lock_ttl();
+
+			if ( ! Lock::renew( $name, $ttl ) && ! Lock::regain( $name, $ttl ) ) {
+				return;
+			}
+
+			if ( Repo::STATUS_PENDING === Scalar::str( $repo->find( $id )['status'] ?? '' ) ) {
+				self::approval_needed( $id, $object, Scalar::int( $change['source_id'] ?? 0 ), $lang );
+			}
+		} finally {
+			unset( self::$dispatching[ $key ] );
+		}
+	}
+
+	/**
+	 * The key of a target lock in this request's inline map: per blog, as Lock keys its own.
+	 *
+	 * @param string $name Lock name.
+	 * @return string
+	 */
+	private static function inline_key( string $name ): string {
+		return ( function_exists( 'get_current_blog_id' ) ? (int) get_current_blog_id() : 0 ) . ':' . $name;
 	}
 
 	/**
@@ -452,6 +536,22 @@ final class ChangeService {
 	}
 
 	/**
+	 * Keep a held post update's translation as it is: recorded in sync with the current source, nothing written to it.
+	 *
+	 * @since 1.0.8.1
+	 *
+	 * @param int  $id       Change id.
+	 * @param bool $reviewed A one-by-one Keep after review (a guarded update is kept only so).
+	 * @return array{ok: bool, code: string, message: string}
+	 */
+	public static function keep( int $id, bool $reviewed = false ): array {
+		$outcome = self::decide( $id, 'keep', null, false, $reviewed );
+		self::end_batch();
+
+		return $outcome;
+	}
+
+	/**
 	 * Undo an applied change as the current user.
 	 *
 	 * @param int $id Change id.
@@ -468,12 +568,13 @@ final class ChangeService {
 	 * Take one decision without flushing (the batch runner flushes once).
 	 *
 	 * @param int                       $id      Change id.
-	 * @param string                    $action  approve, reject or undo.
+	 * @param string                    $action  approve, reject, undo or keep.
 	 * @param array<string, mixed>|null $edited  See approve().
 	 * @param bool                      $kses_ok See approve().
+	 * @param bool                      $reviewed See keep().
 	 * @return array{ok: bool, code: string, message: string}
 	 */
-	public static function decide( int $id, string $action, ?array $edited = null, bool $kses_ok = false ): array {
+	public static function decide( int $id, string $action, ?array $edited = null, bool $kses_ok = false, bool $reviewed = false ): array {
 		if ( ! self::available() ) {
 			return self::outcome( 'unavailable' );
 		}
@@ -491,44 +592,66 @@ final class ChangeService {
 			return self::outcome( $blocked );
 		}
 
-		if ( ! self::may_decide( $row, $action ) ) {
-			return self::outcome( 'forbidden' );
+		$refused = self::decision_refusal( $row, $action );
+
+		if ( '' !== $refused ) {
+			return self::outcome( $refused );
 		}
 
-		$result = null;
-		$ttl    = 'post' === $row['object_type'] ? self::target_lock_ttl() : self::LOCK_TTL;
-		$ran    = Lock::with(
-			self::lock_name( $row['object_type'], $row['object_id'], $row['language_id'] ),
-			$ttl,
-			static function () use ( $repo, $id, $action, $edited, $kses_ok, $ttl, &$result ): bool {
-				if ( self::import_running() ) {
-					$result = self::outcome( 'import_running' );
-
-					return true;
-				}
-
-				$fresh = $repo->find( $id );
-
-				$result = null === $fresh ? self::outcome( 'not_found' ) : match ( $action ) {
-					'approve' => 'post' === $fresh['object_type'] ? self::approve_post_locked( $repo, $fresh, $edited, $kses_ok, $ttl ) : self::approve_locked( $repo, $fresh, $edited ),
-					'reject'  => self::reject_locked( $repo, $fresh, $ttl ),
-					'undo'    => self::undo_locked( $repo, $fresh, $ttl ),
-					default   => self::outcome( 'unsupported' ),
-				};
+		$result  = null;
+		$pending = false;
+		$ttl     = 'post' === $row['object_type'] ? self::target_lock_ttl() : self::LOCK_TTL;
+		$name    = self::lock_name( $row['object_type'], $row['object_id'], $row['language_id'] );
+		$locked  = static function () use ( $repo, $id, $action, $edited, $kses_ok, $reviewed, $ttl, &$result, &$pending ): bool {
+			if ( self::import_running() ) {
+				$result = self::outcome( 'import_running' );
 
 				return true;
 			}
-		);
+
+			$fresh   = $repo->find( $id );
+			$pending = null !== $fresh && Repo::STATUS_PENDING === $fresh['status'];
+			// Asked again under the lock: rights may change while the request waits for it.
+			$refused = null === $fresh ? '' : self::decision_refusal( $fresh, $action );
+
+			$result = null === $fresh ? self::outcome( 'not_found' ) : ( '' !== $refused ? self::outcome( $refused ) : match ( $action ) {
+				'approve' => 'post' === $fresh['object_type'] ? self::approve_post_locked( $repo, $fresh, $edited, $kses_ok, $ttl ) : self::approve_locked( $repo, $fresh, $edited ),
+				'reject'  => self::reject_locked( $repo, $fresh, $ttl ),
+				'undo'    => self::undo_locked( $repo, $fresh, $ttl ),
+				'keep'    => KeepDecision::locked( $repo, $fresh, $ttl, $reviewed ),
+				default   => self::outcome( 'unsupported' ),
+			} );
+
+			return true;
+		};
+		$key     = self::inline_key( $name );
+
+		if ( ! isset( self::$dispatching[ $key ] ) ) {
+			$ran = Lock::with( $name, $ttl, $locked );
+		} elseif ( true === self::$dispatching[ $key ] && self::owns_target( $name, $ttl, true ) ) {
+			// A listener of hold()'s dispatch on this target and blog (the key), still owning its lock; one at a time.
+			self::$dispatching[ $key ] = false;
+
+			try {
+				$ran = $locked();
+			} finally {
+				self::$dispatching[ $key ] = true;
+			}
+		} else {
+			$ran = null;
+		}
 
 		if ( true !== $ran || null === $result ) {
 			return self::outcome( 'busy' );
 		}
 
 		if ( $result['ok'] ) {
+			// A Keep answered for a row kept before (a second press, a rerun) is no new event.
 			$event = [
 				'approve' => 'applied',
 				'reject'  => 'rejected',
 				'undo'    => 'reverted',
+				'keep'    => $pending ? 'kept' : '',
 			][ $action ] ?? '';
 
 			if ( '' !== $event && has_action( 'perflocale/automation/' . $event ) ) {
@@ -540,18 +663,88 @@ final class ChangeService {
 	}
 
 	/**
-	 * Whether the current user may take this decision on this change.
+	 * Fire perflocale/resync/approval_needed for a held update; a listener that throws changes nothing.
 	 *
-	 * Approve and reject need the right to edit the target (a string: perflocale_manage_translations and an
-	 * unrestricted domain); Undo needs the right its write needs (Trash needs the delete right).
+	 * @param int $id             Change id.
+	 * @param int $translation_id The translation.
+	 * @param int $source_id      Its source.
+	 * @param int $language_id    The translation's language.
+	 * @return void
+	 */
+	private static function approval_needed( int $id, int $translation_id, int $source_id, int $language_id ): void {
+		$slug = Scalar::str( Scalar::prop( \PerfLocale\Plugin::get_instance()->lang_repo()->find( $language_id ), 'slug' ) );
+
+		try {
+			/**
+			 * Fires once when a Content ReSync update is held for review: an approver (a user with
+			 * perflocale_approve_translations, a site administrator or a super admin) decides on it.
+			 *
+			 * @hook perflocale/resync/approval_needed
+			 * @since 1.0.8.1
+			 *
+			 * @param int    $change_id      The held update (its review screen: admin.php?page=perflocale-review-update&change=<id>).
+			 * @param int    $translation_id The translation.
+			 * @param int    $source_id      Its default-language source.
+			 * @param string $language       The translation's language slug.
+			 */
+			do_action( 'perflocale/resync/approval_needed', $id, $translation_id, $source_id, $slug );
+		} catch ( \Throwable $e ) {
+			if ( defined( 'WP_DEBUG_LOG' ) && WP_DEBUG_LOG ) {
+				error_log( sprintf( 'PerfLocale: a perflocale/resync/approval_needed listener failed for change %d: %s', $id, $e->getMessage() ) ); // phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log -- Debug-only log; the hold is unchanged.
+			}
+		}
+	}
+
+	/**
+	 * Whether the current user may take this decision on this change: the target rights, and for a held post
+	 * update (approve, reject, keep) an approver ({@see Approver::current()}).
 	 *
 	 * @param array<string, mixed> $row    Change row.
-	 * @param string               $action approve, reject or undo.
+	 * @param string               $action approve, reject, undo or keep.
 	 * @return bool
 	 */
 	public static function may_decide( array $row, string $action ): bool {
+		return '' === self::decision_refusal( $row, $action );
+	}
+
+	/**
+	 * Why the current user may not take this decision: '' (allowed), `forbidden` (no target rights) or
+	 * `needs_approver` (target rights, but a post decision needs an approver). Every decision route asks this.
+	 *
+	 * @param array<string, mixed> $row    Change row.
+	 * @param string               $action approve, reject, undo or keep.
+	 * @return string
+	 */
+	public static function decision_refusal( array $row, string $action ): string {
+		if ( ! self::may_act_on( $row, $action ) ) {
+			return 'forbidden';
+		}
+
+		return 'undo' === $action || 'post' !== Scalar::str( $row['object_type'] ?? '' ) || Approver::current() ? '' : 'needs_approver';
+	}
+
+	/**
+	 * The current user's rights on the change's target: what seeing it needs, and the base of every decision.
+	 *
+	 * Every decision on a post needs perflocale_translate: Approve, Reject and Keep with the edit right, Undo with the
+	 * right its write needs (Trash: the delete right). A string: perflocale_manage_translations and an unrestricted domain.
+	 *
+	 * @param array<string, mixed> $row    Change row.
+	 * @param string               $action approve, reject, undo or keep.
+	 * @return bool
+	 */
+	public static function may_act_on( array $row, string $action ): bool {
 		$type   = Scalar::str( $row['object_type'] ?? '' );
 		$object = Scalar::int( $row['object_id'] ?? 0 );
+
+		if ( 'keep' === $action ) {
+			return 'post' === $type && $object > 0 && current_user_can( 'perflocale_translate' ) && Helper::user_can_edit_object( $object );
+		}
+
+		// Fail closed: an action this rule does not name grants nothing.
+		if ( ! in_array( $action, [ 'approve', 'reject', 'undo' ], true ) ) {
+			return false;
+		}
 
 		if ( 'string' === $type ) {
 			return current_user_can( 'perflocale_manage_translations' ) && ! StringTarget::is_restricted( $object );
@@ -561,11 +754,26 @@ final class ChangeService {
 			return false;
 		}
 
-		if ( 'undo' === $action && PostTarget::undo_trashes( $row ) ) {
-			return Helper::user_can_delete_object( $object );
+		if ( ! current_user_can( 'perflocale_translate' ) ) {
+			return false;
+		}
+
+		if ( 'undo' === $action ) {
+			return PostTarget::undo_trashes( $row ) ? Helper::user_can_delete_object( $object ) : Helper::user_can_edit_object( $object );
 		}
 
 		return Helper::user_can_edit_object( $object );
+	}
+
+	/**
+	 * Whether the current user may see a change on a review list (`review list`, KeepDecision::held()): its type's
+	 * capability and may_see().
+	 *
+	 * @param array<string, mixed> $row Change row (object_type, object_id, source_id).
+	 * @return bool
+	 */
+	public static function reviewable( array $row ): bool {
+		return current_user_can( 'string' === ( $row['object_type'] ?? '' ) ? 'perflocale_manage_translations' : 'perflocale_translate' ) && self::may_see( $row );
 	}
 
 	/**
@@ -573,9 +781,14 @@ final class ChangeService {
 	 * that is no valid snapshot answers `no_previous` first, so it never leads to an empty write or the Trash.
 	 *
 	 * @param array<string, mixed> $row Change row.
-	 * @return string '' or `no_previous`.
+	 * @return string '' or `no_previous` (`nothing_to_undo` for a Keep).
 	 */
 	public static function undo_blocked( array $row ): string {
+		// First: an imported Keep has a NULL previous, which reads as "Undo trashes".
+		if ( KeepDecision::REASON === Scalar::str( $row['reason'] ?? '' ) && 'post' === Scalar::str( $row['object_type'] ?? '' ) ) {
+			return 'nothing_to_undo';
+		}
+
 		if ( 'post' !== Scalar::str( $row['object_type'] ?? '' ) || PostTarget::undo_trashes( $row ) ) {
 			return '';
 		}
@@ -603,7 +816,7 @@ final class ChangeService {
 			return Helper::user_can_edit_object( $source );
 		}
 
-		return self::may_decide( $row, 'approve' );
+		return self::may_act_on( $row, 'approve' );
 	}
 
 	/**
@@ -718,7 +931,7 @@ final class ChangeService {
 		$mt = static function ( string $value ) use ( $state ): string {
 			$clean = \PerfLocale\MachineTranslation\TranslationService::sanitize_mt_value_kept( $value, $state['original'], $kept );
 
-			return $kept ? SaveProbe::as_user( $clean ) : $clean;
+			return self::untrusted_quotes( $kept ? SaveProbe::as_user( $clean ) : $clean, $state['original'] );
 		};
 
 		$payload  = Repo::decode( $row['payload'] );
@@ -773,9 +986,20 @@ final class ChangeService {
 			'reason'      => $reason,
 		];
 
+		$lock = self::lock_name( 'string', $string_id, $lang );
+
+		if ( ! self::owns_target( $lock, self::LOCK_TTL, false ) ) {
+			return self::outcome( 'busy' );
+		}
+
 		// The approver is in decided_by from here on, so the eraser reaches it while the intent is open.
 		if ( ! $repo->mark_intent( $id, Repo::STATUS_PENDING, Repo::INTENT_APPLYING, $previous + [ 'intent' => $intent ], $by ) ) {
 			return self::outcome( 'write_failed' );
+		}
+
+		// A lost lock leaves the intent to the next owner's settle_applying().
+		if ( ! self::owns_target( $lock, self::LOCK_TTL, false ) ) {
+			return self::outcome( 'busy' );
 		}
 
 		// Only while the cell is as compared above: a save that landed since is kept.
@@ -1116,6 +1340,10 @@ final class ChangeService {
 			}
 		}
 
+		if ( ! self::owns_target( self::lock_name( $row['object_type'], $row['object_id'], $row['language_id'] ), $ttl, false ) ) {
+			return self::outcome( 'busy' );
+		}
+
 		$moved = $repo->transition(
 			$row['id'],
 			Repo::STATUS_PENDING,
@@ -1126,7 +1354,7 @@ final class ChangeService {
 			]
 		);
 
-		if ( ! $moved ) {
+		if ( ! $moved && ! self::decided_by_me( $repo, $row['id'], Repo::STATUS_REJECTED ) ) {
 			return self::outcome( 'conflict' );
 		}
 
@@ -1171,14 +1399,27 @@ final class ChangeService {
 		}
 
 		// The digests and slug are read before the undo's own read: its write lands only on that row.
-		$read  = PostTarget::row_read( $object );
-		$check = PostTarget::unchanged_since( $row );
+		$read   = PostTarget::row_read( $object );
+		$check  = PostTarget::unchanged_since( $row );
+		$owner  = \PerfLocale\Database\CasOwner::target( self::lock_name( 'post', $object, $row['language_id'] ), $ttl );
+		$record = static function () use ( $repo, $id, $owner ): array {
+			// RowCas renews and guards the lock in the statement; a lost reply reads back as this write (done).
+			$seen = $repo->observe_change( $id, [ 'status' ] );
+			$res  = $seen instanceof \PerfLocale\Database\CasSeen ? $repo->cas_transition( $owner, $seen, Repo::STATUS_APPLIED, Repo::STATUS_REVERTED, [ 'decided_by' => get_current_user_id() ] ) : null;
+
+			$code = null === $res ? ( null === $seen ? 'conflict' : 'busy' ) : match ( $res->status ) {
+				\PerfLocale\Database\CasResult::DONE    => 'reverted',
+				\PerfLocale\Database\CasResult::CHANGED => 'conflict',
+				\PerfLocale\Database\CasResult::FAILED, \PerfLocale\Database\CasResult::REFUSED => 'write_failed',
+				default                                  => 'busy',
+			};
+
+			return self::outcome( $code );
+		};
 
 		// An Undo that restored the target and stopped before its record move is recorded now.
 		if ( '' !== $check && PostTarget::holds_undo( $row ) ) {
-			$moved = $repo->transition( $id, Repo::STATUS_APPLIED, Repo::STATUS_REVERTED, [ 'decided_by' => get_current_user_id() ] );
-
-			return self::outcome( $moved ? 'reverted' : 'conflict' );
+			return $record();
 		}
 
 		if ( '' !== $check ) {
@@ -1187,6 +1428,10 @@ final class ChangeService {
 
 		if ( null === $read ) {
 			return self::outcome( 'write_failed', PostTarget::ROW_UNREADABLE );
+		}
+
+		if ( ! $owner->renew() ) {
+			return self::outcome( 'busy' );
 		}
 
 		$error = Scalar::str( self::writing( static fn (): string => PostTarget::undo( $row, $read ), $object ) );
@@ -1200,14 +1445,7 @@ final class ChangeService {
 			return self::outcome( 'write_failed', $error );
 		}
 
-		$moved = $repo->transition(
-			$id,
-			Repo::STATUS_APPLIED,
-			Repo::STATUS_REVERTED,
-			[ 'decided_by' => get_current_user_id() ]
-		);
-
-		return self::outcome( $moved ? 'reverted' : 'conflict' );
+		return $record();
 	}
 
 	/**
@@ -1259,9 +1497,19 @@ final class ChangeService {
 		// The mark carries the one partial state the restore can leave (value written, old forms still stored),
 		// so a later edit of the forms is never taken for it.
 		$current = StringTarget::previous_of( $state );
+		$lock    = self::lock_name( 'string', $object, $lang );
+
+		if ( ! self::owns_target( $lock, self::LOCK_TTL, false ) ) {
+			return self::outcome( 'busy' );
+		}
 
 		if ( ! $repo->mark_intent( $id, Repo::STATUS_APPLIED, Repo::INTENT_REVERTING, self::with_stopped_undo( $previous, $current ) ) ) {
 			return self::outcome( 'write_failed' );
+		}
+
+		// A lost lock leaves the mark to the next owner, which settles the stopped undo.
+		if ( ! self::owns_target( $lock, self::LOCK_TTL, false ) ) {
+			return self::outcome( 'busy' );
 		}
 
 		// The restore lands only while the ids still name the change's target (a Replace import can run
@@ -1499,7 +1747,9 @@ final class ChangeService {
 	 * @param array<string, mixed> $change  The change row (area, object_type `post`, object_id, source_id, language_id, origin, trigger_name, job_id, user_id, actor, decision, reason, base_hash, summary with `fields`, `complete`, `base_quality`, `fields_unknown`, `edited_fields`).
 	 * @param array<string, mixed> $payload The proposal (post_title?, post_content, post_excerpt?, meta, base_id, source_hash, base_fields_hash, block_map?).
 	 * @param array<string, mixed> $options `ignore_own_lock`: the one post id whose fresh lock by the acting user does not count;
-	 *                                      `import_generation`: the producer's import_fence(), checked again after the intent.
+	 *                                      `import_generation`: the producer's import_fence(), checked again after the intent;
+	 *                                      `source_wins`: "Never hold" applies (PairRunner::source_wins()), so a person's edit is replaced.
+	 *                                      `state`: the state row the producer read (null: none); the write lands only over that row.
 	 * @return array{status: string, id: int, reason: string} status: applied, stale, edited, post_locked, missed_schedule, kses, target_gone, forbidden, source_hidden, failed, busy, invalid or unavailable; id: the applied row.
 	 */
 	public static function apply( array $change, array $payload, array $options = [] ): array {
@@ -1524,8 +1774,14 @@ final class ChangeService {
 		}
 
 		$summary = self::map( is_array( $change['summary'] ?? null ) ? $change['summary'] : Repo::decode( Scalar::str( $change['summary'] ?? '' ) ) );
-		$keys    = Scalar::strings( $summary['fields'] ?? [] );
-		$source  = get_post( $source_id );
+
+		// A proposal that could place nothing is never written, whatever its payload holds.
+		if ( 0 !== \PerfLocale\Resync\OwnershipProof::guard_of( $payload, $summary ) ) {
+			return $answer( 'invalid', 0, 'unplaced' );
+		}
+
+		$keys   = Scalar::strings( $summary['fields'] ?? [] );
+		$source = get_post( $source_id );
 
 		if ( ! $source instanceof \WP_Post ) {
 			// The allowed keys come from the pair; without a source the change can never be written.
@@ -1533,7 +1789,13 @@ final class ChangeService {
 		}
 
 		// Only keys the pair allows: one a person cleared on the translation, or outside the registry, is refused.
-		$clean = PostPayload::validate( $payload, PostPayload::approvable_keys( $source, $translation_id, $keys ) );
+		$allowed = PostPayload::approvable_keys( $source, $translation_id, $keys );
+
+		if ( false === $allowed ) {
+			return $answer( 'busy' );
+		}
+
+		$clean = PostPayload::validate( $payload, $allowed );
 
 		if ( null === $clean ) {
 			return $answer( 'invalid', 0, 'invalid_payload' );
@@ -1678,8 +1940,8 @@ final class ChangeService {
 			return $answer( 'stale' );
 		}
 
-		// Per field too: a key whose translation value a person wrote is never overwritten automatically.
-		if ( HumanEdit::since_last_automatic_write( $translation_id, $language_id, $read ) || [] !== Scalar::strings( $summary['edited_fields'] ?? [] ) ) {
+		// Per field too: a key whose translation value a person wrote is never overwritten automatically, unless "Never hold".
+		if ( empty( $options['source_wins'] ) && ( HumanEdit::since_last_automatic_write( $translation_id, $language_id, $read ) || [] !== Scalar::strings( $summary['edited_fields'] ?? [] ) ) ) {
 			return $answer( 'edited', 0, 'human_edit' );
 		}
 
@@ -1707,7 +1969,7 @@ final class ChangeService {
 		unset( $row['payload'], $row['id'], $row['status'], $row['decided_at'] );
 
 		$fence   = self::fence_option( $options );
-		$written = self::resync_write( 'apply', $row, $clean, $summary, $keys, $read, 0, $source_id, $language_id, $ttl, $stored, $digest, false === $fence ? null : static fn (): bool => self::import_moved( $fence ) );
+		$written = self::resync_write( 'apply', $row, $clean, $summary, $keys, $read, 0, $source_id, $language_id, $ttl, $stored, $digest, false === $fence ? null : static fn (): bool => self::import_moved( $fence ), self::state_option( $options ) );
 
 		if ( ! $written['ok'] ) {
 			if ( 'import' === $written['reason'] ) {
@@ -1720,6 +1982,14 @@ final class ChangeService {
 
 			if ( PostTarget::ROW_MOVED === $written['reason'] ) {
 				return $answer( 'stale' );
+			}
+
+			if ( self::STATE_MOVED === $written['reason'] ) {
+				return $answer( 'stale', 0, 'state' );
+			}
+
+			if ( self::STATE_UNREAD === $written['reason'] ) {
+				return $answer( 'busy', 0, self::STATE_UNREAD );
 			}
 
 			return $answer( 'invalid_payload' === $written['reason'] ? 'invalid' : 'failed', 0, $written['reason'] );
@@ -1798,15 +2068,33 @@ final class ChangeService {
 			return self::outcome( 'busy' );
 		}
 
-		if ( Repo::STATUS_PENDING !== Scalar::str( $repo->find( $id )['status'] ?? '' ) ) {
+		// Decided from this one read after the reconcile: status, guard, summary and payload.
+		$row = $repo->find( $id );
+
+		if ( null === $row || Repo::STATUS_PENDING !== $row['status'] ) {
 			return self::outcome( 'not_pending' );
+		}
+
+		$guard = \PerfLocale\Resync\OwnershipProof::guard( $row['payload'], $row['summary'] );
+
+		if ( false === $guard ) {
+			return self::outcome( 'invalid_payload' );
+		}
+
+		if ( $guard > 0 ) {
+			return self::outcome( 'unplaced' );
 		}
 
 		$summary = self::map( Repo::decode( $row['summary'] ) );
 		$keys    = Scalar::strings( $summary['fields'] ?? [] );
-		$source  = get_post( $source_id );
+		$src     = PostTarget::read_checked( $source_id, $keys );
 
-		if ( ! $source instanceof \WP_Post ) {
+		// A failed read never ends the decision: the row stays pending.
+		if ( false === $src ) {
+			return self::outcome( 'busy' );
+		}
+
+		if ( null === $src ) {
 			// The allowed keys come from the pair; without a source the change can never be written.
 			$repo->close_pending( [ $id ], 'target_gone' );
 			self::mark_badge_dirty();
@@ -1814,8 +2102,16 @@ final class ChangeService {
 			return self::outcome( 'target_gone' );
 		}
 
+		$source = $src['post'];
+
 		// The summary's keys the pair still allows: what previous, expected and the stale check cover.
-		$clean = PostPayload::validate( Repo::decode( $row['payload'] ), PostPayload::approvable_keys( $source, $translation_id, $keys ) );
+		$allowed = PostPayload::approvable_keys( $source, $translation_id, $keys );
+
+		if ( false === $allowed ) {
+			return self::outcome( 'busy' );
+		}
+
+		$clean = PostPayload::validate( Repo::decode( $row['payload'] ), $allowed );
 
 		if ( null === $clean ) {
 			return self::outcome( 'invalid_payload' );
@@ -1827,8 +2123,13 @@ final class ChangeService {
 
 		// The row digest is read before the locked read: the write lands only on that row.
 		$digest = PostTarget::row_digest( $translation_id );
-		$read   = PostTarget::read( $translation_id, $keys );
-		$link   = \PerfLocale\Plugin::get_instance()->group_repo()->find_translation_link_uncached( $translation_id, ObjectType::Post, $language_id );
+		$read   = PostTarget::read_checked( $translation_id, $keys );
+
+		if ( false === $read ) {
+			return self::outcome( 'busy' );
+		}
+
+		$link = \PerfLocale\Plugin::get_instance()->group_repo()->find_translation_link_uncached( $translation_id, ObjectType::Post, $language_id );
 
 		if ( false === $link ) {
 			return self::outcome( 'busy' );
@@ -1865,7 +2166,7 @@ final class ChangeService {
 		$was_fields = Scalar::str( $summary['fields_hash'] ?? '' );
 
 		if ( ( '' !== $was_source && \PerfLocale\Resync\Store::content_hash( $source->post_title, $source->post_content, $source->post_excerpt ) !== $was_source )
-			|| ( '' !== $was_fields && \PerfLocale\Resync\Store::digest_for_keys( $keys, PostTarget::field_values( $source_id, $keys ) ) !== $was_fields )
+			|| ( '' !== $was_fields && $src['digest'] !== $was_fields )
 		) {
 			$repo->close_pending( [ $id ], 'source_changed' );
 			self::mark_badge_dirty();
@@ -1893,8 +2194,10 @@ final class ChangeService {
 			return self::outcome( 'edited_since' );
 		}
 
-		if ( ! self::may_decide( $row, 'approve' ) ) {
-			return self::outcome( 'forbidden' );
+		$refused = self::decision_refusal( $row, 'approve' );
+
+		if ( '' !== $refused ) {
+			return self::outcome( $refused );
 		}
 
 		// Source-language text is applied only by an approver who can read the source text: nothing
@@ -1933,6 +2236,10 @@ final class ChangeService {
 
 			if ( self::LOCK_LOST === $written['reason'] ) {
 				// The writer lost its lock (stop_lost() reconciled, or left it to the new owner): still pending.
+				return self::outcome( 'busy' );
+			}
+
+			if ( self::STATE_UNREAD === $written['reason'] ) {
 				return self::outcome( 'busy' );
 			}
 
@@ -2157,13 +2464,14 @@ final class ChangeService {
 
 		$moved = $repo->transition( $id, Repo::STATUS_APPLIED, Repo::STATUS_REVERTED, [ 'decided_by' => get_current_user_id() ] );
 
-		if ( ! $moved ) {
+		// A lost reply reruns the CAS: this request's own landed move is no conflict and keeps its write.
+		if ( ! $moved && ! self::decided_by_me( $repo, $id, Repo::STATUS_REVERTED ) ) {
 			self::put_back_or_keep( $translation_id, $language_id, $ttl, $current, $intent_id, $keys, $hashes );
 
 			return self::outcome( 'conflict' );
 		}
 
-		if ( ! SyncRecorder::after_undo( $translation_id, $language_id, $state, Scalar::str( $previous['link_status'] ?? '' ), $expect ) ) {
+		if ( ! SyncRecorder::after_undo( $translation_id, $language_id, $state, Scalar::str( $previous['link_status'] ?? '' ), $expect, $intent_id ) ) {
 			self::log( sprintf( 'the undo of translation %d is written; its state is finished by the reconciler.', $translation_id ) );
 		}
 
@@ -2526,10 +2834,14 @@ final class ChangeService {
 	 * @phpstan-param Stored $stored
 	 * @param string               $digest      The row digest read before `$read` (PostTarget::row_digest()).
 	 * @param callable|null        $moved       fn(): bool, whether an import ran since the producer's read (asked after the intent).
+	 * @param array|null|false     $bound       The state row the producer read (null: none); false: not bound (approve).
+	 * @phpstan-param array<mixed>|null|false $bound
 	 * @return array<string, mixed>
 	 * @phpstan-return WriteResult
 	 */
-	private static function resync_write( string $kind, array $change, array $clean, array $summary, array $keys, array $read, int $row_id, int $source_id, int $language_id, int $ttl, array $stored, string $digest, ?callable $moved = null ): array {
+	private static function resync_write( string $kind, array $change, array $clean, array $summary, array $keys, array $read, int $row_id, int $source_id, int $language_id, int $ttl, array $stored, string $digest, ?callable $moved = null, array|null|false $bound = false ): array {
+		global $wpdb;
+
 		$translation_id = Scalar::int( $read['post']->ID );
 		$post           = $read['post'];
 		$fail           = static fn ( string $reason ): array => [
@@ -2561,13 +2873,31 @@ final class ChangeService {
 		$base_id     = Scalar::int( $clean['base_id'] );
 		$base        = $base_id > 0 ? $resync_repo->base( $base_id ) : null;
 
+		// Null is no row or a failed read; the read ran last, so last_error tells which. A failed read never drops the state.
+		if ( null === $base && $base_id > 0 && $wpdb instanceof \wpdb && '' !== $wpdb->last_error ) {
+			return $fail( self::STATE_UNREAD );
+		}
+
 		// The base must belong to the source and hold the hash the proposal names.
 		if ( null !== $base && ( $base['source_id'] !== $source_id || $base['source_hash'] !== $clean['source_hash'] ) ) {
 			$base    = null;
 			$base_id = 0;
 		}
 
-		$state_row = $resync_repo->state( $translation_id );
+		$seen = $resync_repo->observe_state( $translation_id );
+
+		// A failed read never grants: an Undo of this write would delete a state it never saw.
+		if ( false === $seen ) {
+			return $fail( self::STATE_UNREAD );
+		}
+
+		$state_row = null === $seen ? null : ResyncRepository::seen_state( $seen );
+
+		// A producer's write lands only over the state row its proposal was computed from; the next run replans.
+		if ( false !== $bound && $bound !== $state_row ) {
+			return $fail( self::STATE_MOVED );
+		}
+
 		$state_old = null;
 
 		if ( null !== $state_row ) {
@@ -2912,6 +3242,37 @@ final class ChangeService {
 	}
 
 	/**
+	 * Whether this request still owns a target lock, renewed now; with `$regain` a lost lock is taken back when free,
+	 * so the caller must re-read what it acts on. Called right before every decision write (one rule for all).
+	 *
+	 * @phpstan-impure
+	 *
+	 * @param string $name   Lock name.
+	 * @param int    $ttl    The TTL the lock was taken with.
+	 * @param bool   $regain Whether a lost lock may be taken back.
+	 * @return bool
+	 */
+	public static function owns_target( string $name, int $ttl, bool $regain ): bool {
+		return Lock::renew( $name, $ttl ) || ( $regain && Lock::regain( $name, $ttl ) );
+	}
+
+	/**
+	 * Whether a CAS that matched no row was this user's own, landed before a lost reply (wpdb sends it again).
+	 *
+	 * @phpstan-impure
+	 *
+	 * @param Repo   $repo   Repository.
+	 * @param int    $id     Change id.
+	 * @param string $status The status the CAS set.
+	 * @return bool
+	 */
+	private static function decided_by_me( Repo $repo, int $id, string $status ): bool {
+		$row = $repo->find( $id );
+
+		return null !== $row && $status === $row['status'] && get_current_user_id() === $row['decided_by'];
+	}
+
+	/**
 	 * Renew the target lock right before a writer records its landed write; a lost lock goes to stop_lost().
 	 *
 	 * @param string $kind           apply or approve.
@@ -2921,9 +3282,7 @@ final class ChangeService {
 	 * @return bool False when the lock was lost (nothing may be recorded).
 	 */
 	private static function still_owner( string $kind, int $translation_id, int $language_id, int $ttl ): bool {
-		$lost = false;
-
-		if ( '' === self::renewal( $translation_id, $language_id, $ttl, $lost )() ) {
+		if ( self::owns_target( self::lock_name( 'post', $translation_id, $language_id ), $ttl, false ) ) {
 			return true;
 		}
 
@@ -3000,20 +3359,27 @@ final class ChangeService {
 
 		if ( [] === $state || null === $written['base'] ) {
 			// No usable base: no state is kept; the next resync bootstraps.
-			if ( ! ( new ResyncRepository() )->delete_state( $translation_id ) ) {
+			if ( ! ( new ResyncRepository() )->delete_state( $translation_id, $written['intent'] ) ) {
 				self::log( sprintf( 'the state of translation %d could not be dropped after its write; its intent stands.', $translation_id ) );
 
 				return false;
 			}
 
-			SyncRecorder::clear_intent( $translation_id );
+			SyncRecorder::clear_intent( $translation_id, $written['intent'] );
 
 			return true;
 		}
 
 		$state['translation_hash']        = $after['hash'];
 		$state['translation_fields_hash'] = $after['digest'];
-		$base_id                          = Scalar::int( $state['base_id'] );
+
+		// The map describes the stored text, which a save filter may have changed.
+		if ( is_array( $state['block_map'] ?? null ) ) {
+			$post               = $after['post'];
+			$state['block_map'] = \PerfLocale\Resync\OwnershipProof::restamp( $state['block_map'], $post->post_title, $post->post_content, $post->post_excerpt );
+		}
+
+		$base_id = Scalar::int( $state['base_id'] );
 		unset( $state['base_id'] );
 
 		// The intent ends after the flag is settled: a crash between the two leaves it for the reconciler.
@@ -3068,6 +3434,17 @@ final class ChangeService {
 	}
 
 	/**
+	 * A kses'd string value as the approver may store it (Strings\UntrustedTranslation::quotes()).
+	 *
+	 * @param string $value    Kses'd value.
+	 * @param string $original The string's original.
+	 * @return string
+	 */
+	private static function untrusted_quotes( string $value, string $original ): string {
+		return \PerfLocale\Strings\UntrustedTranslation::trusted() ? $value : \PerfLocale\Strings\UntrustedTranslation::quotes( $value, $original );
+	}
+
+	/**
 	 * Sanitise an edited string value as the Strings screen's save does (wp_kses_post; empty is refused).
 	 *
 	 * A value without plural forms must keep every placeholder of its original; plural forms are not
@@ -3078,11 +3455,11 @@ final class ChangeService {
 	 * @return array{translation: string, extra_forms: array<int, string>}|null Null when refused.
 	 */
 	private static function clean_edit( array $edited, string $original ): ?array {
-		$translation = wp_kses_post( Scalar::str( $edited['translation'] ?? '' ) );
+		$translation = self::untrusted_quotes( wp_kses_post( Scalar::str( $edited['translation'] ?? '' ) ), $original );
 		$forms       = [];
 
 		foreach ( Scalar::strings( $edited['extra_forms'] ?? [] ) as $form ) {
-			$forms[] = wp_kses_post( $form );
+			$forms[] = self::untrusted_quotes( wp_kses_post( $form ), $original );
 		}
 
 		if ( '' === trim( $translation ) ) {
@@ -3207,7 +3584,7 @@ final class ChangeService {
 	/**
 	 * Fire an automation action with a stored row.
 	 *
-	 * @param string                    $event held, applied, rejected or reverted.
+	 * @param string                    $event held, applied, rejected, reverted or kept.
 	 * @param array<string, mixed>|null $row   The row.
 	 * @return void
 	 */
@@ -3268,6 +3645,19 @@ final class ChangeService {
 					 */
 					do_action( 'perflocale/automation/reverted', $row );
 					break;
+
+				case 'kept':
+					/**
+					 * Fires after a person keeps a held post update's translation as it is (Mark as up to date): the change
+					 * is applied with reason `kept`, nothing is written to the translation. Once per use.
+					 *
+					 * @hook perflocale/automation/kept
+					 * @since 1.0.8.1
+					 *
+					 * @param array<string, mixed> $change The stored change (no payload, no previous value).
+					 */
+					do_action( 'perflocale/automation/kept', $row );
+					break;
 			}
 		} catch ( \Throwable $e ) {
 			self::log( sprintf( 'a perflocale/automation/%s listener failed for change %d: %s', $event, Scalar::int( $row['id'] ?? 0 ), $e->getMessage() ) );
@@ -3290,6 +3680,22 @@ final class ChangeService {
 			Repo::STATUS_REFUSED    => __( 'Refused', 'perflocale' ),
 			default                 => $status,
 		};
+	}
+
+	/**
+	 * A change row's status as people read it: a Keep reads as kept, not applied.
+	 *
+	 * @param array<string, mixed> $row Change row.
+	 * @return string
+	 */
+	public static function row_status_label( array $row ): string {
+		$status = Scalar::str( $row['status'] ?? '' );
+
+		if ( Repo::STATUS_APPLIED === $status && KeepDecision::REASON === Scalar::str( $row['reason'] ?? '' ) ) {
+			return __( 'Kept as it is', 'perflocale' );
+		}
+
+		return self::status_label( $status );
 	}
 
 	/**
@@ -3333,6 +3739,38 @@ final class ChangeService {
 	}
 
 	/**
+	 * Whether a translation's state row is still the one its producer read: '' when it is, else the reason.
+	 *
+	 * @param int        $translation_id Translation id.
+	 * @param array|null $bound          The row the producer read (null: none).
+	 * @phpstan-param array<mixed>|null $bound
+	 * @return string '', STATE_MOVED or STATE_UNREAD.
+	 */
+	private static function state_moved( int $translation_id, ?array $bound ): string {
+		$seen = ( new ResyncRepository() )->observe_state( $translation_id );
+
+		if ( false === $seen ) {
+			return self::STATE_UNREAD;
+		}
+
+		return ( null === $seen ? null : ResyncRepository::seen_state( $seen ) ) === $bound ? '' : self::STATE_MOVED;
+	}
+
+	/**
+	 * A write's `state` option: the state row its producer read.
+	 *
+	 * @param array<string, mixed> $options The write's options.
+	 * @return array<mixed>|null|false False when absent (not bound); a value that is no row matches no row.
+	 */
+	private static function state_option( array $options ): array|null|false {
+		if ( ! array_key_exists( 'state', $options ) ) {
+			return false;
+		}
+
+		return null === $options['state'] || is_array( $options['state'] ) ? $options['state'] : [];
+	}
+
+	/**
 	 * Whether an import ran or runs since import_fence() gave `$generation` (null: one could not be ruled out then).
 	 *
 	 * @param int|null $generation The work's import_fence().
@@ -3357,6 +3795,7 @@ final class ChangeService {
 			'unavailable'     => __( 'Automation is not ready on this site yet. Reload the page and try again.', 'perflocale' ),
 			'not_found'       => __( 'The change no longer exists.', 'perflocale' ),
 			'forbidden'       => __( 'You are not allowed to do this.', 'perflocale' ),
+			'needs_approver'  => __( 'Only an editor or administrator can decide on this update, so nothing was changed. You can still edit the translation.', 'perflocale' ),
 			'busy'            => __( 'This translation is being changed right now. Try again in a few minutes.', 'perflocale' ),
 			'source_changed'  => __( 'The source changed after this update was computed, so it was not applied. Run Resync again for an update of the current source.', 'perflocale' ),
 			'import_running'  => __( 'An import is running on this site, so nothing was written. Try again when it has finished.', 'perflocale' ),
@@ -3376,10 +3815,17 @@ final class ChangeService {
 			'post_locked'     => __( 'Nothing was written: another user is currently editing this translation.', 'perflocale' ),
 			'source_hidden'   => __( 'This update keeps text from a source you cannot read. Only a user who can read the source can apply it.', 'perflocale' ),
 			'unsafe_markup'   => __( 'This update was not written: it adds code (a script, an event attribute or a script link) that neither the source nor the translation holds. Run ReSync again; if it repeats, edit the translation by hand.', 'perflocale' ),
+			'kept'            => __( 'The translation was kept as it is and marked as up to date with the source. Nothing was written to it.', 'perflocale' ),
+			'kept_outdated'   => __( 'The translation was kept as it is, but it is still marked Outdated for another reason, such as synced fields that could not be copied. Open the translation and save it to clear the mark.', 'perflocale' ),
+			'keep_changed'    => __( 'The source changed after this update was computed, so the translation was not marked as up to date. Run ReSync again, then decide on the new update.', 'perflocale' ),
+			'keep_empty'      => __( 'The translation is empty, so there is nothing to keep. Apply the update or translate the post first.', 'perflocale' ),
+			'unplaced'        => __( 'Some source changes could not be placed next to a person\'s text, so nothing was written. Translate them in the editor, then Mark as up to date.', 'perflocale' ),
+			'keep_failed'     => __( 'The translation could not be marked as up to date. Try again in a few minutes.', 'perflocale' ),
+			'nothing_to_undo' => __( 'This translation was kept as it was, so there is nothing to undo.', 'perflocale' ),
 			'undo_kses'       => __( 'The earlier version holds HTML your account cannot save, so it cannot be restored exactly. Ask a user who can save unfiltered HTML to undo it. The translation\'s revisions may also hold its earlier title, content and excerpt.', 'perflocale' ),
 		];
 
-		$ok      = in_array( $code, [ 'applied', 'rejected', 'reverted' ], true );
+		$ok      = in_array( $code, [ 'applied', 'rejected', 'reverted', 'kept', 'kept_outdated' ], true );
 		$message = $messages[ $code ] ?? $messages['unsupported'];
 
 		if ( '' !== $detail ) {

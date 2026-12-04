@@ -4,7 +4,7 @@ Tags: multilingual, translation, i18n, language, localization
 Requires at least: 6.4
 Tested up to: 7.1
 Requires PHP: 8.1
-Stable tag: 1.0.8.0.1
+Stable tag: 1.0.8.1
 License: GPL-2.0+
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
@@ -60,7 +60,7 @@ More than 200 action and filter hooks, a REST API, WP-CLI commands and a documen
 4. Translate: open a post, page or category, and in its **Translations** panel click **+ Create** beside a language. Then edit the new translation in the normal editor.
 5. Add a language switcher: the **Language Switcher** block or widget, the `[perflocale_switcher]` shortcode, or a menu under **PerfLocale → Settings → Language Switcher**.
 6. Optional: under **PerfLocale → Settings → SEO**, select your SEO plugin. Hreflang tags are on by default.
-7. Optional: for machine translation, enable **Machine Translation** under **PerfLocale → Addons**, then choose a provider under **PerfLocale → Settings → Addons → Machine Translation** and add its API key (DeepL, Google or Microsoft). On WordPress 7.0 or newer you can choose the **WordPress AI Client** instead and connect an AI provider under **Settings → Connectors**.
+7. Optional: for machine translation, enable **Machine Translation** under **PerfLocale → Integrations**, then choose a provider under **PerfLocale → Settings → Integrations → Machine Translation** and add its API key (DeepL, Google or Microsoft). On WordPress 7.0 or newer you can choose the **WordPress AI Client** instead and connect an AI provider under **Settings → Connectors**.
 8. Open **Tools → Site Health**. It tells you if your server needs anything.
 
 **Good to know**
@@ -184,7 +184,7 @@ API keys for the providers below can be supplied via an environment variable, a 
 
 = Machine Translation =
 
-When you enable machine translation and configure an API key in PerfLocale → Settings → Addons → Machine Translation, the plugin sends the text you ask it to translate to the selected provider, together with source/target language codes and your API key. That text is: post titles, content and excerpts; taxonomy term names and descriptions; interface strings listed on the Strings screen (which can include strings registered by other plugins and themes) when you use its machine-translation controls; and, when meta translation is enabled, registered meta values such as SEO titles and descriptions or custom text fields. It is sent when you click "Machine Translate" or use the block editor's translate actions, run a bulk or site-wide translation, translate via WP-CLI or the REST API, or enable auto-translate on publish or on create. Each provider below receives exactly that data, and only for the actions just listed. The provider API additionally defines a connection-test call that sends your API key and, for some providers, a fixed test word - never your content - so an add-on can verify credentials; no screen, WP-CLI command or REST route in PerfLocale itself invokes it.
+When you enable machine translation and configure an API key in PerfLocale → Settings → Integrations → Machine Translation, the plugin sends the text you ask it to translate to the selected provider, together with source/target language codes and your API key. That text is: post titles, content and excerpts; taxonomy term names and descriptions; interface strings listed on the Strings screen (which can include strings registered by other plugins and themes) when you use its machine-translation controls; and, when meta translation is enabled, registered meta values such as SEO titles and descriptions or custom text fields. It is sent when you click "Machine Translate" or use the block editor's translate actions, run a bulk or site-wide translation, translate via WP-CLI or the REST API, or enable auto-translate on publish or on create. Each provider below receives exactly that data, and only for the actions just listed. The provider API additionally defines a connection-test call that sends your API key and, for some providers, a fixed test word - never your content - so an add-on can verify credentials; no screen, WP-CLI command or REST route in PerfLocale itself invokes it.
 
 * **DeepL** - api.deepl.com / api-free.deepl.com. Commercial neural-translation API (free and paid tiers). Receives the text, language codes and API key described above.
  [Terms of Service](https://www.deepl.com/en/pro-license) | [Privacy Policy](https://www.deepl.com/en/privacy)
@@ -199,13 +199,13 @@ When you enable machine translation and configure an API key in PerfLocale → S
 
 = External Translation Agency =
 
-When you configure an external agency URL in PerfLocale → Settings → Addons → Machine Translation, the plugin sends post content to the configured endpoint for human or agency translation:
+When you configure an external agency URL in PerfLocale → Settings → Integrations → Machine Translation, the plugin sends post content to the configured endpoint for human or agency translation:
 
 * **Custom Agency Endpoint** - user-configured URL. A webhook endpoint you configure (use an HTTPS URL) to send post content to a human translator or translation agency for offline processing; the destination is entirely under your control and the plugin calls no hard-coded endpoint. The plugin sends post text, source/target language codes, and a unique request ID, only when you submit a translation request; the agency must return the translated text in the immediate response. Terms of service and privacy policy are governed by the agency whose endpoint you choose to configure; review their public policies before sending post content.
 
 = WooCommerce exchange rates =
 
-When you turn on Auto-Sync Rates and select "European Central Bank" as the Rate Provider in PerfLocale → Settings → Addons → WooCommerce (or click Sync Now), the site downloads the ECB's public euro foreign exchange reference rates file on the sync schedule you choose. The request is a plain download: it sends no visitor data, no order or store data and no key, only a PerfLocale user-agent and the usual connection details (the server's IP address). PerfLocale computes rates against your store currency from that file.
+When you turn on Auto-Sync Rates and select "European Central Bank" as the Rate Provider in PerfLocale → Settings → Integrations → WooCommerce (or click Sync Now), the site downloads the ECB's public euro foreign exchange reference rates file on the sync schedule you choose. The request is a plain download: it sends no visitor data, no order or store data and no key, only a PerfLocale user-agent and the usual connection details (the server's IP address). PerfLocale computes rates against your store currency from that file.
 
 * **European Central Bank** - www.ecb.europa.eu. Euro foreign exchange reference rates (daily file). Receives only the download request described above.
  [Terms of Use (Disclaimer and copyright)](https://www.ecb.europa.eu/services/using-our-site/disclaimer/html/index.en.html) | [Privacy Statement](https://www.ecb.europa.eu/services/data-protection/privacy-statements/html/index.en.html)
@@ -222,6 +222,16 @@ PerfLocale can also publish a read-only public REST endpoint for edge runtimes (
 
 Full release notes for every version: [perflocale.com/changelog](https://perflocale.com/changelog/)
 
+= 1.0.8.1 =
+* WordPress 7.2: PerfLocale works with the new block parser and the editor changes, and the random post address (/random/) stays the same in every language.
+* Windows servers: plugin updates are as safe as on Linux, and String Translation shows short file paths and skips vendor and test folders.
+* PHP 8.6: two more compatibility fixes.
+* Security hardening.
+* Content ReSync: a waiting update of a block-editor post can show each changed block before and after, with links to the editor; "Mark as up to date" clears an update without writing, and a new setting can replace hand-edited text with the original instead of holding it for review.
+* Languages and domains: the form, WP-CLI and imports follow one set of rules for slug, name and locale; the default language can no longer be deactivated; domain mode refuses a domain shared by two active languages, a default port and an IP address in subdomain mode.
+* GeoIP: a country database file (.mmdb) on your server can be the visitor country source (off by default).
+* WooCommerce, Bricks and more: an order keeps the currency rate it was placed with; Bricks templates and popups per language; new Site Health checks, WP-CLI options and developer hooks.
+
 = 1.0.8.0.1 =
 * PerfLocale now works with PHP 8.6.
 * Security hardening.
@@ -231,7 +241,7 @@ Full release notes for every version: [perflocale.com/changelog](https://perfloc
 * Translated URL bases: the base of a post type or taxonomy can use its own word in each language, for example /de/produkte/ instead of /de/product/ (Settings > URL & Routing > URL Bases); terms get a URL slug per language, and links with an old base or slug lead to the current address.
 * Content ReSync: after you change an original, "Resync from source" or the bulk "Update translations" brings its translations up to date, with an estimate first and a screen to review the changes. It is off until you turn it on under Settings > Translation > Content ReSync.
 * Machine translation: long posts are translated in parts between whole blocks, with optional context from the parts around them; SEO focus keywords can be translated too (off by default), and character limits count only the text a provider receives.
-* Visitors and search engines: a noindex option for missing translations, built-in visitor country detection (Cloudflare, Amazon CloudFront, server GeoIP), daily European Central Bank exchange rates without a key, browser language matching by region, and pages that stay cacheable; visitor pages load less code and run fewer database queries.
+* Visitors and search engines: a noindex option for missing translations, visitor country from Cloudflare, Amazon CloudFront or server GeoIP headers, daily European Central Bank exchange rates without a key, browser language matching by region, and pages that stay cacheable; visitor pages load less code and run fewer database queries.
 * Reliability and fixes: WooCommerce stock copies stay correct when many orders arrive at once, imports and uninstall are safer, PerfLocale needs no PHP extension beyond what WordPress needs, and many fixes. After the update, a few translated strings in database mode may need "Scan now" on the Strings screen; a notice tells you. Going back to 1.0.7.5 without restoring your backup: see the full changelog.
 * Rank Math: a new translation's Facebook and X images use the image's copy in the translation's language when there is one; the perflocale/rankmath/translate_social_images filter turns this off.
 * Developers: new filters, hooks and WP-CLI options for URL bases, fallback, Content ReSync and translations.
@@ -302,6 +312,9 @@ Full release notes for every version: [perflocale.com/changelog](https://perfloc
 * Many fixes, including previews of draft translations, synced patterns and menus, and the WPForms builder.
 
 == Upgrade Notice ==
+
+= 1.0.8.1 =
+WordPress 7.2 and Windows server support, PHP 8.6 fixes, security hardening, a block-by-block review of Content ReSync updates, a GeoIP database file as visitor country source and stricter language domains.
 
 = 1.0.8.0.1 =
 Security hardening. PerfLocale now works with PHP 8.6.

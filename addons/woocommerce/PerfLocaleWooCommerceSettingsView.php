@@ -14,7 +14,7 @@ if ( ! defined( 'ABSPATH' ) ) {
 }
 
 /**
- * Renders the WooCommerce settings subtab of PerfLocale → Settings → Addons.
+ * Renders the WooCommerce settings subtab of PerfLocale → Settings → Integrations.
  */
 final class PerfLocaleWooCommerceSettingsView {
 
@@ -51,6 +51,7 @@ final class PerfLocaleWooCommerceSettingsView {
 		$email_translation = (bool) $settings->get( 'wc_email_translation', true );
 		$sync_stock        = (bool) $settings->get( 'wc_sync_stock', true );
 		$sync_prices       = (bool) $settings->get( 'wc_sync_prices', true );
+		$sync_catalog      = (bool) $settings->get( 'wc_sync_catalog_terms', false );
 		$currency_per_lang = (bool) $settings->get( 'wc_currency_per_lang', false );
 		$wc_currencies     = (array) $settings->get( 'wc_currencies', [] );
 		$auto_sync         = (bool) $settings->get( 'wc_exchange_rate_auto', false );
@@ -144,6 +145,16 @@ final class PerfLocaleWooCommerceSettingsView {
 				<p class="description"><?php echo esc_html__( 'Included in Inventory Sync above. Disable only if you want language-specific base prices (unusual - typically handled via the currency table below).', 'perflocale' ); ?></p>
 			</td>
 		</tr>
+		<tr>
+			<th scope="row"><?php echo esc_html__( 'Catalog Settings', 'perflocale' ); ?></th>
+			<td>
+				<label>
+					<input type="checkbox" name="wc_sync_catalog_terms" value="1" <?php checked( $sync_catalog ); ?>>
+					<?php echo esc_html__( 'Keep catalog settings in step with the original', 'perflocale' ); ?>
+				</label>
+				<p class="description"><?php echo esc_html__( 'When you change the shipping class, brand, featured setting or catalog visibility of a product in your default language, the change is also made on its translations. When this is off, these settings are copied only when a translation is created.', 'perflocale' ); ?></p>
+			</td>
+		</tr>
 
 		<tr>
 			<td colspan="2"><h3 style="margin:16px 0 4px;"><?php echo esc_html__( 'Emails', 'perflocale' ); ?></h3></td>
@@ -214,30 +225,28 @@ final class PerfLocaleWooCommerceSettingsView {
 						// Auto-synced rates live in their own option, not in wc_currencies.
 						$auto_rates = $auto_sync ? get_option( \PerfLocale\WooCommerce\ExchangeRateSync::RATES_OPTION, [] ) : [];
 						$last_sync  = $auto_sync ? get_option( \PerfLocale\WooCommerce\ExchangeRateSync::LAST_SYNC_OPTION, [] ) : [];
+						// The ECB's currencies; null for another provider (what it can price is unknown, so no warning).
+						$prov_codes = $auto_sync && 'ecb' === $rate_provider && isset( $providers['ecb'] ) ? \PerfLocale\WooCommerce\EcbRates::CURRENCIES : null;
 
 						foreach ( $all_langs as $lang ) :
 							$flag  = \PerfLocale\Helper::get_flag_emoji( $lang );
 							$saved = $wc_currencies[ $lang->slug ] ?? [];
 
-							// Saved value wins; otherwise infer the currency
-							// from the language's locale (pl_PL → PLN etc.).
-							if ( isset( $saved['currency_code'] ) && $saved['currency_code'] !== '' ) {
-								$curr_code = (string) $saved['currency_code'];
-							} else {
-								$inferred  = \PerfLocale\WooCommerce\LocaleCurrency::guess_currency( $lang );
-								$curr_code = $inferred !== '' ? $inferred : $default_currency;
-							}
+							// An empty code field is the store currency, so its placeholder shows that, never a locale guess the save would not store.
+							$curr_code = isset( $saved['currency_code'] ) && is_string( $saved['currency_code'] ) ? $saved['currency_code'] : '';
+							$shown     = '' !== $curr_code ? $curr_code : $default_currency;
 							// A manually pinned currency keeps its saved rate even with auto-sync on.
 							$is_manual = (bool) ( $saved['manual_rate'] ?? false );
-							$synced    = $auto_sync && ! $is_manual ? \PerfLocale\WooCommerce\MultiCurrency::synced_rate( $auto_rates, $last_sync, (string) $lang->slug, $curr_code, $default_currency ) : null;
-							$rate      = $synced ?? ( $saved['exchange_rate'] ?? 1.0 );
+							$synced    = $auto_sync && ! $is_manual && '' !== $curr_code ? \PerfLocale\WooCommerce\MultiCurrency::synced_rate( $auto_rates, $last_sync, (string) $lang->slug, $curr_code, $default_currency ) : null;
+							$rate      = $synced ?? ( '' !== $curr_code && is_array( $saved ) ? ( $saved['exchange_rate'] ?? 1.0 ) : null );
 							$display  = $saved['display'] ?? 'symbol';
 							$position = $saved['position'] ?? 'default';
 							$prefix   = 'wc_currencies[' . esc_attr( $lang->slug ) . ']';
-							$symbol   = function_exists( 'get_woocommerce_currency_symbol' ) ? get_woocommerce_currency_symbol( $curr_code ) : $curr_code;
+							$symbol   = function_exists( 'get_woocommerce_currency_symbol' ) ? get_woocommerce_currency_symbol( $shown ) : $shown;
+							$no_rate  = null !== $prov_codes && ! $is_manual && $shown !== $default_currency && ! in_array( $shown, $prov_codes, true );
 							?>
 							<tr>
-								<td style="padding-left:8px;"><?php echo esc_html( $flag . ' ' . ( $lang->native_name ?: $lang->name ) ); ?></td>
+								<td style="padding-left:8px;"><?php echo esc_html( \PerfLocale\Admin\LanguageLabel::flagged( $lang ) ); ?></td>
 								<td>
 									<input type="text"
 										name="<?php echo esc_attr( $prefix ); ?>[currency_code]"
@@ -250,7 +259,7 @@ final class PerfLocaleWooCommerceSettingsView {
 								<td>
 									<input type="number"
 										name="<?php echo esc_attr( $prefix ); ?>[exchange_rate]"
-										value="<?php echo esc_attr( self::rate_attr( $rate ) ); ?>"
+										value="<?php echo esc_attr( null === $rate ? '' : self::rate_attr( $rate ) ); ?>"
 										min="0"
 										step="any"
 										class="small-text perflocale-rate-input"
@@ -267,6 +276,14 @@ final class PerfLocaleWooCommerceSettingsView {
 											<?php checked( $is_manual ); ?>>
 										<?php echo esc_html__( 'Manual (do not auto-sync)', 'perflocale' ); ?>
 									</label>
+									<?php if ( $no_rate ) : ?>
+										<span class="description perflocale-mc-rate-note perflocale-mc-no-rate" style="display:block;color:#b32d2e;">
+											<?php
+											/* translators: 1: exchange rate provider name, 2: currency code. */
+											echo esc_html( sprintf( __( '%1$s has no rate for %2$s. Enter a rate and tick Manual, or choose another currency.', 'perflocale' ), $providers['ecb']['name'], $shown ) );
+											?>
+										</span>
+									<?php endif; ?>
 									<?php if ( $auto_sync && ! $is_manual ) : ?>
 										<span class="description perflocale-mc-rate-note">
 											<?php echo esc_html__( 'Auto-synced', 'perflocale' ); ?>
@@ -276,7 +293,7 @@ final class PerfLocaleWooCommerceSettingsView {
 								<td>
 									<select name="<?php echo esc_attr( $prefix ); ?>[display]" style="width:100%;">
 										<option value="symbol" <?php selected( $display, 'symbol' ); ?>><?php /* translators: %s: currency symbol */ printf( esc_html__( 'Symbol (%s)', 'perflocale' ), esc_html( $symbol ) ); ?></option>
-										<option value="code" <?php selected( $display, 'code' ); ?>><?php /* translators: %s: currency code */ printf( esc_html__( 'Code (%s)', 'perflocale' ), esc_html( $curr_code ) ); ?></option>
+										<option value="code" <?php selected( $display, 'code' ); ?>><?php /* translators: %s: currency code */ printf( esc_html__( 'Code (%s)', 'perflocale' ), esc_html( $shown ) ); ?></option>
 									</select>
 								</td>
 								<td>
@@ -296,7 +313,7 @@ final class PerfLocaleWooCommerceSettingsView {
 					<?php
 					printf(
 						/* translators: %s: default WooCommerce currency */
-						esc_html__( 'Your store\'s base currency is %s. Set exchange rate to 1.0 to use the base currency for a language.', 'perflocale' ),
+						esc_html__( 'Your store currency is %1$s. To sell a language in it, enter %1$s as its currency. For another currency, enter its exchange rate; to use a rate of 1, tick Manual.', 'perflocale' ),
 						'<strong>' . esc_html( $default_currency ) . '</strong>'
 					);
 					?>
@@ -394,7 +411,7 @@ final class PerfLocaleWooCommerceSettingsView {
 			$override_source = $settings->get_override_source( $field_key );
 			$is_overridden   = $override_source !== null;
 			$stored_val      = $is_overridden ? '' : (string) $settings->get( $field_key, '' );
-			$show_if_json    = wp_json_encode(
+			$show_if_json    = \PerfLocale\Admin\Assets::attr_json(
 				[
 					'op'    => 'AND',
 					'rules' => [

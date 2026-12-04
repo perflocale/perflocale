@@ -45,13 +45,20 @@ final class StockSetMarker {
 	}
 
 	/**
-	 * Whether an alignment holds this product's "aligning" lock now.
+	 * Whether an alignment holds this product's "aligning" lock now; an unread lock row counts as held, so the replay
+	 * marker is recorded (fail closed).
 	 *
 	 * @param int $product_id Product or variation id.
 	 * @return bool
 	 */
 	public static function aligning( int $product_id ): bool {
-		return $product_id > 0 && Lock::seconds_remaining( self::align_lock( $product_id ) ) > 0;
+		if ( $product_id <= 0 ) {
+			return false;
+		}
+
+		$left = Lock::remaining( self::align_lock( $product_id ) );
+
+		return null === $left || $left > 0;
 	}
 
 	/**
@@ -146,6 +153,7 @@ final class StockSetMarker {
 	 *
 	 * @param list<int> $product_ids Product or variation ids.
 	 * @return array<int, array{0: int, 1: string}>
+	 * @throws \RuntimeException When the read failed: no proof that no SET is pending.
 	 */
 	public static function read( array $product_ids ): array {
 		global $wpdb;
@@ -167,17 +175,24 @@ final class StockSetMarker {
 			return [];
 		}
 
-		// phpcs:disable WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.NotPrepared, WordPress.DB.PreparedSQLPlaceholders.ReplacementsWrongNumber -- One read of a copy group's markers (at most one row per member); the IN list holds only %s placeholders.
-		$sql   = $wpdb->prepare(
+		// phpcs:disable WordPress.DB.PreparedSQLPlaceholders.ReplacementsWrongNumber -- The IN list holds only %s placeholders.
+		$sql = $wpdb->prepare(
 			'SELECT option_name, option_value FROM %i WHERE option_name IN (' . implode( ', ', array_fill( 0, count( $names ), '%s' ) ) . ')',
 			array_merge( [ $wpdb->options ], $names )
 		);
-		$found = is_string( $sql ) ? $wpdb->get_results( $sql, ARRAY_A ) : null;
-		// phpcs:enable WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.NotPrepared, WordPress.DB.PreparedSQLPlaceholders.ReplacementsWrongNumber
+		// phpcs:enable WordPress.DB.PreparedSQLPlaceholders.ReplacementsWrongNumber
+
+		// Through query(): get_results() answers [] also when the statement never ran (wpdb not ready, a lost
+		// connection that did not come back), with last_error empty.
+		$found = \PerfLocale\Database\Readback::select( $wpdb, is_string( $sql ) ? $sql : null );
+
+		if ( null === $found ) {
+			throw new \RuntimeException( esc_html__( 'The stock check stopped because a database read failed. Try again.', 'perflocale' ) );
+		}
 
 		$out = [];
 
-		foreach ( is_array( $found ) ? $found : [] as $row ) {
+		foreach ( $found as $row ) {
 			$name  = is_string( $row['option_name'] ?? null ) ? $row['option_name'] : '';
 			$value = is_string( $row['option_value'] ?? null ) ? $row['option_value'] : '';
 			$id    = substr( $name, strlen( self::PREFIX ) );

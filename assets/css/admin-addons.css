@@ -1,45 +1,4 @@
 /* ==========================================================================
- Dashboard
- ========================================================================== */
-/* Stats row */
-.perflocale-dash-stats {
-	display: grid;
-	grid-template-columns: repeat(4, 1fr);
-	gap: 16px;
-	margin: 24px 0;
-}
-
-.perflocale-dash-stat {
-	background: #fff;
-	border: 1px solid #e0e0e0;
-	border-radius: 8px;
-	padding: 20px;
-	text-align: center;
-}
-
-.perflocale-dash-stat__number {
-	display: block;
-	font-size: 32px;
-	font-weight: 700;
-	color: #1d2327;
-	line-height: 1.1;
-}
-
-.perflocale-dash-stat__label {
-	display: block;
-	font-size: 13px;
-	color: #646970;
-	margin-top: 4px;
-}
-
-/* Responsive */
-@media screen and (max-width: 782px) {
-	.perflocale-dash-stats {
-			grid-template-columns: repeat(2, 1fr);
-		}
-}
-
-/* ==========================================================================
  Addons Page
  ========================================================================== */
 /* ⭐ THE UNDERLINED TAB STRIP.
@@ -368,4 +327,29 @@
 	.perflocale-addons-grid {
 			grid-template-columns: 1fr;
 		}
+}
+
+/* ==========================================================================
+ Status links and search (core .subsubsub and .search-box) above the category tabs
+ ========================================================================== */
+
+.perflocale-addons-filters {
+	display: flow-root;
+	margin: 8px 0 4px;
+}
+
+.perflocale-addons-search-count {
+	margin: 0;
+	color: #50575e;
+}
+
+.perflocale-addons-search-empty {
+	margin: 16px 0;
+	font-size: 14px;
+}
+
+/* Card display: flex would beat the hidden attribute. */
+.perflocale-addon-card[hidden],
+.perflocale-addons-search-empty[hidden] {
+	display: none;
 }

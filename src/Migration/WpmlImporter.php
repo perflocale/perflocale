@@ -29,7 +29,7 @@ if ( ! defined( 'ABSPATH' ) ) {
  *
  * Reads WPML's tables and creates PerfLocale groups and links for posts, terms and strings.
  *
- * @phpstan-type ImportResult array{posts: int, terms: int, strings: int, errors: array<int, string>, blocked: bool, preflight: array<string, mixed>, menus: int, orders: int, term_languages: array{found: int, fixed: int, left: int, examples: list<string>}, skipped_kinds: array<string, int>, skipped: array<string, int>, skipped_examples: array<string, list<string>>, protected_domains: list<string>, strings_sanitized: int, strings_rejected: int}
+ * @phpstan-type ImportResult array{posts: int, terms: int, strings: int, errors: array<int, string>, blocked: bool, preflight: array<string, mixed>, menus: int, orders: int, term_languages: array{found: int, fixed: int, left: int, examples: list<string>}, skipped_kinds: array<string, int>, skipped: array<string, int>, skipped_examples: array<string, list<string>>, protected_domains: list<string>, protection_refused?: true, strings_sanitized: int, strings_rejected: int}
  */
 final class WpmlImporter {
 
@@ -150,7 +150,7 @@ final class WpmlImporter {
 	private array $rows_in_other_sets = [];
 
 	/**
-	 * Whether string translations go through Helper::sanitize_untrusted_string_translation().
+	 * Whether string translations go through Strings\UntrustedTranslation::clean().
 	 *
 	 * @var bool
 	 */
@@ -211,7 +211,7 @@ final class WpmlImporter {
 	}
 
 	/**
-	 * Sanitize imported string translations with Helper::sanitize_untrusted_string_translation().
+	 * Sanitize imported string translations with Strings\UntrustedTranslation::clean().
 	 *
 	 * Only the translation: the original keeps WPML's bytes, as its hash must match gettext's msgid.
 	 * An emptied translation is not stored, its original is. The job sets it for users without `unfiltered_html`.
@@ -1866,7 +1866,14 @@ final class WpmlImporter {
 			$result['errors'][] = $line;
 		}
 
-		$result['protected_domains'] = $this->protect_imported_domains( array_keys( $domains ) );
+		$protected = $this->protect_imported_domains( array_keys( $domains ) );
+
+		if ( null === $protected ) {
+			$result['errors'][]           = self::protection_line();
+			$result['protection_refused'] = true;
+		}
+
+		$result['protected_domains'] = $protected ?? [];
 
 		// phpcs:enable WordPress.DB.PreparedSQL.NotPrepared, WordPress.DB.PreparedSQL.InterpolatedNotPrepared, WordPress.DB.PreparedSQLPlaceholders, PluginCheck.Security.DirectDB.UnescapedDBParameter
 		return $imported;
@@ -1903,7 +1910,7 @@ final class WpmlImporter {
 			$context  = sanitize_text_field( $row->string_context ?? '' );
 			$original = (string) $row->value;
 			$value    = (string) $row->translated_value;
-			$clean    = $this->sanitize_strings ? \PerfLocale\Helper::sanitize_untrusted_string_translation( $value ) : $value;
+			$clean    = $this->sanitize_strings ? \PerfLocale\Strings\UntrustedTranslation::clean( $value, $original ) : $value;
 
 			if ( $clean === '' ) {
 				$this->reject_string_translation( $original );
@@ -2263,6 +2270,19 @@ final class WpmlImporter {
 	}
 
 	/**
+	 * The line for an import whose string domains could not be kept from the unused-string cleanup.
+	 *
+	 * @return string
+	 */
+	public static function protection_line(): string {
+		return sprintf(
+			/* translators: %s: source plugin name */
+			__( 'The imported %s string domains could not be protected from the unused-string cleanup because of a database error. Re-run the import.', 'perflocale' ),
+			'WPML'
+		);
+	}
+
+	/**
 	 * The notice for translations the HTML sanitizer left empty; '' for a count of 0.
 	 *
 	 * @param int $count Translations not stored.
@@ -2348,54 +2368,31 @@ final class WpmlImporter {
 	/**
 	 * Keep the string GC away from the domains this import filled.
 	 *
-	 * The GC deletes strings unseen by the scanner for 90 days, and WPML's domains are never scanned:
-	 * see docs-ai/11-code-rationale.md, "WpmlImporter: GC-protected domains".
+	 * The GC deletes strings unseen by the scanner for 90 days, and WPML's strings are never scanned: every domain holding
+	 * an imported row is protected, also one the scanner fills too (a scanned row there is kept as well, the safe side).
+	 * See docs-ai/11-code-rationale.md, "WpmlImporter: GC-protected domains".
 	 *
 	 * @param string[] $domains Domains holding an imported string or translation.
-	 * @return list<string> Domains added to the option.
+	 * @return list<string>|null Domains added to the option; null when the option could not be read or written.
 	 */
-	private function protect_imported_domains( array $domains ): array {
+	private function protect_imported_domains( array $domains ): ?array {
 		$domains = array_values( array_filter( array_map( 'strval', $domains ), static fn( string $d ): bool => $d !== '' ) );
 
 		if ( $domains === [] ) {
 			return [];
 		}
 
-		$scanned = [];
+		$current = \PerfLocale\Strings\Domains::stored_protected();
 
-		foreach ( array_chunk( $domains, 200 ) as $chunk ) {
-			$placeholders = implode( ',', array_fill( 0, count( $chunk ), '%s' ) );
-
-			// phpcs:disable WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.InterpolatedNotPrepared, WordPress.DB.PreparedSQL.NotPrepared, WordPress.DB.PreparedSQLPlaceholders -- $placeholders is a generated %s list bound to $chunk.
-			$found = $this->wpdb->get_col(
-				$this->wpdb->prepare(
-					"SELECT DISTINCT domain FROM %i WHERE domain IN ({$placeholders}) AND file_path <> '' AND file_path <> %s",
-					array_merge( [ Schema::table( 'strings' ) ], $chunk, [ 'translatepress-import' ] )
-				)
-			);
-			// phpcs:enable WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.InterpolatedNotPrepared, WordPress.DB.PreparedSQL.NotPrepared, WordPress.DB.PreparedSQLPlaceholders
-
-			// A failed read protects the whole chunk: keeping strings is the safe side.
-			if ( $this->wpdb->last_error !== '' ) {
-				continue;
-			}
-
-			foreach ( (array) $found as $domain ) {
-				$scanned[ (string) $domain ] = true;
-			}
+		if ( null === $current ) {
+			return null;
 		}
 
-		$current = array_values( array_filter( array_map( 'strval', (array) get_option( 'perflocale_gc_protected_domains', [] ) ) ) );
-		$added   = [];
+		$added = array_values( array_diff( $domains, $current ) );
 
-		foreach ( $domains as $domain ) {
-			if ( ! isset( $scanned[ $domain ] ) && ! in_array( $domain, $current, true ) ) {
-				$added[] = $domain;
-			}
-		}
-
-		if ( $added !== [] ) {
-			update_option( 'perflocale_gc_protected_domains', array_values( array_merge( $current, $added ) ), false );
+		// Only adds, compare-and-set: a concurrent writer's domains stay.
+		if ( $added !== [] && ! \PerfLocale\Strings\Domains::protect( $added ) ) {
+			return null;
 		}
 
 		return $added;

@@ -18,7 +18,8 @@ if ( ! defined( 'ABSPATH' ) ) {
 
 /**
  * Applies a menu or pattern event (translation created, linked, trashed, deleted, restored or moved) to the translated
- * templates and parts its request did not reach. Args: `task` (the event) and `after` (the resume point). Each page
+ * templates and parts its request did not reach. Args: `task` (the event), `after` (the resume point) and `held` /
+ * `held_id` (a container the request's page held: the task stays in the outbox). Each page
  * first checks the event still stands; a read or write failure fails the job for a retry from the last container.
  */
 final class TemplateRefsFanoutJob extends AbstractJob {
@@ -60,7 +61,8 @@ final class TemplateRefsFanoutJob extends AbstractJob {
 	/**
 	 * {@inheritDoc}
 	 *
-	 * Result: `read`, `updated` and `references` counts, and `after` (the last container done, the resume point).
+	 * Result: `read`, `updated` and `references` counts, `after` (the last container done, the resume point), and `held`
+	 * / `held_id` (the first container waiting in the outbox).
 	 *
 	 * @param array<string, mixed> $args     Worker args (`__perflocale_slice` from the worker).
 	 * @param callable             $progress Progress reporter.
@@ -72,11 +74,14 @@ final class TemplateRefsFanoutJob extends AbstractJob {
 		$slice  = is_array( $args['__perflocale_slice'] ?? null ) ? $args['__perflocale_slice'] : [];
 		$resume = is_array( $slice['resume'] ?? null ) ? $slice['resume'] : [];
 		$count  = static fn( $value ): int => is_numeric( $value ) ? max( 0, (int) $value ) : 0;
+		$held   = $resume['held'] ?? ( $args['held'] ?? '' );
 		$result = [
 			'read'       => $count( $resume['read'] ?? 0 ),
 			'updated'    => $count( $resume['updated'] ?? 0 ),
 			'references' => $count( $resume['references'] ?? 0 ),
 			'after'      => $count( $resume['after'] ?? ( $args['after'] ?? 0 ) ),
+			'held'       => is_string( $held ) ? $held : '',
+			'held_id'    => $count( $resume['held_id'] ?? ( $args['held_id'] ?? 0 ) ),
 		];
 		$task   = TemplateBlockRefs::fan_out_task( $args['task'] ?? null );
 		$sliced = [] !== $slice;
@@ -86,12 +91,26 @@ final class TemplateRefsFanoutJob extends AbstractJob {
 			return $result;
 		}
 
+		// A queued restore is retired, never run: its box stays; a failed retire fails the run for a retry.
+		if ( 'restore' === $task['kind'] ) {
+			if ( null === \PerfLocale\Translation\TemplateRefs\RefOutbox::done( $task ) ) {
+				throw new \RuntimeException( esc_html( self::failure_message( false, 'retire' ) ) );
+			}
+
+			return $result;
+		}
+
 		do {
 			// A sliced run checks its time budget after each container.
-			$page = TemplateBlockRefs::fan_out_job_page( $task, $result['after'], self::PAGE, $sliced ? $until : null );
+			$page = TemplateBlockRefs::fan_out_job_page( $task, $result['after'], self::PAGE, $sliced ? $until : null, '' !== $result['held'] );
 
 			if ( $page['error'] ) {
-				throw new \RuntimeException( esc_html( self::failure_message( $page['failed'] > 0, $page['cause'] ) ) );
+				throw new \RuntimeException( esc_html( self::failure_message( $page['failed'] > 0, $page['cause'], $page['failed'] ) ) );
+			}
+
+			if ( '' === $result['held'] && '' !== $page['held'] ) {
+				$result['held']    = $page['held'];
+				$result['held_id'] = $page['held_id'];
 			}
 
 			$result['read']       += $page['read'];
@@ -100,6 +119,11 @@ final class TemplateRefsFanoutJob extends AbstractJob {
 			$result['after']       = $page['next'];
 
 			$progress( $result['read'], 0 === $page['next'] ? max( 1, $result['read'] ) : $result['read'] + self::PAGE );
+
+			// A container held in the outbox fails the row once the rest is done; the outbox retries it.
+			if ( 0 === $page['next'] && '' !== $result['held'] ) {
+				throw new \RuntimeException( esc_html( self::failure_message( true, $result['held'], $result['held_id'] ) ) );
+			}
 
 			if ( 0 === $page['next'] ) {
 				return $result;
@@ -113,18 +137,45 @@ final class TemplateRefsFanoutJob extends AbstractJob {
 
 	/**
 	 * The Jobs-row message of a failed page, one per cause. The runner retries every cause (a missing default language
-	 * too: the job goes on once one is set).
+	 * too: the job goes on once one is set); a held container also waits in the outbox.
 	 *
-	 * @param bool   $write Whether a container's write failed (otherwise the page could not be read).
-	 * @param string $cause A write: 'conflict' (every compare-and-set attempt lost to a concurrent edit) or
-	 *                      'database'. A read: 'language' (no default language) or 'database'.
+	 * @param bool   $write     Whether a container's write failed or was held (otherwise the page could not be read).
+	 * @param string $cause     A write: 'conflict', 'grammar', 'parser', 'record', 'denied' or a database cause. A read:
+	 *                          'language' (no default language), 'database' or 'retire' (a queued restore not closed: its read or its write failed).
+	 * @param int    $container The template id (0: none).
 	 * @return string
 	 */
-	public static function failure_message( bool $write, string $cause ): string {
+	public static function failure_message( bool $write, string $cause, int $container = 0 ): string {
+		if ( $write && 'record' === $cause && $container <= 0 ) {
+			return __( 'A menu or pattern restore record was saved by another PerfLocale version, so it was left as it is. It is tried again after the next WordPress or PerfLocale update.', 'perflocale' );
+		}
+
+		if ( $write && in_array( $cause, [ 'parser', 'record', 'denied' ], true ) ) {
+			switch ( $cause ) {
+				case 'parser':
+					/* translators: %d: template or template part ID. */
+					return sprintf( __( 'Template %d was left as it is: the block parser another plugin sets on this site reads its blocks differently from WordPress. It is tried again later; if it keeps failing, check that plugin.', 'perflocale' ), $container );
+				case 'record':
+					/* translators: %d: template or template part ID. */
+					return sprintf( __( 'Template %d was left as it is: its menu or pattern record was saved by another PerfLocale version. It is tried again after the next WordPress or PerfLocale update.', 'perflocale' ), $container );
+				default:
+					/* translators: %d: template or template part ID. */
+					return sprintf( __( 'Template %d was not updated: the user who made the change may not edit it. It is tried again in the background.', 'perflocale' ), $container );
+			}
+		}
+
+		if ( $write && 'grammar' === $cause ) {
+			return __( 'A template or template part could not be read as blocks right now, so its menu or pattern reference was not updated yet. It is tried again later.', 'perflocale' );
+		}
+
 		if ( $write ) {
 			return 'conflict' === $cause
 				? __( 'A template or template part was being edited at the same time, so its menu or pattern reference was not updated yet. It is tried again later.', 'perflocale' )
 				: __( 'A template or template part could not be saved because the database did not accept the change. It is tried again later.', 'perflocale' );
+		}
+
+		if ( 'retire' === $cause ) {
+			return __( 'The queued menu or pattern restore could not be closed. PerfLocale tries again later.', 'perflocale' );
 		}
 
 		return 'language' === $cause

@@ -39,6 +39,11 @@ final class TranslationsPage {
 	private const VIEW_CHECK_MAX = 2000;
 
 	/**
+	 * Status filter value for content without a published version in the language (FallbackPages::STATUS_FILTER).
+	 */
+	public const NO_PUBLISHED = 'no_published';
+
+	/**
 	 * Whether the list's count includes rows the host refuses the user (past VIEW_CHECK_MAX rows): not shown.
 	 */
 	private bool $count_hidden = false;
@@ -64,6 +69,31 @@ final class TranslationsPage {
 	 */
 	public function __construct( Settings $settings ) {
 		$this->settings = $settings;
+	}
+
+	/**
+	 * The "not registered" notice of Translate the entire site: names only configured types this site has not registered.
+	 *
+	 * A crafted `types` value names nothing, so the notice cannot carry text from a link.
+	 *
+	 * @return void
+	 */
+	private function render_unregistered_types_notice(): void {
+		// phpcs:ignore WordPress.Security.NonceVerification.Recommended -- read-only flash routing; checked against the settings below.
+		$named   = isset( $_GET['types'] ) && is_string( $_GET['types'] ) ? array_map( 'trim', explode( ',', sanitize_text_field( wp_unslash( $_GET['types'] ) ) ) ) : [];
+		$missing = array_values( array_intersect( $this->settings->get_unregistered_translatable_post_types(), $named ) );
+
+		if ( [] === $missing ) {
+			return;
+		}
+
+		echo '<div class="notice notice-error is-dismissible"><p>';
+		printf(
+			/* translators: %s: comma-separated list of post type slugs. */
+			esc_html__( 'Nothing to translate. These post types are marked translatable but are not registered right now - the plugin that provides them is probably inactive: %s', 'perflocale' ),
+			esc_html( implode( ', ', $missing ) )
+		);
+		echo '</p></div>';
 	}
 
 	/**
@@ -99,6 +129,9 @@ final class TranslationsPage {
 		$filter_status     = $filter_status_raw !== ''
 			? ( TranslationStatus::tryFrom( $filter_status_raw )?->value ?? '' )
 			: '';
+		// "No published version": exactly the items Site Health counts for the language (FallbackPages::item_ids()).
+		$filter_fallback = self::NO_PUBLISHED === $filter_status_raw;
+		$status_param    = $filter_fallback ? self::NO_PUBLISHED : $filter_status;
 		// Source filter (translation_links.source), validated with SourceType::tryFrom().
 		$filter_source_raw = isset( $_GET['source_filter'] ) ? sanitize_key( wp_unslash( $_GET['source_filter'] ) ) : '';
 		$filter_source     = $filter_source_raw !== ''
@@ -149,26 +182,36 @@ final class TranslationsPage {
 
 		// Language and status filters resolve matching ids up front and go in as `post__in`, so found_posts and the
 		// paginator count the filtered set. The source filter runs in PHP (matches_filters()); its count drift is mild.
-		$filter_active = ( $filter_language > 0 || $filter_status !== '' );
+		$filter_active = ( $filter_language > 0 || $filter_status !== '' || $filter_fallback );
 
 		// The source-only filter keeps default-language links only, so id resolution is bound to that language (0 without
 		// one, and then that filter is not registered). The all-language status filter skips this language's link too.
 		$default_lang       = $lang_repo->get_default();
 		$source_language_id = ( $default_lang && ! empty( $default_lang->id ) ) ? (int) $default_lang->id : 0;
 
+		if ( $filter_fallback ) {
+			// Its rows can be any member of a group, not only the default-language one.
+			$query_args['perflocale_any_member'] = true;
+		}
+
 		if ( $filter_active ) {
 			$active_language_ids = array_map( static fn( $l ) => (int) $l->id, $languages );
 
-			// A linked post the user may not view counts as missing, in the filters as in the cells.
-			$matching_ids = $this->resolve_filtered_object_ids(
-				$group_repo,
-				$filter_language,
-				$filter_status,
-				$active_language_ids,
-				$filter_source,
-				$source_language_id,
-				$this->sibling_rules( $post_types )
-			);
+			if ( $filter_fallback ) {
+				require_once __DIR__ . '/../SiteHealth/FallbackPages.php';
+				$matching_ids = $filter_language > 0 ? ( \PerfLocale\Admin\SiteHealth\FallbackPages::item_ids( $filter_language ) ?? [] ) : [];
+			} else {
+				// A linked post the user may not view counts as missing, in the filters as in the cells.
+				$matching_ids = $this->resolve_filtered_object_ids(
+					$group_repo,
+					$filter_language,
+					$filter_status,
+					$active_language_ids,
+					$filter_source,
+					$source_language_id,
+					$this->sibling_rules( $post_types )
+				);
+			}
 
 			if ( empty( $matching_ids ) ) {
 				// No matches: the empty state without a WP_Query.
@@ -233,7 +276,7 @@ final class TranslationsPage {
 				$batch_map = self::mask_unviewable_siblings( $batch_map );
 
 				// A host refusal the SQL cannot see: a listed row the masked links no longer match makes the count unreliable.
-				if ( $filter_active && $unmasked !== $batch_map ) {
+				if ( $filter_active && ! $filter_fallback && $unmasked !== $batch_map ) {
 					$this->count_hidden = $this->count_hidden || $this->mask_drops_row( $posts, $batch_map, $filter_language, $filter_status, (array) $languages, $source_language_id );
 				}
 			}
@@ -245,7 +288,7 @@ final class TranslationsPage {
 				'page'             => 'perflocale-translations',
 				'post_type_filter' => $filter_post_type,
 				'perflocale_lang'  => $lang_slug_filter,
-				'status_filter'    => $filter_status,
+				'status_filter'    => $status_param,
 				'source_filter'    => $filter_source,
 				's'                => $search,
 				'orderby'          => $orderby_key !== '' && isset( $sort_map[ $orderby_key ] ) ? $orderby_key : '',
@@ -373,10 +416,12 @@ final class TranslationsPage {
 					);
 				?>
 				</p></div>
+			<?php elseif ( $bulk_message === 'bulk_keep_one_by_one' ) : ?>
+				<div class="notice notice-error is-dismissible"><p><?php echo esc_html__( 'Nothing was marked as up to date. This is not available for many translations at once: open each one from its "Update waiting" link and decide there.', 'perflocale' ); ?></p></div>
 			<?php elseif ( $bulk_message === 'bulk_mark_failed' ) : ?>
 				<div class="notice notice-error is-dismissible"><p><?php echo esc_html__( 'Nothing was flagged: the database rejected the update. The translations are unchanged - check the error log and try again.', 'perflocale' ); ?></p></div>
 			<?php elseif ( $bulk_message === 'bulk_mt_unavailable' ) : ?>
-				<div class="notice notice-error is-dismissible"><p><?php echo esc_html__( 'Machine translation is unavailable. Configure a provider with a valid API key under Settings → Addons → Machine Translation.', 'perflocale' ); ?></p></div>
+				<div class="notice notice-error is-dismissible"><p><?php echo esc_html__( 'Machine translation is unavailable. Configure a provider with a valid API key under Settings → Integrations → Machine Translation.', 'perflocale' ); ?></p></div>
 			<?php
 			/*
 			 * Outcomes of "Translate the entire site", redirected with the `message` key this block reads.
@@ -384,20 +429,8 @@ final class TranslationsPage {
 			?>
 			<?php elseif ( $bulk_message === 'site_translate_empty' ) : ?>
 				<div class="notice notice-warning is-dismissible"><p><?php echo esc_html__( 'Nothing to translate: pick at least one target language and one post type.', 'perflocale' ); ?></p></div>
-			<?php
-			elseif ( $bulk_message === 'site_translate_unregistered' ) :
-				// phpcs:ignore WordPress.Security.NonceVerification.Recommended -- read-only flash routing
-				$_missing = isset( $_GET['types'] ) ? sanitize_text_field( wp_unslash( $_GET['types'] ) ) : '';
-				?>
-				<div class="notice notice-error is-dismissible"><p>
-				<?php
-				printf(
-					/* translators: %s: comma-separated list of post type slugs. */
-					esc_html__( 'Nothing to translate. These post types are marked translatable but are not registered right now - the plugin that provides them is probably inactive: %s', 'perflocale' ),
-					esc_html( $_missing )
-				);
-				?>
-				</p></div>
+			<?php elseif ( $bulk_message === 'site_translate_unregistered' ) : ?>
+				<?php $this->render_unregistered_types_notice(); ?>
 			<?php
 			elseif ( $bulk_message === 'site_translate_denied' ) :
 				$_st_error = get_transient( 'perflocale_bulk_mt_error_' . get_current_user_id() );
@@ -499,8 +532,8 @@ final class TranslationsPage {
 						<?php if ( $lang_slug_filter !== '' ) : ?>
 							<input type="hidden" name="perflocale_lang" value="<?php echo esc_attr( $lang_slug_filter ); ?>">
 						<?php endif; ?>
-						<?php if ( $filter_status !== '' ) : ?>
-							<input type="hidden" name="status_filter" value="<?php echo esc_attr( $filter_status ); ?>">
+						<?php if ( $status_param !== '' ) : ?>
+							<input type="hidden" name="status_filter" value="<?php echo esc_attr( $status_param ); ?>">
 						<?php endif; ?>
 						<?php if ( $filter_source !== '' ) : ?>
 							<input type="hidden" name="source_filter" value="<?php echo esc_attr( $filter_source ); ?>">
@@ -532,7 +565,7 @@ final class TranslationsPage {
 			<!-- Filters + pagination on one row (matches Strings page) -->
 			<div class="tablenav top">
 				<div class="alignleft actions">
-					<?php $this->render_filters( $post_types, $languages, $filter_post_type, $lang_slug_filter, $filter_status, $search, $filter_source ); ?>
+					<?php $this->render_filters( $post_types, $languages, $filter_post_type, $lang_slug_filter, $status_param, $search, $filter_source ); ?>
 				</div>
 				<?php $this->render_pagination_links( $paged, $total_pages, $total, $base_args ); ?>
 				<br class="clear">
@@ -550,7 +583,7 @@ final class TranslationsPage {
 				// Replay the filters so the redirect returns to the same view.
 				foreach ( [
 					'post_type_filter' => $filter_post_type,
-					'status_filter'    => $filter_status,
+					'status_filter'    => $status_param,
 					'source_filter'    => $filter_source,
 					's'                => $search,
 					'perflocale_lang'  => $lang_slug_filter,
@@ -605,15 +638,13 @@ final class TranslationsPage {
 						?>
 						<?php
 						foreach ( $visible_langs as $language ) :
-							$lang_label = $language->native_name ?: ( $language->name ?: $language->slug );
-							$lang_title = $language->name && $language->native_name && $language->name !== $language->native_name
-								? $language->name . ' - ' . $language->native_name
-								: ( $language->name ?: $language->native_name ?: $language->slug );
+							$lang_title = is_object( $language ) ? \PerfLocale\Admin\LanguageLabel::described( $language ) : '';
+							$lang_html  = is_object( $language ) ? \PerfLocale\Admin\LanguageLabel::name_html( $language ) : '';
 							?>
 							<th scope="col" class="perflocale-col-lang" data-perflocale-lang-col="<?php echo esc_attr( $language->slug ); ?>" title="<?php echo esc_attr( $lang_title ); ?>">
 								<span class="perflocale-th-lang">
 									<span class="perflocale-th-lang__flag" aria-hidden="true"><?php echo esc_html( \PerfLocale\Helper::get_flag_emoji( $language ) ); ?></span>
-									<span class="perflocale-th-lang__name"><?php echo esc_html( $lang_label ); ?></span>
+									<span class="perflocale-th-lang__name"><?php echo $lang_html; // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped -- escaped inside. ?></span>
 								</span>
 							</th>
 						<?php endforeach; ?>
@@ -632,7 +663,8 @@ final class TranslationsPage {
 						$translation_map[ (int) $link->language_id ] = $link;
 					}
 
-					if ( $filter_language > 0 || $filter_status !== '' || $filter_source !== '' ) {
+					// The fallback list is its id set itself; only the source filter narrows it.
+					if ( ( $filter_fallback && $filter_source !== '' ) || ( ! $filter_fallback && ( $filter_language > 0 || $filter_status !== '' || $filter_source !== '' ) ) ) {
 						if ( ! $this->matches_filters(
 							$translation_map,
 							$filter_language,
@@ -651,7 +683,7 @@ final class TranslationsPage {
 					];
 				}
 
-				$any_filter_active = ( $filter_post_type !== '' || $lang_slug_filter !== '' || $filter_status !== '' || $filter_source !== '' || $search !== '' );
+				$any_filter_active = ( $filter_post_type !== '' || $lang_slug_filter !== '' || $status_param !== '' || $filter_source !== '' || $search !== '' );
 				?>
 				<tbody>
 					<?php if ( empty( $visible_rows ) ) : ?>
@@ -662,6 +694,8 @@ final class TranslationsPage {
 									/* translators: %s: search query */
 									printf( esc_html__( 'No posts found matching "%s".', 'perflocale' ), '<strong>' . esc_html( $search ) . '</strong>' );
 									?>
+								<?php elseif ( $filter_fallback && $filter_language <= 0 ) : ?>
+									<?php echo esc_html__( 'Choose a language to list the content that has no published version in it.', 'perflocale' ); ?>
 								<?php elseif ( $any_filter_active ) : ?>
 									<?php echo esc_html__( 'No translations match the current filters. Try clearing them with the Reset button above.', 'perflocale' ); ?>
 								<?php else : ?>
@@ -805,6 +839,13 @@ final class TranslationsPage {
 		// External-link icon inside the badge; aria-hidden, as the <a> has its own label.
 		$icon = '<span class="dashicons dashicons-external perflocale-status-badge__icon" aria-hidden="true"></span>';
 
+		// Badge and Update waiting pill share one stack, so both get the width of the wider one.
+		$stacked = $cross_link_id > 0 && isset( $this->updates[ $cross_link_id ] );
+
+		if ( $stacked ) {
+			echo '<span class="perflocale-status-stack">';
+		}
+
 		if ( $edit_url !== '' ) {
 			// $icon is a fixed string from above: esc_html() would break it and wp_kses() strip the dashicons class.
 			printf(
@@ -830,6 +871,7 @@ final class TranslationsPage {
 				)
 			);
 			$this->print_update_pill( $cross_link_id );
+			echo $stacked ? '</span>' : '';
 			return;
 		}
 
@@ -839,6 +881,7 @@ final class TranslationsPage {
 			esc_html( $badge_label )
 		);
 		$this->print_update_pill( $cross_link_id );
+		echo $stacked ? '</span>' : '';
 	}
 
 	/**
@@ -1679,7 +1722,7 @@ final class TranslationsPage {
 					return $where;
 				}
 
-				if ( $q->get( 'perflocale_only_source' ) ) {
+				if ( $q->get( 'perflocale_only_source' ) && ! $q->get( 'perflocale_any_member' ) ) {
 					$where .= $subquery;
 				}
 
@@ -1810,7 +1853,7 @@ final class TranslationsPage {
 						}
 						?>
 						<option value="<?php echo esc_attr( $l->slug ); ?>">
-							<?php echo esc_html( \PerfLocale\Helper::get_flag_emoji( $l ) . ' ' . ( $l->native_name ?: $l->name ) ); ?>
+							<?php echo esc_html( \PerfLocale\Admin\LanguageLabel::flagged( $l ) ); ?>
 						</option>
 					<?php endforeach; ?>
 				</select>
@@ -1918,12 +1961,10 @@ final class TranslationsPage {
 							continue;
 						}
 
-						$l_label = \PerfLocale\Util\Scalar::str( \PerfLocale\Util\Scalar::prop( $l, 'native_name' ) );
-						$l_label = '' !== $l_label ? $l_label : \PerfLocale\Util\Scalar::str( \PerfLocale\Util\Scalar::prop( $l, 'name' ) );
 						?>
 						<label>
 							<input type="checkbox" name="resync_lang_ids[]" value="<?php echo esc_attr( (string) \PerfLocale\Util\Scalar::int( \PerfLocale\Util\Scalar::prop( $l, 'id' ) ) ); ?>" checked>
-							<?php echo esc_html( \PerfLocale\Helper::get_flag_emoji( $l ) . ' ' . $l_label ); ?>
+							<?php echo esc_html( \PerfLocale\Admin\LanguageLabel::flagged( $l ) ); ?>
 						</label>
 					<?php endforeach; ?>
 				</fieldset>
@@ -2049,7 +2090,7 @@ final class TranslationsPage {
 						?>
 						<label>
 							<input type="checkbox" name="site_lang_ids[]" value="<?php echo esc_attr( (string) (int) $l->id ); ?>" data-perflocale-site-lang>
-							<?php echo esc_html( \PerfLocale\Helper::get_flag_emoji( $l ) . ' ' . ( $l->native_name ?: $l->name ) ); ?>
+							<?php echo esc_html( \PerfLocale\Admin\LanguageLabel::flagged( $l ) ); ?>
 						</label>
 					<?php endforeach; ?>
 				</fieldset>
@@ -2178,7 +2219,7 @@ final class TranslationsPage {
 				<option value=""><?php echo esc_html__( 'All Languages', 'perflocale' ); ?></option>
 				<?php foreach ( $languages as $lang ) : ?>
 					<option value="<?php echo esc_attr( $lang->slug ); ?>" <?php selected( $lang_slug_filter, $lang->slug ); ?>>
-						<?php echo esc_html( \PerfLocale\Helper::get_flag_emoji( $lang ) . ' ' . $lang->name ); ?>
+						<?php echo esc_html( \PerfLocale\Admin\LanguageLabel::flagged( $lang ) ); ?>
 					</option>
 				<?php endforeach; ?>
 			</select>
@@ -2190,7 +2231,9 @@ final class TranslationsPage {
 						<?php echo esc_html( $status->label() ); ?>
 					</option>
 				<?php endforeach; ?>
-				
+				<option value="<?php echo esc_attr( self::NO_PUBLISHED ); ?>" <?php selected( $filter_status, self::NO_PUBLISHED ); ?>>
+					<?php echo esc_html__( 'No published version', 'perflocale' ); ?>
+				</option>
 			</select>
 
 			<select name="source_filter" aria-label="<?php echo esc_attr__( 'Filter by translation source', 'perflocale' ); ?>">

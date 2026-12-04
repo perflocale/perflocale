@@ -127,6 +127,11 @@ final class InventoryFieldSync {
 	private const STOCK_KEYS = [ '_stock', '_stock_status', '_manage_stock', '_backorders' ];
 
 	/**
+	 * The fields that follow whether a copy manages its own stock: none is written while that setting is unreadable.
+	 */
+	private const OWNERSHIP_KEYS = [ '_stock', '_manage_stock', '_stock_status' ];
+
+	/**
 	 * The InventorySync instance this belongs to.
 	 *
 	 * @var InventorySync
@@ -565,7 +570,7 @@ final class InventoryFieldSync {
 	}
 
 	/**
-	 * The source's values of the fields to copy.
+	 * The source's values of the fields to copy, or null when the read failed (nothing may be copied then).
 	 *
 	 * When a copy re-derives stock status, `_stock_status` comes last, so
 	 * keeps_own_status() sees the sibling's `_manage_stock` as just copied.
@@ -573,22 +578,66 @@ final class InventoryFieldSync {
 	 * @param int               $source_id Source product or variation ID.
 	 * @param array<int, mixed> $fields    Meta keys to copy.
 	 * @param bool              $derive    Whether the copy re-derives stock status.
-	 * @return array<string, mixed> Meta key => value.
+	 * @return array<string, mixed>|null Meta key => value.
 	 */
-	private function read_source_values( int $source_id, array $fields, bool $derive ): array {
-		$values = [];
+	private function read_source_values( int $source_id, array $fields, bool $derive ): ?array {
+		$values = self::stored_meta( $source_id, \PerfLocale\Util\Scalar::strings( $fields ) );
 
-		foreach ( $fields as $field ) {
-			$key            = (string) $field;
-			$values[ $key ] = get_post_meta( $source_id, $key, true );
-		}
-
-		if ( $derive && array_key_exists( '_stock_status', $values ) ) {
+		if ( null !== $values && $derive && array_key_exists( '_stock_status', $values ) ) {
 			$status = $values['_stock_status'];
 
 			unset( $values['_stock_status'] );
 
 			$values['_stock_status'] = $status;
+		}
+
+		return $values;
+	}
+
+	/**
+	 * $keys of a post as get_post_meta( $id, $key, true ) reads them, from this statement's own rows, past the meta
+	 * cache: after a failed SELECT core caches no meta for the post (meta.php update_meta_cache()), which reads as ''.
+	 * Null when the read failed.
+	 *
+	 * @param int          $post_id Post ID.
+	 * @param list<string> $keys    Meta keys (at least one).
+	 * @return array<string, mixed>|null Key => value, in $keys order.
+	 */
+	private static function stored_meta( int $post_id, array $keys ): ?array {
+		$wpdb   = $GLOBALS['wpdb'] ?? null;
+		$values = array_fill_keys( $keys, '' );
+
+		if ( ! $wpdb instanceof \wpdb ) {
+			return null;
+		}
+
+		// phpcs:ignore WordPress.DB.PreparedSQLPlaceholders.UnfinishedPrepare, WordPress.DB.PreparedSQLPlaceholders.ReplacementsWrongNumber, WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- One %s per key.
+		$sql  = $wpdb->prepare( 'SELECT meta_key, meta_value FROM %i WHERE post_id = %d AND meta_key IN (' . implode( ',', array_fill( 0, count( $keys ), '%s' ) ) . ') ORDER BY meta_id', $wpdb->postmeta, $post_id, ...$keys );
+		$rows = \PerfLocale\Database\Readback::select( $wpdb, is_string( $sql ) ? $sql : null );
+
+		if ( null === $rows ) {
+			return null;
+		}
+
+		$stored = [];
+
+		foreach ( $rows as $row ) {
+			$key = is_string( $row['meta_key'] ?? null ) ? $row['meta_key'] : '';
+
+			// The first row per key, as core; the collation also matches other case or trailing spaces.
+			if ( array_key_exists( $key, $values ) && ! array_key_exists( $key, $stored ) ) {
+				$raw            = $row['meta_value'] ?? null;
+				$stored[ $key ] = is_string( $raw ) ? maybe_unserialize( $raw ) : $raw;
+			}
+		}
+
+		// As get_metadata(): the short-circuit filter first, then the stored value, then the metadata default for null.
+		foreach ( $keys as $key ) {
+			// phpcs:ignore WordPress.NamingConventions.PrefixAllGlobals.NonPrefixedHooknameFound -- Core filter (get_metadata_raw()).
+			$check = apply_filters( 'get_post_metadata', null, $post_id, $key, true, 'post' );
+			$value = null !== $check ? ( is_array( $check ) ? ( $check[0] ?? null ) : $check ) : ( $stored[ $key ] ?? null );
+
+			$values[ $key ] = $value ?? get_metadata_default( 'post', $post_id, $key, true );
 		}
 
 		return $values;
@@ -604,6 +653,53 @@ final class InventoryFieldSync {
 	 */
 	private function keeps_own_status( bool $derive, string $field, int $sibling_id ): bool {
 		return $derive && '_stock_status' === $field && 'yes' === (string) get_post_meta( $sibling_id, '_manage_stock', true );
+	}
+
+	/**
+	 * Whether a copy manages its stock as stored; null when unreadable.
+	 *
+	 * @param int $sibling_id Copy product or variation ID.
+	 * @return bool|null
+	 */
+	private static function manages_stock( int $sibling_id ): ?bool {
+		$stored = self::stored_meta( $sibling_id, [ '_manage_stock' ] );
+
+		return null === $stored ? null : 'yes' === $stored['_manage_stock'];
+	}
+
+	/**
+	 * Whether a field stays unwritten on a copy whose stock setting is unknown; the copy is marked for Check stock, which
+	 * compares managed quantities only: a held-back setting or status waits for the next full save of the source. A
+	 * status re-derived from the copy's own quantity (refresh_derived_stock_status()) can still change.
+	 *
+	 * @param bool|null $manages manages_stock().
+	 * @param string    $field   Meta key.
+	 * @param int       $copy    Copy product or variation ID.
+	 * @return bool
+	 */
+	private static function ownership_unknown( ?bool $manages, string $field, int $copy ): bool {
+		if ( null !== $manages || ! in_array( $field, self::OWNERSHIP_KEYS, true ) ) {
+			return false;
+		}
+
+		require_once __DIR__ . '/StockDriftFlag.php';
+		StockDriftFlag::note( [ $copy ] );
+
+		return true;
+	}
+
+	/**
+	 * Mark the copies of a save whose source could not be read for Check stock, as OptOutMemo::read() does.
+	 *
+	 * @param array<mixed> $ids       Group members.
+	 * @param int          $source_id The saved product or variation.
+	 * @return void
+	 */
+	private static function note_unread( array $ids, int $source_id ): void {
+		$copies = array_values( array_diff( array_map( static fn( mixed $id ): int => is_numeric( $id ) ? (int) $id : 0, $ids ), [ 0, $source_id ] ) );
+
+		require_once __DIR__ . '/StockDriftFlag.php';
+		StockDriftFlag::note( $copies );
 	}
 
 	/**
@@ -769,8 +865,14 @@ final class InventoryFieldSync {
 				return;
 			}
 
-			// Collect meta values from the canonical (saved) product once.
+			// Collect meta values from the canonical (saved) product once; a failed read copies nothing (CODING-RULES A).
 			$values = $this->read_source_values( $product_id, $fields, $derive );
+
+			if ( null === $values ) {
+				self::note_unread( is_array( $translations ) ? array_column( $translations, 'object_id' ) : [], $product_id );
+
+				return;
+			}
 
 			$synced_ids = [];
 			$users      = $users ?? self::gate_users( $product_id );
@@ -793,7 +895,8 @@ final class InventoryFieldSync {
 					// A sibling that manages its stock, before and after this copy, owns `_stock`: only the stock hooks write it.
 					// An absolute copy would overwrite an order's decrement not yet relayed to the source, losing that sale.
 					// See docs-ai/11-code-rationale.md, "InventoryFieldSync: owned stock quantity".
-					$owned = 'yes' === get_post_meta( $sibling_id, '_manage_stock', true )
+					$manages = self::manages_stock( $sibling_id );
+					$owned   = true === $manages
 						&& ( ! array_key_exists( '_manage_stock', $values ) || 'yes' === $values['_manage_stock'] );
 
 					$rederive       = null !== $only_keys;
@@ -803,7 +906,7 @@ final class InventoryFieldSync {
 					$held = self::held_for( $users, $sibling_id ) ? self::rights_held( $values, $sibling_id, $product_id, $sibling_id, $users ) : [];
 
 					foreach ( $values as $field => $value ) {
-						if ( ( $owned && '_stock' === $field ) || isset( $held[ $field ] ) ) {
+						if ( ( $owned && '_stock' === $field ) || isset( $held[ $field ] ) || self::ownership_unknown( $manages, (string) $field, $sibling_id ) ) {
 							continue;
 						}
 
@@ -1078,8 +1181,6 @@ final class InventoryFieldSync {
 				return [];
 			}
 
-			$values = $this->read_source_values( $variation_id, $fields, $derive );
-
 			$src_attrs       = $this->sync->normalise_variation_attrs( $variation->get_attributes(), (int) $parent_id );
 			$synced_ids      = [];
 			$touched_parents = [];
@@ -1102,6 +1203,14 @@ final class InventoryFieldSync {
 				return [];
 			}
 
+			$values = $this->read_source_values( $variation_id, $fields, $derive );
+
+			if ( null === $values ) {
+				self::note_unread( array_values( $matched ), $variation_id );
+
+				return [];
+			}
+
 			// A variation is edited through its product: the rights are the copy product's (as WooCommerce's screen).
 			$saved_parent = \PerfLocale\Util\Scalar::int( $parent_id );
 			$users        = $users ?? self::gate_users( $saved_parent );
@@ -1120,7 +1229,8 @@ final class InventoryFieldSync {
 
 					// See sync_product_fields(): a sibling that manages its stock owns `_stock`.
 					// A parent-managed variation stores 'no' here and takes the source's value.
-					$owned = 'yes' === get_post_meta( $sib_variation_id, '_manage_stock', true )
+					$manages = self::manages_stock( $sib_variation_id );
+					$owned   = true === $manages
 						&& ( ! array_key_exists( '_manage_stock', $values ) || 'yes' === $values['_manage_stock'] );
 
 					$rederive       = null !== $only_keys;
@@ -1129,7 +1239,7 @@ final class InventoryFieldSync {
 					$held           = self::held_for( $users, $sib_parent_id ) ? self::rights_held( $values, $sib_variation_id, $saved_parent, $sib_parent_id, $users ) : [];
 
 					foreach ( $values as $field => $value ) {
-						if ( ( $owned && '_stock' === $field ) || isset( $held[ $field ] ) ) {
+						if ( ( $owned && '_stock' === $field ) || isset( $held[ $field ] ) || self::ownership_unknown( $manages, (string) $field, $sib_variation_id ) ) {
 							continue;
 						}
 

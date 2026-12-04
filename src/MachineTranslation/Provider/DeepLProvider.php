@@ -58,15 +58,10 @@ final class DeepLProvider extends AbstractProvider implements ContextAwareProvid
 	 * @throws \RuntimeException When DeepL returns an unexpected response format or all retries fail.
 	 */
 	public function translate( string $text, string $source_lang, string $target_lang, bool $fast_fail = false, string $format = 'html' ): string {
-		/**
-		 * Filter text before sending to machine translation.
-		 *
-		 * @param string $text Text to translate.
-		 * @param string $provider Provider ID.
-		 * @param string $lang Target language.
-		 */
-		$text = apply_filters( 'perflocale/machine_translation/text_before_send', $text, 'deepl', $target_lang );
-		$this->guard_send( \PerfLocale\Util\Utf8::length( \PerfLocale\Util\Scalar::str( $text ) ) );
+		$text = \PerfLocale\Util\Scalar::str( $this->before_send( $text, 'deepl', $target_lang ) );
+
+		$chars = \PerfLocale\Util\Utf8::length( \PerfLocale\Util\Scalar::str( $text ) );
+		$this->guard_send( $chars );
 
 		$is_html = 'text' !== $format;
 
@@ -88,7 +83,7 @@ final class DeepLProvider extends AbstractProvider implements ContextAwareProvid
 			$body['formality'] = $formality;
 		}
 
-		$response = $this->make_request(
+		$response = $this->sized_request(
 			$this->get_api_url() . '/translate',
 			[
 				'method'  => 'POST',
@@ -100,7 +95,9 @@ final class DeepLProvider extends AbstractProvider implements ContextAwareProvid
 				'timeout' => 30,
 			],
 			3,
-			$fast_fail
+			$fast_fail,
+			$chars,
+			'text'
 		);
 
 		// Success is settled only once the answer is usable (as in every provider's translate path).
@@ -177,7 +174,7 @@ final class DeepLProvider extends AbstractProvider implements ContextAwareProvid
 
 			if ( '' !== $context ) {
 				/** This filter is documented in DeepLProvider::translate() above. */
-				$context = \PerfLocale\Util\Scalar::str( apply_filters( 'perflocale/machine_translation/text_before_send', $context, 'deepl', $target_lang ) );
+				$context = \PerfLocale\Util\Scalar::str( $this->before_send( $context, 'deepl', $target_lang ) );
 			}
 
 			$replies = $this->without_blank( $batch, fn( array $sent ): array => $this->send_batch( $sent, $source_lang, $target_lang, $fast_fail, $format, $context ), $format );
@@ -259,15 +256,11 @@ final class DeepLProvider extends AbstractProvider implements ContextAwareProvid
 
 		foreach ( array_values( $texts ) as $text ) {
 			/** This filter is documented in DeepLProvider::translate() above. */
-			$filtered[] = (string) apply_filters(
-				'perflocale/machine_translation/text_before_send',
-				(string) $text,
-				'deepl',
-				$target_lang
-			);
+			$filtered[] = (string) $this->before_send( (string) $text, 'deepl', $target_lang );
 		}
 
-		$this->guard_send( (int) array_sum( array_map( [ \PerfLocale\Util\Utf8::class, 'length' ], $filtered ) ) );
+		$chars = (int) array_sum( array_map( [ \PerfLocale\Util\Utf8::class, 'length' ], $filtered ) );
+		$this->guard_send( $chars );
 
 		$is_html = 'text' !== $format;
 
@@ -278,7 +271,7 @@ final class DeepLProvider extends AbstractProvider implements ContextAwareProvid
 
 		$body = $this->batch_body( $request_texts, $source_lang, $target_lang, $is_html, $context );
 
-		$response = $this->make_request(
+		$response = $this->sized_request(
 			$this->get_api_url() . '/translate',
 			[
 				'method'  => 'POST',
@@ -290,7 +283,9 @@ final class DeepLProvider extends AbstractProvider implements ContextAwareProvid
 				'timeout' => 60,
 			],
 			3,
-			$fast_fail
+			$fast_fail,
+			$chars,
+			'text'
 		);
 
 		$data = $this->decode_json_response( is_string( $response['body'] ) ? $response['body'] : '' );
@@ -349,7 +344,7 @@ final class DeepLProvider extends AbstractProvider implements ContextAwareProvid
 	 */
 	public function test_connection(): bool {
 		try {
-			$response = $this->make_request(
+			$response = $this->poll_request(
 				$this->get_api_url() . '/usage',
 				[
 					'method'  => 'GET',
@@ -358,7 +353,8 @@ final class DeepLProvider extends AbstractProvider implements ContextAwareProvid
 					],
 					'timeout' => 10,
 				],
-				1
+				1,
+				false
 			);
 
 			$data = $this->parse_json_response( $response['body'] );

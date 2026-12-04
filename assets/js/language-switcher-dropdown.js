@@ -563,18 +563,4 @@
 		}
 		closeAllExcept( null, 'outside', pointerOf( e ) );
 	} );
-
-	// Native <select> dropdown used by the switcher-dropdown.php template.
-	var selects = document.querySelectorAll( '[data-perflocale-switcher]' );
-
-	for ( var s = 0; s < selects.length; s++ ) {
-		if ( selects[ s ].tagName === 'SELECT' ) {
-			selects[ s ].addEventListener( 'change', function () {
-				var url = this.value;
-				if ( url ) {
-					window.location.href = url;
-				}
-			} );
-		}
-	}
 } )();

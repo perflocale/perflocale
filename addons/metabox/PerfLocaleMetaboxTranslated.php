@@ -473,7 +473,7 @@ final class PerfLocaleMetaboxTranslated {
 	}
 
 	/**
-	 * Resolve a post's current-language sibling, only when the visitor may see it.
+	 * Resolve a post's current-language sibling, only when the visitor may see it and it has no password.
 	 *
 	 * Translations start as drafts; null keeps the published source instead of a draft's title and URL.
 	 *
@@ -489,6 +489,13 @@ final class PerfLocaleMetaboxTranslated {
 		$translation = ( $this->manager )()->get_translation_id( $post_id, $lang_slug );
 
 		if ( ! $translation || $translation === $post_id ) {
+			return null;
+		}
+
+		// A protected sibling keeps the source: mapped output is cached for every visitor and a template may print raw content.
+		$post = get_post( $translation );
+
+		if ( ! $post instanceof \WP_Post || '' !== $post->post_password ) {
 			return null;
 		}
 

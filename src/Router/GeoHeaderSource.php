@@ -48,7 +48,29 @@ final class GeoHeaderSource {
 	 * @return string
 	 */
 	public static function country( string $id ): string {
-		foreach ( self::SOURCES[ $id ] ?? [] as $key ) {
+		if ( ! isset( self::SOURCES[ $id ] ) ) {
+			return '';
+		}
+
+		$keys = self::SOURCES[ $id ];
+
+		/**
+		 * A custom request header to read the visitor's country from, before the selected header source's own.
+		 * Anyone can send a header: use it only when your server or CDN sets it and strips it from client requests.
+		 *
+		 * @hook perflocale/geo/country_header
+		 * @since 1.0.8.1
+		 * @param string $header Header name, such as "X-Country-Code"; '' (the default) reads none.
+		 * @param string $source Selected source: header_cloudflare, header_cloudfront or header_server.
+		 * @return string
+		 */
+		$header = \PerfLocale\Util\Scalar::str( apply_filters( 'perflocale/geo/country_header', '', $id ) );
+
+		if ( 1 === preg_match( '/\A[A-Za-z0-9][A-Za-z0-9_-]{0,63}\z/', $header ) ) {
+			array_unshift( $keys, 'HTTP_' . strtoupper( str_replace( '-', '_', $header ) ) );
+		}
+
+		foreach ( $keys as $key ) {
 			$raw = $_SERVER[ $key ] ?? null; // phpcs:ignore WordPress.Security.ValidatedSanitizedInput.InputNotSanitized, WordPress.Security.ValidatedSanitizedInput.MissingUnslash -- length-checked, then unslashed and sanitized below.
 
 			if ( ! is_string( $raw ) || strlen( $raw ) > 8 ) {

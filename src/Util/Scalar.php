@@ -63,11 +63,15 @@ final class Scalar {
 	/**
 	 * As filter_var( $s, FILTER_VALIDATE_INT ) without ext-filter (core lists it as optional): null where it gives false.
 	 *
-	 * @param string $s Candidate.
+	 * @param mixed $s Candidate; a scalar is read as its string, as filter_var() does, anything else is null.
 	 * @return int|null
 	 */
-	public static function parse_int( string $s ): ?int {
-		$s = trim( $s, " \t\n\r\x0B" );
+	public static function parse_int( mixed $s ): ?int {
+		if ( ! is_scalar( $s ) ) {
+			return null;
+		}
+
+		$s = trim( (string) $s, " \t\n\r\x0B" );
 
 		if ( '' === $s ) {
 			return null;

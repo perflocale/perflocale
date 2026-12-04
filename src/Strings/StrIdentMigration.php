@@ -597,6 +597,11 @@ final class StrIdentMigration {
 	 * @return string 'moved' (folded), 'held' (both have translations: kept and reported) or 'failed'.
 	 */
 	private static function fold( \wpdb $wpdb, int $id, string $from, string $to, ?ConnectionGuard $guard = null ): string {
+		// A fold deletes a row: only where a failed batch rolls it back (StringDeletion's engine rule); else kept as a pair.
+		if ( ! StringDeletion::engine_ok( $wpdb ) ) {
+			return 'held';
+		}
+
 		$pair = self::pair( $wpdb, $id, $to, true );
 
 		if ( null === $pair ) {
@@ -617,24 +622,34 @@ final class StrIdentMigration {
 		$drop = $keep === $id ? $holder : $id;
 
 		// Each statement is checked at once: after a failure nothing more is sent, and the batch rolls back.
-		// The DELETE holds only while the dropped row has no translation (one saved since the read keeps it).
-		// phpcs:disable WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
-		$steps = [
-			$wpdb->prepare( "UPDATE %i SET object_id = %d WHERE object_type = 'string' AND object_id = %d", \PerfLocale\Database\Schema::table( 'pending_changes' ), $keep, $drop ),
-			$wpdb->prepare( 'DELETE FROM %i WHERE id = %d AND NOT EXISTS ( SELECT 1 FROM %i WHERE string_id = %d )', \PerfLocale\Database\Schema::table( 'strings' ), $drop, \PerfLocale\Database\Schema::table( 'string_translations' ), $drop ),
-			$wpdb->prepare( "DELETE FROM %i WHERE type = 'string' AND object_id = %d", \PerfLocale\Database\Schema::table( 'translation_links' ), $drop ),
-			$wpdb->prepare( "DELETE FROM %i WHERE id = %d AND type = 'string' AND NOT EXISTS ( SELECT 1 FROM %i WHERE group_id = %d )", \PerfLocale\Database\Schema::table( 'translation_groups' ), $groups[ $drop ], \PerfLocale\Database\Schema::table( 'strings' ), $groups[ $drop ] ),
-		];
+		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.NotPrepared -- Prepared here; the marker is the guard's fixed text.
+		$done = $wpdb->query( (string) $wpdb->prepare( "UPDATE %i SET object_id = %d WHERE object_type = 'string' AND object_id = %d", \PerfLocale\Database\Schema::table( 'pending_changes' ), $keep, $drop ) . self::marker( $guard ) );
 
-		foreach ( $steps as $i => $sql ) {
-			// phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared -- Prepared above; the marker is the guard's fixed text.
-			$done = $wpdb->query( (string) $sql . self::marker( $guard ) );
-
-			if ( false === $done || self::db_error( $wpdb ) || ! self::kept( $guard ) || ( 1 === $i && 1 !== $done ) ) {
-				return 'failed';
-			}
+		if ( false === $done || self::db_error( $wpdb ) || ! self::kept( $guard ) ) {
+			return 'failed';
 		}
-		// phpcs:enable WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
+
+		// The dropped row by id and hash, only while it holds no translation (one saved since the read keeps it), with
+		// its links and the group it leaves empty, in the batch transaction.
+		$deleted = StringDeletion::delete(
+			$wpdb,
+			new StringDeleteRequest(
+				[
+					[
+						'id'            => $drop,
+						'group_id'      => $groups[ $drop ],
+						'original_hash' => $drop === $id ? $from : $to,
+					],
+				],
+				nested_guard: null === $guard ? '' : $guard->condition(),
+				untranslated: true,
+				object_links: true
+			)
+		);
+
+		if ( ! $deleted->deleted() || 1 !== $deleted->strings || self::db_error( $wpdb ) || ! self::kept( $guard ) ) {
+			return 'failed';
+		}
 
 		return $keep === $id ? self::move( $wpdb, $id, $from, $to, $guard ) : 'moved';
 	}

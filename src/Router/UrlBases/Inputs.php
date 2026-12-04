@@ -46,6 +46,7 @@ final class Inputs {
 	 * @param bool                      $map_unread   A map row is stored but is not a map v1 (unsure what was live).
 	 * @param bool                      $read_failed  The options or languages read failed (or no languages table): nothing read proves absence.
 	 * @param string|null               $map_raw      The stored map's bytes as read, null without a row.
+	 * @param string                    $url_mode     URL mode (Settings::get_url_mode()): whether languages have path prefixes.
 	 */
 	public function __construct(
 		public readonly array $values,
@@ -59,7 +60,8 @@ final class Inputs {
 		public readonly bool $hide_default,
 		public readonly bool $map_unread = false,
 		public readonly bool $read_failed = false,
-		public readonly ?string $map_raw = null
+		public readonly ?string $map_raw = null,
+		public readonly string $url_mode = 'subdirectory'
 	) {
 	}
 
@@ -104,7 +106,8 @@ final class Inputs {
 			(bool) $settings->get( 'hide_default_prefix' ),
 			$stored && null === $prev,
 			$failed,
-			$map_raw
+			$map_raw,
+			$settings->get_url_mode()
 		);
 	}
 
@@ -286,7 +289,8 @@ final class Inputs {
 					$keys,
 					$this->registry->shared(),
 					self::site_path(),
-					$extra,
+					// Only rule 5 reads the mode (subdirectory multisite); the default adds nothing, so stored maps stay current.
+					'' !== self::site_path() && 'subdirectory' !== $this->url_mode ? $extra + [ 'url_mode' => $this->url_mode ] : $extra,
 				]
 			)
 		);

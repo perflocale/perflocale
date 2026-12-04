@@ -570,16 +570,16 @@ final class AbilitiesRegistrar {
 				},
 				// Logged-in users only, so anonymous traffic cannot use the converter.
 				'permission_callback' => static function (): bool {
+					$allowed = is_user_logged_in();
+
 					/**
-					 * Filter the permission gate for the `perflocale/convert-url` ability.
+					 * Filter the permission gate for the `perflocale/convert-url` ability. It can only narrow: a logged-out caller stays denied,
+					 * and any result other than `true` (a `WP_Error` from a failed lookup included) denies.
 					 *
 					 * @hook perflocale/abilities/convert_url_permission
 					 * @param bool $allowed Default `is_user_logged_in()`.
 					 */
-					return (bool) apply_filters(
-						'perflocale/abilities/convert_url_permission',
-						is_user_logged_in()
-					);
+					return $allowed && true === apply_filters( 'perflocale/abilities/convert_url_permission', $allowed );
 				},
 				'meta'                => [
 					'annotations'  => [
@@ -592,6 +592,31 @@ final class AbilitiesRegistrar {
 				],
 			]
 		);
+	}
+
+	/**
+	 * `rest_post_dispatch`, once after a limiter refusal: a 429 whose body has `retry_after` gets that Retry-After header.
+	 *
+	 * @since 1.0.8.1
+	 *
+	 * @param mixed $result Dispatched response.
+	 * @return mixed
+	 */
+	public static function retry_after_header( mixed $result ): mixed {
+		remove_filter( 'rest_post_dispatch', [ self::class, 'retry_after_header' ] );
+
+		if ( ! $result instanceof \WP_HTTP_Response || 429 !== $result->get_status() ) {
+			return $result;
+		}
+
+		$body = $result->get_data();
+		$wait = is_array( $body ) && is_array( $body['data'] ?? null ) && is_int( $body['data']['retry_after'] ?? null ) ? $body['data']['retry_after'] : 0;
+
+		if ( $wait > 0 ) {
+			$result->header( 'Retry-After', (string) $wait );
+		}
+
+		return $result;
 	}
 
 	/**
@@ -649,6 +674,9 @@ final class AbilitiesRegistrar {
 		$limited = Translation\MtRateLimiter::admit( get_current_user_id() );
 
 		if ( $limited instanceof \WP_Error ) {
+			// Core's run route returns the error as it is: the header is added on its way out.
+			add_filter( 'rest_post_dispatch', [ self::class, 'retry_after_header' ] );
+
 			return $limited;
 		}
 
@@ -755,7 +783,7 @@ final class AbilitiesRegistrar {
 						$settings = $this->plugin->get( 'settings' );
 						$service  = new MachineTranslation\TranslationService( $settings, $cache );
 
-						$result        = $service->translate_post( $post_id, $slug, '', false, MachineTranslation\TranslationService::include_meta( true, 'abilities', $post_id, $lang ) );
+						$result        = MachineTranslation\SendGate::within( MachineTranslation\SendOrigin::post( $post_id, 'ability' ), fn() => $service->translate_post( $post_id, $slug, '', false, MachineTranslation\TranslationService::include_meta( true, 'abilities', $post_id, $lang ) ) );
 						$translated_id = isset( $result['post_id'] ) ? (int) $result['post_id'] : 0;
 
 						if ( $translated_id <= 0 ) {

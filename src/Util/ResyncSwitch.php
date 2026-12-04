@@ -79,10 +79,11 @@ final class ResyncSwitch {
 	/**
 	 * The setting in a settings row, then the filter.
 	 *
+	 * @internal
 	 * @param mixed $row The stored `perflocale_settings` value.
 	 * @return bool
 	 */
-	private static function decide( mixed $row ): bool {
+	public static function decide( mixed $row ): bool {
 		$stored = is_array( $row ) && ! empty( $row['resync_enabled'] );
 
 		/**

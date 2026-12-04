@@ -161,7 +161,7 @@ final class GlobalFieldsSyncJob extends AbstractJob {
 
 			$ids     = in_array( $sweep['domain'], Domains::SWEEPABLE, true ) ? $repo->scope_ids( $sweep['domain'] ) : [];
 			$refusal = $this->sweep_refusal( $sweep['domain'], $sweep['live_ids'], $ids );
-			$results = null === $refusal && null !== $ids ? $repo->sweep_orphan_scopes( $sweep['domain'], $sweep['live_ids'], $sweep['enumerated_at'], $ids ) : null;
+			$results = null === $refusal && null !== $ids ? $repo->sweep_orphan_scopes( $sweep['domain'], $sweep['live_ids'], $sweep['enumerated_at'], $ids, self::gone( $sweep['backing'] ) ) : null;
 
 			if ( null === $results ) {
 				$result['sweep'][ $sweep['domain'] ] = $refusal ?? 'refused';
@@ -313,10 +313,83 @@ final class GlobalFieldsSyncJob extends AbstractJob {
 	}
 
 	/**
+	 * The proof a sweep removes a scope on: its backing option (sweep arg `backing`, scope id => option name) is
+	 * absent; a scope without one is never removed. Outside the delete's transaction a locking read; inside it (given
+	 * its marker condition) a claim on MySQL/MariaDB ({@see self::claim_absent()}), made once per marked transaction (its
+	 * lock holds to COMMIT; a second insert's duplicate check would also lock the next option row): later checks read.
+	 *
+	 * @param array<string, string> $backing Scope id => option name.
+	 * @return \Closure(string, ?string=): ?bool
+	 */
+	private static function gone( array $backing ): \Closure {
+		$held = [];
+
+		return static function ( string $id, ?string $guarded = null ) use ( $backing, &$held ): ?bool {
+			if ( ! isset( $backing[ $id ] ) ) {
+				return false;
+			}
+
+			$key = (string) $guarded . '|' . $backing[ $id ];
+
+			if ( null !== $guarded && '' !== $guarded && isset( $held[ $key ] ) ) {
+				$guarded = null;
+			}
+
+			if ( null !== $guarded && \PerfLocale\Database\ConnectionGuard::applies() ) {
+				$claimed = self::claim_absent( $backing[ $id ], $guarded );
+
+				if ( true === $claimed && '' !== $guarded ) {
+					$held[ $key ] = true;
+				}
+
+				return $claimed;
+			}
+
+			$row = \PerfLocale\Database\OptionRead::of( $backing[ $id ], true );
+
+			return $row->failed ? null : $row->absent();
+		};
+	}
+
+	/**
+	 * Prove an option absent inside the open transaction by inserting its row and deleting it again: the insert lands
+	 * only on an absent name, and InnoDB keeps that record locked until COMMIT, so its writer waits (under READ
+	 * COMMITTED too, where a locking read of a missing row locks nothing).
+	 *
+	 * @param string $name    Option name.
+	 * @param string $guarded ' AND <marker>' of the transaction, or ''.
+	 * @return bool|null True: absent and held; false: present; null: unknown.
+	 */
+	private static function claim_absent( string $name, string $guarded ): ?bool {
+		// Unmarked, a statement wpdb resent on a new connection would commit the placeholder row.
+		if ( '' === $guarded && \PerfLocale\Database\ConnectionGuard::reconnects() ) {
+			return null;
+		}
+
+		$wpdb  = \PerfLocale\Admin\Typed::wpdb();
+		$value = 'perflocale-sweep-claim-' . bin2hex( random_bytes( 8 ) );
+		// phpcs:disable WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.NotPrepared -- Prepared here; $guarded is the guard's fixed condition. Never committed: removed below in the same transaction.
+		$sql = $wpdb->prepare( 'INSERT IGNORE INTO %i (option_name, option_value, autoload) SELECT %s, %s, %s FROM DUAL WHERE 1 = 1', $wpdb->options, $name, $value, 'off' );
+		// phpcs:ignore PluginCheck.Security.DirectDB.UnescapedDBParameter -- Prepared above; $guarded is the guard's fixed condition.
+		$in = is_string( $sql ) && '' !== $sql ? $wpdb->query( $sql . $guarded ) : false;
+
+		if ( 1 !== $in ) {
+			return 0 === $in ? false : null;
+		}
+
+		$sql = $wpdb->prepare( 'DELETE FROM %i WHERE option_name = %s AND option_value = %s', $wpdb->options, $name, $value );
+		// phpcs:ignore PluginCheck.Security.DirectDB.UnescapedDBParameter -- Prepared above; $guarded is the guard's fixed condition.
+		$out = is_string( $sql ) && '' !== $sql ? $wpdb->query( $sql . $guarded ) : false;
+		// phpcs:enable WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.NotPrepared
+
+		return 1 === $out ? true : null;
+	}
+
+	/**
 	 * The sweeps of a dispatch.
 	 *
 	 * @param array<string, mixed> $args Dispatch args.
-	 * @return array<int, array{domain: string, live_ids: array<int, string>, complete: bool, enumerated_at: int}>
+	 * @return array<int, array{domain: string, live_ids: array<int, string>, complete: bool, enumerated_at: int, backing: array<string, string>}>
 	 */
 	private function sweeps( array $args ): array {
 		$out = [];
@@ -332,11 +405,20 @@ final class GlobalFieldsSyncJob extends AbstractJob {
 				continue;
 			}
 
+			$backing = [];
+
+			foreach ( is_array( $sweep['backing'] ?? null ) ? $sweep['backing'] : [] as $id => $option ) {
+				if ( is_string( $option ) && '' !== $option ) {
+					$backing[ (string) $id ] = $option;
+				}
+			}
+
 			$out[] = [
 				'domain'        => $domain,
 				'live_ids'      => array_values( array_filter( Scalar::strings( $sweep['live_ids'] ?? [] ), static fn( string $id ): bool => '' !== $id ) ),
 				'complete'      => true === ( $sweep['complete'] ?? false ),
 				'enumerated_at' => Scalar::int( $sweep['enumerated_at'] ?? 0 ),
+				'backing'       => $backing,
 			];
 		}
 

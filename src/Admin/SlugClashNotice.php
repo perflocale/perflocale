@@ -51,7 +51,7 @@ final class SlugClashNotice {
 
 		// Not Schema::tables_exist(): a new site's setup request may hold its "no" from before the tables were made.
 		// phpcs:disable WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- Activation and save paths only.
-		if ( ! $wpdb instanceof \wpdb || ! $wpdb->get_var( $wpdb->prepare( 'SHOW TABLES LIKE %s', Schema::table( 'languages' ) ) ) ) {
+		if ( ! $wpdb instanceof \wpdb || true !== \PerfLocale\Database\SchemaWrites::probe_tables( Schema::table( 'languages' ) ) ) {
 			return [];
 		}
 
@@ -66,7 +66,7 @@ final class SlugClashNotice {
 		foreach ( is_array( $rows ) ? $rows : [] as $row ) {
 			if ( is_string( $row->slug ?? null ) && '' !== $row->slug ) {
 				foreach ( LanguageCodeSlugs::paths( $row->slug, is_string( $row->locale ?? null ) ? $row->locale : '', $settings ) as $path ) {
-					$names[ $path ] ??= is_string( $row->name ?? null ) ? $row->name : $row->slug;
+					$names[ $path ] ??= LanguageLabel::get( $row );
 				}
 			}
 		}

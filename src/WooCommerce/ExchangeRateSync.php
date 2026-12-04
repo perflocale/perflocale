@@ -215,6 +215,53 @@ final class ExchangeRateSync {
 	}
 
 	/**
+	 * Whether a sync has anything to fetch: per-language currency on and a stored currency other than the store's that
+	 * is not pinned Manual.
+	 *
+	 * @return bool
+	 */
+	public function has_sync_targets(): bool {
+		if ( ! (bool) $this->settings->get( 'wc_currency_per_lang', false ) ) {
+			return false;
+		}
+
+		$base = \PerfLocale\Util\Scalar::str( get_option( 'woocommerce_currency', 'USD' ) );
+
+		foreach ( (array) $this->settings->get( 'wc_currencies', [] ) as $row ) {
+			if ( ! is_array( $row ) ) {
+				continue;
+			}
+
+			$code = is_string( $row['currency_code'] ?? null ) ? $row['currency_code'] : '';
+
+			if ( '' !== $code && $code !== $base && empty( $row['manual_rate'] ) ) {
+				return true;
+			}
+		}
+
+		return false;
+	}
+
+	/**
+	 * Whether the admin screen is a PerfLocale or WooCommerce one.
+	 *
+	 * @return bool
+	 */
+	private static function on_shop_screen(): bool {
+		$screen = function_exists( 'get_current_screen' ) ? get_current_screen() : null;
+
+		if ( ! $screen instanceof \WP_Screen ) {
+			return false;
+		}
+
+		if ( str_contains( $screen->id, 'perflocale' ) ) {
+			return true;
+		}
+
+		return function_exists( 'wc_get_screen_ids' ) && in_array( $screen->id, (array) wc_get_screen_ids(), true );
+	}
+
+	/**
 	 * Whether any rate source is wired at all (mirrors do_sync_rates()'s abort condition).
 	 *
 	 * @return bool True when a sync could actually fetch something.
@@ -261,7 +308,7 @@ final class ExchangeRateSync {
 			return;
 		}
 
-		if ( ! $this->is_stale() ) {
+		if ( ! $this->is_stale() || ! $this->has_sync_targets() || ! self::on_shop_screen() ) {
 			return;
 		}
 
@@ -600,7 +647,13 @@ final class ExchangeRateSync {
 				return [];
 			}
 
-			$this->log_sync_error( 'No target currencies configured. Set currency codes in the exchange rate table that differ from the store base (' . $base_currency . ').' );
+			$this->log_sync_error(
+				sprintf(
+					/* translators: %s: store currency code. */
+					__( 'Nothing to sync: every language uses the store currency (%s). In the exchange rate table, enter another currency for a language, then save the settings and sync again.', 'perflocale' ),
+					$base_currency
+				)
+			);
 			return [];
 		}
 

@@ -116,10 +116,15 @@ final class Migrator {
 				continue;
 			}
 
-			// Refresh the manifest (checksum-gated, no write when unchanged), then migrate.
-			// A throw from addon-author code is recorded for that addon, never fatal on wp_loaded.
+			// Refresh the manifest (checksum-gated, no write when unchanged), then migrate; a busy or failed write holds the
+			// schema step, whose tables the stored manifest would not list. A throw from addon-author code is recorded.
 			try {
-				\PerfLocale\Addon\AddonManifestWriter::refresh( $addon, $gate );
+				$manifest = \PerfLocale\Addon\AddonManifestWriter::refresh_result( $addon, $gate );
+
+				if ( \PerfLocale\Addon\AddonManifestWriter::BUSY === $manifest || \PerfLocale\Addon\AddonManifestWriter::FAILED === $manifest ) {
+					$clean = false;
+					continue;
+				}
 
 				if ( $addon instanceof \PerfLocale\Addon\HasSchema && ! \PerfLocale\Addon\AddonSchemaManager::is_current( $addon ) && ( ! $gate() || ! \PerfLocale\Addon\AddonSchemaManager::migrate( $addon ) ) ) {
 					$clean = false;

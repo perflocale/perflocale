@@ -23,8 +23,8 @@ if ( ! defined( 'ABSPATH' ) ) {
 final class JobResume {
 
 	/**
-	 * Lease of the job and type locks on a web request, in seconds: at least twice InnoDB's default lock wait
-	 * (50 s), so a write that waits on a row lock never outlives it.
+	 * Lease of the job and type locks outside the foreground WP-CLI lane, in seconds: at least twice InnoDB's default
+	 * lock wait (50 s), so a write that waits on a row lock never outlives it.
 	 */
 	public const LEASE = 120;
 
@@ -210,13 +210,14 @@ final class JobResume {
 		/**
 		 * Filter how often a background job may stop at the same item (its worker killed, or a provider call cut by
 		 * the slice's deadline) before the job fails naming the item. At least 1.
+		 * A value that is not a whole number of 1 or more keeps the default.
 		 *
 		 * @hook  perflocale/jobs/max_unit_stops
 		 * @since 1.0.7.4
 		 *
 		 * @param int $stops Default 3.
 		 */
-		$stops = apply_filters( 'perflocale/jobs/max_unit_stops', self::MAX_KILLS );
+		$stops = \PerfLocale\Util\FilterCount::clamp( apply_filters( 'perflocale/jobs/max_unit_stops', self::MAX_KILLS ), self::MAX_KILLS, false );
 
 		return max( 1, \PerfLocale\Admin\Typed::int( $stops, self::MAX_KILLS ) );
 	}
@@ -309,8 +310,19 @@ final class JobResume {
 
 		JobState::append_log( $job_id, $message, 'worker_killed' );
 
+		$failure = new \RuntimeException( $message );
+		$counts  = [
+			'processed' => is_int( $resume['processed'] ?? null ) ? $resume['processed'] : null,
+			'failed'    => is_int( $resume['failed'] ?? null ) ? $resume['failed'] : null,
+		];
+
 		/** This action is documented in src/Background/WorkerRunner.php */
-		do_action( 'perflocale/jobs/failed', $job_id, $type, new \RuntimeException( $message ) );
+		do_action( 'perflocale/jobs/failed', $job_id, $type, $failure, $generation, $counts );
+
+		// No automatic retry follows a job stopped by kills.
+		if ( has_action( 'perflocale/jobs/ended_failed' ) ) {
+			JobFailedHooks::ended( $job_id, $type, $failure, $generation, $counts );
+		}
 	}
 
 	/**

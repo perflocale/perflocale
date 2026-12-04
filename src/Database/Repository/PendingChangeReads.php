@@ -90,6 +90,70 @@ final class PendingChangeReads {
 	}
 
 	/**
+	 * Held post updates in id order, narrow, for a bulk Keep: on `source_status` with sources, else `status_decided`.
+	 *
+	 * @since 1.0.8.1
+	 *
+	 * @param array<int, int> $source_ids   Sources ([] = all).
+	 * @param array<int, int> $language_ids Languages ([] = all).
+	 * @param int             $limit        Most rows.
+	 * @param int             $after        Only ids above this one.
+	 * @param string          $reason       Only this reason ('' = any); `!` before it: any other reason.
+	 * @return list<array{id: int, reason: string, object_type: string, object_id: int, source_id: int}>|null Null when the read failed.
+	 */
+	public static function post_holds( array $source_ids, array $language_ids, int $limit, int $after = 0, string $reason = '' ): ?array {
+		global $wpdb;
+
+		if ( ! $wpdb instanceof \wpdb ) {
+			return null;
+		}
+
+		$sources = array_values( array_unique( array_filter( array_map( [ Scalar::class, 'int' ], $source_ids ), static fn ( int $id ): bool => $id > 0 ) ) );
+		$langs   = array_values( array_unique( array_filter( array_map( [ Scalar::class, 'int' ], $language_ids ), static fn ( int $id ): bool => $id > 0 ) ) );
+		$sql     = 'SELECT id, reason, object_id, source_id FROM %i WHERE status = %s AND decided_at IS NULL AND object_type = %s AND id > %d';
+		$values  = [ Schema::table( 'pending_changes' ), self::PENDING, 'post', max( 0, $after ) ];
+
+		if ( [] !== $sources ) {
+			$sql   .= ' AND source_id IN (' . implode( ',', array_fill( 0, count( $sources ), '%d' ) ) . ')';
+			$values = array_merge( $values, $sources );
+		}
+
+		if ( [] !== $langs ) {
+			$sql   .= ' AND language_id IN (' . implode( ',', array_fill( 0, count( $langs ), '%d' ) ) . ')';
+			$values = array_merge( $values, $langs );
+		}
+
+		if ( '' !== $reason ) {
+			$sql     .= str_starts_with( $reason, '!' ) ? ' AND reason <> %s' : ' AND reason = %s';
+			$values[] = ltrim( $reason, '!' );
+		}
+
+		$values[] = max( 1, $limit );
+
+		// phpcs:disable WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, PluginCheck.Security.DirectDB.UnescapedDBParameter, WordPress.DB.PreparedSQL.NotPrepared, WordPress.DB.PreparedSQLPlaceholders -- The IN lists are placeholders only.
+		$rows = $wpdb->get_results( $wpdb->prepare( $sql . ' ORDER BY id LIMIT %d', $values ), ARRAY_A );
+		// phpcs:enable WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, PluginCheck.Security.DirectDB.UnescapedDBParameter, WordPress.DB.PreparedSQL.NotPrepared, WordPress.DB.PreparedSQLPlaceholders
+
+		if ( '' !== $wpdb->last_error || ! is_array( $rows ) ) {
+			return null;
+		}
+
+		$out = [];
+
+		foreach ( $rows as $row ) {
+			$out[] = [
+				'id'          => Scalar::int( $row['id'] ?? 0 ),
+				'reason'      => Scalar::str( $row['reason'] ?? '' ),
+				'object_type' => 'post',
+				'object_id'   => Scalar::int( $row['object_id'] ?? 0 ),
+				'source_id'   => Scalar::int( $row['source_id'] ?? 0 ),
+			];
+		}
+
+		return $out;
+	}
+
+	/**
 	 * The newest pending string changes with payload, for the Strings review list.
 	 *
 	 * @param int                $limit           Most rows.

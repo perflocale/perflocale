@@ -129,7 +129,8 @@ final class MetaTranslator {
 	 * @param string $target_lang    Target language slug.
 	 * @param string $provider_id    Provider override ('' = configured default).
 	 * @param bool   $equal_only     Back-fill: only keys whose one row on the translation is the source's value byte for byte.
-	 * @return array{translated:int, skipped:int, failed:int, errors:array<int,string>}
+	 * @return array{translated:int, skipped:int, failed:int, errors:array<int,string>, withheld?:string} withheld: why the
+	 *   caller's send rule withheld fields ('' for none given); they count as skipped.
 	 * @throws DeadlineReachedException When a call does not fit the slice's deadline (nothing written).
 	 */
 	public function translate_post_meta( int $source_id, int $translation_id, string $source_lang, string $target_lang, string $provider_id = '', bool $equal_only = false ): array {
@@ -154,18 +155,40 @@ final class MetaTranslator {
 		}
 
 		// A key listed for the source but not for this translation counts as skipped.
-		$result['skipped'] += count( array_diff( $this->get_mt_meta_keys( $post_type, $source_id ), $keys ) );
+		$unlisted           = count( array_diff( $this->get_mt_meta_keys( $post_type, $source_id ), $keys ) );
+		$result['skipped'] += $unlisted;
+
+		// Open: a key this run did not settle (not tried, withheld, owned by a concurrent edit), so the failure record
+		// may still describe it and is only added to; settled keys are translated, proven blank or owned by a person.
+		$open = $equal_only || $unlisted > 0;
 
 		if ( $keys === [] ) {
 			return $result;
 		}
 
-		// Keys a person emptied on this translation (its seed-cleared marker).
-		$cleared = ContentSync::seed_cleared_keys( $translation_id );
+		// The breadcrumb's lines before the provider wait: only these may be replaced or cleared (unread: none).
+		$start = self::crumb( $translation_id )[0] ?? [];
+
+		// Keys a person emptied on this translation (its seed-cleared marker), read past the cache: unread, nothing is sent.
+		$marker = self::read_rows( $translation_id, [ \PerfLocale\Translation\SyncMeta::SEED_CLEARED_META ] );
+
+		if ( null === $marker ) {
+			foreach ( $keys as $key ) {
+				++$result['failed'];
+				$result['errors'][] = sprintf( 'Meta key "%s" was not translated: the fields a person cleared on this translation could not be read.', (string) $key );
+			}
+
+			$this->record_errors( $translation_id, $result['errors'], true, $start );
+
+			return $result;
+		}
+
+		$cleared = array_fill_keys( array_filter( $marker[ \PerfLocale\Translation\SyncMeta::SEED_CLEARED_META ] ?? [], static fn( ?string $key ): bool => null !== $key && '' !== $key ), true );
 
 		// The (key, source value) pairs the ownership rule allows; single string values only.
 		$to_translate = [];
 		$target_rows  = [];
+		$blank        = [];
 
 		foreach ( $keys as $key ) {
 			if ( isset( $cleared[ $key ] ) ) {
@@ -177,17 +200,29 @@ final class MetaTranslator {
 			$source_val = get_post_meta( $source_id, $key, true );
 
 			if ( ! is_string( $source_val ) || trim( $source_val ) === '' ) {
+				// A failed meta load reads as no value: such a key is proven blank below from its rows.
+				if ( is_string( $source_val ) || false === $source_val ) {
+					$blank[] = (string) $key;
+				}
+
 				++$result['skipped'];
 				continue;
 			}
 
 			$target_val = get_post_meta( $translation_id, $key, true );
 
+			// A password hash on either side is never sent or written back (the 108x line's FieldValuePolicy floor).
+			if ( \PerfLocale\Translation\Fields\HardExclusions::is_password_hash( $source_val ) || \PerfLocale\Translation\Fields\HardExclusions::is_password_hash( $target_val ) ) {
+				++$result['skipped'];
+				continue;
+			}
+
 			// The key's rows on the target from the primed cache: the snapshot the write may replace ([] when absent).
 			$rows = array_values( (array) get_metadata_raw( 'post', $translation_id, $key, false ) );
 
 			if ( count( $rows ) > 1 || ( is_string( $target_val ) && $target_val !== '' && $target_val !== $source_val ) || ( $equal_only && $target_val !== $source_val ) ) {
-				// Translator-owned, or several rows: never overwritten.
+				// Translator-owned, or several rows: never overwritten. A person's single value settles the key.
+				$open = $open || count( $rows ) > 1;
 				++$result['skipped'];
 				continue;
 			}
@@ -196,9 +231,20 @@ final class MetaTranslator {
 			$target_rows[ $key ]  = $rows;
 		}
 
+		// A blank source counts as settled only when its rows, read past the cache, hold no text.
+		if ( [] !== $blank ) {
+			$source_rows = self::read_rows( $source_id, $blank );
+
+			foreach ( $blank as $key ) {
+				$open = $open || null === $source_rows || [] !== array_filter( $source_rows[ $key ] ?? [], static fn( ?string $v ): bool => null === $v || '' !== trim( $v ) );
+			}
+		}
+
 		if ( $to_translate === [] ) {
-			// Nothing to do and nothing failed: clear an old failure breadcrumb.
-			delete_post_meta( $translation_id, self::ERRORS_META_KEY );
+			// Nothing to do and nothing failed: an old failure breadcrumb is cleared once every key is settled.
+			if ( ! $open ) {
+				self::store_errors( $translation_id, [], $start );
+			}
 
 			return $result;
 		}
@@ -207,7 +253,9 @@ final class MetaTranslator {
 		// save (core never filters meta), before anything is sent, copied or kept.
 		require_once __DIR__ . '/../Translation/SourceTrust.php';
 
-		if ( ! \PerfLocale\Translation\SourceTrust::trusted( $source_id ) ) {
+		$raw = SendGate::raw() && $this->service->source_trusted( $source_id );
+
+		if ( ! $raw ) {
 			$to_translate = array_map( [ \PerfLocale\Translation\SourceTrust::class, 'mt_source' ], $to_translate );
 		}
 
@@ -250,12 +298,12 @@ final class MetaTranslator {
 			}
 		}
 
-		if ( $estimated > 0 && $this->service->would_exceed_limit( $estimated ) ) {
+		if ( $estimated > 0 && $this->service->would_exceed_limit( $estimated, $provider_id ) ) {
 			$result['failed']   = count( $to_translate ) - count( $verbatim );
 			$result['skipped'] += count( $verbatim );
 			$msg                = __( 'Meta fields skipped: monthly machine-translation character limit reached.', 'perflocale' );
 			$result['errors'][] = $msg;
-			$this->record_errors( $translation_id, [ $msg ] );
+			$this->record_errors( $translation_id, [ $msg ], $open, $start );
 
 			/** This action is documented below. */
 			do_action( 'perflocale/mt/meta_translate_failed', $source_id, $translation_id, array_keys( $to_translate ), $msg );
@@ -287,6 +335,8 @@ final class MetaTranslator {
 		// One provider call per format; results go back by index into $ordered_keys.
 		$translated = array_fill( 0, count( $ordered_keys ), '' );
 		$key_index  = array_flip( $ordered_keys );
+		$done       = [];
+		$withheld   = null;
 
 		try {
 			foreach ( $keys_by_format as $fmt => $group_keys ) {
@@ -299,6 +349,13 @@ final class MetaTranslator {
 						$group_batch[] = $text;
 						$labels[]      = $label;
 					}
+				}
+
+				// The send gate, read again before each group: a post protected or withdrawn meanwhile sends no more.
+				$withheld = $this->service->withheld();
+
+				if ( null !== $withheld ) {
+					break;
 				}
 
 				// Brings the monthly cap, the count-mismatch failure and the format's sanitising.
@@ -317,22 +374,34 @@ final class MetaTranslator {
 					$translated[ $key_index[ $key ] ] = $group_out[ $at ] ?? '';
 					++$at;
 				}
+
+				$done += array_fill_keys( $group_keys, true );
 			}
 		} catch ( \Throwable $e ) {
-			// In a job slice a stop redoes the post, still marked pending, in its next run; elsewhere it is a meta failure.
-			if ( $e instanceof DeadlineReachedException && $this->service->in_job() ) {
-				throw $e;
+			// The send gate withheld a request of this group: its fields are withheld, the groups before it are kept.
+			$withheld = $this->service->take_withheld();
+
+			if ( null === $withheld ) {
+				// In a job slice a stop redoes the post, still marked pending, in its next run; elsewhere it is a meta failure.
+				if ( $e instanceof DeadlineReachedException && $this->service->in_job() ) {
+					throw $e;
+				}
+
+				$result['failed']   = count( $to_translate ) - count( $verbatim );
+				$result['skipped'] += count( $verbatim );
+				$result['errors'][] = $e->getMessage();
+				$this->record_errors( $translation_id, [ $e->getMessage() ], $open, $start );
+
+				/** This action is documented below (fires per failed batch too). */
+				do_action( 'perflocale/mt/meta_translate_failed', $source_id, $translation_id, array_keys( $to_translate ), $e->getMessage() );
+
+				return $result;
 			}
+		}
 
-			$result['failed']   = count( $to_translate ) - count( $verbatim );
-			$result['skipped'] += count( $verbatim );
-			$result['errors'][] = $e->getMessage();
-			$this->record_errors( $translation_id, [ $e->getMessage() ] );
-
-			/** This action is documented below (fires per failed batch too). */
-			do_action( 'perflocale/mt/meta_translate_failed', $source_id, $translation_id, array_keys( $to_translate ), $e->getMessage() );
-
-			return $result;
+		if ( null !== $withheld ) {
+			$result['withheld'] = $withheld;
+			$open               = true;
 		}
 
 		$errors  = [];
@@ -340,11 +409,17 @@ final class MetaTranslator {
 
 		// The provider wait can take minutes and another request may have saved a field meanwhile: re-read the rows past
 		// the cache, once for the batch.
-		$current = $this->read_rows( $translation_id, $ordered_keys );
+		$current = self::read_rows( $translation_id, $ordered_keys );
 
 		foreach ( $ordered_keys as $i => $ordered_key ) {
 			// A numeric key such as "2024" is an int array key here.
 			$key = (string) $ordered_key;
+
+			// Withheld by the send rule before it was sent: skipped, not a failure.
+			if ( null !== $withheld && ! isset( $verbatim[ $ordered_key ] ) && ! isset( $done[ $ordered_key ] ) ) {
+				++$result['skipped'];
+				continue;
+			}
 
 			if ( null === $current ) {
 				++$result['failed'];
@@ -356,6 +431,7 @@ final class MetaTranslator {
 
 			if ( ( $current[ $key ] ?? [] ) !== $snapshot ) {
 				// Changed during the provider wait: that edit owns the field.
+				$open = true;
 				++$result['skipped'];
 				continue;
 			}
@@ -402,6 +478,7 @@ final class MetaTranslator {
 			$state = $this->write( $translation_id, $key, $kept ? \PerfLocale\Resync\SaveProbe::as_user( $restored ) : $restored, $target_rows[ $key ], $snapshot );
 
 			if ( 'conflict' === $state ) {
+				$open = true;
 				++$result['skipped'];
 				continue;
 			}
@@ -433,14 +510,14 @@ final class MetaTranslator {
 			do_action( 'perflocale/mt/meta_translated', $translation_id, $written, $source_id );
 		}
 
-		if ( $errors === [] && $result['failed'] === 0 ) {
-			// A clean run clears an old failure breadcrumb.
-			delete_post_meta( $translation_id, self::ERRORS_META_KEY );
+		if ( $errors === [] && $result['failed'] === 0 && ! $open ) {
+			// A clean run that settled every key clears an old failure breadcrumb.
+			self::store_errors( $translation_id, [], $start );
 		}
 
 		if ( $errors !== [] ) {
 			$result['errors'] = $errors;
-			$this->record_errors( $translation_id, $errors );
+			$this->record_errors( $translation_id, $errors, $open, $start );
 
 			/**
 			 * Fires when meta values failed to machine-translate; the post translation is unaffected.
@@ -522,25 +599,97 @@ final class MetaTranslator {
 	 * @return void
 	 */
 	public static function record_meta_errors( int $post_id, array $errors ): void {
-		if ( $post_id <= 0 || $errors === [] ) {
-			return;
+		if ( $post_id > 0 && $errors !== [] ) {
+			self::store_errors( $post_id, $errors, [] );
 		}
-
-		$existing = get_post_meta( $post_id, self::ERRORS_META_KEY, true );
-		$lines    = array_merge( is_array( $existing ) ? array_filter( $existing, 'is_string' ) : [], array_map( 'strval', $errors ) );
-
-		update_post_meta( $post_id, self::ERRORS_META_KEY, wp_slash( array_values( array_unique( array_map( 'sanitize_text_field', $lines ) ) ) ) );
 	}
 
 	/**
-	 * Store the failure breadcrumb on the translation.
+	 * Store the failure breadcrumb on the translation: the lines this run started with are replaced when it settled every
+	 * other key, else added to. Lines another run wrote meanwhile always stay.
 	 *
-	 * @param int      $translation_id Translation post ID.
-	 * @param string[] $errors         Error strings.
+	 * @param int                $translation_id Translation post ID.
+	 * @param string[]           $errors         Error strings.
+	 * @param bool               $open           A key the run did not settle (its old lines stay).
+	 * @param array<int, string> $start          The lines at the run's start (crumb_lines()); none when that read failed.
 	 * @return void
 	 */
-	private function record_errors( int $translation_id, array $errors ): void {
-		update_post_meta( $translation_id, self::ERRORS_META_KEY, wp_slash( array_map( 'sanitize_text_field', $errors ) ) );
+	private function record_errors( int $translation_id, array $errors, bool $open, array $start ): void {
+		self::store_errors( $translation_id, $errors, $open ? [] : $start );
+	}
+
+	/**
+	 * A breadcrumb's lines read past the cache, or null when the read failed.
+	 *
+	 * @param int $post_id Translation post ID.
+	 * @return array{0: list<string>, 1: ?string}|null Lines and the row as stored (null: no row).
+	 */
+	private static function crumb( int $post_id ): ?array {
+		$now = self::read_rows( $post_id, [ self::ERRORS_META_KEY ] );
+
+		if ( null === $now ) {
+			return null;
+		}
+
+		$stored = $now[ self::ERRORS_META_KEY ][0] ?? null;
+		$lines  = null === $stored ? [] : maybe_unserialize( $stored );
+
+		return [ array_values( array_filter( is_array( $lines ) ? $lines : [ $lines ], static fn( mixed $line ): bool => is_string( $line ) && '' !== $line ) ), $stored ];
+	}
+
+	/**
+	 * Write the breadcrumb bound to its row as read now: drop $drop, add $errors; a row changed since is read again. A
+	 * failed read writes nothing, so old lines are never taken for none.
+	 *
+	 * @param int                $post_id Translation post ID.
+	 * @param string[]           $errors  Error strings to add.
+	 * @param array<int, string> $drop    Lines to remove (the run's start lines it settled).
+	 * @return void
+	 */
+	private static function store_errors( int $post_id, array $errors, array $drop ): void {
+		global $wpdb;
+
+		$errors = array_map( 'sanitize_text_field', array_map( 'strval', $errors ) );
+
+		for ( $try = 0; $try < 3; ++$try ) {
+			$crumb = self::crumb( $post_id );
+
+			if ( null === $crumb || ! $wpdb instanceof \wpdb ) {
+				return;
+			}
+
+			[ $old, $stored ] = $crumb;
+
+			$lines = array_values( array_unique( array_merge( array_values( array_diff( $old, $drop ) ), $errors ) ) );
+
+			if ( $lines === $old ) {
+				return;
+			}
+
+			// wp_slash: the meta API unslashes $value, never $prev_value.
+			if ( null === $stored ) {
+				$done = add_post_meta( $post_id, self::ERRORS_META_KEY, wp_slash( $lines ), true );
+			} elseif ( [] === $lines ) {
+				$sql = $wpdb->prepare( 'DELETE FROM %i WHERE post_id = %d AND meta_key = %s AND meta_value = %s', $wpdb->postmeta, $post_id, self::ERRORS_META_KEY, $stored );
+
+				if ( ! is_string( $sql ) ) {
+					return;
+				}
+
+				// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.NotPrepared -- $sql is the prepare() result: one DELETE bound to the value read; the cache is dropped below.
+				$done = $wpdb->query( $sql );
+				$done = is_int( $done ) && $done > 0;
+			} else {
+				$done = update_post_meta( $post_id, self::ERRORS_META_KEY, wp_slash( $lines ), maybe_unserialize( $stored ) );
+			}
+
+			wp_cache_delete( $post_id, 'post_meta' );
+
+			// A changed row (or a lost reply that already wrote it) is read again.
+			if ( false !== $done ) {
+				return;
+			}
+		}
 	}
 
 	/**
@@ -657,7 +806,7 @@ final class MetaTranslator {
 			return 'unchanged';
 		}
 
-		$now = $this->read_rows( $post_id, [ $key ] );
+		$now = self::read_rows( $post_id, [ $key ] );
 
 		if ( null === $now ) {
 			return 'failed';
@@ -690,7 +839,7 @@ final class MetaTranslator {
 	 * @return array<string, array<int, string|null>>|null Raw meta_value rows per key in
 	 *                                                      meta_id order; null when the read failed.
 	 */
-	private function read_rows( int $post_id, array $keys ): ?array {
+	private static function read_rows( int $post_id, array $keys ): ?array {
 		global $wpdb;
 
 		if ( ! $wpdb instanceof \wpdb ) {
@@ -700,11 +849,12 @@ final class MetaTranslator {
 		$keys = array_map( 'strval', array_values( $keys ) );
 		$in   = implode( ', ', array_fill( 0, count( $keys ), '%s' ) );
 
-		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.InterpolatedNotPrepared, WordPress.DB.PreparedSQLPlaceholders.ReplacementsWrongNumber -- Must see current rows, not the post_meta cache; $in is one %s per key.
-		$rows = $wpdb->get_results( $wpdb->prepare( "SELECT meta_key, meta_value FROM %i WHERE post_id = %d AND meta_key IN ({$in}) ORDER BY meta_id ASC", array_merge( [ $wpdb->postmeta, $post_id ], $keys ) ), ARRAY_A );
+		require_once __DIR__ . '/../Translation/SourceTrust.php';
 
-		// get_results() returns an empty array for a failed query too.
-		if ( ! is_array( $rows ) || '' !== $wpdb->last_error ) {
+		// phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared, WordPress.DB.PreparedSQLPlaceholders.ReplacementsWrongNumber -- $in is one %s per key.
+		$rows = \PerfLocale\Translation\SourceTrust::stored_rows( $wpdb->prepare( "SELECT meta_key, meta_value FROM %i WHERE post_id = %d AND meta_key IN ({$in}) ORDER BY meta_id ASC", array_merge( [ $wpdb->postmeta, $post_id ], $keys ) ) );
+
+		if ( null === $rows ) {
 			return null;
 		}
 

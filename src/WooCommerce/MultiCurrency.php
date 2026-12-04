@@ -43,6 +43,27 @@ final class MultiCurrency {
 	public static array $pay_frames = [];
 
 	/**
+	 * Whether WooCommerce's flat-rate [fee] is running on a base-currency cost (run_fee()).
+	 *
+	 * @var bool
+	 */
+	private bool $base_decimals = false;
+
+	/**
+	 * Whether run_fee() is attached (until the package rates are converted).
+	 *
+	 * @var bool
+	 */
+	private bool $fee_hooks = false;
+
+	/**
+	 * Free-shipping method instance => its stored minimum (convert_free_shipping_minimums()).
+	 *
+	 * @var \WeakMap<object, mixed>|null
+	 */
+	private ?\WeakMap $minimums = null;
+
+	/**
 	 * Register WooCommerce hooks.
 	 *
 	 * @return void
@@ -69,19 +90,18 @@ final class MultiCurrency {
 		// Shipping and fixed coupon amounts are stored in the base currency and bypass convert_price().
 		// Cart fees added by other plugins stay in the base currency: no accumulation-safe filter scales them.
 		add_filter( 'woocommerce_package_rates', [ $this, 'convert_shipping_rates' ], 100 );
+		// A flat-rate formula's constants are in the base currency, so its [cost] is too; the result is converted above.
+		add_filter( 'woocommerce_evaluate_shipping_cost_args', [ $this, 'unconvert_shipping_cost_args' ] );
+		// Free shipping compares its stored minimum with the converted subtotal.
+		add_action( 'woocommerce_load_shipping_methods', [ $this, 'convert_free_shipping_minimums' ] );
 		add_filter( 'woocommerce_cart_shipping_packages', [ $this, 'add_currency_to_shipping_packages' ] );
 		add_filter( 'woocommerce_coupon_get_amount', [ $this, 'convert_coupon_amount' ], 10, 2 );
 
-		// Coupons re-applied to an existing order use the order's rate; late, to bind the object WooCommerce applies.
-		add_filter(
-			'woocommerce_order_recalculate_coupons_coupon_object',
-			static function ( $coupon, $code = '', $item = null, $order = null ) {
-				require_once __DIR__ . '/OrderCouponRate.php';
-				return OrderCouponRate::bind( $coupon, $code, $item, $order );
-			},
-			1000,
-			4
-		);
+		// Checkout writes the cart's pricing into the order: drop its rate stamp first, stamp it last (OrderCouponRate).
+		foreach ( [ 'woocommerce_checkout_create_order', 'woocommerce_store_api_checkout_update_order_meta' ] as $hook ) {
+			add_action( $hook, [ OrderCouponRate::class, 'unstamp' ], PHP_INT_MIN, 1 );
+			add_action( $hook, [ $this, 'stamp_order' ], PHP_INT_MAX, 1 );
+		}
 
 		// WC_Discounts compares spend limits, stored in the base currency, with the converted cart total.
 		add_filter( 'woocommerce_coupon_get_minimum_amount', [ $this, 'convert_coupon_threshold' ], 10, 2 );
@@ -102,45 +122,29 @@ final class MultiCurrency {
 		// The rate memo is per language; a rendering window (order email, with_language()) fires this on open and close.
 		add_action( 'perflocale/language/overridden', [ $this, 'forget_rate' ], 10, 0 );
 
-		// Paying an existing order: currency and decimals follow that order, armed before WooCommerce's first load.
-		add_action( 'before_woocommerce_pay', static fn() => self::pay_frame()::open_get(), PHP_INT_MIN, 0 );
-		add_filter(
-			'rest_request_before_callbacks',
-			static function ( $response, $handler = [], $request = null ) {
-				$cb  = is_array( $handler ) ? ( $handler['callback'] ?? null ) : null;
-				$obj = is_array( $cb ) ? ( $cb[0] ?? null ) : null;
-
-				// is_a() on an object never autoloads: other REST requests load nothing.
-				if ( is_object( $obj ) && is_a( $obj, 'Automattic\\WooCommerce\\StoreApi\\Routes\\V1\\CheckoutOrder' ) ) {
-					self::pay_frame()::arm_rest( $request );
-				} elseif ( is_object( $obj ) && is_a( $obj, 'WC_REST_Paypal_Buttons_Controller' ) && 'create_order' === ( $cb[1] ?? null ) ) {
-					self::pay_frame()::arm_paypal_buttons( $request );
-				}
-
-				return $response;
-			},
-			10,
-			3
-		);
-		add_action(
-			'woocommerce_api_request',
-			static function ( $api ) {
-				if ( 'wc_gateway_paypal' === $api ) {
-					self::pay_frame()::arm_ipn();
-				}
-			},
-			PHP_INT_MIN
-		);
+		// Paying or pricing an existing order, on every request (plugin load cannot tell every REST one); nothing loads until one fires.
+		// Coupons re-applied to an existing order use the order's rate; late, to bind the object WooCommerce applies.
+		add_filter( 'woocommerce_order_recalculate_coupons_coupon_object', [ OrderCouponRate::class, 'bind' ], 1000, 4 );
+		add_filter( 'rest_request_before_callbacks', [ OrderPayRoutes::class, 'rest' ], 10, 3 );
 
 		// phpcs:disable WordPress.Security.NonceVerification -- Route signals only; WooCommerce checks the nonce and key.
+		// PayPal IPN: the wc-api query var (query, body or path; WP also matches the path decoded).
+		$uri = $_SERVER['REQUEST_URI'] ?? ''; // phpcs:ignore WordPress.Security.ValidatedSanitizedInput -- Compared with a literal.
+
+		if ( isset( $_GET['wc-api'] ) || isset( $_POST['wc-api'] ) || ( is_string( $uri ) && false !== stripos( rawurldecode( $uri ), 'wc-api' ) ) ) {
+			add_action( 'woocommerce_api_request', [ OrderPayRoutes::class, 'api' ], PHP_INT_MIN );
+		}
+
 		if ( isset( $_POST['woocommerce_pay'] ) ) {
 			// WooCommerce's pay_action runs on wp 20 and exits on success.
-			add_action( 'wp', static fn() => self::pay_frame()::open_post(), 19, 0 );
-			add_action( 'wp', static fn() => self::pay_frame()::close_post(), 21, 0 );
+			add_action( 'wp', [ OrderPayFrame::class, 'open_post' ], 19, 0 );
+			add_action( 'wp', [ OrderPayFrame::class, 'close_post' ], 21, 0 );
 		}
 
 		if ( isset( $_GET['key'] ) ) {
-			// Order-received page: the order shows at its own currency's decimals (static callables: the class loads only when they fire).
+			// Order-pay page: WooCommerce loads the order only with its key.
+			add_action( 'before_woocommerce_pay', [ OrderPayFrame::class, 'open_get' ], PHP_INT_MIN, 0 );
+			// Order-received page: the order shows at its own currency's decimals.
 			add_action( 'woocommerce_before_template_part', [ OrderPayFrame::class, 'on_template' ], PHP_INT_MIN, 4 );
 			add_action( 'woocommerce_after_template_part', [ OrderPayFrame::class, 'after_thankyou' ], PHP_INT_MAX, 1 );
 			add_filter( 'pre_render_block', [ OrderPayFrame::class, 'on_block' ], PHP_INT_MAX, 2 );
@@ -156,14 +160,14 @@ final class MultiCurrency {
 	}
 
 	/**
-	 * Load the pay-frame class (cold: pay routes only).
+	 * Stamp the rate that priced the order at checkout (OrderCouponRate::stamp()); a method, not a closure, for page views.
 	 *
-	 * @return class-string<OrderPayFrame>
+	 * @internal Checkout hook callback.
+	 * @param mixed $order Order checkout is filling.
+	 * @return void
 	 */
-	private static function pay_frame(): string {
-		require_once __DIR__ . '/OrderPayFrame.php';
-
-		return OrderPayFrame::class;
+	public function stamp_order( $order ): void {
+		OrderCouponRate::stamp( $order, $this );
 	}
 
 	/**
@@ -282,6 +286,10 @@ final class MultiCurrency {
 	public function filter_price_decimals( $decimals ): int {
 		$decimals = is_numeric( $decimals ) ? (int) $decimals : 2;
 
+		if ( $this->base_decimals ) {
+			return $decimals;
+		}
+
 		// Bound: the order currency's decimals. Armed but unbound: the store setting, so a load never drops a digit.
 		$frame = [] !== self::$pay_frames ? OrderPayFrame::top() : null;
 
@@ -357,21 +365,31 @@ final class MultiCurrency {
 	/**
 	 * Convert a product price using the exchange rate for the current language.
 	 *
-	 * WooCommerce passes null for an unset sale price.
-	 *
-	 * @param mixed       $price Raw price string (or null).
+	 * @param mixed       $price Price (null for an unset sale price).
 	 * @param \WC_Product $product WooCommerce product.
 	 * @return string Converted price string.
 	 */
 	public function convert_price( mixed $price, \WC_Product $product ): string {
-		if ( ! is_string( $price ) || $price === '' ) {
-			return (string) ( $price ?? '' );
+		return $this->converted( $price );
+	}
+
+	/**
+	 * A price in the active currency: any number, also an int or float another plugin's filter returned.
+	 *
+	 * Anything else ('' or null for an unset price) passes through as text.
+	 *
+	 * @param mixed $price Price.
+	 * @return string
+	 */
+	private function converted( mixed $price ): string {
+		if ( ! is_numeric( $price ) ) {
+			return is_scalar( $price ) ? (string) $price : '';
 		}
 
 		$rate = $this->get_exchange_rate();
 
 		if ( $rate === 1.0 ) {
-			return $price;
+			return (string) $price;
 		}
 
 		return (string) self::convert_amount( (float) $price, $rate );
@@ -387,6 +405,12 @@ final class MultiCurrency {
 	 * @return array<string, \WC_Shipping_Rate>
 	 */
 	public function convert_shipping_rates( $rates ) {
+		// The package's formulas have run.
+		if ( $this->fee_hooks ) {
+			$this->fee_hooks = false;
+			remove_filter( 'pre_do_shortcode_tag', [ $this, 'run_fee' ], PHP_INT_MAX );
+		}
+
 		if ( ( is_admin() && ! wp_doing_ajax() ) || ! is_array( $rates ) ) {
 			return $rates;
 		}
@@ -416,6 +440,120 @@ final class MultiCurrency {
 		}
 
 		return $rates;
+	}
+
+	/**
+	 * A flat-rate cost formula's [cost] (the converted package or class subtotal) in the base currency.
+	 *
+	 * Same context and rate as convert_shipping_rates(), which converts the formula's result once.
+	 *
+	 * @param mixed $args Formula arguments: cost, qty, weight.
+	 * @return mixed
+	 */
+	public function unconvert_shipping_cost_args( $args ) {
+		if ( ( is_admin() && ! wp_doing_ajax() ) || ! is_array( $args ) || ! isset( $args['cost'] ) || ! is_numeric( $args['cost'] ) ) {
+			return $args;
+		}
+
+		$rate = $this->get_exchange_rate();
+
+		if ( $rate === 1.0 ) {
+			return $args;
+		}
+
+		// Fixed notation: WooCommerce's formula math reads no exponent ("1.0E-5").
+		$args['cost'] = rtrim( rtrim( sprintf( '%.12F', (float) $args['cost'] / $rate ), '0' ), '.' );
+
+		if ( ! $this->fee_hooks ) {
+			$this->fee_hooks = true;
+			add_filter( 'pre_do_shortcode_tag', [ $this, 'run_fee' ], PHP_INT_MAX, 4 );
+		}
+
+		return $args;
+	}
+
+	/**
+	 * Run WooCommerce's flat-rate [fee] on that base cost with the base currency's decimals, as do_shortcode_tag() runs
+	 * it; the decimals are restored on every exit (a throw, a nested [fee]).
+	 *
+	 * Last priority: a shortcode another filter answered is left to that answer.
+	 *
+	 * @param mixed               $out  Short-circuit value; false lets the shortcode run.
+	 * @param string              $tag  Shortcode tag.
+	 * @param array<mixed>|string $attr Shortcode attributes.
+	 * @param mixed               $m    The shortcode's regex match.
+	 * @return mixed
+	 */
+	public function run_fee( $out, $tag = '', $attr = [], $m = [] ) {
+		global $shortcode_tags;
+
+		$callback = is_array( $shortcode_tags ) ? ( $shortcode_tags['fee'] ?? null ) : null;
+
+		if ( false !== $out || 'fee' !== $tag || ! is_array( $callback ) || ! is_object( $callback[0] ?? null ) || ! is_a( $callback[0], 'WC_Shipping_Method' ) || ! is_callable( $callback ) || $this->get_exchange_rate() === 1.0 ) {
+			return $out;
+		}
+
+		$m   = is_array( $m ) ? $m : [];
+		$was = $this->base_decimals;
+
+		$this->base_decimals = true;
+
+		try {
+			$output = \PerfLocale\Util\Scalar::str( $m[1] ?? '' ) . \PerfLocale\Util\Scalar::str( call_user_func( $callback, $attr, $m[5] ?? null, $tag ) ) . \PerfLocale\Util\Scalar::str( $m[6] ?? '' );
+		} finally {
+			$this->base_decimals = $was;
+		}
+
+		/** This filter is documented in wp-includes/shortcodes.php */
+		return apply_filters( 'do_shortcode_tag', $output, $tag, $attr, $m ); // phpcs:ignore WordPress.NamingConventions.PrefixAllGlobals.NonPrefixedHooknameFound -- Core's filter, applied as do_shortcode_tag() does.
+	}
+
+	/**
+	 * The free-shipping minimums of the methods loaded for a cart package, in the active currency.
+	 *
+	 * The instance property, never the option: settings screens and the REST API show and save the stored amount.
+	 *
+	 * @param mixed $package The package the methods were loaded for (empty: not a cart calculation).
+	 * @return void
+	 */
+	public function convert_free_shipping_minimums( $package = [] ): void {
+		if ( empty( $package ) || ( is_admin() && ! wp_doing_ajax() ) || ! function_exists( 'WC' ) ) {
+			return;
+		}
+
+		$rate             = $this->get_exchange_rate();
+		$this->minimums ??= new \WeakMap();
+		$wc               = WC();
+		$shipping         = is_object( $wc ) && method_exists( $wc, 'shipping' ) ? $wc->shipping() : null;
+		$methods          = is_object( $shipping ) && method_exists( $shipping, 'get_shipping_methods' ) ? $shipping->get_shipping_methods() : [];
+
+		foreach ( is_array( $methods ) ? $methods : [] as $method ) {
+			if ( ! is_object( $method ) || ! self::is_free_shipping( $method ) || ! property_exists( $method, 'min_amount' ) ) {
+				continue;
+			}
+
+			// From the stored amount each time: a method loaded again is not scaled twice.
+			if ( ! isset( $this->minimums[ $method ] ) ) {
+				$this->minimums[ $method ] = $method->min_amount;
+			}
+
+			$min = $this->minimums[ $method ];
+
+			// '' or 0: no minimum.
+			if ( is_numeric( $min ) && (float) $min > 0 ) {
+				$method->min_amount = 1.0 === $rate ? $min : self::convert_amount( (float) $min, $rate );
+			}
+		}
+	}
+
+	/**
+	 * Whether a shipping method is WooCommerce's Free Shipping (or its legacy one).
+	 *
+	 * @param object $method Shipping method.
+	 * @return bool
+	 */
+	private static function is_free_shipping( object $method ): bool {
+		return is_a( $method, 'WC_Shipping_Free_Shipping' ) || is_a( $method, 'WC_Shipping_Legacy_Free_Shipping' );
 	}
 
 	/**
@@ -540,17 +678,7 @@ final class MultiCurrency {
 	 * @return string Converted price.
 	 */
 	public function convert_variation_prices( mixed $price, \WC_Product $variation, \WC_Product $variable ): string {
-		if ( ! is_string( $price ) || $price === '' ) {
-			return (string) ( $price ?? '' );
-		}
-
-		$rate = $this->get_exchange_rate();
-
-		if ( $rate === 1.0 ) {
-			return $price;
-		}
-
-		return (string) self::convert_amount( (float) $price, $rate );
+		return $this->converted( $price );
 	}
 
 	/**
@@ -659,6 +787,34 @@ final class MultiCurrency {
 	}
 
 	/**
+	 * Whether a settings writer may store a row's rate: another currency at exactly 1 only with Manual, or as the
+	 * placeholder auto-sync replaces (never priced meanwhile, load_currencies()).
+	 *
+	 * @param float|null $rate      Rate to store (rate_to_store()).
+	 * @param bool       $manual    Manual ticked.
+	 * @param bool       $auto_sync Auto-sync on.
+	 * @param string     $code      The row's currency.
+	 * @param string     $base      Store currency.
+	 * @return bool
+	 */
+	public static function meant_rate( ?float $rate, bool $manual, bool $auto_sync, string $code, string $base ): bool {
+		return 1.0 !== $rate || $manual || $auto_sync || $code === $base;
+	}
+
+	/**
+	 * The store currency a row's rate was set for; the store currency now for a row without one.
+	 *
+	 * @param array<mixed> $data Currency row.
+	 * @param string       $base Store currency now.
+	 * @return string
+	 */
+	public static function row_base( array $data, string $base ): string {
+		$row = $data['base_currency'] ?? null;
+
+		return is_string( $row ) && 1 === preg_match( '/^[A-Z]{3}$/', $row ) ? $row : $base;
+	}
+
+	/**
 	 * Load the currency rows from `perflocale_settings.wc_currencies`; empty without the settings service.
 	 *
 	 * @internal Also read by OrderCouponRate.
@@ -717,18 +873,17 @@ final class MultiCurrency {
 			$code        = sanitize_text_field( (string) $data['currency_code'] );
 
 			// An unusable stored rate counts as 1.0, an unusable synced one as no synced rate.
-			$rate = self::usable_rate( $data['exchange_rate'] ?? 1.0 ) ?? 1.0;
+			$rate   = self::usable_rate( $data['exchange_rate'] ?? 1.0 ) ?? 1.0;
+			$synced = $auto_sync_on && ! $manual_rate ? self::synced_rate( $auto_rates, $last_sync, $slug_key, $code, $base_currency ) : null;
 
-			if ( $auto_sync_on && ! $manual_rate ) {
-				$synced = self::synced_rate( $auto_rates, $last_sync, $slug_key, $code, $base_currency );
-
-				// No synced rate and the 1.0 placeholder: the language keeps the store currency (SiteHealth::fx_unpriced()).
-				if ( null === $synced && 1.0 === $rate && $code !== $base_currency ) {
-					continue;
-				}
-
-				$rate = $synced ?? $rate;
+			// Another currency at the 1.0 default, no synced rate and no Manual: the language keeps the store currency
+			// in every mode (SiteHealth::fx_unpriced()); a 1:1 peg is set with Manual. So does a rate set for another
+			// store currency (CurrencyRebased::rebased_codes()) until a sync or a save gives one for this store currency.
+			if ( null === $synced && $code !== $base_currency && ( ( 1.0 === $rate && ! $manual_rate ) || ( '' !== $base_currency && self::row_base( $data, $base_currency ) !== $base_currency ) ) ) {
+				continue;
 			}
+
+			$rate = $synced ?? $rate;
 
 			// The base currency is 1:1 and sync skips it, so a rate here is stale; after the merge, it overrides both sources.
 			if ( $base_currency !== '' && $code === $base_currency ) {

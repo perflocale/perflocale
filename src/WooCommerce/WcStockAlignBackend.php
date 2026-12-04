@@ -94,6 +94,15 @@ final class WcStockAlignBackend implements StockAlignBackend {
 	private ?object $handle = null;
 
 	/**
+	 * CONNECTION_ID() of the session that writes the stock rows, as the decimal string the server sent ('' while no
+	 * locks are held). Every stock write names it, so wpdb's resend after a lost reply runs on a new session and
+	 * matches nothing.
+	 *
+	 * @var string
+	 */
+	private string $session = '';
+
+	/**
 	 * The alignment epoch value this alignment wrote (StockChangeLock::ALIGNED), until settle().
 	 *
 	 * @var string|null
@@ -130,8 +139,14 @@ final class WcStockAlignBackend implements StockAlignBackend {
 
 		$this->locked_groups = $groups;
 
-		$this->late   = false;
-		$this->handle = StockChangeLock::handle();
+		$this->late    = false;
+		$this->handle  = StockChangeLock::handle();
+		$this->session = self::session();
+
+		if ( '' === $this->session ) {
+			$this->release( $ids );
+			return false;
+		}
 
 		// Before any read: a change a reconnect hid from the slots sees this alignment by the epoch.
 		if ( ! $this->bump( $groups ) ) {
@@ -247,6 +262,7 @@ final class WcStockAlignBackend implements StockAlignBackend {
 			$this->locked_groups = [];
 			$this->locked_at     = 0;
 			$this->late          = false;
+			$this->session       = '';
 			$this->handle        = null;
 			$this->gen           = null;
 			$this->epoch         = null;
@@ -651,6 +667,38 @@ final class WcStockAlignBackend implements StockAlignBackend {
 	}
 
 	/**
+	 * CONNECTION_ID() of the connection that writes the postmeta table, '' when not proved (no answer, an error or a
+	 * throw). It names the table so a dataset router (HyperDB) sends it where the stock UPDATE goes; kept as the
+	 * server's digits, since a 32-bit int cannot hold every id.
+	 *
+	 * @return string
+	 */
+	private static function session(): string {
+		try {
+			$db  = self::writer();
+			$sql = $db->prepare( 'SELECT /* pfl-writer */ CAST(CONNECTION_ID() AS CHAR) FROM %i LIMIT 1', $db->postmeta );
+			$id  = is_string( $sql ) ? $db->get_var( $sql ) : null; // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.NotPrepared -- A session function, prepared above.
+		} catch ( \Throwable $e ) {
+			return '';
+		}
+
+		return '' === self::db_error() ? self::session_id( $id ) : '';
+	}
+
+	/**
+	 * A positive connection id as decimal digits from the driver's answer, else ''. Mixed: a drop-in with native
+	 * numeric results answers an int whatever wpdb documents.
+	 *
+	 * @param mixed $id The answer.
+	 * @return string
+	 */
+	private static function session_id( mixed $id ): string {
+		$id = is_int( $id ) && $id > 0 ? (string) $id : $id;
+
+		return is_string( $id ) && \PerfLocale\Helper::is_ascii_digits( $id ) && '' !== ltrim( $id, '0' ) ? $id : '';
+	}
+
+	/**
 	 * The global wpdb, its reads sent to the primary (HyperDB/LudicrousDB); a proxy routes `pfl-writer` statements.
 	 *
 	 * @return \wpdb
@@ -839,7 +887,7 @@ final class WcStockAlignBackend implements StockAlignBackend {
 			throw new StockWriteFailed( '', false, true );
 		}
 
-		$done = $wpdb->query( $sql . (string) $wpdb->prepare( ' AND meta_value = %s', $raw ) );
+		$done = $wpdb->query( $sql . (string) $wpdb->prepare( ' AND meta_value = %s', $raw ) . ( '' !== $this->session ? ' AND CONNECTION_ID() = ' . $this->session : '' ) );
 		// phpcs:enable WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.NotPrepared, PluginCheck.Security.DirectDB.UnescapedDBParameter
 
 		if ( false === $done || '' !== self::db_error() ) {

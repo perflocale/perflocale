@@ -901,11 +901,15 @@ final class TranslatePressContentRebuilder {
 	 * @return array{0: int, 1: int, 2: list<array{0: list<int|string>, 1: string}>}|null Offset and length of the JSON, and the text values with their paths.
 	 */
 	private function block_json( string $comment ): ?array {
-		if ( ! str_contains( $comment, '{' ) || ! preg_match( '~^<!--\s++wp:(?:[a-z][a-z0-9_-]*+/)?[a-z][a-z0-9_-]*+\s++(\{(?:(?:[^}]++|}++(?=})|(?!}\s++/?-->).)*+)?\})\s++/?-->$~s', $comment, $match, PREG_OFFSET_CAPTURE ) ) {
+		// The whole comment must be one opener or void delimiter as the loaded core reads it, with attributes core decodes.
+		$token = str_contains( $comment, '{' ) ? \PerfLocale\Util\BlockGrammar::one( $comment ) : null;
+
+		if ( null === $token || $token['closer'] || null === $token['json'] || null === $token['attrs'] ) {
 			return null;
 		}
 
-		$attributes = json_decode( $match[1][0] );
+		$json       = substr( $comment, $token['json'][0], $token['json'][1] - $token['json'][0] );
+		$attributes = json_decode( $json );
 
 		if ( ! $attributes instanceof \stdClass ) {
 			return null;
@@ -914,7 +918,7 @@ final class TranslatePressContentRebuilder {
 		$leaves = [];
 		self::text_leaves( $attributes, [], 0, $leaves );
 
-		return $leaves === [] ? null : [ $match[1][1], strlen( $match[1][0] ), $leaves ];
+		return $leaves === [] ? null : [ $token['json'][0], strlen( $json ), $leaves ];
 	}
 
 	/**

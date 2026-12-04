@@ -169,6 +169,11 @@
 	word-break: break-word;
 }
 
+.perflocale-str-original--empty {
+	font-style: italic;
+	color: #646970;
+}
+
 .perflocale-str-original--has-ph {
 	/* `display: inline-block` so the left-border + background wrap as one
 	   continuous block when the source spans multiple lines, instead of

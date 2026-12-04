@@ -72,7 +72,17 @@ final class HreflangManager {
 
 		if ( $current && ! empty( $current->locale ) ) {
 			// BCP 47, the same form as hreflang.
-			$lang     = \PerfLocale\Helper::format_locale_as_bcp47( (string) $current->locale );
+			$lang = \PerfLocale\Helper::format_locale_as_bcp47( (string) $current->locale );
+
+			if ( has_filter( 'perflocale/seo/html_lang' ) ) {
+				require_once __DIR__ . '/LangFilters.php';
+				$lang = LangFilters::html_lang( $lang, $current );
+
+				if ( null === $lang ) {
+					return $output;
+				}
+			}
+
 			$new_attr = 'lang="' . esc_attr( $lang ) . '"';
 
 			if ( str_contains( $output, 'lang="' ) ) {

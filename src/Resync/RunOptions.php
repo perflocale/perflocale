@@ -45,6 +45,8 @@ final class RunOptions {
 	 * @param bool          $dry_run         An estimate: nothing is written or sent.
 	 * @param \Closure|null $before_request Asked before each provider request with the count so far; false stops the pair. Null: no clock.
 	 * @param int           $post_bound      Most text bytes a post the pair reads may hold (base included); PHP_INT_MAX: no bound.
+	 * @param bool          $record_only     Only a pair with no state row and no Outdated flag is recorded; nothing else is written.
+	 * @param bool          $start_now       "Start from now": a pair with no base records the current source as its start (state only).
 	 * @phpstan-param (\Closure(int): bool)|null $before_request
 	 */
 	public function __construct(
@@ -60,7 +62,9 @@ final class RunOptions {
 		public readonly ?int $mt_budget = null,
 		public readonly bool $dry_run = false,
 		public readonly ?\Closure $before_request = null,
-		public readonly int $post_bound = PHP_INT_MAX
+		public readonly int $post_bound = PHP_INT_MAX,
+		public readonly bool $record_only = false,
+		public readonly bool $start_now = false
 	) {
 		$this->threshold = in_array( $threshold, self::THRESHOLDS, true ) ? $threshold : 100;
 	}
@@ -69,16 +73,36 @@ final class RunOptions {
 	 * The hash of the options that shape a proposal (a held proposal is the same only when it matches).
 	 * Context joins it only in machine mode with context on, so hashes without context stay stable.
 	 *
-	 * @param array<string, mixed> $context The context settings: `mode`, `neighbours`, `previous`, `max_chars`; [] for none.
+	 * @param array<string, mixed> $context    The context settings: `mode`, `neighbours`, `previous`, `max_chars`; [] for none.
+	 * @param array<string, mixed> $thresholds The pair's {@see ResyncSettings::pair_thresholds()}; values that differ from the run's count.
 	 * @return string
 	 */
-	public function options_hash( array $context = [] ): string {
+	public function options_hash( array $context = [], array $thresholds = [] ): string {
 		$shape = [
 			'machine'         => $this->machine,
 			'threshold'       => $this->threshold,
 			'keep_exceptions' => $this->keep_exceptions,
 			'fields'          => $this->fields,
 		];
+
+		$off = [];
+
+		foreach ( [ 'content', 'title', 'excerpt' ] as $field ) {
+			if ( isset( $thresholds[ $field ] ) && $thresholds[ $field ] !== $this->threshold ) {
+				$off[ $field ] = $thresholds[ $field ];
+			}
+		}
+
+		foreach ( (array) ( $thresholds['meta'] ?? [] ) as $key => $value ) {
+			if ( $value !== $this->threshold ) {
+				$off[ 'meta:' . $key ] = $value;
+			}
+		}
+
+		if ( [] !== $off ) {
+			ksort( $off, SORT_STRING );
+			$shape['thresholds'] = $off;
+		}
 
 		$mode = $context['mode'] ?? 'off';
 

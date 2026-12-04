@@ -220,6 +220,11 @@ final class PerfLocaleYoastSitemap {
 		// Active languages only: find_by_slug() also resolves deactivated languages.
 		$slug_map = $this->lang_repo()->get_slug_map();
 
+		// Protected and noindex siblings stay out, as in Yoast's own sitemap.
+		$skip = $object_type === \PerfLocale\Enum\ObjectType::Post
+			? \PerfLocale\Seo\IndexableSibling::sitemap_skips( $links, static fn( int $id ): bool => class_exists( 'WPSEO_Meta' ) && '1' === \WPSEO_Meta::get_value( 'meta-robots-noindex', $id ) )
+			: [];
+
 		$xml   = '';
 		$count = 0;
 
@@ -233,7 +238,7 @@ final class PerfLocaleYoastSitemap {
 				continue;
 			}
 
-			if ( $object_type === \PerfLocale\Enum\ObjectType::Post && \PerfLocale\Helper::is_seo_excluded( (int) $link->object_id ) ) {
+			if ( isset( $skip[ (int) $link->object_id ] ) || ( $object_type === \PerfLocale\Enum\ObjectType::Post && \PerfLocale\Helper::is_seo_excluded( (int) $link->object_id ) ) ) {
 				continue;
 			}
 

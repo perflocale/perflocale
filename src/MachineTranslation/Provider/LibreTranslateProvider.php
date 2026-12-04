@@ -37,6 +37,13 @@ final class LibreTranslateProvider extends AbstractProvider {
 	/**
 	 * {@inheritDoc}
 	 */
+	protected function pace_key(): string {
+		return 'mt_libre_chars_per_minute';
+	}
+
+	/**
+	 * {@inheritDoc}
+	 */
 	public function is_configured(): bool {
 		return (string) $this->settings->get( 'mt_libre_url' ) !== '';
 	}
@@ -67,8 +74,10 @@ final class LibreTranslateProvider extends AbstractProvider {
 	 * @throws \RuntimeException When the LibreTranslate API returns an unexpected response or all retries fail.
 	 */
 	public function translate( string $text, string $source_lang, string $target_lang, bool $fast_fail = false, string $format = 'html' ): string {
-		$text = apply_filters( 'perflocale/machine_translation/text_before_send', $text, 'libretranslate', $target_lang );
-		$this->guard_send( \PerfLocale\Util\Utf8::length( \PerfLocale\Util\Scalar::str( $text ) ) );
+		$text = $this->before_send( $text, 'libretranslate', $target_lang );
+
+		$chars = \PerfLocale\Util\Utf8::length( \PerfLocale\Util\Scalar::str( $text ) );
+		$this->guard_send( $chars );
 
 		$base_url = rtrim( (string) $this->settings->get( 'mt_libre_url' ), '/' );
 
@@ -86,7 +95,7 @@ final class LibreTranslateProvider extends AbstractProvider {
 			$body['api_key'] = $api_key;
 		}
 
-		$response = $this->make_request(
+		$response = $this->sized_request(
 			$base_url . '/translate',
 			[
 				'method'  => 'POST',
@@ -95,7 +104,9 @@ final class LibreTranslateProvider extends AbstractProvider {
 				'timeout' => 30,
 			],
 			3,
-			$fast_fail
+			$fast_fail,
+			$chars,
+			'q'
 		);
 
 		$data = $this->decode_json_response( is_string( $response['body'] ) ? $response['body'] : '' );
@@ -122,13 +133,14 @@ final class LibreTranslateProvider extends AbstractProvider {
 	 */
 	public function test_connection(): bool {
 		$url      = $this->settings->get( 'mt_libre_url' );
-		$response = $this->make_request(
+		$response = $this->poll_request(
 			rtrim( is_string( $url ) ? $url : '', '/' ) . '/languages',
 			[
 				'method'  => 'GET',
 				'timeout' => 30,
 			],
-			1
+			1,
+			false
 		);
 
 		foreach ( $this->parse_json_response( is_string( $response['body'] ?? null ) ? $response['body'] : '' ) as $language ) {
@@ -137,7 +149,7 @@ final class LibreTranslateProvider extends AbstractProvider {
 			foreach ( is_array( $language ) ? (array) ( $language['targets'] ?? [] ) : [] as $target ) {
 				// Base codes only: translate() sends base codes.
 				if ( is_string( $target ) && $target !== $source && $this->base_language_code( $source ) === $source && $this->base_language_code( $target ) === $target ) {
-					$this->translate( 'test', $source, $target );
+					\PerfLocale\MachineTranslation\SendGate::within( \PerfLocale\MachineTranslation\SendOrigin::site( 'connection' ), fn() => $this->translate( 'test', $source, $target ) );
 
 					return true;
 				}

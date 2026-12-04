@@ -14,7 +14,7 @@ if ( ! defined( 'ABSPATH' ) ) {
 }
 
 /**
- * Exports post titles, content and excerpts as XLIFF 2.0.
+ * Exports post titles, content (not a page builder's copy) and excerpts as XLIFF 2.0.
  */
 final class XliffExporter {
 
@@ -24,6 +24,13 @@ final class XliffExporter {
 	 * @var int
 	 */
 	private const CHUNK = 100;
+
+	/**
+	 * Posts whose content was left out because a page builder holds their layout: post id => builder name.
+	 *
+	 * @var array<int, string>
+	 */
+	private array $builder_skipped = [];
 
 	/**
 	 * Export posts as XLIFF 2.0 XML string.
@@ -86,6 +93,9 @@ final class XliffExporter {
 				_prime_post_caches( $chunk, false, false );
 			}
 
+			// A page builder's copy in post_content is not exported; a note in the file says where the layout is translated.
+			$owners = \PerfLocale\MachineTranslation\BuilderLayout::owners_by_post( $chunk );
+
 			foreach ( $chunk as $post_id ) {
 				$post = get_post( $post_id );
 
@@ -97,9 +107,25 @@ final class XliffExporter {
 				$writer->writeAttribute( 'id', 'post-' . $post_id );
 				$writer->writeAttribute( 'original', 'post-' . $post_id );
 
+				if ( isset( $owners[ $post_id ] ) ) {
+					$this->builder_skipped[ $post_id ] = $owners[ $post_id ];
+					$writer->startElement( 'notes' );
+					$writer->startElement( 'note' );
+					$writer->writeAttribute( 'category', 'perflocale' );
+					$writer->text( self::builder_note( $owners[ $post_id ] ) );
+					$writer->endElement();
+					$writer->endElement();
+				}
+
 				$this->write_unit( $writer, "post-{$post_id}-title", $post->post_title );
 
-				if ( $post->post_content !== '' ) {
+				// A host document's content and excerpt are the host plugin's data, not text: the title only.
+				if ( \PerfLocale\MachineTranslation\HostDocuments::covers( $post->post_type ) ) {
+					$writer->endElement(); // file
+					continue;
+				}
+
+				if ( $post->post_content !== '' && ! isset( $owners[ $post_id ] ) ) {
 					$this->write_unit( $writer, "post-{$post_id}-content", $post->post_content );
 				}
 
@@ -117,6 +143,26 @@ final class XliffExporter {
 
 		$writer->endElement(); // xliff
 		$writer->endDocument();
+	}
+
+	/**
+	 * Posts of the last export whose content was left out for a page builder: post id => builder name.
+	 *
+	 * @return array<int, string>
+	 */
+	public function builder_skipped(): array {
+		return $this->builder_skipped;
+	}
+
+	/**
+	 * The note for a post whose layout a page builder holds.
+	 *
+	 * @param string $builder Builder name.
+	 * @return string
+	 */
+	public static function builder_note( string $builder ): string {
+		/* translators: 1: page builder name, 2: page builder name. */
+		return sprintf( __( 'The %1$s layout is not in this file. Translate it in %2$s.', 'perflocale' ), $builder, $builder );
 	}
 
 	/**

@@ -11,6 +11,7 @@ namespace PerfLocale\Util;
 
 use PerfLocale\Background\JobState;
 use PerfLocale\Background\WorkerRegistry;
+use PerfLocale\Database\Readback;
 
 if ( ! defined( 'ABSPATH' ) ) {
 	exit;
@@ -75,7 +76,8 @@ final class ResyncOff {
 	/**
 	 * ReSync on and its marker not in alloptions: store one, so later off requests know ReSync has been on. No marker
 	 * row and no ReSync state trusts every state, insert-only: a marker another request wrote since the read is newer and
-	 * stays. Anything else counts as an off period (start_off_period()). A failed read writes nothing; the next on request tries again.
+	 * stays. An autoloaded first-on marker is another first request's: kept. Anything else counts as an off period
+	 * (start_off_period()). A failed read writes nothing; the next on request tries again.
 	 *
 	 * @return void
 	 */
@@ -86,9 +88,21 @@ final class ResyncOff {
 			return;
 		}
 
-		$raw = self::read( $wpdb );
+		// Value and autoload in one read (two could straddle an autoload change), past every cache. Unread: write nothing.
+		$sql  = $wpdb->prepare( 'SELECT option_value, autoload FROM %i WHERE option_name = %s LIMIT 1', $wpdb->options, ResyncSwitch::OFF_OPTION );
+		$rows = Readback::select( $wpdb, is_string( $sql ) ? $sql : null );
 
-		if ( '' !== $wpdb->last_error ) {
+		if ( null === $rows ) {
+			return;
+		}
+
+		$row = $rows[0] ?? [];
+		$raw = is_string( $row['option_value'] ?? null ) ? $row['option_value'] : null;
+
+		// Off requests see only an autoloaded marker, so only then can no off period have passed since it was written.
+		if ( null !== $raw && [ 'at' => 0, 'reread' => true ] === maybe_unserialize( $raw ) && self::autoloaded( Scalar::str( $row['autoload'] ?? '' ) ) ) {
+			self::drop_caches();
+
 			return;
 		}
 
@@ -132,23 +146,21 @@ final class ResyncOff {
 	}
 
 	/**
-	 * Whether resync_state holds no row; a failed read counts as rows. Only a stored DB version below 2 (no table yet)
-	 * skips the check: an unread version is no proof.
+	 * Whether resync_state holds no row, always read (a cached DB version may be stale): a failed or cancelled read, a
+	 * table not there yet included, counts as rows. Errors are not shown for this one read; the flag is put back.
 	 *
 	 * @param \wpdb $wpdb Database.
 	 * @return bool
 	 */
 	private static function no_states( \wpdb $wpdb ): bool {
-		$version = get_option( 'perflocale_db_version', false );
+		$sql  = $wpdb->prepare( 'SELECT 1 FROM %i LIMIT 1', \PerfLocale\Database\Schema::table( 'resync_state' ) );
+		$prev = $wpdb->suppress_errors();
 
-		if ( is_numeric( $version ) && (int) $version < 2 ) {
-			return true;
+		try {
+			return [] === Readback::select( $wpdb, is_string( $sql ) ? $sql : null );
+		} finally {
+			$wpdb->suppress_errors( $prev );
 		}
-
-		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- Once per site, on the first on request.
-		$row = $wpdb->get_var( $wpdb->prepare( 'SELECT 1 FROM %i LIMIT 1', \PerfLocale\Database\Schema::table( 'resync_state' ) ) );
-
-		return null === $row && '' === $wpdb->last_error;
 	}
 
 	/**
@@ -204,6 +216,16 @@ final class ResyncOff {
 		}
 
 		self::drop_caches();
+	}
+
+	/**
+	 * Whether an autoload value puts the row in alloptions.
+	 *
+	 * @param string $autoload Stored autoload value.
+	 * @return bool
+	 */
+	private static function autoloaded( string $autoload ): bool {
+		return in_array( $autoload, function_exists( 'wp_autoload_values_to_autoload' ) ? wp_autoload_values_to_autoload() : [ 'yes', 'on', 'auto-on', 'auto' ], true );
 	}
 
 	/**

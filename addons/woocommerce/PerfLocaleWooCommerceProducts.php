@@ -318,7 +318,7 @@ final class PerfLocaleWooCommerceProducts {
 			: $this->seeded_variation_descriptions( $pairs );
 		$options      = in_array( '_product_attributes', array_map( 'strval', $mirror_product ), true ) || isset( \PerfLocale\Translation\ContentSync::seed_cleared_keys( $target_id )['_product_attributes'] )
 			? []
-			: $this->seeded_local_options( $source, $target );
+			: $this->seeded_local_options( $source, $target, $source_id, $target_id );
 
 		if ( [] === $descriptions && [] === $options ) {
 			return;
@@ -355,12 +355,19 @@ final class PerfLocaleWooCommerceProducts {
 			);
 		}
 
-		if ( [] !== $descriptions ) {
-			$errors = array_merge( $errors, $this->write_variation_descriptions( $service, $descriptions, (string) $source_slug, (string) $target_slug, (string) $provider_id ) );
-		}
+		// Nested on the parent product with the enclosing trigger: it cannot widen it, and alone (no trigger) it refuses.
+		$close = \PerfLocale\MachineTranslation\SendGate::open( \PerfLocale\MachineTranslation\SendOrigin::post( $source_id, \PerfLocale\MachineTranslation\SendGate::trigger() ) );
 
-		if ( [] !== $options ) {
-			$errors = array_merge( $errors, $this->write_local_options( $service, $source_id, $target_id, $options, (string) $source_slug, (string) $target_slug, (string) $provider_id ) );
+		try {
+			if ( [] !== $descriptions ) {
+				$errors = array_merge( $errors, $this->write_variation_descriptions( $service, $descriptions, (string) $source_slug, (string) $target_slug, (string) $provider_id ) );
+			}
+
+			if ( [] !== $options ) {
+				$errors = array_merge( $errors, $this->write_local_options( $service, $source_id, $target_id, $options, (string) $source_slug, (string) $target_slug, (string) $provider_id ) );
+			}
+		} finally {
+			$close();
 		}
 
 		if ( [] !== $errors ) {
@@ -612,20 +619,17 @@ final class PerfLocaleWooCommerceProducts {
 	/**
 	 * Local attributes whose options the translation still holds as the source's copy.
 	 *
-	 * @param \WC_Product $source Source product.
-	 * @param \WC_Product $target Translated product.
+	 * @param \WC_Product $source    Source product.
+	 * @param \WC_Product $target    Translated product.
+	 * @param int         $source_id Its id.
+	 * @param int         $target_id Its id.
 	 * @return array<string, array<int, string>> attribute key => source options.
 	 */
-	private function seeded_local_options( \WC_Product $source, \WC_Product $target ): array {
-		$target_attrs = [];
-
-		foreach ( $target->get_attributes() as $attribute ) {
-			if ( $attribute instanceof \WC_Product_Attribute && ! $attribute->is_taxonomy() ) {
-				$target_attrs[ sanitize_title( $attribute->get_name() ) ] = array_values( array_map( 'strval', $attribute->get_options() ) );
-			}
-		}
-
-		$out = [];
+	private function seeded_local_options( \WC_Product $source, \WC_Product $target, int $source_id, int $target_id ): array {
+		$target_attrs = self::local_options( $target->get_attributes() );
+		$known        = self::local_map( $target_id );
+		$theirs       = self::local_map( $source_id );
+		$out          = [];
 
 		foreach ( $source->get_attributes() as $attribute ) {
 			if ( ! $attribute instanceof \WC_Product_Attribute || $attribute->is_taxonomy() ) {
@@ -635,7 +639,7 @@ final class PerfLocaleWooCommerceProducts {
 			$key     = sanitize_title( $attribute->get_name() );
 			$options = array_values( array_map( 'strval', $attribute->get_options() ) );
 
-			if ( '' === $key || [] === $options || ( $target_attrs[ $key ] ?? null ) !== $options ) {
+			if ( '' === $key || [] === $options || null === self::extras( $target_attrs[ $key ] ?? null, $options, $key, $known, $theirs ) ) {
 				continue;
 			}
 
@@ -738,28 +742,20 @@ final class PerfLocaleWooCommerceProducts {
 			return [];
 		}
 
-		$children = $target instanceof \WC_Product_Variable ? array_map( 'intval', $target->get_children() ) : [];
-		$values   = [];
+		$values = self::local_values( $target instanceof \WC_Product_Variable ? $target->get_children() : [], false );
 
-		foreach ( $children as $child_id ) {
-			$child = wc_get_product( $child_id );
-
-			if ( $child instanceof \WC_Product_Variation ) {
-				$values[ $child_id ] = array_map( 'strval', $child->get_attributes() );
-			}
+		if ( null === $values ) {
+			return [ self::unread() ];
 		}
 
-		// An attribute whose variations hold a value that is not one of its
-		// options (an older slug form, a hand edit) keeps its options: moving
-		// the options without those values would unpair the variations.
-		foreach ( $options as $key => $list ) {
-			foreach ( $values as $attrs ) {
-				$value = $attrs[ $key ] ?? '';
+		$known  = self::local_map( $target_id );
+		$theirs = self::local_map( $source_id );
 
-				if ( '' !== $value && ! in_array( $value, $list, true ) ) {
-					unset( $options[ $key ] );
-					break;
-				}
+		// An attribute whose variations hold a value that is not one of its options (an older slug form, a hand edit)
+		// keeps its options: moving the options without those values would unpair the variations.
+		foreach ( $options as $key => $list ) {
+			if ( ! self::values_fit( $values, (string) $key, $list, $known, $theirs ) ) {
+				unset( $options[ $key ] );
 			}
 		}
 
@@ -770,6 +766,7 @@ final class PerfLocaleWooCommerceProducts {
 		$flat   = [];
 		$labels = [];
 
+		// The send gate cleans an untrusted product's options; the options themselves stay the keys of the map below.
 		foreach ( $options as $key => $list ) {
 			$position = 0;
 
@@ -788,8 +785,7 @@ final class PerfLocaleWooCommerceProducts {
 
 		// The original of each option, through the source's own map when the
 		// source is itself a translated copy, so every copy maps to one value.
-		$source_map = get_post_meta( $source_id, \PerfLocale\WooCommerce\InventorySync::LOCAL_ATTR_SOURCE_META, true );
-		$source_map = is_array( $source_map ) ? $source_map : [];
+		$source_map = self::local_map( $source_id );
 		$maps       = [];
 		$renames    = [];
 		$errors     = [];
@@ -815,10 +811,21 @@ final class PerfLocaleWooCommerceProducts {
 				$translated[ $option ] = $t;
 			}
 
+			// A translation equal to another option of the attribute would make a variation's value ambiguous on a retry.
+			$folded = array_map( [ \PerfLocale\Util\Utf8::class, 'lower' ], $list );
+
+			foreach ( $translated as $option => $t ) {
+				$at = array_search( \PerfLocale\Util\Utf8::lower( $t ), $folded, true );
+
+				if ( false !== $at && \PerfLocale\Util\Utf8::lower( (string) $option ) !== $folded[ $at ] ) {
+					$usable = false;
+				}
+			}
+
 			if ( ! $usable ) {
 				$errors[] = sprintf(
 					/* translators: %s: product attribute name. */
-					__( 'attribute "%s" kept its options (a translated option was empty or repeated)', 'perflocale' ),
+					__( 'attribute "%s" kept its options (a translated option was empty, repeated or another of its options)', 'perflocale' ),
 					$key
 				);
 				continue;
@@ -836,54 +843,225 @@ final class PerfLocaleWooCommerceProducts {
 			return $errors;
 		}
 
-		// The map first, so a sync fired by the saves below already pairs
-		// the renamed variations.
-		$stored = get_post_meta( $target_id, \PerfLocale\WooCommerce\InventorySync::LOCAL_ATTR_SOURCE_META, true );
-		$stored = is_array( $stored ) ? $stored : [];
-		update_post_meta( $target_id, \PerfLocale\WooCommerce\InventorySync::LOCAL_ATTR_SOURCE_META, wp_slash( array_replace( $stored, $maps ) ) );
+		// The parent holds the sent and the translated options while the variations move, and is narrowed only after
+		// every variation reads back translated: a failure at any step leaves each variation on one of its options.
+		$union    = [];
+		$moves    = [];
+		$variable = false;
 
-		// New attribute objects: WooCommerce records a change only when the
-		// array it is given differs from the one it holds, and the objects
-		// get_attributes() returns are the held ones.
-		$attributes = [];
+		foreach ( [ 'union', 'narrow' ] as $phase ) {
+			// The provider wait (or the union step) can be long: the product, its variations and the map again, past the
+			// caches; an attribute changed meanwhile is someone else's and keeps its options.
+			clean_post_cache( $target_id );
+			$target = wc_get_product( $target_id ); // @phpstan-ignore function.notFound (WooCommerce is not stubbed for PHPStan.)
 
-		foreach ( $target->get_attributes() as $name => $attribute ) {
-			if ( $attribute instanceof \WC_Product_Attribute && ! $attribute->is_taxonomy() && isset( $renames[ sanitize_title( $attribute->get_name() ) ] ) ) {
-				$attribute = clone $attribute;
-				$attribute->set_options( array_values( $renames[ sanitize_title( $attribute->get_name() ) ] ) );
+			if ( ! $target instanceof \WC_Product ) { // @phpstan-ignore class.notFound (WooCommerce is not stubbed for PHPStan.)
+				$errors[] = self::unread();
+
+				// The union phase has moved no variation yet: nothing to sync.
+				return 'narrow' === $phase ? self::settled( $target_id, $variable, $errors ) : $errors;
 			}
 
-			$attributes[ $name ] = $attribute;
-		}
+			$variable = $target instanceof \WC_Product_Variable;
+			$values   = self::local_values( $variable ? $target->get_children() : [], true ); // @phpstan-ignore class.notFound, class.notFound (WooCommerce is not stubbed for PHPStan.)
+			$stored   = self::stored_map( $target_id );
 
-		$target->set_attributes( $attributes );
-		$target->save();
+			if ( null === $values || null === $stored ) {
+				$errors[] = self::unread();
 
-		foreach ( $values as $child_id => $attrs ) {
-			$changed = false;
+				return self::settled( $target_id, $variable && 'narrow' === $phase, $errors );
+			}
+
+			$held = $target->get_attributes();
+			$now  = self::local_options( $held );
+			$set  = [];
 
 			foreach ( $renames as $key => $translated ) {
-				$value = $attrs[ $key ] ?? '';
+				$final = array_values( $translated );
 
-				if ( '' !== $value && isset( $translated[ $value ] ) ) {
-					$attrs[ $key ] = $translated[ $value ];
-					$changed       = true;
+				if ( 'union' === $phase ) {
+					$extra = self::extras( $now[ $key ] ?? null, $options[ $key ], (string) $key, $stored, $source_map );
+					$kept  = null === $extra || ! self::values_fit( $values, (string) $key, $options[ $key ], $stored, $source_map ) || ! self::clear_of( $extra, $translated, (string) $key, $options[ $key ], $stored, $source_map );
+				} else {
+					$kept = ! in_array( $now[ $key ] ?? null, [ $union[ $key ] ?? null, $final ], true ) || ! self::all_in( $values, (string) $key, $final );
+				}
+
+				if ( $kept ) {
+					unset( $renames[ $key ], $maps[ $key ] );
+					$errors[] = sprintf(
+						/* translators: %s: product attribute name. */
+						__( 'attribute "%s" kept its options (it changed while it was translated)', 'perflocale' ),
+						$key
+					);
+					continue;
+				}
+
+				if ( 'union' === $phase ) {
+					$union[ $key ] = array_values( array_unique( array_merge( $now[ $key ] ?? [], $final ) ) );
+
+					foreach ( $values as $child_id => $attrs ) {
+						$option = self::source_option( (string) $key, $attrs[ $key ] ?? '', $options[ $key ], $stored, $source_map );
+
+						if ( null !== $option && isset( $translated[ $option ] ) && $attrs[ $key ] !== $translated[ $option ] ) {
+							$moves[ $child_id ][ $key ] = $translated[ $option ];
+						}
+					}
+				} elseif ( $now[ $key ] !== $final ) {
+					$set[ $key ] = $final;
 				}
 			}
 
-			if ( ! $changed ) {
-				continue;
+			if ( [] === $renames ) {
+				return self::settled( $target_id, $variable && 'narrow' === $phase, $errors );
 			}
 
-			$child = wc_get_product( $child_id );
+			if ( 'union' === $phase ) {
+				// The map first, so a sync fired by the saves below already pairs the renamed variations; merged per
+				// attribute, so a value an earlier try wrote still maps back.
+				$merged = $stored;
 
-			if ( $child instanceof \WC_Product_Variation ) {
-				$child->set_attributes( $attrs );
-				$child->save();
+				foreach ( $maps as $key => $map ) {
+					$merged[ $key ] = array_replace( is_array( $stored[ $key ] ?? null ) ? $stored[ $key ] : [], $map );
+				}
+
+				if ( $merged !== $stored && ! self::save_map( $target_id, $merged, $stored ) ) {
+					$errors[] = __( 'attribute options kept (their map was not saved)', 'perflocale' );
+
+					return $errors;
+				}
+
+				foreach ( $union as $key => $list ) {
+					if ( [] !== $moves && $list !== $now[ $key ] ) {
+						$set[ $key ] = $list;
+					} else {
+						$union[ $key ] = $now[ $key ];
+					}
+				}
+			}
+
+			if ( [] !== $set ) {
+				// New attribute objects: WooCommerce records a change only when the
+				// array it is given differs from the one it holds, and the objects
+				// get_attributes() returns are the held ones.
+				$attributes = [];
+
+				foreach ( is_iterable( $held ) ? $held : [] as $name => $attribute ) {
+					if ( $attribute instanceof \WC_Product_Attribute && ! $attribute->is_taxonomy() && isset( $set[ sanitize_title( $attribute->get_name() ) ] ) ) {
+						$attribute = clone $attribute;
+						$attribute->set_options( $set[ sanitize_title( $attribute->get_name() ) ] );
+					}
+
+					$attributes[ $name ] = $attribute;
+				}
+
+				$target->set_attributes( $attributes );
+
+				try {
+					$saved = $target->save();
+				} catch ( \Throwable $e ) {
+					$saved = 0;
+				}
+
+				if ( ! is_int( $saved ) || $saved <= 0 ) {
+					$errors[] = __( 'attribute options kept (the product save failed)', 'perflocale' );
+
+					return self::settled( $target_id, $variable, $errors );
+				}
+			}
+
+			// save() returns the id even when the meta write failed: the parent as stored must hold every list (the union
+			// before the first variation moves, the translated lists after); the union phase has moved nothing yet.
+			$wrote = 'union' === $phase ? ( [] !== $moves ? $union : [] ) : $set;
+
+			if ( [] !== $wrote ) {
+				clean_post_cache( $target_id );
+				$parent = wc_get_product( $target_id ); // @phpstan-ignore function.notFound (WooCommerce is not stubbed for PHPStan.)
+
+				if ( ! $parent instanceof \WC_Product ) { // @phpstan-ignore class.notFound (WooCommerce is not stubbed for PHPStan.)
+					$errors[] = self::unread();
+
+					return 'union' === $phase ? $errors : self::settled( $target_id, $variable, $errors );
+				}
+
+				$persisted = self::local_options( $parent->get_attributes() ); // @phpstan-ignore class.notFound (WooCommerce is not stubbed for PHPStan.)
+
+				foreach ( $wrote as $key => $list ) {
+					if ( ( $persisted[ $key ] ?? null ) !== $list ) {
+						$errors[] = __( 'attribute options kept (the product save failed)', 'perflocale' );
+
+						return 'union' === $phase ? $errors : self::settled( $target_id, $variable, $errors );
+					}
+				}
+			}
+
+			if ( 'narrow' === $phase ) {
+				return self::settled( $target_id, $variable, $errors );
+			}
+
+			$complete = true;
+
+			// Each variation as read right after the provider wait, only this write's values moved.
+			foreach ( $moves as $child_id => $move ) {
+				clean_post_cache( $child_id );
+				$child = wc_get_product( $child_id );
+				$saved = 0;
+
+				if ( $child instanceof \WC_Product_Variation ) {
+					$child->set_attributes( array_replace( $values[ $child_id ], $move ) );
+
+					try {
+						$saved = $child->save();
+					} catch ( \Throwable $e ) {
+						$saved = 0;
+					}
+				}
+
+				if ( ! is_int( $saved ) || $saved <= 0 ) {
+					$complete = false;
+					$errors[] = sprintf(
+						/* translators: %d: variation ID */
+						__( 'variation #%d kept its attribute values (its save failed)', 'perflocale' ),
+						$child_id
+					);
+				}
+			}
+
+			if ( ! $complete ) {
+				return self::settled( $target_id, $variable, $errors );
 			}
 		}
 
-		if ( $target instanceof \WC_Product_Variable ) {
+		return $errors;
+	}
+
+	/**
+	 * Whether every variation value of an attribute is empty or one of $allowed.
+	 *
+	 * @param array<int, array<string>> $values  Variation values.
+	 * @param string                    $key     Attribute key.
+	 * @param array<int, string>        $allowed Translated options.
+	 * @return bool
+	 */
+	private static function all_in( array $values, string $key, array $allowed ): bool {
+		foreach ( $values as $attrs ) {
+			if ( '' !== ( $attrs[ $key ] ?? '' ) && ! in_array( $attrs[ $key ], $allowed, true ) ) {
+				return false;
+			}
+		}
+
+		return true;
+	}
+
+	/**
+	 * Sync a variable product's price and stock data and drop its transients after the writes; returns $errors.
+	 *
+	 * @param int                $target_id Translated product id.
+	 * @param bool               $variable  A variable product.
+	 * @param array<int, string> $errors    Error reasons.
+	 * @return array<int, string>
+	 */
+	private static function settled( int $target_id, bool $variable, array $errors ): array {
+		if ( $variable ) {
 			\WC_Product_Variable::sync( $target_id );
 		}
 
@@ -892,6 +1070,232 @@ final class PerfLocaleWooCommerceProducts {
 		}
 
 		return $errors;
+	}
+
+	/**
+	 * The reason for options kept when the product, a variation or the map could not be read.
+	 *
+	 * @return string
+	 */
+	private static function unread(): string {
+		return __( 'attribute options kept (the product, a variation or the option map could not be read)', 'perflocale' );
+	}
+
+	/**
+	 * Variation attribute values: variation id => key => value.
+	 *
+	 * @param mixed $children Variation ids (WC_Product_Variable::get_children()).
+	 * @param bool  $fresh    Read each variation past the post cache.
+	 * @return array<int, array<string>>|null Null when a listed variation could not be read.
+	 */
+	private static function local_values( $children, bool $fresh ): ?array {
+		$values = [];
+
+		foreach ( is_array( $children ) ? array_map( 'intval', $children ) : [] as $child_id ) {
+			if ( $fresh ) {
+				clean_post_cache( $child_id );
+			}
+
+			$child = wc_get_product( $child_id );
+
+			if ( ! $child instanceof \WC_Product_Variation ) {
+				return null;
+			}
+
+			$values[ $child_id ] = array_map( 'strval', $child->get_attributes() );
+		}
+
+		return $values;
+	}
+
+	/**
+	 * The options a product holds past the sent ones: [] when it holds exactly those; the rest when an earlier try left
+	 * the sent options followed by translations that map back to them (see write_local_options()); null otherwise.
+	 *
+	 * @param mixed                    $now        The attribute's options now.
+	 * @param array<int, string>       $sent       Source options.
+	 * @param string                   $key        Attribute key.
+	 * @param array<int|string, mixed> $target_map The target's map.
+	 * @param array<int|string, mixed> $source_map The source's map.
+	 * @return array<int, string>|null
+	 */
+	private static function extras( $now, array $sent, string $key, array $target_map, array $source_map ): ?array {
+		if ( ! is_array( $now ) || array_slice( $now, 0, count( $sent ) ) !== $sent ) {
+			return null;
+		}
+
+		$extra = [];
+
+		foreach ( array_slice( $now, count( $sent ) ) as $option ) {
+			if ( ! is_string( $option ) || in_array( $option, $sent, true ) || null === self::source_option( $key, $option, $sent, $target_map, $source_map ) ) {
+				return null;
+			}
+
+			$extra[] = $option;
+		}
+
+		return $extra;
+	}
+
+	/**
+	 * Whether no new translation equals an option an earlier try left for another source option.
+	 *
+	 * @param array<int, string>       $extra      Options past the sent ones (extras()).
+	 * @param array<string, string>    $translated source option => translation.
+	 * @param string                   $key        Attribute key.
+	 * @param array<int, string>       $sent       Source options.
+	 * @param array<int|string, mixed> $target_map The target's map.
+	 * @param array<int|string, mixed> $source_map The source's map.
+	 * @return bool
+	 */
+	private static function clear_of( array $extra, array $translated, string $key, array $sent, array $target_map, array $source_map ): bool {
+		foreach ( $extra as $option ) {
+			$for = self::source_option( $key, $option, $sent, $target_map, $source_map );
+
+			foreach ( $translated as $source => $t ) {
+				if ( \PerfLocale\Util\Utf8::lower( $t ) === \PerfLocale\Util\Utf8::lower( $option ) && (string) $source !== $for ) {
+					return false;
+				}
+			}
+		}
+
+		return true;
+	}
+
+	/**
+	 * Local attribute options: attribute key => options.
+	 *
+	 * @param mixed $attributes A product's attributes (WC_Product::get_attributes()).
+	 * @return array<string, array<int, string>>
+	 */
+	private static function local_options( $attributes ): array {
+		$out = [];
+
+		foreach ( is_iterable( $attributes ) ? $attributes : [] as $attribute ) {
+			if ( $attribute instanceof \WC_Product_Attribute && ! $attribute->is_taxonomy() ) {
+				$out[ sanitize_title( $attribute->get_name() ) ] = array_values( array_map( 'strval', $attribute->get_options() ) );
+			}
+		}
+
+		return $out;
+	}
+
+	/**
+	 * A product's translated => original option map (InventorySync::LOCAL_ATTR_SOURCE_META).
+	 *
+	 * @param int $product_id Product id.
+	 * @return array<int|string, mixed>
+	 */
+	private static function local_map( int $product_id ): array {
+		$map = get_post_meta( $product_id, \PerfLocale\WooCommerce\InventorySync::LOCAL_ATTR_SOURCE_META, true );
+
+		return is_array( $map ) ? $map : [];
+	}
+
+	/**
+	 * The target's map read past the caches ([] when absent), or null when the read failed.
+	 *
+	 * @param int $product_id Product id.
+	 * @return array<int|string, mixed>|null
+	 */
+	private static function stored_map( int $product_id ): ?array {
+		global $wpdb;
+
+		if ( ! $wpdb instanceof \wpdb ) {
+			return null;
+		}
+
+		require_once dirname( __DIR__, 2 ) . '/src/Translation/SourceTrust.php';
+
+		// One IN () key: the shape MetaTranslator's reads use.
+		$rows = \PerfLocale\Translation\SourceTrust::stored_rows( $wpdb->prepare( 'SELECT meta_key, meta_value FROM %i WHERE post_id = %d AND meta_key IN (%s) ORDER BY meta_id ASC', $wpdb->postmeta, $product_id, \PerfLocale\WooCommerce\InventorySync::LOCAL_ATTR_SOURCE_META ) );
+
+		if ( null === $rows ) {
+			return null;
+		}
+
+		$map = isset( $rows[0]['meta_value'] ) && is_string( $rows[0]['meta_value'] ) ? maybe_unserialize( $rows[0]['meta_value'] ) : [];
+
+		return is_array( $map ) ? $map : [];
+	}
+
+	/**
+	 * Write the map only over the value read ($stored; added when there was none); a lost reply that stored it counts.
+	 *
+	 * @param int                      $product_id Product id.
+	 * @param array<int|string, mixed> $map        New map.
+	 * @param array<int|string, mixed> $stored     Map as read.
+	 * @return bool
+	 */
+	private static function save_map( int $product_id, array $map, array $stored ): bool {
+		$key  = \PerfLocale\WooCommerce\InventorySync::LOCAL_ATTR_SOURCE_META;
+		$done = [] === $stored ? add_post_meta( $product_id, $key, wp_slash( $map ), true ) : update_post_meta( $product_id, $key, wp_slash( $map ), $stored );
+
+		if ( false !== $done ) {
+			return true;
+		}
+
+		wp_cache_delete( $product_id, 'post_meta' );
+
+		return self::stored_map( $product_id ) === $map;
+	}
+
+	/**
+	 * Whether every variation value of an attribute is empty or one of its options (see source_option()).
+	 *
+	 * @param array<int, array<string>> $values     Variation values.
+	 * @param string                    $key        Attribute key.
+	 * @param array<int, string>        $sent       Source options.
+	 * @param array<int|string, mixed>  $target_map The target's map.
+	 * @param array<int|string, mixed>  $source_map The source's map.
+	 * @return bool
+	 */
+	private static function values_fit( array $values, string $key, array $sent, array $target_map, array $source_map ): bool {
+		foreach ( $values as $attrs ) {
+			$value = $attrs[ $key ] ?? '';
+
+			if ( '' !== $value && null === self::source_option( $key, $value, $sent, $target_map, $source_map ) ) {
+				return false;
+			}
+		}
+
+		return true;
+	}
+
+	/**
+	 * The source option a variation value stands for: the option itself, or one the target's map names for a value
+	 * an earlier write translated; null for any other value.
+	 *
+	 * @param string                   $key        Attribute key.
+	 * @param string                   $value      Variation value.
+	 * @param array<int, string>       $sent       Source options.
+	 * @param array<int|string, mixed> $target_map The target's map.
+	 * @param array<int|string, mixed> $source_map The source's map.
+	 * @return string|null
+	 */
+	private static function source_option( string $key, string $value, array $sent, array $target_map, array $source_map ): ?string {
+		if ( in_array( $value, $sent, true ) ) {
+			return $value;
+		}
+
+		$own      = $target_map[ $key ] ?? null;
+		$original = is_array( $own ) ? ( $own[ $value ] ?? null ) : null;
+
+		if ( ! is_string( $original ) ) {
+			return null;
+		}
+
+		$theirs = $source_map[ $key ] ?? null;
+
+		foreach ( $sent as $option ) {
+			$mapped = is_array( $theirs ) ? ( $theirs[ $option ] ?? $option ) : $option;
+
+			if ( $mapped === $original ) {
+				return $option;
+			}
+		}
+
+		return null;
 	}
 
 	/**

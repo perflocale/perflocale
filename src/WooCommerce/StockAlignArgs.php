@@ -114,7 +114,8 @@ final class StockAlignArgs {
 	}
 
 	/**
-	 * The reference: 'default', an active language slug, or a non-string callable (PHP code only).
+	 * The reference: 'default', an active language slug, or a closure, invokable object or [ object, method ] (PHP code
+	 * only). Class-name arrays are refused before is_callable(): request data can build one, and it would autoload.
 	 *
 	 * @param mixed        $from   Value given.
 	 * @param list<string> $active Slugs of the active languages.
@@ -125,8 +126,10 @@ final class StockAlignArgs {
 			if ( 'default' === $from || in_array( $from, $active, true ) ) {
 				return $from;
 			}
-		} elseif ( is_callable( $from ) ) {
-			return $from;
+		} elseif ( is_object( $from ) || ( is_array( $from ) && self::is_list( $from ) && 2 === count( $from ) && is_object( $from[0] ) && is_string( $from[1] ) ) ) {
+			if ( is_callable( $from ) ) {
+				return $from;
+			}
 		}
 
 		return self::error(
@@ -228,5 +231,24 @@ final class StockAlignArgs {
 	 */
 	private static function error( string $code, string $message ): \WP_Error {
 		return new \WP_Error( $code, $message, [ 'status' => 400 ] );
+	}
+
+	/**
+	 * Whether keys are 0..n-1 in order, as array_is_list() (Plugin Check maps that to WordPress 6.5); copies nothing.
+	 *
+	 * @param array<mixed> $map An array.
+	 * @return bool
+	 * @phpstan-assert-if-true list<mixed> $map
+	 */
+	private static function is_list( array $map ): bool {
+		$i = 0;
+
+		foreach ( $map as $key => $_ ) {
+			if ( $key !== $i++ ) {
+				return false;
+			}
+		}
+
+		return true;
 	}
 }

@@ -94,6 +94,9 @@ final class BootstrapAjax {
 		// when the action runs.
 		add_action( 'wp_ajax_perflocale_import_upload', [ Admin\ImportUpload::class, 'handle_ajax' ] );
 
+		// The block editor's inline Content ReSync estimate; the class loads only when it runs.
+		add_action( 'wp_ajax_perflocale_resync_estimate', [ Resync\EditorEstimate::class, 'handle' ] );
+
 		add_action(
 			'wp_ajax_perflocale_save_hidden_columns',
 			[ BootstrapAdmin::class, 'save_hidden_columns' ]

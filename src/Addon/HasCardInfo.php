@@ -14,7 +14,7 @@ if ( ! defined( 'ABSPATH' ) ) {
 }
 
 /**
- * Opt-in capability: overrides for the addon's card on the Addons page; an empty array keeps every default.
+ * Opt-in capability: overrides for the addon's card on the Integrations page; an empty array keeps every default.
  *
  * Optional string keys: name, description, category (an AddonsPage::get_categories() key, default 'feature'), icon
  * (a Dashicons class), requires (shown while the addon is not booted), settings_tab (the Manage link, sanitize_key()).

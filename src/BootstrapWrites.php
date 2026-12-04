@@ -316,11 +316,13 @@ final class BootstrapWrites {
 		);
 
 		// Its Content ReSync rows (as a translation; as a source its bases, which copy its text) and the pending changes
-		// proposed from it, ReSync on or off and on every driver; a trashed post keeps them. has_tables() reads an autoloaded option.
+		// proposed from it or for it, ReSync on or off and on every driver; a trashed post keeps them. has_tables() reads an autoloaded option.
 		if ( Resync\Store::has_tables() ) {
 			( new Database\Repository\ResyncRepository() )->forget_post( $post_id );
 
-			if ( ( new Database\Repository\PendingChangeRepository() )->close_pending_for_source( $post_id ) > 0 ) {
+			$pending = new Database\Repository\PendingChangeRepository();
+
+			if ( $pending->close_pending_for_source( $post_id ) + $pending->close_pending_for_target( $post_id ) > 0 ) {
 				wp_cache_delete( Automation\ChangeService::badge_cache_key(), Automation\ChangeService::BADGE_GROUP );
 			}
 		}
@@ -832,7 +834,7 @@ final class BootstrapWrites {
 	 */
 	public static function auto_translate_on_publish( string $new_status, string $old_status, \WP_Post $post ): void {
 		if ( 'publish' === $new_status && 'publish' !== $old_status ) {
-			Background\Jobs\AutoTranslateJob::on_publish( $post );
+			Background\Jobs\AutoTranslateJob::on_publish( $post, $old_status );
 		}
 	}
 
@@ -969,8 +971,14 @@ final class BootstrapWrites {
 						continue 2;
 					}
 					break;
+				case 'cleaned_values':
+					// The kept rows hold values, so a value says nothing about the part left out: kept until dismissed.
+					break;
+				case 'damaged_rows':
+				case 'unreadable_rows':
+				case 'switched':
 				case 'unresolved_fields':
-					// Custom fields "+ Create" left out (their definition was not loaded): addressed once each holds a value.
+					// Custom fields "+ Create" left out (definition not loaded, damaged, unreadable, other site): addressed once each holds a value.
 					$missing = array_filter( (array) ( $err['keys'] ?? [] ), static fn ( mixed $key ): bool => ! is_string( $key ) || '' === get_post_meta( $post_id, $key, true ) );
 
 					if ( [] === $missing ) {

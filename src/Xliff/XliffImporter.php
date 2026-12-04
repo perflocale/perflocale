@@ -71,7 +71,7 @@ final class XliffImporter {
 	 * @return array{imported: int, skipped: int, errors: array<string>}
 	 *
 	 * @throws XliffFormatException As load().
-	 * @throws \RuntimeException    If PHP lacks ext-dom or ext-libxml: the server's fault (5xx), not the client's.
+	 * @throws \RuntimeException    If PHP lacks ext-dom or ext-libxml, or the languages could not be read (503): the server's fault.
 	 */
 	public function import( string $xliff_content ): array {
 		[ $dom, $target_slug ] = $this->load( $xliff_content );
@@ -97,7 +97,7 @@ final class XliffImporter {
 	 *                             declares XML entities, or carries a `trgLang`
 	 *                             that matches no active language. Callers that
 	 *                             catch `\RuntimeException` still catch it.
-	 * @throws \RuntimeException   If PHP lacks ext-dom or ext-libxml: the server's fault (5xx), not the client's.
+	 * @throws \RuntimeException   If PHP lacks ext-dom or ext-libxml, or the languages could not be read (503): the server's fault.
 	 */
 	public function load( string $xliff_content ): array {
 		// loadXML() throws a raw ValueError on an empty string: refuse it with the usual exception.
@@ -343,6 +343,8 @@ final class XliffImporter {
 		$fields = [];
 		/** @var array<string, int> $held Unit ids applied, each mapped to the post ID it names. */
 		$held = [];
+		/** @var list<array{0: string, 1: int, 2: string, 3: string}> $parsed Units with a target: id, post, field, text. */
+		$parsed = [];
 
 		foreach ( $units as $unit ) {
 			$unit_id = $unit->getAttribute( 'id' );
@@ -393,8 +395,28 @@ final class XliffImporter {
 				continue;
 			}
 
-			$translated_text = implode( '', $parts );
+			$parsed[] = [ $unit_id, $post_id, $field, implode( '', $parts ) ];
+		}
 
+		// Every content and excerpt unit is judged before anything is created: a refused one creates no translation.
+		$refused = [];
+		/** @var array<string, array{int, int}|null> $writers Kept protected blocks' writers, by content unit. */
+		$writers = [];
+
+		foreach ( $parsed as [ $unit_id, $post_id, $field, $translated_text ] ) {
+			$source_post = 'title' === $field ? null : get_post( $post_id );
+
+			if ( $source_post instanceof \WP_Post && current_user_can( 'edit_post', $post_id ) ) {
+				$writers[ $unit_id ] = null;
+				$refusal             = self::refusal( $field, $translated_text, $source_post, $target_slug, $manager, $writers[ $unit_id ] );
+
+				if ( null !== $refusal ) {
+					$refused[ $unit_id ] = $refusal;
+				}
+			}
+		}
+
+		foreach ( $parsed as [ $unit_id, $post_id, $field, $translated_text ] ) {
 			// The unit id is the SOURCE post; verify it exists.
 			$source_post = get_post( $post_id );
 
@@ -412,8 +434,18 @@ final class XliffImporter {
 				continue;
 			}
 
+			if ( isset( $refused[ $unit_id ] ) ) {
+				$report->add( $refused[ $unit_id ][0], $post_id, $unit_id, 0, $refused[ $unit_id ][1] );
+				continue;
+			}
+
 			// The target-language translation of the source, created when missing (a first import).
 			$target_id = (int) $manager->get_translation_id( $post_id, $target_slug );
+
+			if ( ! $target_id && [] !== $refused ) {
+				$report->add( XliffImportErrors::NOT_CREATED, $post_id, $unit_id );
+				continue;
+			}
 
 			if ( ! $target_id ) {
 				// Check the copy source, not only the post the unit names.
@@ -473,23 +505,22 @@ final class XliffImporter {
 
 				case 'content':
 				case 'excerpt':
-					// A file is third-party text: markup the source's unit does not hold byte for byte must be inside the MT
-					// allowlist, else the unit is refused and named. Then the user's rules: as given with unfiltered_html,
-					// else the MT allowlist (wp_update_post() applies kses by capability too).
-					$writers = null;
-					$checked = 'content' === $field ? self::outside_protected( $translated_text, $source_post, $writers ) : $translated_text;
+					// The translation's own builder layout, as the source's above.
+					$builder = 'content' === $field ? \PerfLocale\MachineTranslation\BuilderLayout::owner( $target_id ) : '';
 
-					if ( self::adds_markup( $checked, self::trusted_source( $source_post ) ? (string) ( 'content' === $field ? $source_post->post_content : $source_post->post_excerpt ) : '' ) ) {
-						$report->add( XliffImportErrors::UNSAFE_MARKUP, $post_id, $unit_id );
+					if ( '' !== $builder ) {
+						$report->add( XliffImportErrors::BUILDER_LAYOUT, $post_id, $unit_id, 0, $builder );
 						continue 2;
 					}
 
+					// The user's rules: as given with unfiltered_html, else the MT allowlist (wp_update_post() applies kses by
+					// capability too).
 					if ( 'excerpt' === $field ) {
 						$fields['post_excerpt'] = current_user_can( 'unfiltered_html' ) ? $translated_text : \PerfLocale\MachineTranslation\TranslationService::sanitize_mt_html( $translated_text );
 						break;
 					}
 
-					$bind                   = null === $writers ? null : [ $post_id, $writers ];
+					$bind                   = null === ( $writers[ $unit_id ] ?? null ) ? null : [ $post_id, $writers[ $unit_id ] ];
 					$fields['post_content'] = current_user_can( 'unfiltered_html' )
 						? $translated_text
 						: \PerfLocale\Translation\ProtectedUnits::sanitize_around( $translated_text, $post_id, [ \PerfLocale\MachineTranslation\TranslationService::class, 'sanitize_mt_html' ] );
@@ -567,6 +598,49 @@ final class XliffImporter {
 		}
 
 		return [ count( $held ), $skipped ];
+	}
+
+	/**
+	 * Why a content or excerpt unit is refused against its source, before any write: [ cause, detail ], or null.
+	 *
+	 * @param string                                         $field       'content' or 'excerpt'.
+	 * @param string                                         $text        The unit's text.
+	 * @param \WP_Post                                       $source      Source post.
+	 * @param string                                         $target_slug Target language slug.
+	 * @param \PerfLocale\Translation\PostTranslationManager $manager     Reads the translation and its copy source.
+	 * @param array{int, int}|null                           $writers     Set to the protected blocks' writers kept (content).
+	 * @param-out array{int, int}|null                       $writers
+	 * @return array{0: string, 1: string}|null
+	 */
+	private static function refusal( string $field, string $text, \WP_Post $source, string $target_slug, \PerfLocale\Translation\PostTranslationManager $manager, ?array &$writers ): ?array {
+		// A host document's content and excerpt are the host plugin's data, never a file's text.
+		if ( \PerfLocale\MachineTranslation\HostDocuments::covers( $source->post_type ) ) {
+			return [ XliffImportErrors::HOST_DOCUMENT, '' ];
+		}
+
+		// A page builder's copy in post_content is not written: the builder renders its own layout. A translation still to
+		// be created copies the copy source's layout.
+		if ( 'content' === $field ) {
+			$copy    = (int) $manager->get_translation_id( $source->ID, $target_slug ) > 0 ? 0 : $manager->get_copy_source_id( $source->ID, $target_slug );
+			$builder = \PerfLocale\MachineTranslation\BuilderLayout::owner( $source->ID );
+			$builder = '' === $builder && $copy > 0 ? \PerfLocale\MachineTranslation\BuilderLayout::owner( $copy ) : $builder;
+
+			if ( '' !== $builder ) {
+				return [ XliffImportErrors::BUILDER_LAYOUT, $builder ];
+			}
+		}
+
+		// A file is third-party text: markup the source's unit does not hold byte for byte must be inside the MT allowlist.
+		$checked = 'content' === $field ? self::outside_protected( $text, $source, $writers ) : $text;
+		$trusted = self::trusted_source( $source );
+		$stored  = (string) ( 'content' === $field ? $source->post_content : $source->post_excerpt );
+
+		if ( self::adds_markup( $checked, $trusted ? $stored : '' ) ) {
+			return [ XliffImportErrors::UNSAFE_MARKUP, '' ];
+		}
+
+		// Blocks, block attributes and shortcodes as the source has them, for every importer: the file is third-party text.
+		return ImportStructure::changes( $text, $stored, $trusted ) ? [ XliffImportErrors::CHANGED_STRUCTURE, '' ] : null;
 	}
 
 	/**
@@ -669,11 +743,23 @@ final class XliffImporter {
 
 			if ( \PerfLocale\Translation\CreationMark::unchanged( $id, $row['seal'] ) ) {
 				// One retry: a second failure is reported and the copy warning stays on the translation.
-				$failed = self::complete_creation( $manager, $id, $source_id, $target_slug );
-				$failed = null === $failed ? null : self::complete_creation( $manager, $id, $source_id, $target_slug );
+				$kept   = [];
+				$retry  = [];
+				$again  = [];
+				$failed = self::complete_creation( $manager, $id, $source_id, $target_slug, $kept );
+				$failed = null === $failed ? null : self::complete_creation( $manager, $id, $source_id, $target_slug, $retry, $again );
+				$kept   = array_values( array_unique( array_merge( $kept, $again ) ) );
 
 				if ( null !== $failed ) {
 					$note( XliffImportErrors::RECOVERY_COPY_FAILED, $id, \PerfLocale\Translation\CopyFailureWatch::items( $failed ) );
+				}
+
+				// The first run's (a retry would count what that run copied) and the retry's it also reported failed; beside a failure too.
+				if ( [] !== $kept ) {
+					$note( XliffImportErrors::RECOVERY_KEPT_SET, $id, \PerfLocale\Translation\CopyFailureWatch::items( array_map( static fn( string $step ): array => [ 'step' => $step ], $kept ) ) );
+				}
+
+				if ( null !== $failed ) {
 					$open[ $id ] = $row['mark'];
 					continue;
 				}
@@ -716,16 +802,18 @@ final class XliffImporter {
 
 	/**
 	 * Run a stopped creation's copy steps again; a key the translation holds gets further rows only after its held rows
-	 * matched the original's in order.
+	 * matched the original's in order; its featured image and each taxonomy's terms it holds are kept.
 	 *
 	 * @param \PerfLocale\Translation\PostTranslationManager $manager     Manager.
 	 * @param int                                            $id          Translation post.
 	 * @param int                                            $source_id   Source post.
 	 * @param string                                         $target_slug Target language slug.
+	 * @param array<int, string>                             $kept_steps  Set to the steps kept because the translation holds them.
+	 * @param array<int, string>                             $reported    Set to the kept steps also reported failed.
 	 * @phpstan-impure
 	 * @return array<int, mixed>|null The failed steps (perflocale/translation/meta_copy_failed for the translation), or null.
 	 */
-	private static function complete_creation( \PerfLocale\Translation\PostTranslationManager $manager, int $id, int $source_id, string $target_slug ): ?array {
+	private static function complete_creation( \PerfLocale\Translation\PostTranslationManager $manager, int $id, int $source_id, string $target_slug, array &$kept_steps = [], array &$reported = [] ): ?array {
 		$held = [];
 
 		// Without a key get_post_meta() answers the stored strings, as maybe_serialize() writes them.
@@ -765,7 +853,17 @@ final class XliffImporter {
 		add_filter( 'add_post_metadata', $skip, 1, 4 );
 
 		try {
-			return \PerfLocale\Translation\CopyFailureWatch::run( $id, static fn() => $manager->complete_imported_translation( $id, $source_id, $target_slug ) );
+			$steps      = [];
+			$failed     = \PerfLocale\Translation\CopyFailureWatch::run(
+				$id,
+				static function () use ( $id, $manager, $source_id, $target_slug, &$steps, &$reported ): void {
+					\PerfLocale\Translation\RedoKeep::run( $id, static fn() => $manager->complete_imported_translation( $id, $source_id, $target_slug ), $steps, $reported );
+				}
+			);
+			$kept_steps = $steps ?? [];
+			$reported ??= [];
+
+			return $failed;
 		} finally {
 			remove_filter( 'add_post_metadata', $skip, 1 );
 		}
@@ -1085,6 +1183,7 @@ final class XliffImporter {
 	 *
 	 * @param string $bcp47 trgLang attribute value.
 	 * @return string PerfLocale language slug, or '' if no active language matches.
+	 * @throws \RuntimeException When no active language could be read (503).
 	 */
 	private function resolve_language_slug( string $bcp47 ): string {
 		$bcp47 = strtolower( trim( $bcp47 ) );
@@ -1094,8 +1193,14 @@ final class XliffImporter {
 		}
 
 		$lang_repo = \PerfLocale\Plugin::get_instance()->get( 'lang_repo' );
+		$active    = $lang_repo->get_active();
 
-		foreach ( $lang_repo->get_active() as $lang ) {
+		// Every site has its default language: an empty list is a failed read, which proves nothing about the file.
+		if ( [] === $active ) {
+			throw new \RuntimeException( esc_html__( 'The server could not read the site\'s languages, so the XLIFF file was not imported. Retry in a moment.', 'perflocale' ), 503 );
+		}
+
+		foreach ( $active as $lang ) {
 			if ( strtolower( \PerfLocale\Helper::format_locale_as_bcp47( (string) $lang->locale ) ) === $bcp47
 				|| strtolower( (string) $lang->slug ) === $bcp47 ) {
 				return (string) $lang->slug;

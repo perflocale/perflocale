@@ -28,6 +28,8 @@ if ( ! defined( 'ABSPATH' ) ) {
 	exit;
 }
 
+require_once __DIR__ . '/SendGate.php';
+
 /**
  * Chooses the provider, sends posts and texts to it, guards and sanitizes what comes back, and writes translations.
  */
@@ -105,7 +107,8 @@ final class TranslationService {
 		$this->providers['wp_ai_client']    = new WpAiClientProvider( $this->settings );
 
 		/**
-		 * Filter the machine translation providers.
+		 * Filter the machine translation providers. Any class other than the six built-in ones is charged the text
+		 * handed to it toward the monthly character limit, before the call.
 		 *
 		 * @param array<string, ProviderInterface> $providers Registered providers.
 		 */
@@ -128,7 +131,7 @@ final class TranslationService {
 		if ( $id === '' ) {
 			throw new \RuntimeException(
 				esc_html__(
-					'No machine translation provider has been selected. Open PerfLocale → Settings → Addons → Machine Translation and pick a provider.',
+					'No machine translation provider has been selected. Open PerfLocale → Settings → Integrations → Machine Translation and pick a provider.',
 					'perflocale'
 				)
 			);
@@ -153,7 +156,7 @@ final class TranslationService {
 				esc_html(
 					sprintf(
 						/* translators: %s: Provider name */
-						__( '%s is not configured. Check its settings under PerfLocale → Settings → Addons → Machine Translation.', 'perflocale' ),
+						__( '%s is not configured. Check its settings under PerfLocale → Settings → Integrations → Machine Translation.', 'perflocale' ),
 						$provider->get_name()
 					)
 				)
@@ -176,6 +179,42 @@ final class TranslationService {
 	/** Pieces one interactive request sends: each is a provider call of up to 8 s (fast fail) within a 30 s request. */
 	public const INTERACTIVE_PIECES = 3;
 
+	/** Code of the exception a send refused by the send gate throws (SendGate::ask()). */
+	public const WITHHELD = 3451;
+
+	/**
+	 * Why the send gate withholds a send now (null: admitted); with $post, that row is the innermost post's copy.
+	 *
+	 * @param \WP_Post|null $post The copy about to be sent; null to read it now.
+	 * @return string|null
+	 */
+	public function withheld( ?\WP_Post $post = null ): ?string {
+		return SendGate::why( '', $post );
+	}
+
+	/**
+	 * Why the send gate withheld a send in the innermost scope since the last call (null: it did not); clears it.
+	 *
+	 * @return string|null
+	 */
+	public function take_withheld(): ?string {
+		return SendGate::take_withheld();
+	}
+
+	/**
+	 * Whether a source's markup may be kept (SourceTrust::trusted()); its writers come from its row.
+	 *
+	 * @param int $post_id Source post.
+	 * @return bool
+	 */
+	public function source_trusted( int $post_id ): bool {
+		require_once __DIR__ . '/../Translation/SourceTrust.php';
+
+		$row = SendGate::post_row( $post_id );
+
+		return null !== $row && \PerfLocale\Translation\SourceTrust::trusted( $post_id, null, $row );
+	}
+
 	/** Smallest piece size a filter may set: below it nearly every element would be a request of its own. */
 	private const PIECE_MIN_CHARS = 500;
 
@@ -190,14 +229,15 @@ final class TranslationService {
 	public static function interactive_pieces(): int {
 		/**
 		 * Filter how many pieces of long post content + Create and the /machine-translate REST routes send
-		 * in the request; a post needing more is translated in a background job. Clamped to 1-10; not a number: 3.
+		 * in the request; a post needing more is translated in a background job. Clamped to 1-10.
+		 * A value that is not a whole number of 1 or more keeps the default.
 		 *
 		 * @hook  perflocale/mt/interactive_pieces
 		 * @since 1.0.8
 		 *
 		 * @param int $pieces Default 3, for a 30 s request limit.
 		 */
-		return self::clamp_pieces( apply_filters( 'perflocale/mt/interactive_pieces', self::INTERACTIVE_PIECES ) );
+		return self::clamp_pieces( \PerfLocale\Util\FilterCount::clamp( apply_filters( 'perflocale/mt/interactive_pieces', self::INTERACTIVE_PIECES ), self::INTERACTIVE_PIECES, false ) );
 	}
 
 	/**
@@ -1079,7 +1119,8 @@ final class TranslationService {
 		$provider = $this->get_provider( $provider_id );
 
 		/**
-		 * Filter the source text of a single-text translation (as perflocale/mt/pre_translate for posts).
+		 * Filter the source text of a single-text translation (as perflocale/mt/pre_translate for posts). The text
+		 * returned is what counts toward the monthly character limit.
 		 *
 		 * @hook perflocale/mt/pre_translate_text
 		 * @param string $text
@@ -1095,21 +1136,26 @@ final class TranslationService {
 			$provider->get_id()
 		);
 
-		// Shortcode tags are held back from the provider and put back.
+		// Cleaned after the filter (an untrusted source), then shortcode tags are held back from the provider and put back.
+		$text       = SendGate::outbound_text( $text );
 		$shortcodes = ShortcodeMask::mask( $text, $provider instanceof AbstractProvider && $provider->placeholders_as_elements() );
-		// The monthly cap, reserved on exactly what is sent, as translate_batch_texts() does.
-		$reserved = $this->reserve_cap( Utf8::length( $text ) );
-		$was      = CallDeadline::interactive();
+		$sent       = null === $shortcodes ? $text : $shortcodes->text();
+
+		// The monthly cap, on exactly the masked text handed over.
+		// Every provider call asks the send gate first, for any provider class.
+		SendGate::ask( $provider->get_id() );
+
+		$budget = MtAdmission::check( $this->settings, $provider, Utf8::length( $sent ) );
+		$was    = CallDeadline::interactive();
 
 		CallDeadline::in_request( $was || ( $fast_fail && null === CallDeadline::window() ) );
 
 		try {
-			$translated = $provider->translate( null === $shortcodes ? $text : $shortcodes->text(), $source_lang, $target_lang, $fast_fail );
+			$translated = MtAdmission::call( $budget, $provider, Utf8::length( $sent ), static fn(): string => $provider->translate( $sent, $source_lang, $target_lang, $fast_fail ) );
 		} catch ( DeadlineReachedException $e ) {
 			throw $e->paced() || ! CallDeadline::interactive() ? $e : new \RuntimeException( esc_html( self::request_too_short() ), 504, $e );
 		} finally {
 			CallDeadline::in_request( $was );
-			AbstractProvider::release_usage( $reserved, true );
 		}
 
 		if ( null !== $shortcodes && '' !== trim( $translated ) ) {
@@ -1325,19 +1371,9 @@ final class TranslationService {
 			);
 		}
 
-		// The monthly cap for every provider-bound path (term MT, bulk strings): $non_empty is exactly what is billed,
-		// plus the context a provider bills.
-		$provider_chars = 0;
-		foreach ( $non_empty as $t ) {
-			$provider_chars += Utf8::length( (string) $t );
-		}
-
-		if ( null !== $contexts && $provider instanceof ContextAwareProviderInterface && $provider->context_billed() ) {
-			foreach ( $context_of as $context ) {
-				$provider_chars += Utf8::length( $context );
-			}
-		}
-
+		// Cleaned after the filters (an untrusted source), contexts too.
+		$non_empty  = SendGate::outbound( $non_empty );
+		$context_of = SendGate::outbound( $context_of );
 		// Shortcode tags in an html text are held back from the provider and put back.
 		$shortcodes = [];
 		$sent       = $non_empty;
@@ -1354,15 +1390,31 @@ final class TranslationService {
 			}
 		}
 
-		$reserved = $this->reserve_cap( $provider_chars );
-		$was      = CallDeadline::interactive();
+		// The monthly cap for every provider-bound path (term MT, bulk strings): the masked texts handed over, plus the
+		// context a provider bills.
+		$provider_chars = self::chars_of( $sent );
+
+		if ( null !== $contexts && $provider instanceof ContextAwareProviderInterface && $provider->context_billed() ) {
+			$provider_chars += self::chars_of( $context_of );
+		}
+
+		// Every provider call asks the send gate first, for any provider class.
+		SendGate::ask( $provider->get_id() );
+
+		$budget = MtAdmission::check( $this->settings, $provider, $provider_chars );
+		$was    = CallDeadline::interactive();
 
 		CallDeadline::in_request( $was || ( $fast_fail && null === CallDeadline::window() ) );
 
 		try {
-			$translated = null === $contexts || ! $provider instanceof ContextAwareProviderInterface
-				? $provider->translate_batch( $sent, $source_lang, $target_lang, $fast_fail, $format )
-				: self::translate_grouped( $provider, $sent, $context_of, $source_lang, $target_lang, $fast_fail, $format );
+			$translated = MtAdmission::call(
+				$budget,
+				$provider,
+				$provider_chars,
+				static fn(): array => null === $contexts || ! $provider instanceof ContextAwareProviderInterface
+					? $provider->translate_batch( $sent, $source_lang, $target_lang, $fast_fail, $format )
+					: self::translate_grouped( $provider, $sent, $context_of, $source_lang, $target_lang, $fast_fail, $format )
+			);
 		} catch ( DeadlineReachedException $e ) {
 			throw $e->paced() || ! CallDeadline::interactive() ? $e : new \RuntimeException( esc_html( self::request_too_short() ), 504, $e );
 		} catch ( \RuntimeException $e ) {
@@ -1376,7 +1428,6 @@ final class TranslationService {
 			throw ItemsFailedException::named( $e, $sent, $label ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Escaped in named().
 		} finally {
 			CallDeadline::in_request( $was );
-			AbstractProvider::release_usage( $reserved, true );
 		}
 
 		// A shorter or longer answer (truncated response, partial timeout) fails the call: a missing slot would blank
@@ -1459,6 +1510,9 @@ final class TranslationService {
 			foreach ( $positions as $i ) {
 				$batch[] = $texts[ $i ];
 			}
+
+			// Each group is a request of its own: asked again now, not on the first group's verdict.
+			SendGate::ask( $provider->get_id() );
 
 			$replies = array_values( $provider->translate_batch_with_context( $batch, array_fill( 0, count( $batch ), (string) $context ), $source_lang, $target_lang, $fast_fail, $format ) );
 
@@ -1553,22 +1607,35 @@ final class TranslationService {
 	/**
 	 * Translate a post's title, content and excerpt into a language, creating or updating its translation.
 	 *
-	 * @param int       $post_id      Source post ID.
-	 * @param string    $target_lang  Target language slug.
-	 * @param string    $provider_id  Provider ID (empty = default).
-	 * @param bool      $fast_fail    Fail on the first provider error instead of retrying.
-	 * @param bool      $include_meta Translate the registered meta fields too.
-	 * @param bool      $inserted     Set to true when this call inserted the translation post,
-	 *                                false when it updated one that existed.
-	 * @param bool      $redo         The caller redoes the pair for its pending mark: an existing translation is written
-	 *                                only while its row is the one the mark fingerprints.
+	 * @param int    $post_id      Source post ID.
+	 * @param string $target_lang  Target language slug.
+	 * @param string $provider_id  Provider ID (empty = default).
+	 * @param bool   $fast_fail    Fail on the first provider error instead of retrying.
+	 * @param bool   $include_meta Translate the registered meta fields too.
+	 * @param bool   $inserted     Set to true when this call inserted the translation post,
+	 *                             false when it updated one that existed.
+	 * @param bool   $redo         The caller redoes the pair for its pending mark: an existing translation is written
+	 *                             only while its row is the one the mark fingerprints.
+	 * @param int    $target_id    Only this existing translation is written (0: the linked one); refused before any
+	 *                             provider call when the source's translation in the language, read past every cache, is not it.
+	 * @param string $expect       A scheduled publish's grant (ScheduledPublish::META): refused before anything is sent
+	 *                             unless it covers the text read here and is the post's current record ('': no check).
 	 * @return array<string, mixed> post_id, title, content, excerpt, and warnings, kept, builder_warning, length_warning, redo_note, meta when they apply.
 	 *
 	 * @throws \RuntimeException On translation failure.
 	 */
-	public function translate_post( int $post_id, string $target_lang, string $provider_id = '', bool $fast_fail = false, bool $include_meta = false, bool &$inserted = false, bool $redo = false ): array {
+	public function translate_post( int $post_id, string $target_lang, string $provider_id = '', bool $fast_fail = false, bool $include_meta = false, bool &$inserted = false, bool $redo = false, int $target_id = 0, string $expect = '' ): array {
 		$inserted = false;
-		$post     = get_post( $post_id );
+
+		// Only inside the caller's scope for this post; the row checked is the copy whose text is sent.
+		if ( ! SendGate::declares_post( $post_id ) ) {
+			throw new \RuntimeException( esc_html__( 'Machine translation refused: this request did not declare which content it sends.', 'perflocale' ), self::WITHHELD ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Escaped here.
+		}
+
+		$post = SendGate::post_row( $post_id );
+
+		// The policy check sends nothing: a granted scope admits it; its grant is checked right after.
+		self::under_grant( $post_id, $expect, static fn() => SendGate::ask( '', $post ) );
 
 		if ( ! $post ) {
 			throw new \RuntimeException(
@@ -1576,8 +1643,37 @@ final class TranslationService {
 			);
 		}
 
+		// The only read of the source's text: every string sent below comes from this object. The grant must also still
+		// be the post's record: a later scheduled save by another user replaces it. Any other read refuses.
+		if ( '' !== $expect && ( ! \PerfLocale\Translation\ScheduledPublish::covers( $expect, $post ) || \PerfLocale\Translation\ScheduledPublish::row( $post_id ) !== $expect ) ) {
+			throw new \RuntimeException( esc_html( \PerfLocale\Background\Jobs\AutoTranslateJob::not_permitted() ) );
+		}
+
+		// A host document (a form definition) is never sent: every MT path that sends a post ends here.
+		if ( HostDocuments::covers( (string) $post->post_type ) ) {
+			throw new \RuntimeException( esc_html( HostDocuments::message() ) );
+		}
+
+		// A bound target is checked before the cap estimate and anything recorded or sent; a failed read refuses.
+		if ( $target_id > 0 ) {
+			$language = \PerfLocale\Plugin::get_instance()->lang_repo()->find_by_slug( $target_lang );
+
+			if ( self::linked_now( $post_id, Scalar::int( Scalar::prop( $language, 'id' ) ) ) !== $target_id ) {
+				throw new \RuntimeException(
+					esc_html(
+						sprintf(
+							/* translators: 1: language slug, 2: post ID */
+							__( 'Not saved: the source\'s %1$s translation is not post %2$d now, so nothing was sent or changed.', 'perflocale' ),
+							$target_lang,
+							$target_id
+						)
+					)
+				);
+			}
+		}
+
 		// The monthly cap before any call.
-		$this->enforce_character_limit( $post );
+		$this->enforce_character_limit( $post, $target_lang, $provider_id, $target_id );
 
 		$provider = $this->get_provider( $provider_id );
 
@@ -1622,10 +1718,15 @@ final class TranslationService {
 			CallDeadline::times( [] );
 		}
 
+		// Least trust (raw decided when the scope opened): an untrusted post's text is cleaned and keeps no held markup;
+		// a raw scope is withheld once its writers are not trusted. A refusal recorded before this call is not this one's.
+		$trusted = SendGate::raw();
+		SendGate::take_withheld();
+
 		try {
 			// The translation's text before the call: a person may save it meanwhile, and it is overwritten only while unchanged.
 			$manager       = new PostTranslationManager( $this->cache, $this->settings );
-			$translated_id = $manager->get_translation_id( $post_id, $target_lang );
+			$translated_id = self::write_target( $manager, $post_id, $target_lang, $target_id );
 			$pending_mark  = $translated_id ? get_post_meta( (int) $translated_id, self::PENDING_META_KEY, true ) : '';
 			$was_pending   = ! empty( $pending_mark );
 
@@ -1646,6 +1747,10 @@ final class TranslationService {
 			// A page builder layout this translation leaves out is reported with the result.
 			$builder = BuilderLayout::pending( $post_id, (string) $post->post_content );
 
+			// A builder's copy in post_content (the source's or the translation's) is neither sent nor written over.
+			$owner   = self::content_owner( $post_id, (int) $translated_id );
+			$builder = '' === $builder ? $owner : $builder;
+
 			$texts = [
 				$post->post_title,
 				$post->post_content,
@@ -1661,6 +1766,7 @@ final class TranslationService {
 			 * @param string $provider_id Provider ID.
 			 */
 			$texts = apply_filters( 'perflocale/mt/pre_translate', $texts, $source_lang, $target_lang, $provider->get_id() );
+			$texts = SendGate::outbound( (array) $texts );
 
 			// Title and excerpt in text mode (HTML mode entity-escapes & and '), content in HTML mode. An excerpt holding
 			// markup (a WooCommerce short description) goes in HTML mode on its own. A title or excerpt without a letter
@@ -1690,19 +1796,27 @@ final class TranslationService {
 			// Shortcode tags, script and style elements and block delimiters become placeholders the provider cannot change;
 			// text kept only in block attributes travels as extra segments after the content.
 			$elements    = $provider instanceof AbstractProvider && $provider->placeholders_as_elements();
-			$content_src = (string) ( $texts[1] ?? '' );
-			$blank       = '' === trim( $content_src );
-			$shortcodes  = $blank ? null : ShortcodeMask::mask( $content_src, $elements, true );
+			$content_src = Scalar::str( $texts[1] ?? '' );
+			$blank       = '' === trim( $content_src ) || '' !== $owner;
+			$shortcodes  = $blank ? null : ShortcodeMask::mask( $content_src, $elements, true, BlockDelimiterMask::ranges( $content_src ) );
 			$content_in  = null === $shortcodes ? $content_src : $shortcodes->text();
 			$content_in  = $elements ? \PerfLocale\Translation\BlockSkipFilter::placeholders_as_elements( $content_in ) : $content_in;
-			$mask        = $blank ? null : BlockDelimiterMask::mask( $content_in, $elements );
-			$html_in     = null === $mask ? [ $content_in ] : array_merge( [ $mask->text() ], $mask->segment_texts() );
+			$mask        = $blank ? null : BlockDelimiterMask::mask( $content_in, $elements, static fn( string $t ): bool => null !== ShortcodeMask::mask( $t, $elements, true ) );
+
+			// A placeholder must never make or break a block delimiter before the mask reads them.
+			if ( ! $blank && ! BlockDelimiterMask::kept_by( $content_src, $content_in ) ) {
+				throw new NotSavedException( esc_html( BlockStructureGuard::reason( __( 'a placeholder would change the block markup sent to the provider', 'perflocale' ) ) ) );
+			}
+
+			$segments = null === $mask ? [] : array_values( array_map( 'strval', SendGate::outbound( $mask->segment_texts() ) ) );
+			$html_in  = null === $mask ? [ $content_in ] : array_merge( [ $mask->text() ], $segments );
 
 			// Markup or placeholders without a letter or digit are not sent and come back as the source.
 			if ( ! $blank && [] === array_filter( $html_in, static fn( string $t ): bool => BlockStructureGuard::has_text( $t, true ) ) ) {
 				$blank      = true;
 				$shortcodes = null;
 				$mask       = null;
+				$segments   = [];
 				$html_in    = [ $content_src ];
 			}
 
@@ -1725,11 +1839,10 @@ final class TranslationService {
 				}
 			}
 
-			$segments = null === $mask ? [] : array_values( $mask->segment_texts() );
-			$units    = null === $pieces ? [ $html_in ] : array_merge( array_map( static fn( string $t ): array => [ $t ], $pieces->texts() ), self::packed( $segments, $limit ) );
-			$html_in  = array_merge( ...$units );
-			$parts    = null === $pieces ? 0 : $pieces->count();
-			$label    = self::content_labels( $parts, count( $segments ), $pieces instanceof BlockPieces ? $pieces->atomic_over() : [] );
+			$units   = null === $pieces ? [ $html_in ] : array_merge( array_map( static fn( string $t ): array => [ $t ], $pieces->texts() ), self::packed( $segments, $limit ) );
+			$html_in = array_merge( ...$units );
+			$parts   = null === $pieces ? 0 : $pieces->count();
+			$label   = self::content_labels( $parts, count( $segments ), $pieces instanceof BlockPieces ? $pieces->atomic_over() : [] );
 
 			// Before any provider call: an interactive caller queues a long post as a job (PiecesHandOff::queue()).
 			if ( null !== $pieces && $this->hand_off_above > 0 && count( $units ) > $this->hand_off_above ) {
@@ -1742,17 +1855,14 @@ final class TranslationService {
 			try {
 				$plain_out = [] === $plain_inputs
 					? []
-					: $this->send( $provider, [ $plain_inputs ], $source_lang, $target_lang, $fast_fail, 'text' );
+					: self::under_grant( $post_id, $expect, fn() => $this->send( $provider, [ $plain_inputs ], $source_lang, $target_lang, $fast_fail, 'text' ) );
 			} catch ( \RuntimeException $e ) {
 				$plain_label = static fn( int $i ): string => 2 === ( $plain_slots[ $i ] ?? 0 ) ? __( 'excerpt', 'perflocale' ) : __( 'title', 'perflocale' );
 
 				throw ItemsFailedException::named( $e, $plain_inputs, $plain_label ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Escaped in named().
 			}
 
-			// Least trust: a post an author or last editor without unfiltered_html wrote keeps no held markup.
-			require_once __DIR__ . '/../Translation/SourceTrust.php';
-			$trusted     = \PerfLocale\Translation\SourceTrust::trusted( $post_id );
-			$excerpt_out = '' === $excerpt_html ? null : $this->html_excerpt( $provider, $excerpt_html, $source_lang, $target_lang, $fast_fail, $elements, $trusted );
+			$excerpt_out = '' === $excerpt_html ? null : self::under_grant( $post_id, $expect, fn() => $this->html_excerpt( $provider, $excerpt_html, $source_lang, $target_lang, $fast_fail, $elements, $trusted ) );
 
 			// Each piece's answer passes its own check before it is kept, so a damaged piece stops the pieces after it.
 			$check = null === $pieces ? null : static fn( int $unit, array $answers ): string => ( $unit < $parts ? $pieces->check( $unit, is_string( $answers[0] ?? null ) ? $answers[0] : '' ) : '' );
@@ -1760,7 +1870,7 @@ final class TranslationService {
 			try {
 				$html_out = $blank
 					? [ $content_src ]
-					: $this->send( $provider, $units, $source_lang, $target_lang, $fast_fail, 'html', $check, null === $pieces ? null : $label );
+					: self::under_grant( $post_id, $expect, fn() => $this->send( $provider, $units, $source_lang, $target_lang, $fast_fail, 'html', $check, null === $pieces ? null : $label ) );
 			} catch ( \RuntimeException $e ) {
 				$named = ItemsFailedException::named( $e, $html_in, $label );
 				$note  = \RuntimeException::class === $named::class ? self::over_limit( $provider, $html_in ) : '';
@@ -1793,8 +1903,14 @@ final class TranslationService {
 			$length_warning = CutText::warning( $plain_inputs, $plain_out, $plain_slots );
 
 			// A placeholder lost, repeated or invented fails the item; an empty answer goes to the empty-field handling.
-			$html_out    = array_map( 'strval', $html_out );
+			$html_out = array_map( 'strval', $html_out );
+
 			$content_out = null === $pieces ? $html_out[0] : $pieces->join( array_slice( $html_out, 0, $parts ) );
+
+			// Content keeps its links, sources and styles, sent whole or in pieces: compared with the whole text sent.
+			if ( ! $blank && ClassicStructureGuard::adds_address_or_style( $sent, $content_out ) ) {
+				throw new NotSavedException( esc_html( ClassicStructureGuard::reason( __( 'a link, image source or style differs from the source', 'perflocale' ) ) ) );
+			}
 
 			if ( null !== $mask && '' !== trim( $content_out ) ) {
 				$content_out = $mask->restore( $content_out, array_slice( $html_out, null === $pieces ? 1 : $parts ) );
@@ -1840,7 +1956,7 @@ final class TranslationService {
 			}
 
 			// Also for block content not sent: kses would change delimiter JSON a person wrote (`--`, a raw `&`).
-			if ( ( null !== $mask || ( $blank && str_contains( $content_raw, '<!-- wp:' ) ) ) && '' !== trim( $content_out ) ) {
+			if ( ( null !== $mask || ( $blank && \PerfLocale\Util\BlockGrammar::may_hold( $content_raw ) ) ) && '' !== trim( $content_out ) ) {
 				$content_out = BlockDelimiterMask::keep_delimiters(
 					$content_out,
 					$content_raw,
@@ -1853,6 +1969,24 @@ final class TranslationService {
 
 			foreach ( $plain_slots as $i => $slot ) {
 				$translated[ $slot ] = (string) ( $plain_out[ $i ] ?? '' );
+			}
+
+			// No field gains a registered shortcode the text sent did not hold, nor block delimiters (the XLIFF import rule).
+			$fields = [
+				0 => __( 'the title', 'perflocale' ),
+				1 => __( 'the content', 'perflocale' ),
+				2 => __( 'the excerpt', 'perflocale' ),
+			];
+
+			foreach ( $fields as $slot => $field ) {
+				$sent = \PerfLocale\Util\Scalar::str( $texts[ $slot ] ?? '' );
+				$got  = \PerfLocale\Util\Scalar::str( $translated[ $slot ] );
+
+				if ( \PerfLocale\Xliff\ImportStructure::adds_shortcode( $sent, $got )
+					|| ( 1 !== $slot && BlockStructureGuard::has_stray( $got ) && ! BlockStructureGuard::has_stray( $sent ) ) ) {
+					/* translators: %s: the field, for example "the title". */
+					throw new NotSavedException( esc_html( sprintf( __( 'The machine translation was not saved because the provider added a shortcode or block markup to %s that the source does not have.', 'perflocale' ), $field ) ) );
+				}
 			}
 
 			/**
@@ -1976,7 +2110,7 @@ final class TranslationService {
 
 			if ( $translated_id ) {
 				// The content is the untranslated source: an existing translation keeps its content, an empty one gets the source.
-				if ( $content_kept_source ) {
+				if ( $content_kept_source || '' !== $owner ) {
 					$existing_content = get_post_field( 'post_content', (int) $translated_id, 'raw' );
 
 					if ( is_string( $existing_content ) && '' !== trim( $existing_content ) ) {
@@ -2218,11 +2352,10 @@ final class TranslationService {
 
 				$keep?->settle();
 
-				// A protected block did not match the stored source: nothing was written, the inserted translation is removed
-				// below, and the run fails with the lost section reason.
+				// A protected block did not match the stored source: nothing was written, the inserted translation goes to the
+				// trash below, and the run fails with the lost section reason.
 				if ( null !== $keep && $keep->refused() ) {
-					if ( null !== $new_row && self::as_inserted( $new_row, $keep->sent_fields(), self::stored_text( (int) $translated_id, true ) ) ) {
-						wp_delete_post( (int) $translated_id, true );
+					if ( null !== $new_row && self::as_inserted( $new_row, $keep->sent_fields(), self::stored_text( (int) $translated_id, true ) ) && TargetLanguageGuard::trash( (int) $translated_id, true, static fn(): bool => self::as_inserted( $new_row, $keep->sent_fields(), self::stored_text( (int) $translated_id, true ) ) ) ) {
 						$inserted = false;
 					}
 
@@ -2230,10 +2363,9 @@ final class TranslationService {
 				}
 
 				if ( is_wp_error( $update_result ) ) {
-					// The inserted translation holds none of the output: linked, a later run would skip it, so it is removed while its
-					// row is still as inserted.
-					if ( null !== $new_row && self::stored_text( (int) $translated_id, true ) === $new_row ) {
-						wp_delete_post( (int) $translated_id, true );
+					// The inserted translation holds none of the output: linked, a later run would skip it, so it is unlinked and
+					// trashed while its row is still as inserted.
+					if ( null !== $new_row && self::stored_text( (int) $translated_id, true ) === $new_row && TargetLanguageGuard::trash( (int) $translated_id, true, static fn(): bool => self::stored_text( (int) $translated_id, true ) === $new_row ) ) {
 						$inserted = false;
 					}
 
@@ -2283,6 +2415,8 @@ final class TranslationService {
 			/**
 			 * Fires after successful machine translation.
 			 *
+			 * Listeners run inside the sender's send scope; under a scheduled publish's grant they send nothing.
+			 *
 			 * @hook perflocale/machine_translation/after
 			 * @param int      $post_id     Source post ID.
 			 * @param string   $provider_id Provider that translated.
@@ -2295,14 +2429,21 @@ final class TranslationService {
 
 			return $result;
 		} catch ( \Throwable $e ) {
-			$e = $interactive ? $this->interactive_stop( $e, $post_id, $target_lang, $include_meta, (int) $translated_id, max( 1, count( $units ) ) ) : $e;
+			$why = $this->take_withheld();
+
+			if ( null !== $why ) {
+				// Withheld before a send, as the check above withholds it: whatever wrapped the refusal, no failure.
+				$e = new \RuntimeException( esc_html( $why ), self::WITHHELD ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Escaped here.
+			} elseif ( $interactive ) {
+				$e = $this->interactive_stop( $e, $post_id, $target_lang, $include_meta, (int) $translated_id, max( 1, count( $units ) ) );
+			}
 
 			if ( $capture ) {
 				SyncRecorder::failed_mt( $post_id );
 			}
 
 			/** @hook perflocale/machine_translation/failed Fires when machine translation fails (not for a hand-off). */
-			if ( ! $e instanceof PiecesHandOff ) {
+			if ( ! $e instanceof PiecesHandOff && null === $why ) {
 				do_action( 'perflocale/machine_translation/failed', $post_id, $provider->get_id(), $e );
 			}
 
@@ -2315,6 +2456,19 @@ final class TranslationService {
 			// an exception or a bailed restore they would stay for the process, so the entry is cleared.
 			\PerfLocale\Translation\BlockSkipFilter::discard_stash( [ $post->post_title, $post->post_content, $post->post_excerpt ] );
 		}
+	}
+
+	/**
+	 * Run a send of translate_post()'s own checked text: under a grant it is the only send its scope admits.
+	 *
+	 * @template T
+	 * @param int           $post_id Source post.
+	 * @param string        $expect  The grant ('': none).
+	 * @param callable(): T $send    The send.
+	 * @return T
+	 */
+	private static function under_grant( int $post_id, string $expect, callable $send ): mixed {
+		return '' === $expect ? $send() : SendGate::covered( $post_id, $send );
 	}
 
 	/**
@@ -2335,7 +2489,7 @@ final class TranslationService {
 			esc_html(
 				sprintf(
 					/* translators: 1: provider name, 2: seconds until the provider is tried again */
-					__( '%1$s refused the API key or access, so nothing was queued. Check the key under PerfLocale > Settings > Addons > Machine Translation (or Settings > Connectors for the WordPress AI client), then try again (next try in %2$d seconds).', 'perflocale' ),
+					__( '%1$s refused the API key or access, so nothing was queued. Check the key under PerfLocale > Settings > Integrations > Machine Translation (or Settings > Connectors for the WordPress AI client), then try again (next try in %2$d seconds).', 'perflocale' ),
 					$provider->get_name(),
 					is_int( $status['cooldown_remaining'] ?? null ) ? $status['cooldown_remaining'] : 0
 				)
@@ -2430,17 +2584,30 @@ final class TranslationService {
 		$seal = self::pending_seal( $mark );
 
 		if ( null !== $row && '' !== $seal && hash_equals( $seal, self::row_fingerprint( $row ) ) ) {
-			// One retry; the second failure is reported, and the copy warning stays on the translation.
-			$failed = self::complete_creation( $translated_id, $complete, $row );
-			$failed = null === $failed ? null : self::complete_creation( $translated_id, $complete, $row );
+			// One retry; the second failure is reported, and the copy warning stays on the translation. Kept items are the
+			// first run's (a retry would count what that run copied) and the retry's it also reported failed.
+			$kept   = [];
+			$retry  = [];
+			$again  = [];
+			$failed = self::complete_creation( $translated_id, $complete, $row, $kept );
+			$failed = null === $failed ? null : self::complete_creation( $translated_id, $complete, $row, $retry, $again );
+			$kept   = array_values( array_unique( array_merge( $kept, $again ) ) );
 			$open   = null !== $failed;
-
-			return $open ? sprintf(
+			$note   = ! $open ? '' : sprintf(
 				/* translators: 1: ID of the translation post. 2: comma-separated items, for example: custom fields (_price, gallery), featured image. */
 				__( 'An earlier run stopped while creating the translation (post %1$d), and these items still did not copy from the original: %2$s. Fill them in on the translation.', 'perflocale' ),
 				$translated_id,
 				\PerfLocale\Translation\CopyFailureWatch::items( $failed )
-			) : '';
+			);
+
+			return [] === $kept ? $note : trim(
+				$note . ' ' . sprintf(
+					/* translators: 1: ID of the translation post. 2: comma-separated items, for example: featured image, categories and tags. */
+					__( 'An earlier run stopped while creating this translation (post %1$d). These were already set on the translation, so they were kept instead of copied from the original: %2$s.', 'perflocale' ),
+					$translated_id,
+					\PerfLocale\Translation\CopyFailureWatch::items( array_map( static fn( string $step ): array => [ 'step' => $step ], $kept ) )
+				)
+			);
 		}
 
 		return sprintf(
@@ -2489,15 +2656,17 @@ final class TranslationService {
 	 * Run a stopped creation's copy steps again; then drop the creation stage from its pending mark (kept when a step failed). A key the translation
 	 * already holds gets the original's further rows only once every row it holds was matched in order (the stop came
 	 * inside that key); a held row the original does not offer first is a person's edit, and the key is kept.
-	 * `translation/created` listeners run again.
+	 * Its featured image and the terms of each taxonomy it holds are kept. `translation/created` listeners run again.
 	 *
 	 * @param int                   $translated_id Translation post.
 	 * @param callable              $complete      The copy steps (PostTranslationManager::complete_imported_translation()).
 	 * @param array<string, string> $checked       The row the mark was checked against (whole).
+	 * @param array<int, string>    $kept_steps    Set to the steps kept because the translation holds them (RedoKeep::run()).
+	 * @param array<int, string>    $reported      Set to the kept steps also reported failed.
 	 * @phpstan-impure
 	 * @return array<int, mixed>|null The failed steps (the mark keeps its creation stage), or null.
 	 */
-	private static function complete_creation( int $translated_id, callable $complete, array $checked ): ?array {
+	private static function complete_creation( int $translated_id, callable $complete, array $checked, array &$kept_steps = [], array &$reported = [] ): ?array {
 		$held = [];
 
 		// Without a key get_post_meta() answers the stored strings, as maybe_serialize() writes them.
@@ -2538,7 +2707,15 @@ final class TranslationService {
 		add_filter( 'add_post_metadata', $skip, 1, 4 );
 
 		try {
-			$failed = \PerfLocale\Translation\CopyFailureWatch::run( $translated_id, $complete );
+			$steps      = [];
+			$failed     = \PerfLocale\Translation\CopyFailureWatch::run(
+				$translated_id,
+				static function () use ( $translated_id, $complete, &$steps, &$reported ): void {
+					\PerfLocale\Translation\RedoKeep::run( $translated_id, $complete, $steps, $reported );
+				}
+			);
+			$kept_steps = $steps ?? [];
+			$reported ??= [];
 		} finally {
 			remove_filter( 'add_post_metadata', $skip, 1 );
 		}
@@ -2834,13 +3011,17 @@ final class TranslationService {
 
 				self::before_call();
 
-				// The monthly cap, reserved per call on what it sends (a kept answer costs nothing).
-				$reserved = $this->reserve_cap( self::chars_of( $texts ) );
-				$left     = CallDeadline::left();
-				$began    = microtime( true );
+				// The monthly cap, per call on the masked texts it sends (a kept answer costs nothing).
+				$chars = self::chars_of( $texts );
+				// Every provider call asks the send gate first, for any provider class.
+				SendGate::ask( $provider->get_id() );
+
+				$budget = MtAdmission::check( $this->settings, $provider, $chars );
+				$left   = CallDeadline::left();
+				$began  = microtime( true );
 
 				try {
-					$answer = array_map( 'strval', array_values( $provider->translate_batch( $texts, $source, $target, $fast_fail, $format ) ) );
+					$answer = array_map( 'strval', array_values( MtAdmission::call( $budget, $provider, $chars, static fn(): array => $provider->translate_batch( $texts, $source, $target, $fast_fail, $format ) ) ) );
 				} catch ( DeadlineReachedException $e ) {
 					$elapsed = microtime( true ) - $began;
 
@@ -2866,8 +3047,6 @@ final class TranslationService {
 					}
 
 					throw self::at( $e, $at, count( $texts ), count( $units ) > 1 ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Escaped where it was thrown.
-				} finally {
-					AbstractProvider::release_usage( $reserved, true );
 				}
 
 				CallDeadline::took( microtime( true ) - $began );
@@ -3084,6 +3263,20 @@ final class TranslationService {
 	}
 
 	/**
+	 * A text of an untrusted post as sent: one holding a tag as such a user may store it (SourceTrust::mt_source()).
+	 * Only then: kses would rewrite a lone `<` in a plain title.
+	 *
+	 * @internal The send gate's cleaning (SendGate::outbound()) and MetaTranslator's copy-and-keep rule use it.
+	 *
+	 * @param mixed $text Text (a filter may return any value; non-strings pass).
+	 * @return mixed
+	 * @phpstan-return ($text is string ? string : mixed)
+	 */
+	public static function least_text( mixed $text ): mixed {
+		return is_string( $text ) && 1 === preg_match( '/<\/?[a-zA-Z]/', $text ) ? \PerfLocale\Translation\SourceTrust::mt_source( $text ) : $text;
+	}
+
+	/**
 	 * Texts packed greedily into units of at most $limit characters, never cut (one over the size goes alone).
 	 *
 	 * @param list<string> $texts Texts.
@@ -3252,6 +3445,7 @@ final class TranslationService {
 		/**
 		 * Filter the most characters in one piece of long post content sent to a provider, measured on the text sent;
 		 * longer content goes in pieces cut between whole elements or blocks. Below 1: sent whole; else at least 500.
+		 * A value that is not a whole number of 0 or more keeps the default.
 		 *
 		 * @hook  perflocale/mt/piece_chars
 		 * @since 1.0.8
@@ -3261,7 +3455,7 @@ final class TranslationService {
 		 *                            Microsoft 45000; WordPress AI client 2500 with OpenAI, else 1000; others 0.
 		 * @param string $provider_id Provider ID.
 		 */
-		return self::piece_size( apply_filters( 'perflocale/mt/piece_chars', $chars, $provider->get_id() ), $chars );
+		return self::piece_size( \PerfLocale\Util\FilterCount::clamp( apply_filters( 'perflocale/mt/piece_chars', $chars, $provider->get_id() ), $chars, true ), $chars );
 	}
 
 	/**
@@ -3304,40 +3498,6 @@ final class TranslationService {
 	}
 
 	/**
-	 * Reserve characters under the monthly cap before a provider call, so parallel runs cannot pass it together.
-	 *
-	 * @param int $chars Characters about to be sent.
-	 * @return int The characters reserved (0 when the cap is off); give them to AbstractProvider::release_usage().
-	 * @throws \RuntimeException When the cap would be passed.
-	 */
-	private function reserve_cap( int $chars ): int {
-		$limit = (int) $this->settings->get( 'mt_monthly_char_limit', 500000 );
-
-		if ( 0 === $limit || $chars <= 0 ) {
-			AbstractProvider::open_cap( $limit );
-
-			return 0;
-		}
-
-		if ( ! AbstractProvider::reserve_usage( $chars, $limit ) ) {
-			throw new \RuntimeException(
-				esc_html(
-					sprintf(
-						/* translators: %1$s: Characters required, %2$s: Monthly limit */
-						__( 'Monthly character limit would be exceeded (~%1$s characters required, limit %2$s). Translation blocked to prevent overage charges.', 'perflocale' ),
-						number_format_i18n( $chars ),
-						number_format_i18n( $limit )
-					)
-				)
-			);
-		}
-
-		AbstractProvider::open_cap( $limit );
-
-		return $chars;
-	}
-
-	/**
 	 * Characters of a list of texts.
 	 *
 	 * @param array<int|string, mixed> $texts Texts.
@@ -3357,82 +3517,99 @@ final class TranslationService {
 	 * Whether sending $estimated_chars would pass the monthly cap (usage already at it, or this request over it);
 	 * false when the cap is 0 (unlimited). For callers that skip instead of failing.
 	 *
-	 * @param int $estimated_chars Characters the caller is about to send.
+	 * @param int    $estimated_chars Characters the caller is about to send.
+	 * @param string $provider_id     The provider that will send them; '' = the selected one.
 	 * @return bool True if the request would exceed the monthly cap.
 	 */
-	public function would_exceed_limit( int $estimated_chars ): bool {
-		$limit = (int) $this->settings->get( 'mt_monthly_char_limit', 500000 );
-
-		if ( $limit === 0 ) {
-			return false;
-		}
-
-		$month_key     = 'perflocale_mt_usage_' . gmdate( 'Y_m' );
-		$current_usage = (int) get_option( $month_key, 0 );
-
-		if ( $current_usage >= $limit ) {
-			return true;
-		}
-
-		return ( $current_usage + max( 0, $estimated_chars ) ) > $limit;
+	public function would_exceed_limit( int $estimated_chars, string $provider_id = '' ): bool {
+		return MtBudget::of( $this->settings, $provider_id )->would_exceed( $estimated_chars );
 	}
 
 	/**
-	 * Per trigger, whether a path sends a password-protected post when nothing hooks
-	 * `perflocale/mt/send_password_protected`: only when a person chose that post. An unlisted trigger does not send.
-	 * The triggers are described on the filter (may_send_post()).
-	 */
-	private const SEND_PROTECTED_BY_DEFAULT = [
-		'auto_publish'   => false,
-		'auto_create'    => false,
-		'site_translate' => false,
-		'bulk'           => true,
-		'cli_ids'        => true,
-		'cli_all'        => false,
-		'rest'           => true,
-		'ability'        => true,
-		'editor'         => true,
-		'resync'         => true,
-		'resync_fill'    => true,
-	];
-
-	/**
-	 * Whether a path sends a password-protected post by default (SEND_PROTECTED_BY_DEFAULT).
+	 * Whether a path sends a password-protected post by default (SendGate::POLICY).
 	 *
 	 * @param string $trigger The path's trigger.
 	 * @return bool
 	 */
 	public static function sends_protected_by_default( string $trigger ): bool {
-		return self::SEND_PROTECTED_BY_DEFAULT[ $trigger ] ?? false;
+		return SendGate::POLICY[ $trigger ][0] ?? false;
 	}
 
 	/**
-	 * Whether a path sends this post's text to the provider: always without a password, else as the
-	 * `perflocale/mt/send_password_protected` filter decides from the path's default.
+	 * The page builder whose copy stands in the source's post_content, else in the translation's, or '': that content
+	 * is neither sent nor counted.
+	 *
+	 * @param int $post_id        Source post.
+	 * @param int $translation_id Its translation, 0 for none.
+	 * @return string
+	 */
+	public static function content_owner( int $post_id, int $translation_id ): string {
+		$owner = BuilderLayout::owner( $post_id );
+
+		return '' === $owner && $translation_id > 0 ? BuilderLayout::owner( $translation_id ) : $owner;
+	}
+
+	/**
+	 * The characters translate_post() checks against the monthly cap: title, content (not a builder's copy) and excerpt.
+	 *
+	 * @param \WP_Post $post         Source post.
+	 * @param bool     $builder_copy Its content is a page builder's copy (content_owner()).
+	 * @return int
+	 */
+	public static function cap_chars( \WP_Post $post, bool $builder_copy ): int {
+		return Utf8::length( $post->post_title ) + ( $builder_copy ? 0 : Utf8::length( $post->post_content ) ) + Utf8::length( $post->post_excerpt );
+	}
+
+	/**
+	 * Whether a path sends this post's text to the provider (SendGate::may_send_post()).
 	 *
 	 * @param \WP_Post $post    The post whose text would be sent.
-	 * @param string   $trigger The path (a key of SEND_PROTECTED_BY_DEFAULT).
+	 * @param string   $trigger The path (a SendGate::POLICY key).
 	 * @return bool
 	 */
 	public static function may_send_post( \WP_Post $post, string $trigger ): bool {
-		if ( '' === (string) $post->post_password ) {
-			return true;
+		return SendGate::may_send_post( $post, $trigger );
+	}
+
+	/**
+	 * The post linked as a source's translation in a language, read past every cache; 0 for none, null when the read failed.
+	 *
+	 * @since 1.0.8.1
+	 * @param int $source_id   Source post.
+	 * @param int $language_id Language.
+	 * @return int|null
+	 */
+	public static function linked_now( int $source_id, int $language_id ): ?int {
+		global $wpdb;
+
+		if ( $language_id <= 0 || ! $wpdb instanceof \wpdb ) {
+			return null;
 		}
 
-		/**
-		 * Whether a machine-translation path sends a password-protected post's text to the provider; a refused path skips
-		 * the post as any skipped item. Triggers (default): auto_publish (false), auto_create (false), site_translate
-		 * (false), bulk (true), cli_ids (true), cli_all incl. --async (false), rest (true), ability (true), editor (true),
-		 * resync and resync_fill (true: Content ReSync runs a person started; @since 1.0.8).
-		 *
-		 * @hook  perflocale/mt/send_password_protected
-		 * @since 1.0.7
-		 *
-		 * @param bool     $send    Whether to send the post: the trigger's default.
-		 * @param \WP_Post $post    The password-protected post.
-		 * @param string   $trigger One of the triggers above.
-		 */
-		return (bool) apply_filters( 'perflocale/mt/send_password_protected', self::sends_protected_by_default( $trigger ), $post, $trigger );
+		$links = \PerfLocale\Database\Schema::table( 'translation_links' );
+		$sql   = $wpdb->prepare( 'SELECT l2.object_id FROM %i l1 INNER JOIN %i l2 ON l2.group_id = l1.group_id AND l2.language_id = %d AND l2.type = %s WHERE l1.type = %s AND l1.object_id = %d LIMIT 1', $links, $links, $language_id, 'post', 'post', $source_id );
+
+		if ( ! is_string( $sql ) || '' === $sql ) {
+			return null;
+		}
+
+		// query()'s row count tells "none" from "no answer" (get_var() drops its false). Links only: a link whose group
+		// row is missing still names its post.
+		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.NotPrepared -- The link as stored now; prepared above.
+		$rows = $wpdb->query( $sql );
+
+		if ( ! is_int( $rows ) ) {
+			return null;
+		}
+
+		if ( 0 === $rows ) {
+			return 0;
+		}
+
+		$row = is_array( $wpdb->last_result ) ? ( $wpdb->last_result[0] ?? null ) : null;
+		$id  = is_object( $row ) ? ( get_object_vars( $row )['object_id'] ?? null ) : null;
+
+		return is_numeric( $id ) && (int) $id > 0 ? (int) $id : null;
 	}
 
 	/**
@@ -3448,7 +3625,8 @@ final class TranslationService {
 		/**
 		 * Whether machine translation on a path also translates the registered meta (SEO and custom field keys, each
 		 * still gated by its setting). Default: false on publish (unattended), true on rest, abilities and create; the
-		 * user's choice on bulk and cli.
+		 * user's choice on bulk and cli. Not applied to a scheduled post WordPress publishes without a person: its meta
+		 * is never sent (since 1.0.8.1).
 		 *
 		 * @hook  perflocale/mt/include_meta
 		 * @since 1.0.8
@@ -3471,24 +3649,45 @@ final class TranslationService {
 	}
 
 	/**
+	 * The translation translate_post() writes, for the write and the cap estimate alike: the bound one, else the linked one.
+	 *
+	 * @param PostTranslationManager $manager     Link reader.
+	 * @param int                    $post_id     Source post.
+	 * @param string                 $target_lang Target language slug.
+	 * @param int                    $target_id   Bound translation, verified by the caller (0: unbound, the linked one).
+	 * @return int|null
+	 */
+	private static function write_target( PostTranslationManager $manager, int $post_id, string $target_lang, int $target_id ): ?int {
+		return $target_id > 0 ? $target_id : $manager->get_translation_id( $post_id, $target_lang );
+	}
+
+	/**
 	 * The monthly cap check of the user-initiated path, as an exception the admin can show.
 	 *
-	 * @param \WP_Post $post Post to be translated.
+	 * @param \WP_Post $post        Post to be translated.
+	 * @param string   $target_lang Target language slug.
+	 * @param string   $provider_id Provider id; '' = the selected provider.
+	 * @param int      $target_id   Bound translation, already verified (0: the linked one).
 	 * @return void
 	 *
 	 * @throws \RuntimeException If limit would be exceeded.
 	 */
-	private function enforce_character_limit( \WP_Post $post ): void {
-		$limit = (int) $this->settings->get( 'mt_monthly_char_limit', 500000 );
+	private function enforce_character_limit( \WP_Post $post, string $target_lang, string $provider_id, int $target_id ): void {
+		$budget = MtBudget::of( $this->settings, $provider_id );
+		$limit  = $budget->limit;
+
+		AbstractProvider::refuse_unread( $budget );
 
 		if ( $limit === 0 ) {
 			return;
 		}
 
-		$month_key     = 'perflocale_mt_usage_' . gmdate( 'Y_m' );
-		$current_usage = (int) get_option( $month_key, 0 );
+		// A failed read counts as the cap reached.
+		$current_usage = $budget->used() ?? $limit;
 
 		if ( $current_usage >= $limit ) {
+			$budget->limit_reached();
+
 			throw new \RuntimeException(
 				esc_html(
 					sprintf(
@@ -3501,9 +3700,16 @@ final class TranslationService {
 			);
 		}
 
-		$estimated = Utf8::length( $post->post_title ) + Utf8::length( $post->post_content ) + Utf8::length( $post->post_excerpt );
+		$estimated = self::cap_chars( $post, false );
+
+		// Only a post over the cap asks whether its content is a page builder's copy, which is not sent.
+		if ( ( $current_usage + $estimated ) > $limit && '' !== self::content_owner( $post->ID, (int) self::write_target( new PostTranslationManager( $this->cache, $this->settings ), $post->ID, $target_lang, $target_id ) ) ) {
+			$estimated = self::cap_chars( $post, true );
+		}
 
 		if ( ( $current_usage + $estimated ) > $limit ) {
+			$budget->limit_reached();
+
 			throw new \RuntimeException(
 				esc_html(
 					sprintf(

@@ -173,17 +173,16 @@ final class SpeculationRulesEmitter {
 			return;
 		}
 
-		$json = wp_json_encode( $rules, JSON_UNESCAPED_SLASHES );
+		// The one inline script PHP prints (speculation rules have no file form before WP 6.8): no `<` or `>` in the
+		// JSON, so a filtered value can neither close the tag nor open a comment.
+		$json = wp_json_encode( $rules, JSON_UNESCAPED_SLASHES | JSON_HEX_TAG );
 
 		if ( $json === false ) {
 			return;
 		}
 
-		// A `</` in a URL must not close the script tag early.
-		$safe = str_replace( '</', '<\/', $json );
-
 		wp_print_inline_script_tag(
-			$safe,
+			$json,
 			[
 				'type' => 'speculationrules',
 				'id'   => 'perflocale-speculationrules',

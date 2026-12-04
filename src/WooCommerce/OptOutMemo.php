@@ -152,12 +152,12 @@ final class OptOutMemo {
 	}
 
 	/**
-	 * The flags read() reads; null when the read failed.
+	 * The flags read() reads, without its Check stock mark; null when the read failed.
 	 *
 	 * @param array<int, int> $ids Post ids.
 	 * @return array<int, bool>|null
 	 */
-	private static function stored( array $ids ): ?array {
+	public static function stored( array $ids ): ?array {
 		$wpdb = $GLOBALS['wpdb'] ?? null;
 
 		if ( [] === $ids ) {

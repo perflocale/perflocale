@@ -211,6 +211,9 @@ final class BootstrapAdmin {
 		);
 		add_action( 'enqueue_block_editor_assets', [ self::class, 'editor_sidebar_assets' ] );
 
+		// "Do not translate" marker style in the editor canvas, the iframe included (admin only: never on the front end).
+		add_action( 'enqueue_block_assets', [ Admin\BlockToolbarAssets::class, 'enqueue_canvas_style' ] );
+
 		// Root posts a language prefix takes: the Permalinks save and the page an activation or a new site lands on.
 		add_action( 'load-options-permalink.php', [ self::class, 'slug_clash_hooks' ] );
 

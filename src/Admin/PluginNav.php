@@ -17,6 +17,7 @@ if ( ! defined( 'ABSPATH' ) ) {
  * Renders the tab strip shared by every PerfLocale admin page except Settings.
  *
  * Tabs come from the registered submenu, so add-on pages and capability checks match the sidebar.
+ * admin-actions.js moves the tabs that do not fit one row into a "More" menu (data-more-label).
  */
 final class PluginNav {
 
@@ -28,7 +29,7 @@ final class PluginNav {
 		'perflocale-languages',
 		'perflocale-translations',
 		'perflocale-strings',
-		'perflocale-addons',
+		'perflocale-integrations',
 		'perflocale-jobs',
 		'perflocale-settings',
 	];
@@ -41,7 +42,7 @@ final class PluginNav {
 		'perflocale-languages'    => 'https://perflocale.com/docs/content-translation/',
 		'perflocale-translations' => 'https://perflocale.com/docs/translations/',
 		'perflocale-strings'      => 'https://perflocale.com/docs/string-translation/',
-		'perflocale-addons'       => 'https://perflocale.com/docs/addons/',
+		'perflocale-integrations' => 'https://perflocale.com/docs/addons/',
 		'perflocale-jobs'         => 'https://perflocale.com/docs/background-jobs/',
 	];
 
@@ -102,7 +103,7 @@ final class PluginNav {
 		$current = isset( $_GET['page'] ) ? sanitize_key( wp_unslash( $_GET['page'] ) ) : '';
 
 		?>
-		<nav class="nav-tab-wrapper perflocale-nav-tabs">
+		<nav class="nav-tab-wrapper perflocale-nav-tabs" data-more-label="<?php echo esc_attr__( 'More', 'perflocale' ); ?>">
 			<div class="perflocale-nav-tabs__items">
 				<?php foreach ( $ordered as $slug => $label ) : ?>
 					<a href="<?php echo esc_url( admin_url( 'admin.php?page=' . $slug ) ); ?>"

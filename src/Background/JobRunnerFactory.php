@@ -122,6 +122,46 @@ final class JobRunnerFactory {
 	}
 
 	/**
+	 * Whether a job has an event in the store of its recorded engine: true, false (proven none), or null (no answer:
+	 * Action Scheduler recorded but not available, a failed store read, a probe that threw). A custom runner answers
+	 * through is_scheduled().
+	 *
+	 * @param array<string, mixed> $state The job row, read by the caller.
+	 * @return bool|null
+	 */
+	public static function probe( array $state ): ?bool {
+		$engine = is_string( $state['engine'] ?? null ) ? $state['engine'] : '';
+		$job_id = is_string( $state['id'] ?? null ) ? $state['id'] : '';
+
+		if ( '' === $job_id || ( 'action_scheduler' === $engine && ! self::action_scheduler_available() ) ) {
+			return null;
+		}
+
+		return self::probe_with( self::for_engine( $engine ), $job_id, $state );
+	}
+
+	/**
+	 * As probe(), asking the given runner.
+	 *
+	 * @param JobRunnerInterface   $runner  Runner.
+	 * @param string               $job_id  Job UUID.
+	 * @param array<string, mixed> $state   The job row (hook, args, blog_id).
+	 * @param bool                 $own_run The caller is the job's own run (Action Scheduler skips its running action).
+	 * @return bool|null
+	 */
+	public static function probe_with( JobRunnerInterface $runner, string $job_id, array $state, bool $own_run = false ): ?bool {
+		try {
+			if ( $runner instanceof ActionSchedulerRunner ) {
+				return $runner->probe( $job_id, $state, $own_run );
+			}
+
+			return $runner instanceof WpCronRunner ? $runner->probe( $job_id, $state ) : $runner->is_scheduled( $job_id );
+		} catch ( \Throwable $e ) {
+			return null;
+		}
+	}
+
+	/**
 	 * Whether Action Scheduler is loaded, new enough, and past `action_scheduler_init`.
 	 *
 	 * The function as_enqueue_async_action() exists only once AS is wired; before its init hook the data store is not

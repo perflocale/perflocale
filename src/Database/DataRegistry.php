@@ -119,9 +119,10 @@ final class DataRegistry {
 
 	/**
 	 * Classes of the `perflocale_settings` keys: portable (exported, applied by Replace), secret (never in the file),
-	 * site_specific (exported; a Replace keeps the target's value), state (exported, ignored on import).
+	 * site_specific (exported; a Replace keeps the target's value), state (exported, ignored on import), server_specific
+	 * (a server path: exported and applied only by a user who may set it, applied only when it passes this server's checks).
 	 */
-	public const SETTING_CLASSES = [ 'portable', 'secret', 'site_specific', 'state' ];
+	public const SETTING_CLASSES = [ 'portable', 'secret', 'site_specific', 'state', 'server_specific' ];
 
 	/**
 	 * Name placeholders and the regular expression each one stands for.
@@ -133,6 +134,7 @@ final class DataRegistry {
 		'{md5}'    => '[0-9a-f]{32}',
 		'{group}'  => 'perflocale(?:_[a-z]+)*',
 		'{type}'   => '[a-z0-9_]+',
+		'{updir}'  => '(?:translations|temp|exports)',
 		'{ym}'     => '[0-9]{4}_[0-9]{2}',
 		'{token}'  => '[A-Za-z0-9_-]+',
 		'{key}'    => '[A-Za-z0-9_:-]+',
@@ -151,6 +153,7 @@ final class DataRegistry {
 		'{md5}'    => [ '0123456789abcdef0123456789abcdef', 'fedcba9876543210fedcba9876543210' ],
 		'{group}'  => [ 'perflocale', 'perflocale_trans' ],
 		'{type}'   => [ 'post', 'data_import' ],
+		'{updir}'  => [ 'translations', 'exports' ],
 		'{ym}'     => [ '2026_10', '1999_01' ],
 		'{token}'  => [ 'abc', 'Z9-x_1' ],
 		'{key}'    => [ 'translations_post_12', 'fr:5:0123456789abcdef0123456789abcdef' ],
@@ -792,6 +795,7 @@ final class DataRegistry {
 		'geo_provider'                   => 'portable',
 		'geo_country_map'                => 'portable',
 		'geo_cache_hours'                => 'portable',
+		'geo_database_path'              => 'server_specific',
 		'missing_translation_action'     => 'portable',
 		'language_fallbacks'             => 'portable',
 		'excluded_paths'                 => 'portable',
@@ -824,10 +828,16 @@ final class DataRegistry {
 		'mt_agency_api_key'              => 'secret',
 		'mt_agency_batch'                => 'site_specific',
 		'mt_agency_max_chars'            => 'site_specific',
+		'mt_address_auth'                => 'secret',
 		'mt_auto_translate_on_publish'   => 'portable',
 		'mt_auto_translate_languages'    => 'portable',
 		'mt_auto_translate_on_create'    => 'portable',
 		'mt_monthly_char_limit'          => 'portable',
+		'mt_deepl_chars_per_minute'      => 'portable',
+		'mt_google_chars_per_minute'     => 'portable',
+		'mt_microsoft_chars_per_minute'  => 'portable',
+		'mt_libre_chars_per_minute'      => 'portable',
+		'mt_agency_chars_per_minute'     => 'portable',
 		'mt_bulk_strings_enabled'        => 'portable',
 		'mt_enforce_cap_on_bulk'         => 'portable',
 		'mt_meta_seo'                    => 'portable',
@@ -862,6 +872,7 @@ final class DataRegistry {
 		'wc_email_translation'           => 'portable',
 		'wc_sync_stock'                  => 'portable',
 		'wc_sync_prices'                 => 'portable',
+		'wc_sync_catalog_terms'          => 'portable',
 		'wc_currency_per_lang'           => 'portable',
 		'wc_currencies'                  => 'portable',
 		'wc_exchange_rate_auto'          => 'portable',
@@ -1572,6 +1583,40 @@ final class DataRegistry {
 			'fixture'      => 'none:needs TranslatePress source data',
 			'since'        => '1.0.0',
 		],
+		'option:perflocale_bricks_conditions_cleanup'      => [
+			'kind'         => 'option',
+			'name'         => 'perflocale_bricks_conditions_cleanup',
+			'owner'        => 'addon:bricks',
+			'class'        => 'STATE',
+			'export'       => null,
+			'not_exported' => 'site_specific',
+			'import'       => null,
+			'uninstall'    => 'data',
+			'scope'        => 'blog',
+			'copy'         => 'n/a',
+			'sync'         => 'n/a',
+			'deactivate'   => 'n/a',
+			'fixture'      => 'none:needs Bricks',
+			'since'        => '1.0.8.1',
+			'note'         => 'State of the one-time background removal of copied display conditions from translated Bricks templates (next:/failed: cursor, done:). The update from before 1.0.8.1 stores next:0 on a site with Bricks templates (UpgradeRunner task bricks_owed), loaded add-on or not; its daily jobs GC queues it.',
+		],
+		'option:perflocale_bricks_conditions_cleared'      => [
+			'kind'         => 'option',
+			'name'         => 'perflocale_bricks_conditions_cleared',
+			'owner'        => 'addon:bricks',
+			'class'        => 'STATE',
+			'export'       => null,
+			'not_exported' => 'site_specific',
+			'import'       => null,
+			'uninstall'    => 'data',
+			'scope'        => 'blog',
+			'copy'         => 'n/a',
+			'sync'         => 'n/a',
+			'deactivate'   => 'n/a',
+			'fixture'      => 'none:needs Bricks',
+			'since'        => '1.0.8.1',
+			'note'         => 'Templates that removal cleared, with the removed conditions (up to 4 KB each), shown in Site Health; capped at 200 entries.',
+		],
 		'option:perflocale_template_refs_backfill'         => [
 			'kind'         => 'option',
 			'name'         => 'perflocale_template_refs_backfill',
@@ -1587,6 +1632,40 @@ final class DataRegistry {
 			'deactivate'   => 'n/a',
 			'fixture'      => 'F12b',
 			'since'        => '1.0.7.3',
+		],
+		'option:perflocale_template_refs_outbox'           => [
+			'kind'         => 'option',
+			'name'         => 'perflocale_template_refs_outbox',
+			'owner'        => 'core',
+			'class'        => 'STATE',
+			'export'       => null,
+			'not_exported' => 'transient_state',
+			'import'       => null,
+			'uninstall'    => 'data',
+			'scope'        => 'blog',
+			'copy'         => 'n/a',
+			'sync'         => 'n/a',
+			'deactivate'   => 'n/a',
+			'fixture'      => 'none:written only when a template reference task cannot finish',
+			'since'        => '1.0.8.1',
+			'note'         => 'Not exported: per-site work state (tasks name this site\'s post ids), retried from admin_init.',
+		],
+		'option:perflocale_template_refs_outbox_next'      => [
+			'kind'         => 'option',
+			'name'         => 'perflocale_template_refs_outbox_next',
+			'owner'        => 'core',
+			'class'        => 'STATE',
+			'export'       => null,
+			'not_exported' => 'transient_state',
+			'import'       => null,
+			'uninstall'    => 'data',
+			'scope'        => 'blog',
+			'copy'         => 'n/a',
+			'sync'         => 'n/a',
+			'deactivate'   => 'n/a',
+			'fixture'      => 'none:written by the first administrator admin view; no lane step reads it back',
+			'since'        => '1.0.8.1',
+			'note'         => 'Not exported: when the outbox may next hold a due task (autoloaded, a few bytes); written on the first admin view of an administrator.',
 		],
 		'option:perflocale_sqlite_string_groups_repaired'  => [
 			'kind'         => 'option',
@@ -1726,18 +1805,18 @@ final class DataRegistry {
 			'kind'         => 'option',
 			'name'         => 'perflocale_string_tables_engine',
 			'owner'        => 'core',
-			'class'        => 'DERIVED',
+			'class'        => 'LEGACY',
 			'export'       => null,
-			'not_exported' => 'derived',
+			'not_exported' => 'legacy',
 			'import'       => null,
 			'uninstall'    => 'data',
 			'scope'        => 'blog',
 			'copy'         => 'n/a',
 			'sync'         => 'n/a',
 			'deactivate'   => 'n/a',
-			'fixture'      => 'none:no caller writes it in this tree yet (written only by the string-scope sync, not wired)',
+			'fixture'      => 'none:legacy, only deleted',
 			'since'        => '1.0.8',
-			'note'         => 'The storage engine check of the four string tables, with the plugin version that read it (StringRepository::ENGINE_OPTION).',
+			'note'         => 'Written by earlier builds (the string tables\' engine check, StringRepository::ENGINE_OPTION); only deleted.',
 		],
 		'option:perflocale_resync_run_{token}'             => [
 			'kind'         => 'option',
@@ -1857,6 +1936,23 @@ final class DataRegistry {
 			'fixture'      => 'F48',
 			'since'        => '1.0.8',
 			'note'         => 'When Content ReSync was last seen off and whether a run re-read the sources since (ResyncSwitch::OFF_OPTION).',
+		],
+		'option:perflocale_resync_start_failed'            => [
+			'kind'         => 'option',
+			'name'         => 'perflocale_resync_start_failed',
+			'owner'        => 'core',
+			'class'        => 'STATE',
+			'export'       => null,
+			'not_exported' => 'transient_state',
+			'import'       => null,
+			'uninstall'    => 'data',
+			'scope'        => 'blog',
+			'copy'         => 'n/a',
+			'sync'         => 'n/a',
+			'deactivate'   => 'n/a',
+			'fixture'      => 'none:written only when queueing the switch-on run fails',
+			'since'        => '1.0.8.1',
+			'note'         => 'When Content ReSync was turned on and its starting points could not be queued (Resync\\StartPoints::FAILED_OPTION); Site Health names it until a record-only run is queued or finishes.',
 		],
 		'option:perflocale_automation_housekeeping'        => [
 			'kind'         => 'option',
@@ -2053,6 +2149,23 @@ final class DataRegistry {
 			'fixture'      => 'F0',
 			'since'        => '1.0.0',
 			'note'         => 'Deleted on deactivation (Deactivator); set again when a rewrite flush is due.',
+		],
+		'option:perflocale_rules_repair'                   => [
+			'kind'         => 'option',
+			'name'         => 'perflocale_rules_repair',
+			'owner'        => 'core',
+			'class'        => 'STATE',
+			'export'       => null,
+			'not_exported' => 'site_specific',
+			'import'       => null,
+			'uninstall'    => 'data',
+			'scope'        => 'blog',
+			'copy'         => 'n/a',
+			'sync'         => 'n/a',
+			'deactivate'   => 'clear',
+			'fixture'      => 'F0',
+			'since'        => '1.0.8.1',
+			'note'         => 'Rules proof (md5 of the rule bytes, their base, why, attempt; Router\\RuleProof), not autoloaded; never cleared while active (proven is derived from the stored bytes); deleted on deactivation.',
 		],
 		'option:perflocale_active_engine'                  => [
 			'kind'         => 'option',
@@ -2318,6 +2431,23 @@ final class DataRegistry {
 			'fixture'      => 'F10',
 			'since'        => '1.0.0',
 			'note'         => 'Monthly counter; a restore that starts the month at 0 is harmless.',
+		],
+		'option:perflocale_mt_net_usage_{ym}'              => [
+			'kind'         => 'option',
+			'name'         => 'perflocale_mt_net_usage_{ym}',
+			'owner'        => 'core',
+			'class'        => 'DERIVED',
+			'export'       => null,
+			'not_exported' => 'derived',
+			'import'       => null,
+			'uninstall'    => 'data',
+			'scope'        => 'blog',
+			'copy'         => 'n/a',
+			'sync'         => 'n/a',
+			'deactivate'   => 'n/a',
+			'fixture'      => 'none:multisite with a network-supplied MT key only (MtBudget)',
+			'since'        => '1.0.8.1',
+			'note'         => 'Network-wide monthly counter of a network-supplied MT key, in the main site\'s options table (MtBudget).',
 		],
 		'option:perflocale_job_lock_{token}'               => [
 			'kind'         => 'option',
@@ -2795,6 +2925,23 @@ final class DataRegistry {
 			'since'        => '1.0.8',
 			'note'         => 'The main network\'s copy of option:perflocale_owned_names; the network uninstall deletes it last.',
 		],
+		'network_option:perflocale_mt_network_char_limit'  => [
+			'kind'         => 'network_option',
+			'name'         => 'perflocale_mt_network_char_limit',
+			'owner'        => 'core',
+			'class'        => 'CONFIG',
+			'export'       => null,
+			'not_exported' => 'site_specific',
+			'import'       => null,
+			'uninstall'    => 'data',
+			'scope'        => 'network',
+			'copy'         => 'n/a',
+			'sync'         => 'n/a',
+			'deactivate'   => 'n/a',
+			'fixture'      => 'none:multisite with a network-supplied MT key only (MtBudget)',
+			'since'        => '1.0.8.1',
+			'note'         => 'Monthly MT cap of a network-supplied key; set by a super admin or WP-CLI, never by a site export.',
+		],
 		'transient:perflocale_{group}_{key}'               => [
 			'kind'         => 'transient',
 			'name'         => 'perflocale_{group}_{key}',
@@ -2816,7 +2963,7 @@ final class DataRegistry {
 			'kind'         => 'transient',
 			'name'         => 'perflocale_{md5}',
 			'owner'        => 'core',
-			'class'        => 'DERIVED',
+			'class'        => 'LEGACY',
 			'export'       => null,
 			'not_exported' => 'derived',
 			'import'       => null,
@@ -2825,9 +2972,9 @@ final class DataRegistry {
 			'copy'         => 'n/a',
 			'sync'         => 'n/a',
 			'deactivate'   => 'n/a',
-			'fixture'      => 'none:written only without a persistent object cache, for a cache key longer than 160 characters; no fixture step makes one',
+			'fixture'      => 'none:no longer written (a long cache key is hashed under its group); no fixture step makes one',
 			'since'        => '1.0.0',
-			'note'         => 'Hashed form of a cache key longer than 160 characters.',
+			'note'         => 'Hashed form of a long cache key before 1.0.8.1; uninstall deletes it by its exact shape (32 hex digits).',
 		],
 		'transient:perflocale_site_health_counts'          => [
 			'kind'         => 'transient',
@@ -3072,6 +3219,55 @@ final class DataRegistry {
 			'fixture'      => 'F11',
 			'since'        => '1.0.0',
 		],
+		'transient:perflocale_mt_pace_{id}'                => [
+			'kind'         => 'transient',
+			'name'         => 'perflocale_mt_pace_{id}',
+			'owner'        => 'core',
+			'class'        => 'STATE',
+			'export'       => null,
+			'not_exported' => 'transient_state',
+			'import'       => null,
+			'uninstall'    => 'data',
+			'scope'        => 'blog',
+			'copy'         => 'n/a',
+			'sync'         => 'n/a',
+			'deactivate'   => 'n/a',
+			'fixture'      => 'none:written only with Characters per minute on or after a 429 in a job; the fixture provider sets neither',
+			'since'        => '1.0.8.1',
+			'note'         => 'When a provider\'s next request is free and its 429s in a row (ProviderPace; it expires once neither matters). STATE: a lost value paces less, the provider\'s 429 still applies.',
+		],
+		'transient:perflocale_lang_form_{user}_{md5}'      => [
+			'kind'         => 'transient',
+			'name'         => 'perflocale_lang_form_{user}_{md5}',
+			'owner'        => 'core',
+			'class'        => 'STATE',
+			'export'       => null,
+			'not_exported' => 'transient_state',
+			'import'       => null,
+			'uninstall'    => 'data',
+			'scope'        => 'blog',
+			'copy'         => 'n/a',
+			'sync'         => 'n/a',
+			'deactivate'   => 'n/a',
+			'fixture'      => 'none:failure path: written only when a Languages form slug is refused (LanguageFormKeep), read once by the form',
+			'since'        => '1.0.8.1',
+		],
+		'transient:perflocale_user_notice_{user}_{md5}'    => [
+			'kind'         => 'transient',
+			'name'         => 'perflocale_user_notice_{user}_{md5}',
+			'owner'        => 'core',
+			'class'        => 'STATE',
+			'export'       => null,
+			'not_exported' => 'transient_state',
+			'import'       => null,
+			'uninstall'    => 'data',
+			'scope'        => 'blog',
+			'copy'         => 'n/a',
+			'sync'         => 'n/a',
+			'deactivate'   => 'n/a',
+			'fixture'      => 'none:failure path: written only when a save is refused (UserNotice), read once by the next screen',
+			'since'        => '1.0.8.1',
+		],
 		'transient:perflocale_bulk_mt_error_{user}'        => [
 			'kind'         => 'transient',
 			'name'         => 'perflocale_bulk_mt_error_{user}',
@@ -3105,6 +3301,22 @@ final class DataRegistry {
 			'fixture'      => 'none:failure path: written only when a bulk machine translation item reports a warning',
 			'since'        => '1.0.0',
 			'note'         => 'Persistent object cache: uninstall deletes the key by name for users who can reach a writer; a user who lost every role keeps it until it expires (5 minutes; accepted, Codex e10 #6).',
+		],
+		'transient:perflocale_domain_shared_{user}'        => [
+			'kind'         => 'transient',
+			'name'         => 'perflocale_domain_shared_{user}',
+			'owner'        => 'core',
+			'class'        => 'STATE',
+			'export'       => null,
+			'not_exported' => 'transient_state',
+			'import'       => null,
+			'uninstall'    => 'data',
+			'scope'        => 'blog',
+			'copy'         => 'n/a',
+			'sync'         => 'n/a',
+			'deactivate'   => 'n/a',
+			'fixture'      => 'none:admin notice only: a Settings save refused a domain another language already uses (10 minutes)',
+			'since'        => '1.0.8.1',
 		],
 		'transient:perflocale_scan_queued_notice_{user}'   => [
 			'kind'         => 'transient',
@@ -3397,14 +3609,14 @@ final class DataRegistry {
 			'export'       => null,
 			'not_exported' => 'namespace',
 			'import'       => null,
-			'uninstall'    => 'data',
+			'uninstall'    => 'keep',
 			'scope'        => 'blog',
 			'copy'         => 'n/a',
 			'sync'         => 'n/a',
 			'deactivate'   => 'n/a',
 			'fixture'      => 'none:namespace sweep',
 			'since'        => '1.0.0',
-			'note'         => 'Uninstall sweep of every perflocale_ transient (value and timeout rows).',
+			'note'         => 'Any other perflocale_ transient: no entry lists it, so uninstall keeps it.',
 		],
 		'site_transient:perflocale_{token}'                => [
 			'kind'         => 'site_transient',
@@ -3414,14 +3626,14 @@ final class DataRegistry {
 			'export'       => null,
 			'not_exported' => 'namespace',
 			'import'       => null,
-			'uninstall'    => 'data',
+			'uninstall'    => 'keep',
 			'scope'        => 'blog',
 			'copy'         => 'n/a',
 			'sync'         => 'n/a',
 			'deactivate'   => 'n/a',
 			'fixture'      => 'none:namespace sweep',
 			'since'        => '1.0.0',
-			'note'         => 'Uninstall sweep of every perflocale_ site transient (value and timeout rows).',
+			'note'         => 'Any other perflocale_ site transient: no entry lists it, so uninstall keeps it.',
 		],
 		'post_meta:_perflocale_alt_{lang}'                 => [
 			'kind'         => 'post_meta',
@@ -3630,6 +3842,22 @@ final class DataRegistry {
 			'fixture'      => 'F8b',
 			'since'        => '1.0.0',
 		],
+		'post_meta:_perflocale_scheduled_by'               => [
+			'kind'         => 'post_meta',
+			'name'         => '_perflocale_scheduled_by',
+			'owner'        => 'core',
+			'class'        => 'STATE',
+			'export'       => null,
+			'not_exported' => 'transient_state',
+			'import'       => null,
+			'uninstall'    => 'data',
+			'scope'        => 'blog',
+			'copy'         => 'no',
+			'sync'         => 'never',
+			'deactivate'   => 'n/a',
+			'fixture'      => 'F31',
+			'since'        => '1.0.8.1',
+		],
 		'post_meta:_perflocale_local_attr_source'          => [
 			'kind'         => 'post_meta',
 			'name'         => '_perflocale_local_attr_source',
@@ -3776,14 +4004,14 @@ final class DataRegistry {
 			'export'       => null,
 			'not_exported' => 'namespace',
 			'import'       => null,
-			'uninstall'    => 'data',
+			'uninstall'    => 'keep',
 			'scope'        => 'blog',
 			'copy'         => 'yes',
 			'sync'         => 'never',
 			'deactivate'   => 'n/a',
 			'fixture'      => 'none:namespace sweep',
 			'since'        => '1.0.0',
-			'note'         => 'Uninstall sweep of every _perflocale_ post meta key; Sync Fields never mirrors a key of this namespace that no entry lists as if_listed.',
+			'note'         => 'Any other _perflocale_ post meta key: uninstall keeps it; Sync Fields never mirrors a key of this namespace that no entry lists as if_listed.',
 		],
 		'order_meta:_perflocale_language'                  => [
 			'kind'         => 'order_meta',
@@ -3807,6 +4035,23 @@ final class DataRegistry {
 			'since'        => '1.0.0',
 			'note'         => 'wc_orders_meta under HPOS, postmeta of shop_order posts otherwise.',
 		],
+		'order_meta:_perflocale_order_rate'                => [
+			'kind'         => 'order_meta',
+			'name'         => '_perflocale_order_rate',
+			'owner'        => 'wc',
+			'class'        => 'STATE',
+			'export'       => null,
+			'not_exported' => 'site_specific',
+			'import'       => null,
+			'uninstall'    => 'data',
+			'scope'        => 'blog',
+			'copy'         => 'n/a',
+			'sync'         => 'n/a',
+			'deactivate'   => 'n/a',
+			'fixture'      => 'none:written only by a WooCommerce checkout',
+			'since'        => '1.0.8.1',
+			'note'         => 'Currency, rate and base that priced the order at checkout (JSON); coupons re-applied later use it. Never imported: an import must not set an order\'s rate.',
+		],
 		'order_meta:_perflocale_{token}'                   => [
 			'kind'         => 'order_meta',
 			'name'         => '_perflocale_{token}',
@@ -3815,14 +4060,14 @@ final class DataRegistry {
 			'export'       => null,
 			'not_exported' => 'namespace',
 			'import'       => null,
-			'uninstall'    => 'data',
+			'uninstall'    => 'keep',
 			'scope'        => 'blog',
 			'copy'         => 'n/a',
 			'sync'         => 'n/a',
 			'deactivate'   => 'n/a',
 			'fixture'      => 'none:namespace sweep',
 			'since'        => '1.0.0',
-			'note'         => 'Uninstall sweep of every _perflocale_ key in wc_orders_meta.',
+			'note'         => 'Any other _perflocale_ key in wc_orders_meta: no entry lists it, so uninstall keeps it.',
 		],
 		'term_meta:_perflocale_language'                   => [
 			'kind'         => 'term_meta',
@@ -3876,14 +4121,14 @@ final class DataRegistry {
 			'export'       => null,
 			'not_exported' => 'namespace',
 			'import'       => null,
-			'uninstall'    => 'data',
+			'uninstall'    => 'keep',
 			'scope'        => 'blog',
 			'copy'         => 'n/a',
 			'sync'         => 'n/a',
 			'deactivate'   => 'n/a',
 			'fixture'      => 'none:namespace sweep',
 			'since'        => '1.0.0',
-			'note'         => 'Uninstall sweep of every _perflocale_ term meta key.',
+			'note'         => 'Any other _perflocale_ term meta key: no entry lists it, so uninstall keeps it.',
 		],
 		'user_meta:perflocale_strings_hidden_langs'        => [
 			'kind'         => 'user_meta',
@@ -4036,6 +4281,23 @@ final class DataRegistry {
 			'since'        => '1.0.7.4',
 			'note'         => 'The WooCommerce variation description; the WooCommerce add-on writes it again with its backslashes after its own variation saves (a translation\'s clone, a machine-translated description), because WooCommerce\'s variation data store passes it to update_post_meta() unslashed.',
 		],
+		'post_meta:_bricks_template_settings'              => [
+			'kind'         => 'post_meta',
+			'name'         => '_bricks_template_settings',
+			'owner'        => 'addon:bricks',
+			'class'        => 'FOREIGN',
+			'export'       => null,
+			'not_exported' => 'foreign',
+			'import'       => null,
+			'uninstall'    => 'keep',
+			'scope'        => 'blog',
+			'copy'         => 'yes',
+			'sync'         => 'if_listed',
+			'deactivate'   => 'n/a',
+			'fixture'      => 'none:meta of another plugin',
+			'since'        => '1.0.8.1',
+			'note'         => 'Bricks template settings. Copied to a new translation without its templateConditions (the copy inherits its source\'s at render); the one-time background removal clears a byte-identical copy of the source\'s conditions from translations made before 1.0.8.1.',
+		],
 		'post_meta:_elementor_css'                         => [
 			'kind'         => 'post_meta',
 			'name'         => '_elementor_css',
@@ -4138,6 +4400,23 @@ final class DataRegistry {
 			'since'        => '1.0.7.4',
 			'note'         => 'Blog id and post id: a machine translation notice (transient perflocale_mt_create_notice_{user}_{id}) waits for this user until the stored expiry (MtCreateNotice). Lives only as long as that transient, so the export leaves it out like the record.',
 		],
+		'user_meta:perflocale_switcher_notice_{id}'        => [
+			'kind'         => 'user_meta',
+			'name'         => 'perflocale_switcher_notice_{id}',
+			'owner'        => 'core',
+			'class'        => 'STATE',
+			'export'       => null,
+			'not_exported' => 'per_user',
+			'import'       => null,
+			'uninstall'    => 'data',
+			'scope'        => 'network_final',
+			'copy'         => 'n/a',
+			'sync'         => 'n/a',
+			'deactivate'   => 'n/a',
+			'fixture'      => 'none:set only by the Dismiss button of the switcher notice',
+			'since'        => '1.0.8.1',
+			'note'         => 'Blog id: this user dismissed the "Show the language switcher" notice on that blog (SwitcherNotice). Deleted with the blog (SiteCleanup) and by the uninstall namespace sweep.',
+		],
 		'user_meta:{prefix}capabilities'                   => [
 			'kind'         => 'user_meta',
 			'name'         => '{prefix}capabilities',
@@ -4163,14 +4442,14 @@ final class DataRegistry {
 			'export'       => null,
 			'not_exported' => 'namespace',
 			'import'       => null,
-			'uninstall'    => 'data',
+			'uninstall'    => 'keep',
 			'scope'        => 'network_final',
 			'copy'         => 'n/a',
 			'sync'         => 'n/a',
 			'deactivate'   => 'n/a',
 			'fixture'      => 'none:namespace sweep',
 			'since'        => '1.0.0',
-			'note'         => 'Uninstall sweep of every perflocale_ user meta key, once after the network walk.',
+			'note'         => 'Any other perflocale_ user meta key: no entry lists it, so uninstall keeps it.',
 		],
 		'file:perflocale/translations/{token}.l10n.php'    => [
 			'kind'         => 'file',
@@ -4253,7 +4532,7 @@ final class DataRegistry {
 			'deactivate'   => 'n/a',
 			'fixture'      => 'F0',
 			'since'        => '1.0.0',
-			'note'         => 'Guard file of the uploads folder, written on every activation and by the translation file generator when missing (Helper::harden_directory()); a full-data uninstall removes the whole folder.',
+			'note'         => 'Guard file of the uploads folder, written on every activation and by the translation file generator when missing (Helper::harden_directory()); a full-data uninstall removes it with the folder, and keeps it while the site owner\'s files remain there.',
 		],
 		'file:perflocale/.htaccess'                        => [
 			'kind'         => 'file',
@@ -4270,11 +4549,11 @@ final class DataRegistry {
 			'deactivate'   => 'n/a',
 			'fixture'      => 'F0',
 			'since'        => '1.0.0',
-			'note'         => 'Guard file of the uploads folder, written on every activation and by the translation file generator when missing (Helper::harden_directory()); a full-data uninstall removes the whole folder.',
+			'note'         => 'Guard file of the uploads folder, written on every activation and by the translation file generator when missing (Helper::harden_directory()); a full-data uninstall removes it with the folder, and keeps it while the site owner\'s files remain there.',
 		],
-		'file:perflocale/{type}/index.php'                 => [
+		'file:perflocale/{updir}/index.php'                => [
 			'kind'         => 'file',
-			'name'         => 'perflocale/{type}/index.php',
+			'name'         => 'perflocale/{updir}/index.php',
 			'owner'        => 'core',
 			'class'        => 'DERIVED',
 			'export'       => null,
@@ -4289,9 +4568,9 @@ final class DataRegistry {
 			'since'        => '1.0.0',
 			'note'         => 'Guard file, written again when missing.',
 		],
-		'file:perflocale/{type}/.htaccess'                 => [
+		'file:perflocale/{updir}/.htaccess'                => [
 			'kind'         => 'file',
-			'name'         => 'perflocale/{type}/.htaccess',
+			'name'         => 'perflocale/{updir}/.htaccess',
 			'owner'        => 'core',
 			'class'        => 'DERIVED',
 			'export'       => null,
@@ -4306,9 +4585,9 @@ final class DataRegistry {
 			'since'        => '1.0.0',
 			'note'         => 'Guard file, written again when missing.',
 		],
-		'file:perflocale/{type}/web.config'                => [
+		'file:perflocale/{updir}/web.config'               => [
 			'kind'         => 'file',
-			'name'         => 'perflocale/{type}/web.config',
+			'name'         => 'perflocale/{updir}/web.config',
 			'owner'        => 'core',
 			'class'        => 'DERIVED',
 			'export'       => null,
@@ -4359,16 +4638,16 @@ final class DataRegistry {
 			'kind'         => 'cron',
 			'name'         => 'perflocale_auto_translate_post',
 			'owner'        => 'core',
-			'class'        => 'STATE',
+			'class'        => 'LEGACY',
 			'export'       => null,
-			'not_exported' => 'transient_state',
+			'not_exported' => 'legacy',
 			'import'       => null,
 			'uninstall'    => 'always',
 			'scope'        => 'blog',
 			'copy'         => 'n/a',
 			'sync'         => 'n/a',
 			'deactivate'   => 'clear',
-			'fixture'      => 'none:legacy: scheduled by 1.0.7.3 and earlier on publish; each event left now queues an auto_translate job',
+			'fixture'      => 'none:legacy: scheduled by 1.0.7.3 and earlier on publish; each event left is refused, nothing schedules it',
 			'since'        => '1.0.0',
 		],
 		'cron:perflocale_regenerate_translation_files'     => [
@@ -4954,6 +5233,40 @@ final class DataRegistry {
 			'fixture'      => 'none:nothing dispatches the job in this tree yet (the string-scope sync is not wired)',
 			'since'        => '1.0.8',
 		],
+		'cron:perflocale_bricks_conditions_cleanup'        => [
+			'kind'         => 'cron',
+			'name'         => 'perflocale_bricks_conditions_cleanup',
+			'owner'        => 'addon:bricks',
+			'class'        => 'STATE',
+			'export'       => null,
+			'not_exported' => 'transient_state',
+			'import'       => null,
+			'uninstall'    => 'always',
+			'scope'        => 'blog',
+			'copy'         => 'n/a',
+			'sync'         => 'n/a',
+			'deactivate'   => 'clear',
+			'fixture'      => 'none:needs Bricks',
+			'since'        => '1.0.8.1',
+			'note'         => 'One-shot chain of the removal of copied Bricks display conditions (args: blog id), one page per event until done; queued by the upgrade from before 1.0.8.1, again by the daily jobs GC while not done.',
+		],
+		'cron:perflocale_rules_repair'                     => [
+			'kind'         => 'cron',
+			'name'         => 'perflocale_rules_repair',
+			'owner'        => 'core',
+			'class'        => 'STATE',
+			'export'       => null,
+			'not_exported' => 'transient_state',
+			'import'       => null,
+			'uninstall'    => 'always',
+			'scope'        => 'blog',
+			'copy'         => 'n/a',
+			'sync'         => 'n/a',
+			'deactivate'   => 'clear',
+			'fixture'      => 'F17',
+			'since'        => '1.0.8.1',
+			'note'         => 'Verify event per blog (args: blog ID; minus the blog ID when a flush is owed over rules the proof still proves); scheduled again until the rules are proven, also by the daily jobs GC.',
+		],
 		'cron:perflocale_{token}'                          => [
 			'kind'         => 'cron',
 			'name'         => 'perflocale_{token}',
@@ -4962,14 +5275,14 @@ final class DataRegistry {
 			'export'       => null,
 			'not_exported' => 'namespace',
 			'import'       => null,
-			'uninstall'    => 'always',
+			'uninstall'    => 'keep',
 			'scope'        => 'blog',
 			'copy'         => 'n/a',
 			'sync'         => 'n/a',
 			'deactivate'   => 'keep',
 			'fixture'      => 'none:namespace sweep',
 			'since'        => '1.0.0',
-			'note'         => 'Uninstall clears every perflocale_ hook in WP-Cron and the perflocale Action Scheduler group.',
+			'note'         => 'Any other perflocale_ WP-Cron hook: uninstall clears only listed hooks (and the perflocale Action Scheduler group).',
 		],
 	];
 
@@ -5059,7 +5372,7 @@ final class DataRegistry {
 		}
 
 		/**
-		 * Filter the stored data an add-on, Pro or another extension declares, so export, import, copy and Sync Fields treat it as declared.
+		 * Filter the stored data an add-on or another extension declares, so export, import, copy and Sync Fields treat it as declared.
 		 *
 		 * Entries `<kind>:<name>` with every core entry key; exported ones need `sanitize_import` and may declare a `group`.
 		 * They only add: a colliding, overlapping or invalid entry is ignored (docs-ai/11-code-rationale.md, "DataRegistry: extension entries").
@@ -5226,8 +5539,8 @@ final class DataRegistry {
 			$problems[] = 'kind ' . $entry['kind'] . ' is not open to extensions';
 		}
 
-		if ( 1 !== preg_match( '/^(?:pro|addon:[a-z0-9-]+|ext:[a-z0-9_-]+)$/', self::text( $entry['owner'] ) ) ) {
-			$problems[] = 'owner must be pro, addon:<id> or ext:<slug>';
+		if ( 1 !== preg_match( '/^(?:addon:[a-z0-9-]+|ext:[a-z0-9_-]+)$/', self::text( $entry['owner'] ) ) ) {
+			$problems[] = 'owner must be addon:<id> or ext:<slug>';
 		}
 
 		if ( in_array( $entry['class'], [ 'NAMESPACE', 'FOREIGN', 'LEGACY' ], true ) ) {
@@ -5365,7 +5678,7 @@ final class DataRegistry {
 			}
 		}
 
-		if ( ! is_string( $entry['owner'] ) || 1 !== preg_match( '/^(?:core|wc|wp-core|pro|addon:[a-z0-9-]+|ext:[a-z0-9_-]+)$/', $entry['owner'] ) ) {
+		if ( ! is_string( $entry['owner'] ) || 1 !== preg_match( '/^(?:core|wc|wp-core|addon:[a-z0-9-]+|ext:[a-z0-9_-]+)$/', $entry['owner'] ) ) {
 			$p[] = 'unknown owner';
 		}
 
@@ -5510,8 +5823,8 @@ final class DataRegistry {
 			$p[] = 'a group is only for an entry exported into ' . self::ADDON_SECTION;
 		}
 
-		if ( ! is_string( $owner ) || 1 !== preg_match( '/^(?:pro|addon:[a-z0-9-]+|ext:[a-z0-9_-]+)$/', $owner ) ) {
-			$p[] = 'a group is only for an add-on or extension entry (owner pro, addon:<id> or ext:<slug>)';
+		if ( ! is_string( $owner ) || 1 !== preg_match( '/^(?:addon:[a-z0-9-]+|ext:[a-z0-9_-]+)$/', $owner ) ) {
+			$p[] = 'a group is only for an add-on or extension entry (owner addon:<id> or ext:<slug>)';
 		}
 
 		return $p;
@@ -5745,7 +6058,12 @@ final class DataRegistry {
 				continue;
 			}
 
-			$prefix = self::to_like_prefix( self::text( $e['name'] ) );
+			$prefix = self::deletion_prefix( self::text( $e['name'] ) );
+
+			// No sweep runs under the bare namespace.
+			if ( null === $prefix && 'file' !== $e['kind'] ) {
+				continue;
+			}
 
 			foreach ( $entries as $kid => $k ) {
 				if ( 'keep' !== $k['uninstall'] || $k['kind'] !== $e['kind'] ) {
@@ -5753,7 +6071,8 @@ final class DataRegistry {
 				}
 
 				foreach ( self::sample_names( self::text( $k['name'] ) ) as $s ) {
-					if ( 0 === strpos( $s, $prefix ) ) {
+					// Files go by listed folder (SiteCleanup::UPLOADS_OWN_DIRS), not by a LIKE prefix: the whole pattern counts.
+					if ( 'file' === $e['kind'] ? 1 === preg_match( self::to_regex( self::text( $e['name'] ) ), $s ) : 0 === strpos( $s, (string) $prefix ) ) {
 						$p[] = "the uninstall sweep of $id reaches $kid, which uninstall keeps";
 						break;
 					}
@@ -6380,7 +6699,7 @@ final class DataRegistry {
 	 * @return array{0: string, 1: string}|null
 	 */
 	public static function parse_part_member( string $member ): ?array {
-		if ( 1 !== preg_match( '#^' . preg_quote( self::ADDON_MEMBER_PREFIX, '#' ) . '((?:core|wc|wp-core|pro|addon:[a-z0-9-]+|ext:[a-z0-9_-]+)(?:/[a-z0-9][a-z0-9_-]{0,39})?)/([a-z_]+)$#', $member, $m ) ) {
+		if ( 1 !== preg_match( '#^' . preg_quote( self::ADDON_MEMBER_PREFIX, '#' ) . '((?:core|wc|wp-core|addon:[a-z0-9-]+|ext:[a-z0-9_-]+)(?:/[a-z0-9][a-z0-9_-]{0,39})?)/([a-z_]+)$#', $member, $m ) ) {
 			return null;
 		}
 
@@ -6423,6 +6742,16 @@ final class DataRegistry {
 	 */
 	public static function secret_settings(): array {
 		return array_keys( self::SETTINGS, 'secret', true );
+	}
+
+	/**
+	 * Settings keys of one class (SETTING_CLASSES).
+	 *
+	 * @param string $setting_class Class.
+	 * @return list<string>
+	 */
+	public static function settings_of_class( string $setting_class ): array {
+		return array_keys( self::SETTINGS, $setting_class, true );
 	}
 
 	/* ------------------------------------------------------------ uninstall */
@@ -6502,7 +6831,13 @@ final class DataRegistry {
 			}
 
 			$name = self::text( $e['name'] );
-			$tail = self::has_placeholder( $name ) ? self::to_like_prefix( $name ) . '%' : $name;
+			$stem = self::deletion_prefix( $name );
+
+			if ( null === $stem ) {
+				continue;
+			}
+
+			$tail = self::has_placeholder( $name ) ? $stem . '%' : $name;
 
 			if ( 'option' === $e['kind'] && self::has_placeholder( $name ) ) {
 				$likes[] = $tail;
@@ -6581,8 +6916,10 @@ final class DataRegistry {
 				continue;
 			}
 
-			if ( in_array( $e['uninstall'], [ 'data', 'always' ], true ) && self::has_placeholder( self::text( $e['name'] ) ) ) {
-				$prefixes[] = self::to_like_prefix( self::text( $e['name'] ) ) . '%';
+			$stem = self::deletion_prefix( self::text( $e['name'] ) );
+
+			if ( null !== $stem && in_array( $e['uninstall'], [ 'data', 'always' ], true ) && self::has_placeholder( self::text( $e['name'] ) ) ) {
+				$prefixes[] = $stem . '%';
 			}
 		}
 
@@ -6613,15 +6950,16 @@ final class DataRegistry {
 	}
 
 	/**
-	 * Network options (wp_sitemeta) the network uninstall deletes once the sweep completes.
+	 * Network options (wp_sitemeta) the network uninstall deletes once the sweep completes: `data` ones only in delete mode.
 	 *
+	 * @param string $mode delete (every site that had data deleted it) or preserve.
 	 * @return list<string>
 	 */
-	public static function network_options(): array {
+	public static function network_options( string $mode = 'delete' ): array {
 		$out = [];
 
 		foreach ( self::entries_of_kind( 'network_option' ) as $e ) {
-			if ( in_array( $e['uninstall'], [ 'data', 'always' ], true ) ) {
+			if ( in_array( $e['uninstall'], self::uninstall_values( $mode ), true ) ) {
 				$out[] = self::text( $e['name'] );
 			}
 		}
@@ -6808,6 +7146,69 @@ final class DataRegistry {
 		}
 
 		return false;
+	}
+
+	/**
+	 * The literal prefix an uninstall or flush may delete under for an entry name (its name when it has no placeholder);
+	 * null when that prefix is the bare namespace, which proves nothing is PerfLocale's. Every cache group name starts
+	 * `perflocale`, so the groups' prefix is `perflocale_perflocale_` (with the delimiter: `perflocale_perflocalex` is not ours).
+	 *
+	 * @param string $name Entry name.
+	 * @return string|null
+	 */
+	public static function deletion_prefix( string $name ): ?string {
+		$stem = str_starts_with( $name, 'perflocale_{group}_' ) ? 'perflocale_perflocale_' : self::to_like_prefix( $name );
+
+		return in_array( ltrim( $stem, '_' ), [ '', 'perflocale_' ], true ) ? null : $stem;
+	}
+
+	/**
+	 * WP-Cron hooks an uninstall clears: the plugin's own listed names, and `<prefix>%` for a listed pattern (an
+	 * extension's hooks are its own to clear).
+	 *
+	 * @return list<string>
+	 */
+	public static function uninstall_cron_hooks(): array {
+		$out = [];
+
+		foreach ( self::ENTRIES as $e ) {
+			$name = self::text( $e['name'] );
+			$stem = self::deletion_prefix( $name );
+
+			if ( null !== $stem && 'cron' === $e['kind'] && 'always' === $e['uninstall'] ) {
+				$out[] = self::has_placeholder( $name ) ? $stem . '%' : $name;
+			}
+		}
+
+		return self::drop_covered_likes( $out );
+	}
+
+	/**
+	 * Name prefixes of the patterned transients a cache flush deletes (TransientSweep::FLUSH_DELETED_PREFIXES), sorted.
+	 *
+	 * @param array<string, array<string, mixed>>|null $entries Entries, default the core entries.
+	 * @return list<string>
+	 */
+	public static function flush_deleted_transient_prefixes( ?array $entries = null ): array {
+		$out = [];
+
+		foreach ( $entries ?? self::ENTRIES as $e ) {
+			$name = self::text( $e['name'] ?? null );
+			$stem = self::deletion_prefix( $name );
+
+			if ( null !== $stem
+				&& 'transient' === ( $e['kind'] ?? null )
+				&& 'delete' === ( self::FLUSH_TRANSIENT_CLASSES[ self::text( $e['class'] ?? null ) ] ?? null )
+				&& self::has_placeholder( $name )
+			) {
+				$out[] = $stem . '%';
+			}
+		}
+
+		$out = array_map( static fn( string $like ): string => substr( $like, 0, -1 ), self::drop_covered_likes( $out ) );
+		sort( $out );
+
+		return $out;
 	}
 
 	/**

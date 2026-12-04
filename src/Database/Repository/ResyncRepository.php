@@ -9,7 +9,13 @@ declare( strict_types=1 );
 
 namespace PerfLocale\Database\Repository;
 
+use PerfLocale\Database\CasOwner;
+use PerfLocale\Database\CasResult;
+use PerfLocale\Database\CasSeen;
+use PerfLocale\Database\CasTable;
 use PerfLocale\Database\ConnectionGuard;
+use PerfLocale\Database\Readback;
+use PerfLocale\Database\RowCas;
 use PerfLocale\Database\Schema;
 use PerfLocale\Util\Scalar;
 use PerfLocale\Util\StateHash;
@@ -24,7 +30,7 @@ if ( ! defined( 'ABSPATH' ) ) {
  * Tables are resolved per call (switch_to_blog()); datetimes are UTC; snapshot columns are bytes.
  *
  * @phpstan-type BaseRow array{id: int, source_id: int, source_hash: string, fields_hash: string, origin: string, revision_id: int, title: string, content: string, excerpt: string, fields: string, created_at: string, last_used_at: string}
- * @phpstan-type StateRow array{id: int, translation_id: int, source_id: int, language_id: int, base_id: int, prev_base_id: int, source_hash: string, fields_hash: string, translation_hash: string, translation_fields_hash: string, how: string, base_quality: string, complete: int, fields_owned: string, fields_unknown: string, block_map: string, intent: string, intent_at: string, synced_at: string}
+ * @phpstan-type StateRow array{id: int, translation_id: int, source_id: int, language_id: int, base_id: int, prev_base_id: int, source_hash: string, fields_hash: string, translation_hash: string, translation_fields_hash: string, how: string, base_quality: string, complete: int, fields_owned: string, fields_unknown: string, block_map: string|null, intent: string, intent_at: string, synced_at: string}
  */
 final class ResyncRepository {
 
@@ -33,6 +39,12 @@ final class ResyncRepository {
 
 	/** How such an intent starts before core's UPDATE of its post (the writing key follows, no hash yet). */
 	public const INTENT_OPEN_WRITING = '{"post_written":null,"post_writing":null';
+
+	/** An intent's top-level id is its last key: it ends with ID_HEAD, the id, ID_END (SyncRecorder::encode_intent()). */
+	public const ID_HEAD = '"id":"';
+
+	/** See ID_HEAD. */
+	public const ID_END = '"}';
 
 	/** Seconds touch_bases() leaves a newer last_used_at as it is; base retention adds them to its cutoff. */
 	public const TOUCH_EVERY = 86400;
@@ -125,6 +137,13 @@ final class ResyncRepository {
 	private static ?ConnectionGuard $tx_guard = null;
 
 	/**
+	 * Whether a begin_writes() transaction this request started is open.
+	 *
+	 * @var bool
+	 */
+	private static bool $writing = false;
+
+	/**
 	 * Constructor.
 	 *
 	 * @throws \RuntimeException When WordPress's database object is missing.
@@ -211,7 +230,20 @@ final class ResyncRepository {
 			return self::WRITES_FAILED;
 		}
 
+		self::$writing = true;
+
 		return self::WRITES_STARTED;
+	}
+
+	/**
+	 * Whether a plugin transaction is open (begin_writes(), a joined one or a unit): its reads may be a snapshot.
+	 *
+	 * @return bool
+	 */
+	public static function in_writes(): bool {
+		return self::$writing
+			|| ( class_exists( TranslationGroupWrites::class, false ) && TranslationGroupWrites::in_transaction() )
+			|| ( class_exists( ConnectionGuard::class, false ) && ConnectionGuard::in_transaction() );
 	}
 
 	/**
@@ -223,6 +255,7 @@ final class ResyncRepository {
 	public function end_writes(): bool {
 		$guard          = self::$tx_guard;
 		self::$tx_guard = null;
+		self::$writing  = false;
 
 		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- Transaction control.
 		$done = ( null === $guard || $guard->kept() ) && false !== $this->wpdb->query( 'COMMIT' );
@@ -249,6 +282,7 @@ final class ResyncRepository {
 	public function abort_writes(): void {
 		self::$tx_guard?->end();
 		self::$tx_guard = null;
+		self::$writing  = false;
 
 		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- Transaction control.
 		$this->wpdb->query( 'ROLLBACK' );
@@ -319,7 +353,8 @@ final class ResyncRepository {
 			'complete'                => $int( 'complete' ),
 			'fields_owned'            => $str( 'fields_owned' ),
 			'fields_unknown'          => $str( 'fields_unknown' ),
-			'block_map'               => $str( 'block_map' ),
+			// Missing or SQL NULL stays null: no map, never a valid empty one.
+			'block_map'               => isset( $row['block_map'] ) ? $str( 'block_map' ) : null,
 			'intent'                  => $str( 'intent' ),
 			'intent_at'               => $str( 'intent_at' ),
 			'synced_at'               => $str( 'synced_at' ),
@@ -431,9 +466,9 @@ final class ResyncRepository {
 	 * statement without reading the text.
 	 *
 	 * @param int $id Base id.
-	 * @return int|null Null when the row does not exist or the read failed.
+	 * @return int|false|null Null when the row does not exist; false when the read failed.
 	 */
-	public function base_bytes( int $id ): ?int {
+	public function base_bytes( int $id ): int|false|null {
 		if ( $id <= 0 ) {
 			return null;
 		}
@@ -454,7 +489,11 @@ final class ResyncRepository {
 		);
 		// phpcs:enable WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, PluginCheck.Security.DirectDB.UnescapedDBParameter, WordPress.DB.PreparedSQL.InterpolatedNotPrepared, WordPress.DB.PreparedSQL.NotPrepared
 
-		if ( ! is_array( $row ) || '' !== $this->wpdb->last_error ) {
+		if ( '' !== $this->wpdb->last_error ) {
+			return false;
+		}
+
+		if ( ! is_array( $row ) ) {
 			return null;
 		}
 
@@ -652,6 +691,35 @@ final class ResyncRepository {
 		// phpcs:enable WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, PluginCheck.Security.DirectDB.UnescapedDBParameter, WordPress.DB.PreparedSQL.NotPrepared
 
 		return is_array( $row ) ? self::shape_state( $row ) : null;
+	}
+
+	/**
+	 * The state row of a translation by a verified read (Readback::select()), with the server's HEX( intent ): the bytes
+	 * as stored, also after a charset conversion PHP never sees.
+	 *
+	 * @param int $translation_id Translation post id.
+	 * @return array{0: array<string, int|string>, 1: string}|false|null Null: no row; false: not read (failed, cancelled, two rows).
+	 * @phpstan-return array{0: StateRow, 1: string}|false|null
+	 */
+	public function state_read( int $translation_id ): array|false|null {
+		if ( $translation_id <= 0 ) {
+			return null;
+		}
+
+		$sql  = $this->wpdb->prepare( 'SELECT *, HEX( intent ) AS intent_hex FROM %i WHERE translation_id = %d AND object_type = %s LIMIT 2', self::state_table(), $translation_id, self::OBJECT_TYPE );
+		$rows = Readback::select( $this->wpdb, is_string( $sql ) ? $sql : null );
+
+		if ( null === $rows || count( $rows ) > 1 ) {
+			return false;
+		}
+
+		if ( [] === $rows ) {
+			return null;
+		}
+
+		$hex = $rows[0]['intent_hex'] ?? null;
+
+		return is_string( $hex ) && 1 === preg_match( '/^(?:[0-9A-F]{2})*$/D', $hex ) ? [ self::shape_state( $rows[0] ), $hex ] : false;
 	}
 
 	/**
@@ -903,7 +971,7 @@ final class ResyncRepository {
 	 * @return bool Whether one row now holds the hash.
 	 */
 	public function mark_post_written( int $translation_id, string $intent_id, string $post_hash ): bool {
-		return $this->replace_lead( $translation_id, $intent_id, self::INTENT_OPEN, $post_hash, '{"post_written":"' . $post_hash . '"' );
+		return $this->replace_lead( $translation_id, $intent_id, self::INTENT_OPEN, '{"post_written":"', $post_hash );
 	}
 
 	/**
@@ -915,90 +983,302 @@ final class ResyncRepository {
 	 * @return bool Whether one row now holds the hash.
 	 */
 	public function mark_post_writing( int $translation_id, string $intent_id, string $post_hash ): bool {
-		return $this->replace_lead( $translation_id, $intent_id, self::INTENT_OPEN_WRITING, $post_hash, '{"post_written":null,"post_writing":"' . $post_hash . '"' );
+		return $this->replace_lead( $translation_id, $intent_id, self::INTENT_OPEN_WRITING, '{"post_written":null,"post_writing":"', $post_hash );
 	}
 
 	/**
 	 * Mark the open intent as being put back, before the put-back writes anything (a leading `restoring` key;
-	 * true: the intent's own `previous`). An intent marked already, or another writer's, matches no row.
+	 * true: the intent's own `previous`), with this call's own `restore_token`. An intent marked already, or another
+	 * writer's, matches no row; a 0-row answer is this call's only when the row now leads with its token (a resend).
 	 *
 	 * @param int    $translation_id Translation post id.
 	 * @param string $intent_id      The intent id.
 	 * @param string $restoring      The JSON value of the key.
 	 * @param string $own_slug       The slug the write's own save left ('' none): a leading `own_slug` key.
-	 * @return bool Whether one row is now marked.
+	 * @return bool Whether this call marked the row.
 	 */
 	public function mark_restoring( int $translation_id, string $intent_id, string $restoring, string $own_slug = '' ): bool {
-		$named = $this->intent_named( $intent_id );
+		$named = self::named( $intent_id );
+		$slug  = '' === $own_slug ? '' : wp_json_encode( $own_slug, JSON_UNESCAPED_SLASHES );
 
-		$slug = '' === $own_slug ? '' : wp_json_encode( $own_slug, JSON_UNESCAPED_SLASHES );
+		try {
+			$token = bin2hex( random_bytes( 16 ) );
+		} catch ( \Exception $e ) {
+			return false;
+		}
 
 		if ( $translation_id <= 0 || null === $named || '' === $restoring || ! is_string( $slug ) ) {
 			return false;
 		}
 
-		// phpcs:disable WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, PluginCheck.Security.DirectDB.UnescapedDBParameter, WordPress.DB.PreparedSQL.NotPrepared
-		$result = $this->run(
-			$this->wpdb->prepare(
-				'UPDATE %i SET intent = CONCAT( %s, SUBSTRING( intent, 2 ) ) WHERE translation_id = %d AND object_type = %s AND intent LIKE %s AND intent LIKE %s',
-				self::state_table(),
-				'{"restoring":' . $restoring . ',' . ( '' === $slug ? '' : '"own_slug":' . $slug . ',' ),
-				$translation_id,
-				self::OBJECT_TYPE,
-				$this->wpdb->esc_like( '{"post_written":' ) . '%',
-				$named
-			)
-		);
-		// phpcs:enable WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, PluginCheck.Security.DirectDB.UnescapedDBParameter, WordPress.DB.PreparedSQL.NotPrepared
+		$slug = '' === $slug ? '' : '"own_slug":' . $slug . ',';
+		$open = '{"post_written":';
+		$lits = [ self::lit( '{"restoring":' ), self::lit( ',' ), self::lit( '"restore_token":"' ), self::lit( '",' ) ];
 
-		return 1 === $result;
+		if ( in_array( null, $lits, true ) ) {
+			return false;
+		}
+
+		$done  = '{"restoring":' . $restoring . ',' . $slug . '"restore_token":"' . $token . '",';
+		$bytes = $this->open_bytes( $translation_id, $intent_id, $open );
+
+		if ( null === $bytes ) {
+			return $this->leads_with( $translation_id, $intent_id, $done );
+		}
+
+		$same = self::same_bytes( $bytes );
+
+		// phpcs:disable WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, PluginCheck.Security.DirectDB.UnescapedDBParameter, WordPress.DB.PreparedSQL.NotPrepared, WordPress.DB.PreparedSQLPlaceholders.UnfinishedPrepare, WordPress.DB.PreparedSQL.InterpolatedNotPrepared, WordPress.DB.PreparedSQLPlaceholders.ReplacementsWrongNumber -- Fixed literals from lit(); named() and same_bytes() bring their placeholders and values.
+		$sql = $this->wpdb->prepare(
+			"UPDATE %i SET intent = CONCAT( {$lits[0]}, %s, {$lits[1]}, %s, {$lits[2]}, %s, {$lits[3]}, SUBSTR( intent, 2 ) ) WHERE translation_id = %d AND object_type = %s AND HEX( SUBSTR( intent, 1, %d ) ) = %s AND {$named[0]} AND {$same[0]}",
+			self::state_table(),
+			$restoring,
+			$slug,
+			$token,
+			$translation_id,
+			self::OBJECT_TYPE,
+			strlen( $open ),
+			self::hex( $open ),
+			...$named[1],
+			...$same[1]
+		);
+		// phpcs:enable WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, PluginCheck.Security.DirectDB.UnescapedDBParameter, WordPress.DB.PreparedSQL.NotPrepared, WordPress.DB.PreparedSQLPlaceholders.UnfinishedPrepare, WordPress.DB.PreparedSQL.InterpolatedNotPrepared, WordPress.DB.PreparedSQLPlaceholders.ReplacementsWrongNumber
+		$sql = is_string( $sql ) ? $sql : null;
+
+		return Readback::written( $this->wpdb, $sql, $this->run( $sql ), PHP_INT_MAX )['held'] || $this->leads_with( $translation_id, $intent_id, $done );
 	}
 
 	/**
-	 * Replace the lead `$lead` of the open intent `$intent_id` with `$with`.
+	 * Replace the lead `$lead` of the open intent `$intent_id` with `$prefix` + the hash + `"`.
+	 *
+	 * @param int    $translation_id Translation post id.
+	 * @param string $intent_id      The intent id.
+	 * @param literal-string $lead   The lead the intent must start with.
+	 * @param literal-string $prefix The new lead up to the hash.
+	 * @param string $post_hash      The hash (a state hash, StateHash::is_valid(): no byte to escape).
+	 * @return bool Whether one row now leads with the new lead.
+	 */
+	private function replace_lead( int $translation_id, string $intent_id, string $lead, string $prefix, string $post_hash ): bool {
+		$named = self::named( $intent_id );
+
+		$lits = [ self::lit( $prefix ), self::lit( '"' ) ];
+
+		if ( $translation_id <= 0 || null === $named || ! StateHash::is_valid( $post_hash ) || in_array( null, $lits, true ) ) {
+			return false;
+		}
+
+		$done  = $prefix . $post_hash . '",';
+		$bytes = $this->open_bytes( $translation_id, $intent_id, $lead . ',' );
+
+		if ( null === $bytes ) {
+			return $this->leads_with( $translation_id, $intent_id, $done );
+		}
+
+		$same = self::same_bytes( $bytes );
+
+		// phpcs:disable WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, PluginCheck.Security.DirectDB.UnescapedDBParameter, WordPress.DB.PreparedSQL.NotPrepared, WordPress.DB.PreparedSQLPlaceholders.UnfinishedPrepare, WordPress.DB.PreparedSQL.InterpolatedNotPrepared, WordPress.DB.PreparedSQLPlaceholders.ReplacementsWrongNumber -- Fixed literals from lit(); named() and same_bytes() bring their placeholders and values.
+		$sql = $this->wpdb->prepare(
+			"UPDATE %i SET intent = CONCAT( {$lits[0]}, %s, {$lits[1]}, SUBSTR( intent, %d ) ) WHERE translation_id = %d AND object_type = %s AND HEX( SUBSTR( intent, 1, %d ) ) = %s AND {$named[0]} AND {$same[0]}",
+			self::state_table(),
+			$post_hash,
+			strlen( $lead ) + 1,
+			$translation_id,
+			self::OBJECT_TYPE,
+			strlen( $lead . ',' ),
+			self::hex( $lead . ',' ),
+			...$named[1],
+			...$same[1]
+		);
+		// phpcs:enable WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, PluginCheck.Security.DirectDB.UnescapedDBParameter, WordPress.DB.PreparedSQL.NotPrepared, WordPress.DB.PreparedSQLPlaceholders.UnfinishedPrepare, WordPress.DB.PreparedSQL.InterpolatedNotPrepared, WordPress.DB.PreparedSQLPlaceholders.ReplacementsWrongNumber
+		$sql = is_string( $sql ) ? $sql : null;
+
+		return Readback::written( $this->wpdb, $sql, $this->run( $sql ), PHP_INT_MAX )['held'] || $this->leads_with( $translation_id, $intent_id, $done );
+	}
+
+	/**
+	 * The bytes of this intent's row when a mark may change it: they lead with $lead and are exactly the writer's form of
+	 * what they decode to (usable(), encode_intent()'s key order: the two hashes lead, the top-level id $intent_id last).
+	 * The mark then changes only these bytes (same_bytes()). Null otherwise: a failed read, another intent, or unusable.
 	 *
 	 * @param int    $translation_id Translation post id.
 	 * @param string $intent_id      The intent id.
 	 * @param string $lead           The lead the intent must start with.
-	 * @param string $post_hash      The hash `$with` carries (a state hash, StateHash::is_valid()).
-	 * @param string $with           The new lead.
-	 * @return bool Whether one row changed.
+	 * @return string|null
 	 */
-	private function replace_lead( int $translation_id, string $intent_id, string $lead, string $post_hash, string $with ): bool {
-		$named = $this->intent_named( $intent_id );
+	private function open_bytes( int $translation_id, string $intent_id, string $lead ): ?string {
+		$sql   = $this->wpdb->prepare( 'SELECT intent FROM %i WHERE translation_id = %d AND object_type = %s LIMIT 2', self::state_table(), $translation_id, self::OBJECT_TYPE );
+		$tail  = self::ID_HEAD . $intent_id . self::ID_END;
+		$proof = Readback::row(
+			$this->wpdb,
+			is_string( $sql ) ? $sql : null,
+			static fn( array $row ): bool => is_string( $row['intent'] ?? null ) && str_starts_with( $row['intent'], $lead ) && str_ends_with( $row['intent'], $tail )
+		);
+		$bytes = $proof['held'] ? ( $proof['row']['intent'] ?? null ) : null;
 
-		if ( $translation_id <= 0 || null === $named || ! StateHash::is_valid( $post_hash ) ) {
-			return false;
+		if ( ! is_string( $bytes ) ) {
+			return null;
 		}
 
-		// phpcs:disable WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, PluginCheck.Security.DirectDB.UnescapedDBParameter, WordPress.DB.PreparedSQL.NotPrepared
-		$result = $this->run(
-			$this->wpdb->prepare(
-				'UPDATE %i SET intent = CONCAT( %s, SUBSTRING( intent, %d ) ) WHERE translation_id = %d AND object_type = %s AND intent LIKE %s AND intent LIKE %s',
-				self::state_table(),
-				$with,
-				strlen( $lead ) + 1,
-				$translation_id,
-				self::OBJECT_TYPE,
-				$this->wpdb->esc_like( $lead ) . ',%',
-				$named
-			)
-		);
-		// phpcs:enable WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, PluginCheck.Security.DirectDB.UnescapedDBParameter, WordPress.DB.PreparedSQL.NotPrepared
+		$decoded = self::usable( $bytes );
 
-		return 1 === $result;
+		if ( null !== $decoded && [ 'post_written', 'post_writing' ] === array_slice( array_keys( $decoded ), 0, 2 ) && 'id' === array_key_last( $decoded ) && $decoded['id'] === $intent_id ) {
+			return $bytes;
+		}
+
+		self::unusable();
+
+		return null;
 	}
 
 	/**
-	 * The LIKE pattern matching the intent with this id as its JSON stores it, null for no id.
+	 * What stored intent bytes decode to, only when they are exactly intent_json() of it: a duplicate key, another
+	 * spelling or a literal non-ASCII byte (a charset conversion) makes SQL's bytes and PHP's value differ. Null otherwise.
+	 *
+	 * @param string $bytes The intent as read.
+	 * @return array<mixed>|null
+	 */
+	public static function usable( string $bytes ): ?array {
+		$decoded = json_decode( $bytes, true );
+
+		return is_array( $decoded ) && self::intent_json( $decoded ) === $bytes ? $decoded : null;
+	}
+
+	/**
+	 * The writer's encoding of an intent (SyncRecorder::encode_intent()): ASCII-only JSON, slashes as they are.
+	 *
+	 * @param array<mixed> $intent Intent.
+	 * @return string|null Null when it cannot be encoded.
+	 */
+	public static function intent_json( array $intent ): ?string {
+		$json = wp_json_encode( $intent, JSON_UNESCAPED_SLASHES );
+
+		return is_string( $json ) ? $json : null;
+	}
+
+	/**
+	 * Log once per request that an unusable intent (usable()) is never marked.
+	 *
+	 * @return void
+	 */
+	public static function unusable(): void {
+		static $noted = false;
+
+		if ( ! $noted && function_exists( 'error_log' ) ) {
+			$noted = true;
+			// phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log -- Diagnostic: another component stored this intent.
+			error_log( '[PerfLocale] a ReSync intent not stored exactly as its writer encodes it is never marked; a reconcile clears it.' );
+		}
+	}
+
+	/**
+	 * Whether this intent's row now starts with exactly $lead (a mark wpdb resent after a lost reply counts 0 rows): the
+	 * row is read by its unique key, is usable() and its top-level id is its last key, $intent_id; a failed read is false.
+	 *
+	 * @param int    $translation_id Translation post id.
+	 * @param string $intent_id      The intent id.
+	 * @param string $lead           The lead the mark wrote.
+	 * @return bool
+	 */
+	private function leads_with( int $translation_id, string $intent_id, string $lead ): bool {
+		$sql  = $this->wpdb->prepare( 'SELECT intent FROM %i WHERE translation_id = %d AND object_type = %s LIMIT 2', self::state_table(), $translation_id, self::OBJECT_TYPE );
+		$tail = self::ID_HEAD . $intent_id . self::ID_END;
+
+		return Readback::row(
+			$this->wpdb,
+			is_string( $sql ) ? $sql : null,
+			static function ( array $row ) use ( $intent_id, $lead, $tail ): bool {
+				$intent = $row['intent'] ?? null;
+
+				if ( ! is_string( $intent ) || ! str_starts_with( $intent, $lead ) || ! str_ends_with( $intent, $tail ) ) {
+					return false;
+				}
+
+				$decoded = self::usable( $intent );
+
+				return null !== $decoded && ( $decoded['id'] ?? null ) === $intent_id;
+			}
+		)['held'];
+	}
+
+	/**
+	 * The predicate that holds only for the intent whose top-level id is $intent_id: its last key (encode_intent()), so a
+	 * nested "id" never matches. With its values; null for an id outside [A-Za-z0-9_-]{1,64} (begin_intent(): uuid4).
 	 *
 	 * @param string $intent_id Intent id.
-	 * @return string|null
+	 * @return array{0: literal-string, 1: list<int|string>}|null The predicate and its values in order.
 	 */
-	private function intent_named( string $intent_id ): ?string {
-		$json = '' === $intent_id ? false : wp_json_encode( $intent_id, JSON_UNESCAPED_SLASHES );
+	private static function named( string $intent_id ): ?array {
+		if ( 1 !== preg_match( '/^[A-Za-z0-9_-]{1,64}$/D', $intent_id ) ) {
+			static $noted = false;
 
-		return is_string( $json ) ? '%' . $this->wpdb->esc_like( '"id":' . $json ) . '%' : null;
+			if ( '' !== $intent_id && ! $noted && function_exists( 'error_log' ) ) {
+				$noted = true;
+				// phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log -- Diagnostic: only a hand-made id gets here.
+				error_log( '[PerfLocale] a ReSync intent id outside [A-Za-z0-9_-] is never marked or cleared by id.' );
+			}
+
+			return null;
+		}
+
+		$tail = self::ID_HEAD . $intent_id . self::ID_END;
+
+		return [ 'HEX( SUBSTR( intent, -%d ) ) = %s', [ strlen( $tail ), self::hex( $tail ) ] ];
+	}
+
+	/**
+	 * ASCII text as the HEX() of its bytes: compared as HEX( SUBSTR( intent, ... ) ), so the column's collation (_ci, PAD
+	 * SPACE) does not apply. Supported intent charsets: utf8mb4, utf8mb3, latin1 (ASCII bytes as stored); ucs2/utf16 never match.
+	 *
+	 * @param string $text ASCII text.
+	 * @return string Upper-case hex digits, as MySQL, MariaDB and SQLite HEX() answer.
+	 */
+	private static function hex( string $text ): string {
+		return strtoupper( bin2hex( $text ) );
+	}
+
+	/**
+	 * The predicate that holds only while the intent holds $bytes: byte length and MD5, no collation. Length via HEX():
+	 * SQLite LENGTH() counts characters, OCTET_LENGTH() is missing before 3.43 and the drivers map CAST() differently.
+	 *
+	 * @param string $bytes The intent bytes as read.
+	 * @return array{0: literal-string, 1: list<int|string>} The predicate and its values in order.
+	 */
+	private static function same_bytes( string $bytes ): array {
+		return [ 'LENGTH( HEX( intent ) ) = %d AND MD5( intent ) = %s', [ 2 * strlen( $bytes ), md5( $bytes ) ] ];
+	}
+
+	/**
+	 * Fixed text as a quoted SQL literal for a prepare() template, so a mark carries no escape (Rule S can read it); null
+	 * for a byte a driver escapes or prepare() reads (`'`, `\`, `%`, NUL, >= 0x80).
+	 *
+	 * @param literal-string $text Fixed text.
+	 * @return literal-string|null
+	 */
+	private static function lit( string $text ): ?string {
+		return 1 === preg_match( '/[\'\\\\%\x00\x80-\xff]/', $text ) ? null : "'" . $text . "'";
+	}
+
+	/**
+	 * Move the id of an intent stored by an earlier build (id first) to its last key through RowCas, only while the row
+	 * holds the bytes read and the caller still holds the target lock. Only the reconciler calls it.
+	 *
+	 * @param int      $translation_id Translation post id.
+	 * @param string   $stored         The intent bytes as read.
+	 * @param string   $intent_id      Its decoded top-level id.
+	 * @param CasOwner $owner          The target lock, renewed right before the statement.
+	 * @return string|null The new bytes when this row now holds them, null when unproven (busy: try on the next run).
+	 */
+	public function id_last( int $translation_id, string $stored, string $intent_id, CasOwner $owner ): ?string {
+		$seen = $this->observe_state( $translation_id );
+
+		if ( ! $seen instanceof CasSeen || ! self::seen_intent_is( $seen, $stored ) ) {
+			return null;
+		}
+
+		$res    = $this->cas_id_last( $owner, $seen, $intent_id );
+		$intent = $res->done() ? $res->seen?->value( 'intent' ) : null;
+
+		return is_string( $intent ) ? $intent : null;
 	}
 
 	/**
@@ -1033,37 +1313,97 @@ final class ResyncRepository {
 	}
 
 	/**
-	 * Clear the intent of a translation's state row. With `$intent_id` only that intent is cleared, so one
-	 * another writer began since stands.
+	 * Clear one intent of a translation's state row by its id, so one another writer began since stands ('' is refused).
 	 *
 	 * @param int    $translation_id Translation post id.
-	 * @param string $intent_id      The intent to clear, '' for any.
+	 * @param string $intent_id      The intent to clear.
 	 * @return bool Whether the statement ran.
 	 */
-	public function clear_intent( int $translation_id, string $intent_id = '' ): bool {
+	public function clear_intent( int $translation_id, string $intent_id ): bool {
 		if ( $translation_id <= 0 ) {
 			return false;
 		}
 
-		if ( '' === $intent_id ) {
-			// phpcs:disable WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, PluginCheck.Security.DirectDB.UnescapedDBParameter, WordPress.DB.PreparedSQL.NotPrepared
-			$result = $this->run( $this->wpdb->prepare( "UPDATE %i SET intent = '', intent_at = NULL WHERE translation_id = %d AND object_type = %s", self::state_table(), $translation_id, self::OBJECT_TYPE ) );
-			// phpcs:enable WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, PluginCheck.Security.DirectDB.UnescapedDBParameter, WordPress.DB.PreparedSQL.NotPrepared
-
-			return false !== $result;
-		}
-
-		$named = $this->intent_named( $intent_id );
+		$named = self::named( $intent_id );
 
 		if ( null === $named ) {
 			return false;
 		}
 
-		// phpcs:disable WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, PluginCheck.Security.DirectDB.UnescapedDBParameter, WordPress.DB.PreparedSQL.NotPrepared
-		$result = $this->run( $this->wpdb->prepare( "UPDATE %i SET intent = '', intent_at = NULL WHERE translation_id = %d AND object_type = %s AND intent LIKE %s", self::state_table(), $translation_id, self::OBJECT_TYPE, $named ) );
-		// phpcs:enable WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, PluginCheck.Security.DirectDB.UnescapedDBParameter, WordPress.DB.PreparedSQL.NotPrepared
+		// phpcs:disable WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, PluginCheck.Security.DirectDB.UnescapedDBParameter, WordPress.DB.PreparedSQL.NotPrepared, WordPress.DB.PreparedSQLPlaceholders.UnfinishedPrepare, WordPress.DB.PreparedSQLPlaceholders.ReplacementsWrongNumber -- Fixed predicate from named(), with its placeholders and values.
+		$result = $this->run( $this->wpdb->prepare( "UPDATE %i SET intent = '', intent_at = NULL WHERE translation_id = %d AND object_type = %s AND " . $named[0], self::state_table(), $translation_id, self::OBJECT_TYPE, ...$named[1] ) );
+		// phpcs:enable WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, PluginCheck.Security.DirectDB.UnescapedDBParameter, WordPress.DB.PreparedSQL.NotPrepared, WordPress.DB.PreparedSQLPlaceholders.UnfinishedPrepare, WordPress.DB.PreparedSQLPlaceholders.ReplacementsWrongNumber
 
 		return false !== $result;
+	}
+
+	/**
+	 * Clear the intent a state_read() saw through RowCas, only while the row holds exactly those bytes and the caller
+	 * still holds the target lock; a lost reply is decided by RowCas's read-back, never by a resend.
+	 *
+	 * @param int      $translation_id Translation post id.
+	 * @param string   $hex            HEX( intent ) from that read.
+	 * @param CasOwner $owner          The target lock, renewed right before the statement.
+	 * @return string cleared (the intent is gone) | changed (another intent stands) | not_owner | unknown
+	 */
+	public function clear_read( int $translation_id, string $hex, CasOwner $owner ): string {
+		$bytes = 1 === preg_match( '/^(?:[0-9A-F]{2})+$/D', $hex ) ? hex2bin( $hex ) : false;
+
+		if ( false === $bytes ) {
+			return 'unknown';
+		}
+
+		$seen = $this->observe_state( $translation_id );
+
+		if ( false === $seen ) {
+			return 'unknown';
+		}
+
+		if ( null === $seen || '' === $seen->value( 'intent' ) ) {
+			return 'cleared';
+		}
+
+		if ( ! self::seen_intent_is( $seen, $bytes ) ) {
+			return 'changed';
+		}
+
+		$res = $this->cas_clear( $owner, $seen );
+
+		// Read back still holding the bytes: the statement did not apply, which proves nothing (unknown).
+		return match ( true ) {
+			CasResult::DONE === $res->status      => 'cleared',
+			CasResult::NOT_OWNER === $res->status => 'not_owner',
+			CasResult::CHANGED !== $res->status   => 'unknown',
+			null === $res->seen                   => 'cleared',
+			default                               => self::seen_intent_is( $res->seen, $bytes ) ? 'unknown' : 'changed',
+		};
+	}
+
+	/**
+	 * Whether the observed intent holds exactly $bytes: the server's HEX up to RowCas::HEX_MAX, else its length and MD5.
+	 *
+	 * @param CasSeen $seen  The row as observed.
+	 * @param string  $bytes Intent bytes.
+	 * @return bool
+	 */
+	private static function seen_intent_is( CasSeen $seen, string $bytes ): bool {
+		$fp = $seen->fp['intent'] ?? [ 'null' ];
+
+		if ( 'hex' === $fp[0] ) {
+			return $fp[1] === strtoupper( bin2hex( $bytes ) );
+		}
+
+		return 'md5' === $fp[0] && $fp[1] === strlen( $bytes ) && $fp[2] === md5( $bytes );
+	}
+
+	/**
+	 * Whether an intent id is one a mark or a clear can name (named(); a hand-made id is logged once).
+	 *
+	 * @param string $intent_id Intent id.
+	 * @return bool
+	 */
+	public static function id_ok( string $intent_id ): bool {
+		return null !== self::named( $intent_id );
 	}
 
 	/**
@@ -1081,19 +1421,162 @@ final class ResyncRepository {
 	}
 
 	/**
-	 * Delete the state row of a translation.
+	 * The state row as RowCas observed it (every column's fingerprint).
 	 *
 	 * @param int $translation_id Translation post id.
-	 * @return bool
+	 * @return CasSeen|null|false Null: no row; false: not read (busy).
 	 */
-	public function delete_state( int $translation_id ): bool {
-		if ( $translation_id <= 0 ) {
+	public function observe_state( int $translation_id ): CasSeen|null|false {
+		return $translation_id > 0 ? RowCas::observe( CasTable::state(), self::state_key( $translation_id ) ) : false;
+	}
+
+	/**
+	 * An observed state row shaped as state() reads it, so the two compare column for column.
+	 *
+	 * @param CasSeen $seen The row as observed.
+	 * @return array<string, int|string|null>
+	 * @phpstan-return StateRow
+	 */
+	public static function seen_state( CasSeen $seen ): array {
+		return self::shape_state( $seen->row );
+	}
+
+	/**
+	 * Write state columns through RowCas: over the observed row, or a new row (upsert_state()'s defaults) when none.
+	 *
+	 * @param CasOwner             $owner          The target lock, renewed right before the statement.
+	 * @param int                  $translation_id Translation post id.
+	 * @param CasSeen|null         $seen           The row as observed; null when observed absent.
+	 * @param array<string, mixed> $values         State columns (STATE_COLUMNS but translation_id).
+	 * @return CasResult
+	 */
+	public function cas_state( CasOwner $owner, int $translation_id, ?CasSeen $seen, array $values ): CasResult {
+		$set = [];
+
+		foreach ( $values as $column => $value ) {
+			$holder = self::STATE_COLUMNS[ $column ] ?? null;
+
+			if ( null === $holder || 'translation_id' === $column ) {
+				return new CasResult( CasResult::REFUSED, 'column ' . $column );
+			}
+
+			if ( 'intent_at' === $column ) {
+				$set[ $column ] = null === $value || '' === $value ? null : Scalar::str( $value );
+			} else {
+				$set[ $column ] = '%d' === $holder ? max( 0, Scalar::int( $value ) ) : Scalar::str( $value );
+			}
+		}
+
+		if ( null !== $seen ) {
+			return $translation_id > 0 && self::state_key( $translation_id ) === $seen->key ? RowCas::update( CasTable::state(), $owner, $seen, $set ) : new CasResult( CasResult::REFUSED, 'another row' );
+		}
+
+		$row = [];
+
+		foreach ( self::STATE_COLUMNS as $column => $holder ) {
+			$row[ $column ] = match ( true ) {
+				array_key_exists( $column, $set ) => $set[ $column ],
+				'intent_at' === $column           => null,
+				'synced_at' === $column           => self::now(),
+				'%d' === $holder                  => 0,
+				default                           => '',
+			};
+		}
+
+		$row['translation_id'] = $translation_id;
+		$row['object_type']    = self::OBJECT_TYPE;
+
+		return $translation_id > 0 ? RowCas::insert( CasTable::state(), $owner, $row ) : new CasResult( CasResult::REFUSED, 'translation' );
+	}
+
+	/**
+	 * Clear the observed intent (intent '', intent_at NULL) while every byte of it still holds.
+	 *
+	 * @param CasOwner $owner The target lock.
+	 * @param CasSeen  $seen  The row as observed.
+	 * @return CasResult
+	 */
+	public function cas_clear( CasOwner $owner, CasSeen $seen ): CasResult {
+		return RowCas::update(
+			CasTable::state(),
+			$owner,
+			$seen,
+			[
+				'intent'    => '',
+				'intent_at' => null,
+			]
+		);
+	}
+
+	/**
+	 * Delete the observed row while every column holds its observed bytes (positive proof).
+	 *
+	 * @param CasOwner $owner The target lock.
+	 * @param CasSeen  $seen  The row as observed.
+	 * @return CasResult
+	 */
+	public function cas_delete( CasOwner $owner, CasSeen $seen ): CasResult {
+		return RowCas::delete( CasTable::state(), $owner, $seen );
+	}
+
+	/**
+	 * Store the observed intent again with its id last (an earlier build's order), as id_last() does, through RowCas.
+	 *
+	 * @param CasOwner $owner     The target lock.
+	 * @param CasSeen  $seen      The row as observed (its intent fetched).
+	 * @param string   $intent_id The intent's id.
+	 * @return CasResult `refused` when the intent is not that id's or cannot be re-encoded.
+	 */
+	public function cas_id_last( CasOwner $owner, CasSeen $seen, string $intent_id ): CasResult {
+		$stored  = $seen->value( 'intent' );
+		$decoded = is_string( $stored ) ? json_decode( $stored, true ) : null;
+
+		if ( null === self::named( $intent_id ) || ! is_array( $decoded ) || ( $decoded['id'] ?? null ) !== $intent_id ) {
+			return new CasResult( CasResult::REFUSED, 'not this intent' );
+		}
+
+		unset( $decoded['id'] );
+		$decoded['id'] = $intent_id;
+		$json          = self::intent_json( $decoded );
+
+		if ( null === $json || ! str_ends_with( $json, self::ID_HEAD . $intent_id . self::ID_END ) ) {
+			return new CasResult( CasResult::REFUSED, 'not encodable' );
+		}
+
+		return RowCas::update( CasTable::state(), $owner, $seen, [ 'intent' => $json ] );
+	}
+
+	/**
+	 * The state row's RowCas key.
+	 *
+	 * @param int $translation_id Translation post id.
+	 * @return array<string, int|string>
+	 */
+	private static function state_key( int $translation_id ): array {
+		return [
+			'translation_id' => $translation_id,
+			'object_type'    => self::OBJECT_TYPE,
+		];
+	}
+
+	/**
+	 * Delete the state row of a translation; with `$intent_id` only while it holds that intent (a resend or a lease
+	 * takeover never drops a newer one).
+	 *
+	 * @param int    $translation_id Translation post id.
+	 * @param string $intent_id      The caller's own intent, '' for any.
+	 * @return bool Whether the statement ran.
+	 */
+	public function delete_state( int $translation_id, string $intent_id = '' ): bool {
+		$named = '' === $intent_id ? [ '', [] ] : self::named( $intent_id );
+
+		if ( $translation_id <= 0 || null === $named ) {
 			return false;
 		}
 
-		// phpcs:disable WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, PluginCheck.Security.DirectDB.UnescapedDBParameter, WordPress.DB.PreparedSQL.NotPrepared
-		$result = $this->run( $this->wpdb->prepare( 'DELETE FROM %i WHERE translation_id = %d AND object_type = %s', self::state_table(), $translation_id, self::OBJECT_TYPE ) );
-		// phpcs:enable WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, PluginCheck.Security.DirectDB.UnescapedDBParameter, WordPress.DB.PreparedSQL.NotPrepared
+		// phpcs:disable WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, PluginCheck.Security.DirectDB.UnescapedDBParameter, WordPress.DB.PreparedSQL.NotPrepared, WordPress.DB.PreparedSQLPlaceholders.UnfinishedPrepare, WordPress.DB.PreparedSQLPlaceholders.ReplacementsWrongNumber -- Fixed predicates from named().
+		$result = $this->run( $this->wpdb->prepare( 'DELETE FROM %i WHERE translation_id = %d AND object_type = %s' . ( '' === $named[0] ? '' : ' AND ' . $named[0] ), self::state_table(), $translation_id, self::OBJECT_TYPE, ...$named[1] ) );
+		// phpcs:enable WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, PluginCheck.Security.DirectDB.UnescapedDBParameter, WordPress.DB.PreparedSQL.NotPrepared, WordPress.DB.PreparedSQLPlaceholders.UnfinishedPrepare, WordPress.DB.PreparedSQLPlaceholders.ReplacementsWrongNumber
 
 		return false !== $result;
 	}

@@ -354,13 +354,7 @@ final class OneTimeDispatch {
 	 * @return void
 	 */
 	private static function forget( string $option ): void {
-		$notoptions = wp_cache_get( 'notoptions', 'options' );
-
-		if ( is_array( $notoptions ) && isset( $notoptions[ $option ] ) ) {
-			unset( $notoptions[ $option ] );
-			wp_cache_set( 'notoptions', $notoptions, 'options' );
-		}
-
+		\PerfLocale\Database\NotOptions::unlist( [ $option ] );
 		wp_cache_delete( 'alloptions', 'options' );
 		wp_cache_delete( $option, 'options' );
 	}

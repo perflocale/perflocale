@@ -40,8 +40,8 @@ final class PatternMarks {
 	}
 
 	/**
-	 * The marked names of a pattern and of its translation in a language; null when either nests deeper than the scanner
-	 * reads ({@see BlockScanner::UNSUPPORTED_DEPTH}), so its marks are unknown.
+	 * The marked names of a pattern and of its translation in a language; null when the scanner does not support either
+	 * ({@see self::names_in()}), so its marks are unknown.
 	 *
 	 * @param int $ref         The pattern post id.
 	 * @param int $language_id The language.
@@ -89,8 +89,8 @@ final class PatternMarks {
 	}
 
 	/**
-	 * The `metadata.name` values of every block that is skip-marked or inside one: none for an unsupported document, null
-	 * for one that nests deeper than the scanner reads.
+	 * The `metadata.name` values of every block that is skip-marked or inside one; null for a document the scanner does
+	 * not support for any reason (too deep, a PCRE failure, the site's parser reads it otherwise, unclosed or not tiling).
 	 *
 	 * @param string $content Block content.
 	 * @return list<string>|null
@@ -99,7 +99,7 @@ final class PatternMarks {
 		$tree = BlockScanner::scan( $content );
 
 		if ( ! $tree->supported ) {
-			return BlockScanner::UNSUPPORTED_DEPTH === $tree->reason ? null : [];
+			return null;
 		}
 
 		$out = [];

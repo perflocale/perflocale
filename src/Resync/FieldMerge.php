@@ -21,7 +21,7 @@ if ( ! defined( 'ABSPATH' ) ) {
  * holding the source's own text (two tokens or more) where the source added or changed it is a seeded text, proposed
  * as new. Pure.
  *
- * @phpstan-type Context array{owned?: array<string, string>, unknown?: list<string>, seed_cleared?: array<string, mixed>, threshold?: int, texts?: array<string, string>, verbatim?: list<string>, base_known?: bool, absent?: list<string>}
+ * @phpstan-type Context array{owned?: array<string, string>, unknown?: list<string>, seed_cleared?: array<string, mixed>, threshold?: int, thresholds?: array<string, int>, texts?: array<string, string>, verbatim?: list<string>, base_known?: bool, absent?: list<string>}
  * @phpstan-type Result array{values: array<string, string>, status: array<string, string>, edited: list<string>, flags: list<string>, counts: array<string, int>}
  */
 final class FieldMerge {
@@ -47,8 +47,8 @@ final class FieldMerge {
 	/** The fewest tokens of a seeded text (the same-as-source rule of blocks). */
 	private const MIN_SEEDED_TOKENS = 2;
 
-	/** The lowest threshold that keeps near matches; a value outside 80..100 is exact only. */
-	private const MIN_THRESHOLD = 80;
+	/** The lowest threshold that keeps near matches (perflocale/resync/match_threshold's floor); outside 50..100 is exact only. */
+	private const MIN_THRESHOLD = 50;
 
 	/**
 	 * Merge the fields of a pair.
@@ -56,7 +56,7 @@ final class FieldMerge {
 	 * @param array<string, mixed> $base        Base values per key (vB).
 	 * @param array<string, mixed> $source      The source's values now (vN).
 	 * @param array<string, mixed> $translation The translation's values (vT).
-	 * @param array<string, mixed> $context     `owned` (key => sha256 of the value automation wrote), `unknown` (keys whose base is unknown), `seed_cleared` (keyed by key), `threshold` (`resync_match_threshold`, default 100), `texts` (machine outputs per key), `verbatim` (machine mode: keys whose source value has nothing to translate; they take it, counted `same_as_source`), `base_known` (false for a revision bootstrap: every base value is unknown), `absent` (keys checked reads found no row for on both posts; a null value alone may be several rows or a failed read).
+	 * @param array<string, mixed> $context     `owned` (key => sha256 of the value automation wrote), `unknown` (keys whose base is unknown), `seed_cleared` (keyed by key), `threshold` (`resync_match_threshold`, default 100), `thresholds` (per key, else `threshold`), `texts` (machine outputs per key), `verbatim` (machine mode: keys whose source value has nothing to translate; they take it, counted `same_as_source`), `base_known` (false for a revision bootstrap: every base value is unknown), `absent` (keys checked reads found no row for on both posts; a null value alone may be several rows or a failed read).
 	 * @return array{values: array<string, string>, status: array<string, string>, edited: list<string>, flags: list<string>, counts: array<string, int>}
 	 * @phpstan-param Context $context
 	 * @phpstan-return Result
@@ -66,6 +66,7 @@ final class FieldMerge {
 		$unknown    = array_fill_keys( $context['unknown'] ?? [], true );
 		$seed       = $context['seed_cleared'] ?? [];
 		$threshold  = $context['threshold'] ?? 100;
+		$thresholds = $context['thresholds'] ?? [];
 		$texts      = $context['texts'] ?? [];
 		$verbatim   = array_fill_keys( $context['verbatim'] ?? [], true );
 		$base_known = $context['base_known'] ?? true;
@@ -169,7 +170,9 @@ final class FieldMerge {
 				$edited[] = $key;
 			}
 
-			if ( $threshold < 100 && $threshold >= self::MIN_THRESHOLD && TextTokens::similarity( $vn, $vb ) >= $threshold ) {
+			$t = $thresholds[ $key ] ?? $threshold;
+
+			if ( $t < 100 && $t >= self::MIN_THRESHOLD && TextTokens::similarity( $vn, $vb ) >= $t ) {
 				$status[ $key ] = self::STATUS_FUZZY;
 				++$counts['fuzzy'];
 				continue;

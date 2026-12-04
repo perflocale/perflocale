@@ -259,7 +259,7 @@ final class Validator {
 			/* translators: %s: number of bytes, e.g. "1024" */
 			'cap_address'         => __( 'the address is longer than %s bytes or has an empty part, so PerfLocale cannot redirect it safely', 'perflocale' ),
 			/* translators: %s: number of addresses, e.g. "12" */
-			'cap_provenance'      => __( 'this base already has %s addresses that were in use in this language: stop redirecting the old ones you no longer need under "Stop redirecting old addresses", then save again', 'perflocale' ),
+			'cap_provenance'      => __( 'this base already has %s addresses that were in use in this language: stop redirecting the old ones you no longer need under "Old addresses that still redirect", then save again', 'perflocale' ),
 			'cap_first_segment'   => __( 'more than 16 URL bases start with the same word', 'perflocale' ),
 			'cap_keys'            => __( 'more than 200 URL bases are configured', 'perflocale' ),
 			'cap_languages'       => __( 'more than 64 languages', 'perflocale' ),
@@ -296,10 +296,58 @@ final class Validator {
 			'code_type'           => __( 'the callback returned no text', 'perflocale' ),
 			'code_derived'        => __( 'it follows the translated Shop page: change or translate that page', 'perflocale' ),
 			'code_switched'       => __( 'a callback left another site of the network current; no value set by code is used', 'perflocale' ),
+			/* translators: %s: URL base label and key, e.g. "Product tag (tx:product_tag)" */
+			'other_suggestion'    => __( '%s suggests the same address', 'perflocale' ),
+			/* translators: %s: error message */
+			'source_error'        => __( 'its translation sources failed: %s; its bases get no suggestions', 'perflocale' ),
+			/* translators: %s: key */
+			'bad_source'          => __( 'the translation source of %s is not valid (a key of this provider, a text domain, a text of 1-200 bytes); it gets no suggestion', 'perflocale' ),
 		];
 
 		$text = $texts[ $code ] ?? $code;
 
 		return str_contains( $text, '%s' ) ? sprintf( $text, $detail ) : $text;
+	}
+
+	/**
+	 * Words for a base the map lost while it was in use, whose address content serves now and keeps.
+	 *
+	 * @return string
+	 */
+	public static function lost_text(): string {
+		return __( 'This base was in use before that content took its address, and the content keeps it. To use this base again, rename or remove that content, or enter another value.', 'perflocale' );
+	}
+
+	/**
+	 * Words of a clash: content that claims the address of a base that keeps it (W23 F1), with what each side keeps.
+	 *
+	 * @param string $reason Clash reason (page, root_post, category, term, author, site_path).
+	 * @param string $detail The content's path or slug in norm form, or the other site's path.
+	 * @param bool   $bare   The key routes its bare base itself (its own address opens the base too).
+	 * @return string
+	 */
+	public static function clash_text( string $reason, string $detail, bool $bare ): string {
+		if ( 'site_path' === $reason ) {
+			/* translators: %s: site path, e.g. "/buch/" */
+			return sprintf( __( 'The site at %s uses the same path. This base keeps its addresses in this language; the addresses without a language prefix stay with that site.', 'perflocale' ), $detail );
+		}
+
+		$name     = rawurldecode( $detail );
+		$subjects = [
+			/* translators: %s: page path */
+			'page'      => __( 'The page "%s"', 'perflocale' ),
+			/* translators: %s: post slug */
+			'root_post' => __( 'The post "%s"', 'perflocale' ),
+			/* translators: %s: category slug */
+			'category'  => __( 'The category "%s"', 'perflocale' ),
+			/* translators: %s: term slug */
+			'term'      => __( 'The term "%s"', 'perflocale' ),
+			/* translators: %s: user nicename */
+			'author'    => __( 'The author "%s"', 'perflocale' ),
+		];
+		/* translators: %s: the content, e.g. 'The post "buch"' */
+		$text = sprintf( __( '%s also uses this address. This base keeps it: addresses below it, such as its feed or the posts under it, open this base. To give the address to that content, enter another value for this base, save, then use Stop redirecting for the old address under "Old addresses that still redirect".', 'perflocale' ), sprintf( $subjects[ $reason ] ?? '"%s"', $name ) );
+
+		return $bare ? $text . ' ' . __( 'Its own address opens this base too.', 'perflocale' ) : $text;
 	}
 }

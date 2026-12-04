@@ -105,11 +105,7 @@ final class TemplateRefsBackfillJob extends AbstractJob {
 			$page = TemplateBlockRefs::backfill_page( $result['after'], self::PAGE, $sliced ? $until : null );
 
 			if ( $page['error'] && $page['failed'] > 0 ) {
-				throw new \RuntimeException(
-					'conflict' === $page['cause']
-						? esc_html__( 'A template or template part was being edited at the same time, so its menu or pattern reference was not updated yet. It is tried again later.', 'perflocale' )
-						: esc_html__( 'A template or template part could not be saved because the database did not accept the change. It is tried again later.', 'perflocale' )
-				);
+				throw new \RuntimeException( esc_html( TemplateRefsFanoutJob::failure_message( true, $page['cause'] ) ) );
 			}
 
 			if ( $page['error'] ) {

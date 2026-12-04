@@ -60,10 +60,12 @@ final class GoogleProvider extends AbstractProvider {
 	 * @throws \RuntimeException When Google Translate returns an unexpected response or all retries fail.
 	 */
 	public function translate( string $text, string $source_lang, string $target_lang, bool $fast_fail = false, string $format = 'html' ): string {
-		$text = apply_filters( 'perflocale/machine_translation/text_before_send', $text, 'google', $target_lang );
-		$this->guard_send( \PerfLocale\Util\Utf8::length( \PerfLocale\Util\Scalar::str( $text ) ) );
+		$text = $this->before_send( $text, 'google', $target_lang );
 
-		$response = $this->make_request(
+		$chars = \PerfLocale\Util\Utf8::length( \PerfLocale\Util\Scalar::str( $text ) );
+		$this->guard_send( $chars );
+
+		$response = $this->sized_request(
 			self::API_URL,
 			[
 				'method'  => 'POST',
@@ -85,7 +87,9 @@ final class GoogleProvider extends AbstractProvider {
 				'timeout' => 30,
 			],
 			3,
-			$fast_fail
+			$fast_fail,
+			$chars,
+			'q'
 		);
 
 		$data = $this->decode_json_response( is_string( $response['body'] ) ? $response['body'] : '' );
@@ -137,17 +141,13 @@ final class GoogleProvider extends AbstractProvider {
 		$filtered = [];
 
 		foreach ( $values as $text ) {
-			$filtered[] = (string) apply_filters(
-				'perflocale/machine_translation/text_before_send',
-				(string) $text,
-				'google',
-				$target_lang
-			);
+			$filtered[] = (string) $this->before_send( (string) $text, 'google', $target_lang );
 		}
 
-		$this->guard_send( (int) array_sum( array_map( [ \PerfLocale\Util\Utf8::class, 'length' ], $filtered ) ) );
+		$chars = (int) array_sum( array_map( [ \PerfLocale\Util\Utf8::class, 'length' ], $filtered ) );
+		$this->guard_send( $chars );
 
-		$response = $this->make_request(
+		$response = $this->sized_request(
 			self::API_URL,
 			[
 				'method'  => 'POST',
@@ -167,7 +167,9 @@ final class GoogleProvider extends AbstractProvider {
 				'timeout' => 60,
 			],
 			3,
-			$fast_fail
+			$fast_fail,
+			$chars,
+			'q'
 		);
 
 		$data = $this->decode_json_response( is_string( $response['body'] ) ? $response['body'] : '' );
@@ -219,7 +221,7 @@ final class GoogleProvider extends AbstractProvider {
 	 */
 	public function test_connection(): bool {
 		try {
-			$this->translate( 'test', 'en', 'es' );
+			\PerfLocale\MachineTranslation\SendGate::within( \PerfLocale\MachineTranslation\SendOrigin::site( 'connection' ), fn() => $this->translate( 'test', 'en', 'es' ) );
 			return true;
 		} catch ( \RuntimeException $e ) {
 			throw $e;

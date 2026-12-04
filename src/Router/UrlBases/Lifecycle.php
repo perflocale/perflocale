@@ -228,22 +228,25 @@ final class Lifecycle {
 	}
 
 	/**
-	 * Set the dirty marker by compare-and-set on the row read, so a concurrent acknowledgement's update or DELETE is
-	 * never overwritten from a stale read; after five lost races one plain upsert, as the marker must land.
+	 * Set the dirty marker by compare-and-set on the row read, so a concurrent acknowledgement's update or DELETE, or
+	 * another writer's reasons and retirements, are never overwritten from a stale read (no blind upsert); after twelve
+	 * lost races false.
 	 *
 	 * @param string       $reason Why the map needs a compile.
 	 * @param list<string> $retire Adapters owed a retirement (Publication::owe_retirement()); kept attempts stay.
-	 * @return void
+	 * @return bool Whether a write of the marker landed (false: not set up, or every write failed).
 	 */
-	public static function mark_dirty( string $reason, array $retire = [] ): void {
+	public static function mark_dirty( string $reason, array $retire = [] ): bool {
 		if ( ! self::set_up() ) {
-			return;
+			return false;
 		}
+
+		$landed = false;
 
 		$wpdb = \PerfLocale\Admin\Typed::wpdb();
 
 		// phpcs:disable WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.NotPrepared -- The marker row itself, past any cache; prepared statements.
-		for ( $try = 0; $try < 6; $try++ ) {
+		for ( $try = 0; $try < 12; $try++ ) {
 			$read = \PerfLocale\Database\OptionRead::of( self::DIRTY );
 			$raw  = $read->bytes;
 			$cur  = \PerfLocale\Admin\Typed::map( is_string( $raw ) ? maybe_unserialize( $raw ) : null );
@@ -258,22 +261,27 @@ final class Lifecycle {
 			);
 
 			// A failed read never feeds an overwrite: only an insert that keeps a stored marker.
-			if ( 5 === $try && ! $read->failed ) {
-				$sql = $wpdb->prepare( 'INSERT INTO %i (option_name, option_value, autoload) VALUES (%s, %s, %s) ON DUPLICATE KEY UPDATE option_value = %s', $wpdb->options, self::DIRTY, $val, self::autoload_on(), $val );
-			} elseif ( is_string( $raw ) ) {
+			if ( is_string( $raw ) ) {
 				$sql = $wpdb->prepare( 'UPDATE %i SET option_value = %s, autoload = %s WHERE option_name = %s AND option_value = %s', $wpdb->options, $val, self::autoload_on(), self::DIRTY, $raw );
 			} else {
 				$sql = $wpdb->prepare( 'INSERT IGNORE INTO %i (option_name, option_value, autoload) VALUES (%s, %s, %s)', $wpdb->options, self::DIRTY, $val, self::autoload_on() );
 			}
 
-			// One affected row: this write won; none: the row changed since the read, read again.
-			if ( is_string( $sql ) && ( 1 === $wpdb->query( $sql ) || 5 === $try ) ) {
+			// One affected row: this write won; none: the row changed since the read, read again after a short wait.
+			if ( is_string( $sql ) && 1 === $wpdb->query( $sql ) ) {
+				$landed = true;
 				break;
+			}
+
+			if ( $try >= 2 ) {
+				usleep( 1000 * $try );
 			}
 		}
 		// phpcs:enable
 
 		self::marker_written();
+
+		return $landed;
 	}
 
 	/**
@@ -293,13 +301,7 @@ final class Lifecycle {
 	public static function marker_written(): void {
 		wp_cache_delete( self::DIRTY, 'options' );
 		wp_cache_delete( 'alloptions', 'options' );
-
-		$notoptions = wp_cache_get( 'notoptions', 'options' );
-
-		if ( is_array( $notoptions ) && isset( $notoptions[ self::DIRTY ] ) ) {
-			unset( $notoptions[ self::DIRTY ] );
-			wp_cache_set( 'notoptions', $notoptions, 'options' );
-		}
+		\PerfLocale\Database\NotOptions::unlist( [ self::DIRTY ] );
 	}
 
 	/**
@@ -636,9 +638,9 @@ final class Lifecycle {
 		}
 
 		// An inactive blog keeps its rows out of autoload; a marker would autoload one again. Activation is per network.
-		$file    = plugin_basename( dirname( __DIR__, 3 ) . '/perflocale.php' );
-		$sitewide = (array) get_network_option( $net, 'active_sitewide_plugins', [] );
-		$network  = array_key_exists( $file, $sitewide );
+		$file     = plugin_basename( dirname( __DIR__, 3 ) . '/perflocale.php' );
+		$sitewide = self::sitewide( $net );
+		$network  = null === $sitewide || array_key_exists( $file, $sitewide );
 
 		foreach ( $ids as $blog_id ) {
 			switch_to_blog( $blog_id );
@@ -663,6 +665,20 @@ final class Lifecycle {
 		if ( null !== $next ) {
 			wp_schedule_single_event( time(), self::SITES_HOOK, $next );
 		}
+	}
+
+	/**
+	 * The network-active plugins (basename => time) read past the caches; null when the read failed.
+	 *
+	 * @param int $net Network id.
+	 * @return array<mixed>|null
+	 */
+	private static function sitewide( int $net ): ?array {
+		$wpdb = \PerfLocale\Admin\Typed::wpdb();
+		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- get_network_option() cannot tell a failed read from no row.
+		$raw = $wpdb->get_var( $wpdb->prepare( 'SELECT meta_value FROM %i WHERE meta_key = %s AND site_id = %d LIMIT 1', $wpdb->sitemeta, 'active_sitewide_plugins', $net ) );
+
+		return '' !== $wpdb->last_error ? null : \PerfLocale\Admin\Typed::arr( maybe_unserialize( (string) $raw ) );
 	}
 
 	/**
@@ -769,11 +785,11 @@ final class Lifecycle {
 	 * Whether the network walk marks the current (switched-to) blog: from its own rows read past the caches, never this
 	 * request's add-ons; a failed or unknown read marks (a mark only recompiles in that blog's own request).
 	 *
-	 * @param array<mixed>                      $sitewide Network-active plugins (basename => time).
+	 * @param array<mixed>|null               $sitewide Network-active plugins (basename => time); null: unknown.
 	 * @param \PerfLocale\Database\OptionRead $plugins  The blog's active_plugins row.
 	 * @return bool
 	 */
-	private static function network_uses( array $sitewide, \PerfLocale\Database\OptionRead $plugins ): bool {
+	private static function network_uses( ?array $sitewide, \PerfLocale\Database\OptionRead $plugins ): bool {
 		$map    = \PerfLocale\Database\OptionRead::of( Publication::MAP );
 		$values = \PerfLocale\Database\OptionRead::of( Values::OPTION );
 
@@ -783,8 +799,8 @@ final class Lifecycle {
 
 		$shop     = \PerfLocale\Database\OptionRead::of( 'woocommerce_shop_page_id' );
 		$disabled = \PerfLocale\Database\OptionRead::of( \PerfLocale\Addon\AddonRegistry::DISABLED_OPTION );
-		$active   = array_merge( array_keys( $sitewide ), \PerfLocale\Admin\Typed::strs( maybe_unserialize( (string) $plugins->bytes ) ) );
-		$woo      = $plugins->failed || [] !== array_filter( $active, static fn( mixed $p ): bool => is_string( $p ) && ( 'woocommerce.php' === $p || str_ends_with( $p, '/woocommerce.php' ) ) );
+		$active   = array_merge( array_keys( $sitewide ?? [] ), \PerfLocale\Admin\Typed::strs( maybe_unserialize( (string) $plugins->bytes ) ) );
+		$woo      = null === $sitewide || $plugins->failed || [] !== array_filter( $active, static fn( mixed $p ): bool => is_string( $p ) && ( 'woocommerce.php' === $p || str_ends_with( $p, '/woocommerce.php' ) ) );
 		$addon    = $woo && ( $disabled->failed || ! in_array( 'woocommerce', \PerfLocale\Admin\Typed::strs( maybe_unserialize( (string) $disabled->bytes ) ), true ) );
 		$shop_id  = $shop->failed ? 1 : \PerfLocale\Admin\Typed::int( maybe_unserialize( (string) $shop->bytes ) );
 

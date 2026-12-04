@@ -60,8 +60,10 @@ final class MicrosoftProvider extends AbstractProvider {
 	 * @throws \RuntimeException When the Microsoft Translator API returns an unexpected response or all retries fail.
 	 */
 	public function translate( string $text, string $source_lang, string $target_lang, bool $fast_fail = false, string $format = 'html' ): string {
-		$text = apply_filters( 'perflocale/machine_translation/text_before_send', $text, 'microsoft', $target_lang );
-		$this->guard_send( \PerfLocale\Util\Utf8::length( \PerfLocale\Util\Scalar::str( $text ) ) );
+		$text = $this->before_send( $text, 'microsoft', $target_lang );
+
+		$chars = \PerfLocale\Util\Utf8::length( \PerfLocale\Util\Scalar::str( $text ) );
+		$this->guard_send( $chars );
 
 		// BCP 47 codes, variants kept ('zh-hans', 'sr-latn'); 'en_US' becomes 'en-us'.
 		$url = self::API_URL
@@ -71,7 +73,7 @@ final class MicrosoftProvider extends AbstractProvider {
 
 		$region = (string) $this->settings->get( 'mt_microsoft_region', 'global' );
 
-		$response = $this->make_request(
+		$response = $this->sized_request(
 			$url,
 			[
 				'method'  => 'POST',
@@ -84,7 +86,8 @@ final class MicrosoftProvider extends AbstractProvider {
 				'timeout' => 30,
 			],
 			3,
-			$fast_fail
+			$fast_fail,
+			$chars
 		);
 
 		$data = $this->decode_json_response( is_string( $response['body'] ) ? $response['body'] : '' );
@@ -143,12 +146,7 @@ final class MicrosoftProvider extends AbstractProvider {
 
 		foreach ( $values as $text ) {
 			/** This filter is documented in src/MachineTranslation/Provider/DeepLProvider.php */
-			$filtered[] = (string) apply_filters(
-				'perflocale/machine_translation/text_before_send',
-				(string) $text,
-				'microsoft',
-				$target_lang
-			);
+			$filtered[] = (string) $this->before_send( (string) $text, 'microsoft', $target_lang );
 		}
 
 		$this->guard_send( (int) array_sum( array_map( [ \PerfLocale\Util\Utf8::class, 'length' ], $filtered ) ) );
@@ -185,14 +183,14 @@ final class MicrosoftProvider extends AbstractProvider {
 		$results = [];
 
 		foreach ( $chunks as $chunk ) {
-			$body          = [];
-			$this->sending = (int) array_sum( array_map( [ \PerfLocale\Util\Utf8::class, 'length' ], $chunk ) );
+			$body  = [];
+			$chars = (int) array_sum( array_map( [ \PerfLocale\Util\Utf8::class, 'length' ], $chunk ) );
 
 			foreach ( $chunk as $text ) {
 				$body[] = [ 'Text' => $text ];
 			}
 
-			$response = $this->make_request(
+			$response = $this->sized_request(
 				$url,
 				[
 					'method'  => 'POST',
@@ -205,7 +203,8 @@ final class MicrosoftProvider extends AbstractProvider {
 					'timeout' => 60,
 				],
 				3,
-				$fast_fail
+				$fast_fail,
+				$chars
 			);
 
 			$data = $this->decode_json_response( is_string( $response['body'] ) ? $response['body'] : '' );
@@ -263,7 +262,7 @@ final class MicrosoftProvider extends AbstractProvider {
 	 */
 	public function test_connection(): bool {
 		try {
-			$this->translate( 'test', 'en', 'es' );
+			\PerfLocale\MachineTranslation\SendGate::within( \PerfLocale\MachineTranslation\SendOrigin::site( 'connection' ), fn() => $this->translate( 'test', 'en', 'es' ) );
 			return true;
 		} catch ( \RuntimeException $e ) {
 			throw $e;

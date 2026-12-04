@@ -21,7 +21,7 @@ if ( ! defined( 'ABSPATH' ) ) {
  * the counts, flags and completeness. No database, no post, no provider: machine outputs come in as texts.
  *
  * @phpstan-type Document array{content?: string, title?: string, excerpt?: string, fields?: array<string, mixed>}
- * @phpstan-type Options array{keep_exceptions?: bool, threshold?: int, block_map?: array<mixed>, post_type?: string, segment?: array<string, mixed>, fields_owned?: array<string, string>, fields_unknown?: list<string>, fields_absent?: list<string>, seed_cleared?: array<string, mixed>, base_known?: bool, texts?: array<int, string>, field_texts?: array<string, string>, reference?: (callable(string): array<mixed>)|null, person_edited?: bool, person_automatic?: array<string, true>|null}
+ * @phpstan-type Options array{keep_exceptions?: bool, threshold?: int, role_thresholds?: array<string, int>, fields_thresholds?: array<string, int>, block_map?: array<mixed>, anchor_map?: array<mixed>, post_type?: string, segment?: array<string, mixed>, fields_owned?: array<string, string>, fields_unknown?: list<string>, fields_absent?: list<string>, seed_cleared?: array<string, mixed>, base_known?: bool, texts?: array<int, string>, field_texts?: array<string, string>, reference?: (callable(string): array<mixed>)|null, person_edited?: bool, person_automatic?: array<string, int>|null, sticky?: bool|null, person_marks?: list<list<string>>}
  */
 final class Engine {
 
@@ -85,13 +85,16 @@ final class Engine {
 	/** Memory a run leaves unused under the limit, for the request that runs it. */
 	public const MEMORY_RESERVE = 16777216;
 
+	/** The limit the guards count against when memory_limit is -1 (WP-CLI): the work stays bounded by size. */
+	public const UNBOUNDED_LIMIT = 536870912;
+
 	/**
 	 * Run the engine on a pair: prepare() then complete() with the options' texts.
 	 *
 	 * @param array<string, mixed> $base        The base: `content`, `title`, `excerpt`, `fields` (values per key).
 	 * @param array<string, mixed> $translation The translation, same shape.
 	 * @param array<string, mixed> $source      The new source, same shape.
-	 * @param array<string, mixed> $options     `keep_exceptions` (default true), `threshold` (default 100), `block_map`, `post_type` (default `post`), `segment` (segmenter options), `fields_owned`, `fields_unknown`, `fields_absent` (keys proven to have no row on both posts), `seed_cleared`, `base_known`, `texts` (machine outputs per unit index of the matching, content units first, then title and excerpt), `field_texts` (machine outputs per key), `reference` (a reference parse for the scanner's parity guard), `person_edited` (rule 1: a person edited the translation since the last automatic write, {@see PersonBlocks}), `person_automatic` (for a translation without a block map, the own parts of the last automatic write's blocks, {@see PersonBlocks::owns()}).
+	 * @param array<string, mixed> $options     `keep_exceptions` (default true), `threshold` (default 100), `role_thresholds` (title and excerpt), `fields_thresholds` (per custom-field key), `block_map`, `post_type` (default `post`), `segment` (segmenter options), `fields_owned`, `fields_unknown`, `fields_absent` (keys proven to have no row on both posts), `seed_cleared`, `base_known`, `texts` (machine outputs per unit index of the matching, content units first, then title and excerpt), `field_texts` (machine outputs per key), `reference` (a reference parse for the scanner's parity guard), `person_edited` (rule 1: a person edited the translation since the last automatic write, {@see PersonBlocks}), `person_automatic` (for a translation without a block map, the own parts of the last automatic write's blocks, {@see PersonBlocks::owns()}), `sticky` (see complete()), `person_marks` (see complete()).
 	 * @return Proposal
 	 * @phpstan-param Document $base
 	 * @phpstan-param Document $translation
@@ -105,7 +108,7 @@ final class Engine {
 			return $prepared;
 		}
 
-		return self::complete( $prepared, $options['texts'] ?? [], $options['field_texts'] ?? [], (bool) ( $options['person_edited'] ?? false ), $options['person_automatic'] ?? null );
+		return self::complete( $prepared, $options['texts'] ?? [], $options['field_texts'] ?? [], (bool) ( $options['person_edited'] ?? false ), $options['person_automatic'] ?? null, [], $options['sticky'] ?? null, $options['person_marks'] ?? [] );
 	}
 
 	/**
@@ -223,8 +226,9 @@ final class Engine {
 		$fields_t = self::field_units( $translation, $post_type );
 		$fields_n = self::field_units( $source, $post_type );
 
-		$alignment = Aligner::align( $seg_b, $seg_t, $options['block_map'] ?? [], $fields_b, $fields_t );
-		$matching  = Matcher::match( $seg_n, $seg_b, $alignment, $threshold, $fields_n, $fields_b );
+		// `anchor_map` aligns only; ownership reads `block_map` alone (PersonBlocks::of()).
+		$alignment = Aligner::align( $seg_b, $seg_t, array_merge( (array) ( $options['block_map'] ?? [] ), (array) ( $options['anchor_map'] ?? [] ) ), $fields_b, $fields_t );
+		$matching  = Matcher::match( $seg_n, $seg_b, $alignment, $threshold, $fields_n, $fields_b, $options['role_thresholds'] ?? [] );
 
 		$source_bytes      = strlen( (string) ( $source['content'] ?? '' ) );
 		$translation_bytes = strlen( (string) ( $translation['content'] ?? '' ) );
@@ -271,12 +275,15 @@ final class Engine {
 	 * @param array<int, string>       $texts         Machine outputs per unit index of the matching.
 	 * @param array<string, string>    $field_texts   Machine outputs per key.
 	 * @param bool                     $person_edited Rule 1: a person edited the translation since the last automatic write.
-	 * @param array<string, true>|null $person_automatic For a translation without a block map, the own parts of the last automatic write's blocks ({@see PersonBlocks::owns()}); null when unknown.
+	 * @param array<string, int>|null  $person_automatic For a translation without a block map, the own parts of the last automatic write's blocks with their counts ({@see PersonBlocks::owns()}); null when unknown.
 	 * @param array<int, string>       $verbatim      Machine mode: the keys of the custom fields with nothing to translate ({@see UnitTranslator::verbatim()}), which take the source's value as the same as the source.
+	 * @param bool|null                $sticky        Whether text outside blocks may hold a person's text ({@see Proof::for_engine()}); null: not.
+	 * @param array<mixed>             $person_marks  Title and excerpt marks this run found ({@see PersonMarks::part_marks()}), carried like the map's.
 	 * @return Proposal
 	 * @phpstan-param list<string> $verbatim
+	 * @phpstan-param list<list<string>> $person_marks
 	 */
-	public static function complete( Prepared $prepared, array $texts = [], array $field_texts = [], bool $person_edited = false, ?array $person_automatic = null, array $verbatim = [] ): Proposal {
+	public static function complete( Prepared $prepared, array $texts = [], array $field_texts = [], bool $person_edited = false, ?array $person_automatic = null, array $verbatim = [], ?bool $sticky = null, array $person_marks = [] ): Proposal {
 		$options   = $prepared->options;
 		$keep      = (bool) ( $options['keep_exceptions'] ?? true );
 		$segment   = $options['segment'] ?? [];
@@ -325,9 +332,36 @@ final class Engine {
 
 		$flag_list = ( new Composition( '', $flags, [], [], [], [] ) )->flag_list();
 		$complete  = $counts['left_source'] === 0 && $counts[ Matcher::STATUS_FUZZY ] === 0 && $counts['unknown_base'] === 0 && $flag_list === [];
-		$person    = PersonBlocks::of( $prepared, $person_edited, $person_automatic );
+		$person    = PersonBlocks::of( $prepared, $person_edited, $person_automatic, true === $sticky, $person_marks );
 
 		[ $block_map, $own_by_origin ] = self::block_map( $verified['segmentation'], $composition, $person );
+
+		$guarded = $person->changed( $own_by_origin, true );
+
+		// A guess would change a person's block: place nothing, so the person translates by hand and Keeps.
+		if ( $guarded > 0 ) {
+			$counts['unplaced'] = max( 1, (int) ( $counts[ Matcher::STATUS_CHANGED ] ?? 0 ) + (int) ( $counts[ Matcher::STATUS_NEW ] ?? 0 ) + (int) ( $counts[ Matcher::STATUS_REMOVED ] ?? 0 ) );
+
+			// Held under every policy, also when only a positional pair guards it (no Aligner flag then).
+			$flags     = self::add_flag( $flags, Composer::DOCUMENT_KEY, self::FLAG_AMBIGUOUS );
+			$flag_list = ( new Composition( '', $flags, [], [], [], [] ) )->flag_list();
+
+			// The title, excerpt and field changes left out with it, named on the review screen.
+			$withheld = array_merge(
+				$title !== (string) ( $prepared->translation['title'] ?? '' ) ? [ 'title' ] : [],
+				$excerpt !== (string) ( $prepared->translation['excerpt'] ?? '' ) ? [ 'excerpt' ] : [],
+				array_map( 'strval', array_keys( $merged['values'] ) )
+			);
+
+			return new Proposal( Proposal::STATUS_PROPOSAL, '', (string) ( $prepared->translation['content'] ?? '' ), (string) ( $prepared->translation['title'] ?? '' ), (string) ( $prepared->translation['excerpt'] ?? '' ), [], [], [], $counts, $flag_list, $flags, false, $block_map, $alignment->one_to_one(), self::reordered( $alignment ), $guarded, [], [], $withheld );
+		}
+
+		$block_map = array_merge( $block_map, $person->part_entries( $title, $excerpt ) );
+		$flag      = $person->flag_entry( $verified['segmentation'] );
+
+		if ( null !== $flag ) {
+			$block_map[] = $flag;
+		}
 
 		return new Proposal(
 			Proposal::STATUS_PROPOSAL,
@@ -345,9 +379,45 @@ final class Engine {
 			$block_map,
 			$alignment->one_to_one(),
 			self::reordered( $alignment ),
-			$person->changed( $own_by_origin ),
-			$person->units()
+			$person->changed( $own_by_origin ) + $person->sticky_changed( $verified['segmentation'] ) + $person->parts_changed( $title, $excerpt ),
+			$person->units(),
+			$person->removed( $verified['segmentation'] )
 		);
+	}
+
+	/**
+	 * Whether documents fit the memory for a scan, segmentation and alignment outside prepare() (the rebase's compare):
+	 * prepare()'s projections before its first scan, so a caller never scans what a run would refuse.
+	 *
+	 * @param string ...$contents Documents.
+	 * @return bool
+	 */
+	public static function scan_fits( string ...$contents ): bool {
+		$delimiters = [];
+		$blocks     = 0;
+
+		foreach ( $contents as $i => $content ) {
+			$opened           = substr_count( $content, '<!-- wp:' );
+			$blocks          += $opened;
+			$delimiters[ $i ] = $opened + substr_count( $content, '<!-- /wp:' );
+		}
+
+		$counted = array_sum( $delimiters );
+
+		if ( $counted >= self::MEMORY_CHECK_UNITS && ! self::fits_trees( 0, $counted * self::TREE_BYTES_PER_DELIMITER, $blocks ) ) {
+			return false;
+		}
+
+		foreach ( $contents as $i => $content ) {
+			$scanning   = strlen( $content ) * self::PEAK_PER_SCANNED_BYTE + $delimiters[ $i ] * self::PEAK_PER_SCANNED_DELIMITER;
+			$segmenting = substr_count( $content, '<' ) * self::PEAK_PER_TAG;
+
+			if ( ( $scanning >= self::MEMORY_CHECK_BYTES && ! self::fits_passing( $scanning ) ) || ( $segmenting >= self::MEMORY_CHECK_BYTES && ! self::fits_passing( $segmenting ) ) ) {
+				return false;
+			}
+		}
+
+		return true;
 	}
 
 	/**
@@ -361,6 +431,15 @@ final class Engine {
 	}
 
 	/**
+	 * The limit the memory guards count against: memory_limit, or UNBOUNDED_LIMIT when it is unbounded.
+	 *
+	 * @return int Bytes.
+	 */
+	public static function work_limit(): int {
+		return WorkBudget::memory_limit() ?? self::UNBOUNDED_LIMIT;
+	}
+
+	/**
 	 * Whether the run fits memory after its segmentations so far: their memory projected to three sides times
 	 * PEAK_PER_SEGMENTED_BYTE, plus the largest unit's work, on top of what was held before leaves the reserve.
 	 *
@@ -370,27 +449,19 @@ final class Engine {
 	 * @return bool
 	 */
 	private static function fits( int $held, int $sides, int $largest ): bool {
-		$limit = WorkBudget::memory_limit();
-
-		if ( $limit === null ) {
-			return true;
-		}
-
-		return memory_get_usage( true ) - $held + (int) ( $held * 3 / $sides * self::PEAK_PER_SEGMENTED_BYTE ) + $largest * self::PEAK_PER_UNIT_BYTE + self::reserve() <= $limit;
+		return memory_get_usage( true ) - $held + (int) ( $held * 3 / $sides * self::PEAK_PER_SEGMENTED_BYTE ) + $largest * self::PEAK_PER_UNIT_BYTE + self::reserve() <= self::work_limit();
 	}
 
 	/**
 	 * Whether a step's passing peak (a side's scan or segmentation, the verifier's) on top of the memory in use leaves the
-	 * reserve under the limit. Always when unbounded.
+	 * reserve under the limit.
 	 *
 	 * @param int  $peak The step's projected passing peak, in bytes.
 	 * @param bool $real Whether the memory in use is the real memory (the pages PHP holds) rather than the memory allocated.
 	 * @return bool
 	 */
 	private static function fits_passing( int $peak, bool $real = false ): bool {
-		$limit = WorkBudget::memory_limit();
-
-		return $limit === null || memory_get_usage( $real ) + $peak + self::reserve() <= $limit;
+		return memory_get_usage( $real ) + $peak + self::reserve() <= self::work_limit();
 	}
 
 	/**
@@ -403,13 +474,7 @@ final class Engine {
 	 * @return bool
 	 */
 	private static function fits_trees( int $held, int $projected, int $blocks ): bool {
-		$limit = WorkBudget::memory_limit();
-
-		if ( $limit === null ) {
-			return true;
-		}
-
-		return memory_get_usage() + max( 0, $projected - $held ) + (int) ( $projected * self::PEAK_PER_TREE_BYTE ) + $blocks * self::PEAK_PER_BLOCK + self::reserve() <= $limit;
+		return memory_get_usage() + max( 0, $projected - $held ) + (int) ( $projected * self::PEAK_PER_TREE_BYTE ) + $blocks * self::PEAK_PER_BLOCK + self::reserve() <= self::work_limit();
 	}
 
 	/**
@@ -439,6 +504,7 @@ final class Engine {
 				'unknown'      => $options['fields_unknown'] ?? [],
 				'seed_cleared' => $options['seed_cleared'] ?? [],
 				'threshold'    => (int) ( $options['threshold'] ?? 100 ),
+				'thresholds'   => $options['fields_thresholds'] ?? [],
 				'texts'        => $field_texts,
 				'verbatim'     => $verbatim,
 				'base_known'   => (bool) ( $options['base_known'] ?? true ),
@@ -569,9 +635,10 @@ final class Engine {
 	}
 
 	/**
-	 * The block map of the composed translation, in document order: per output block that stands for a source block, its
-	 * path, its canon's first 16 hex characters and the source path, plus person data ({@see PersonBlocks::entry()}).
-	 * With a person's block in the pair, each output block's own-part hash by source path comes back too.
+	 * The block map of the composed translation, in document order: per output block its path, its canon's first 16 hex
+	 * characters and the source path, plus person data ({@see PersonBlocks::entry()}). A block without a source block
+	 * (kept from the translation) gets '' and the mark. With a person's block, each output block's own-part hash by
+	 * source path comes back too.
 	 *
 	 * @param Segmentation      $output      The composed content, segmented.
 	 * @param Composition       $composition The composition.
@@ -592,25 +659,31 @@ final class Engine {
 			}
 		}
 
-		$map    = [];
-		$owns   = [];
-		$tracks = null !== $person && ! $person->none();
+		$map     = [];
+		$owns    = [];
+		$tracks  = null !== $person && ! $person->none();
+		$guessed = null === $person ? [] : $person->guessed();
+		// Beside a person's guessed block no guessed pair names an origin: its anchor would make the person's block certain.
+		$strict = null !== $person && $person->positional_person();
 
 		foreach ( $nodes as $i => $node ) {
 			$origin = $composition->origins[ $i ] ?? null;
-
-			if ( $origin === null ) {
-				continue;
-			}
-
 			$hash16 = substr( $canons[ spl_object_id( $node ) ], 0, 16 );
 			$own    = $node->children === [] ? '' : PersonBlocks::own( $node, $output->tree );
+
+			if ( $origin === null ) {
+				$map[] = PersonBlocks::entry( Segmentation::path_key( $node ), $hash16, '', true, $own );
+				continue;
+			}
 
 			if ( $tracks ) {
 				$owns[ $origin ] ??= '' === $own ? $hash16 : $own;
 			}
 
-			$map[] = PersonBlocks::entry( Segmentation::path_key( $node ), $hash16, $origin, $tracks && $person->keeps( $origin ), $own );
+			// Text a guessed or positional pair carried is no proof: its entry names no origin, so no recording makes it an
+			// anchor (ownership still judges by the real one).
+			$guess = isset( $guessed[ $origin ] ) || ( null !== $person && ( ( $strict && $person->on_guess( $origin ) ) || $person->from_guess( $origin, '' === $own ? $hash16 : $own ) ) );
+			$map[] = PersonBlocks::entry( Segmentation::path_key( $node ), $hash16, $guess ? '' : $origin, $tracks && $person->keeps( $origin ), $own );
 		}
 
 		return [ $map, $owns ];

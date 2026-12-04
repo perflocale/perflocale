@@ -19,6 +19,11 @@ if ( ! defined( 'ABSPATH' ) ) {
 final class Outcome {
 
 	/**
+	 * Seconds before a job looks again at a breaker with no cooldown left (half-open, probed elsewhere).
+	 */
+	public const BREAKER_RECHECK = 30;
+
+	/**
 	 * Constructor.
 	 *
 	 * @param string             $status         applied, held, unchanged, outdated (nothing to write; the sync stays incomplete), confirmed, held_same, skipped_decided, missing, empty, target_gone, no_source, out_of_scope, skipped_permission, forbidden, no_base, unsupported, compose_error, needs_estimate, mt_unavailable (nothing written), limit, failed, stale, busy or unavailable.
@@ -31,6 +36,7 @@ final class Outcome {
 	 * @param int                $mt_chars       Characters sent to machine translation.
 	 * @param int                $mt_requests    Provider requests made.
 	 * @param string             $mt_unavailable Why MT was unavailable to a pair that needed it (mt_disabled, no_capability, no_provider); '' otherwise.
+	 * @param int                $retry_at       Unix time a `deferred` / `provider_wait` pair may be sent again; 0 otherwise.
 	 * @phpstan-param list<string> $flags
 	 */
 	public function __construct(
@@ -43,8 +49,46 @@ final class Outcome {
 		public readonly array $flags = [],
 		public readonly int $mt_chars = 0,
 		public readonly int $mt_requests = 0,
-		public readonly string $mt_unavailable = ''
+		public readonly string $mt_unavailable = '',
+		public readonly int $retry_at = 0
 	) {}
+
+	/**
+	 * A provider failure a resumable job waits out (open breaker, rate-limit or pacing wait) as `deferred` /
+	 * `provider_wait`; null when it is a failure (no such job, or the breaker opened for a refused key).
+	 *
+	 * @since 1.0.8.1
+	 * @param \Throwable $e              What the provider call threw.
+	 * @param int        $translation_id The translation, 0 when none.
+	 * @param int        $mt_chars       Characters sent before it.
+	 * @param int        $mt_requests    Requests made before it.
+	 * @return self|null
+	 */
+	public static function provider_wait( \Throwable $e, int $translation_id, int $mt_chars = 0, int $mt_requests = 0 ): ?self {
+		if ( ! \PerfLocale\MachineTranslation\CallDeadline::resumable() ) {
+			return null;
+		}
+
+		if ( $e instanceof \PerfLocale\Concurrency\BreakerOpenException ) {
+			$status = \PerfLocale\Concurrency\Breaker::status( $e->get_breaker_key() );
+
+			if ( 'auth' === ( $status['reason'] ?? '' ) ) {
+				return null;
+			}
+
+			// A half-open breaker another request probes has no cooldown left: look again after BREAKER_RECHECK.
+			$at = time() + max( self::BREAKER_RECHECK, \PerfLocale\Util\Scalar::int( $status['cooldown_remaining'] ?? 0 ) );
+		} elseif ( $e instanceof \PerfLocale\MachineTranslation\DeadlineReachedException && $e->paced() && '' === $e->job_stop() ) {
+			$at = max( time() + 1, $e->retry_at() );
+		} else {
+			return null;
+		}
+
+		// The site's own pacing is flagged: it never counts toward ContentResyncJob::MAX_PROVIDER_WAITS.
+		$flags = $e instanceof \PerfLocale\MachineTranslation\DeadlineReachedException && $e->pacing() ? [ 'pacing' ] : [];
+
+		return new self( 'deferred', 'provider_wait', $translation_id, 0, '', [], $flags, $mt_chars, $mt_requests, '', $at );
+	}
 
 	/**
 	 * Whether the translation was written.

@@ -9,6 +9,8 @@ declare( strict_types=1 );
 
 namespace PerfLocale\MachineTranslation;
 
+use PerfLocale\Util\BlockGrammar;
+
 if ( ! defined( 'ABSPATH' ) ) {
 	exit;
 }
@@ -18,13 +20,10 @@ if ( ! defined( 'ABSPATH' ) ) {
  *
  * Compares delimiters, not the parsed tree, which fills in a missing closer silently: see
  * docs-ai/11-code-rationale.md, "BlockStructureGuard: what a result must keep".
+ *
+ * @phpstan-type Delimiter array{kind: string, name: string, attrs: bool, start: int, end: int, decoded: array<mixed>|null, json: array{int, int}|null}
  */
 final class BlockStructureGuard {
-
-	/**
-	 * Block delimiter grammar of WP_Block_Parser::next_token(): keep it identical, so the list is what parse_blocks() reads.
-	 */
-	private const DELIMITER = '/<!--\s+(?P<closer>\/)?wp:(?P<namespace>[a-z][a-z0-9_-]*\/)?(?P<name>[a-z][a-z0-9_-]*)\s+(?P<attrs>{(?:(?:[^}]+|}+(?=})|(?!}\s+\/?-->).)*+)?}\s+)?(?P<void>\/)?-->/s';
 
 	/**
 	 * Block-delimiter text that is not a delimiter: raw, or escaped by wp_kses() or an entity encoder.
@@ -39,8 +38,13 @@ final class BlockStructureGuard {
 	 * @return string '' when the structure is kept or the source has no blocks; else one sentence for log, REST and CLI.
 	 */
 	public static function mismatch( string $source, string $result ): string {
-		if ( ! str_contains( $source, '<!-- wp:' ) ) {
+		if ( ! BlockGrammar::may_hold( $source ) ) {
 			return '';
+		}
+
+		// Core's grammar unknown, or a replaced parser that reads either side differently: not checkable, not saved.
+		if ( ! BlockGrammar::reference_ready() || ( BlockGrammar::site_parser_replaced() && ( true !== BlockGrammar::site_agrees( $source ) || true !== BlockGrammar::site_agrees( $result ) ) ) ) {
+			return self::reason( __( "the site's block parser reads the block markup differently", 'perflocale' ) );
 		}
 
 		$detail = self::difference( $source, $result );
@@ -421,19 +425,18 @@ final class BlockStructureGuard {
 	 * @return array<int, array{0: string, 1: array<mixed>, 2: int}>|null [ block name, attributes ([] when none or undecodable), offset ].
 	 */
 	private static function attribute_sets( string $html ): ?array {
-		if ( false === preg_match_all( self::DELIMITER, $html, $matches, PREG_SET_ORDER | PREG_OFFSET_CAPTURE | PREG_UNMATCHED_AS_NULL ) ) {
+		$tokens = BlockGrammar::tokens( $html );
+
+		if ( null === $tokens ) {
 			return null;
 		}
 
 		$out = [];
 
-		foreach ( $matches as $m ) {
-			if ( null !== $m['closer'][0] ) {
-				continue;
+		foreach ( $tokens as $t ) {
+			if ( ! $t['closer'] ) {
+				$out[] = [ $t['name'], is_array( $t['attrs'] ) ? $t['attrs'] : [], $t['start'] ];
 			}
-
-			$attrs = null === $m['attrs'][0] ? [] : json_decode( (string) $m['attrs'][0], true );
-			$out[] = [ ( $m['namespace'][0] ?? 'core/' ) . $m['name'][0], is_array( $attrs ) ? $attrs : [], (int) $m[0][1] ];
 		}
 
 		return $out;
@@ -442,43 +445,34 @@ final class BlockStructureGuard {
 	/**
 	 * Read the block delimiters of a text, in order.
 	 *
-	 * `name` gets core/ when the delimiter omits it; `attrs`: the JSON decodes to a non-empty object; byte offsets.
+	 * `name` gets core/ when the delimiter omits it; `attrs`: the JSON decodes to a non-empty object; byte offsets;
+	 * `decoded`: the attributes as the loaded core decodes them (null without JSON or undecodable); `json`: their range.
 	 *
 	 * @param string $html Content.
-	 * @return array<int, array{kind: string, name: string, attrs: bool, start: int, end: int}>|null
+	 * @return array<int, Delimiter>|null
 	 *         Null when the expression fails (backtracking limit).
 	 */
 	public static function delimiters( string $html ): ?array {
-		$found = preg_match_all( self::DELIMITER, $html, $matches, PREG_SET_ORDER | PREG_OFFSET_CAPTURE | PREG_UNMATCHED_AS_NULL );
+		$found = BlockGrammar::tokens( $html );
 
-		if ( false === $found ) {
+		if ( null === $found ) {
 			return null;
 		}
 
 		$tokens = [];
 
-		foreach ( $matches as $m ) {
-			$kind = 'start';
-
-			if ( null !== $m['void'][0] ) {
-				$kind = 'void';
-			} elseif ( null !== $m['closer'][0] ) {
-				$kind = 'end';
-			}
-
-			$attrs = false;
-
-			if ( 'end' !== $kind && null !== $m['attrs'][0] ) {
-				$decoded = json_decode( (string) $m['attrs'][0], true );
-				$attrs   = is_array( $decoded ) && [] !== $decoded;
-			}
+		foreach ( $found as $t ) {
+			$kind    = BlockGrammar::VOID === $t['kind'] ? 'void' : ( BlockGrammar::CLOSER === $t['kind'] ? 'end' : 'start' );
+			$decoded = 'end' !== $kind && null !== $t['json'] && is_array( $t['attrs'] ) ? $t['attrs'] : null;
 
 			$tokens[] = [
-				'kind'  => $kind,
-				'name'  => ( $m['namespace'][0] ?? 'core/' ) . $m['name'][0],
-				'attrs' => $attrs,
-				'start' => (int) $m[0][1],
-				'end'   => (int) $m[0][1] + strlen( (string) $m[0][0] ),
+				'kind'    => $kind,
+				'name'    => $t['name'],
+				'attrs'   => null !== $decoded && [] !== $decoded,
+				'start'   => $t['start'],
+				'end'     => $t['end'],
+				'decoded' => $decoded,
+				'json'    => $t['json'],
 			];
 		}
 

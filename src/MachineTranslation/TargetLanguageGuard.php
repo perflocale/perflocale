@@ -14,6 +14,7 @@ use PerfLocale\Database\Repository\LanguageRepository;
 use PerfLocale\Database\Repository\TranslationGroupRepository;
 use PerfLocale\Database\Schema;
 use PerfLocale\Plugin;
+use PerfLocale\Util\StateHash;
 
 if ( ! defined( 'ABSPATH' ) ) {
 	exit;
@@ -33,9 +34,9 @@ final class TargetLanguageGuard {
 	public const SETTLE_EVERY = 500;
 
 	/**
-	 * Translations written since the last settle(): post id => language id.
+	 * Translations written since the last settle(): post id => [language id, the row's stamp as written ('' unread)].
 	 *
-	 * @var array<int, int>
+	 * @var array<int, array{0: int, 1: string}>
 	 */
 	private array $pending = [];
 
@@ -122,16 +123,18 @@ final class TargetLanguageGuard {
 	 * @return void
 	 */
 	public function written( int $post_id, int $language_id ): void {
+		global $wpdb;
+
 		if ( $post_id > 0 && $language_id > 0 ) {
-			$this->pending[ $post_id ] = $language_id;
+			$this->pending[ $post_id ] = [ $language_id, $wpdb instanceof \wpdb ? self::stamp( $wpdb, $post_id ) ?? '' : '' ];
 		}
 	}
 
 	/**
-	 * Remove every translation recorded since the last call whose language does not exist.
+	 * Move to the trash every translation recorded since the last call whose language does not exist.
 	 *
-	 * A deactivated language keeps its translations; one linked again or filed under another language is kept too.
-	 * A failed read removes nothing and keeps the entries not yet handled for the next call.
+	 * Each follows proof re-read for that post: the row as this run wrote it, its link still to the gone language or
+	 * absent, the language still gone; checked again right before the trash call. A failed step keeps the entry.
 	 *
 	 * @return array<int, int> The removed translations: post id => language id.
 	 */
@@ -148,80 +151,192 @@ final class TargetLanguageGuard {
 			return [];
 		}
 
-		$ids = array_values( array_unique( $this->pending ) );
-
-		$in = implode( ',', array_fill( 0, count( $ids ), '%d' ) );
+		$ids = array_values( array_unique( array_column( $this->pending, 0 ) ) );
+		$in  = implode( ',', array_fill( 0, count( $ids ), '%d' ) );
 		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.InterpolatedNotPrepared, WordPress.DB.PreparedSQLPlaceholders.ReplacementsWrongNumber -- The language rows as committed; one %d placeholder per id.
-		$live = $wpdb->get_col( $wpdb->prepare( "SELECT id FROM %i WHERE id IN ({$in})", Schema::table( 'languages' ), ...$ids ) );
+		$live = self::read_rows( $wpdb, $wpdb->prepare( "SELECT id FROM %i WHERE id IN ({$in})", Schema::table( 'languages' ), ...$ids ) );
 
-		// A failed read answers with no rows, which is not "no language exists": remove nothing (an orphan, not a loss).
-		if ( self::failed( $wpdb ) ) {
+		if ( null === $live ) {
 			return [];
 		}
 
-		$live = array_map( static fn( $id ): int => is_numeric( $id ) ? (int) $id : 0, $live );
-		$gone = [];
-
-		foreach ( $this->pending as $post_id => $language_id ) {
-			if ( in_array( $language_id, $live, true ) ) {
-				unset( $this->pending[ $post_id ] );
-			} else {
-				$gone[ $post_id ] = $language_id;
-			}
-		}
-
-		if ( [] === $gone ) {
-			return [];
-		}
-
-		// Each post's link as it is now, read before anything is removed; a failed read keeps every entry.
-		$posts = array_keys( $gone );
-		$in    = implode( ',', array_fill( 0, count( $posts ), '%d' ) );
-		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.InterpolatedNotPrepared, WordPress.DB.PreparedSQLPlaceholders.ReplacementsWrongNumber -- The links as committed; one %d placeholder per post id.
-		$links = $wpdb->get_results( $wpdb->prepare( "SELECT object_id, language_id FROM %i WHERE type = 'post' AND object_id IN ({$in})", Schema::table( 'translation_links' ), ...$posts ), ARRAY_A );
-
-		if ( self::failed( $wpdb ) || ! is_array( $links ) ) {
-			return [];
-		}
-
-		$relinked = [];
-
-		foreach ( $links as $link ) {
-			$object = $link['object_id'] ?? null;
-			$lang   = $link['language_id'] ?? null;
-
-			if ( is_numeric( $object ) && is_numeric( $lang ) && (int) $lang !== ( $gone[ (int) $object ] ?? 0 ) ) {
-				$relinked[ (int) $object ] = true;
-			}
-		}
+		$live = array_map( static fn( array $row ): int => is_numeric( $row['id'] ?? null ) ? (int) $row['id'] : 0, $live );
 
 		$removed = [];
 
-		foreach ( $gone as $post_id => $language_id ) {
-			unset( $this->pending[ $post_id ] );
+		foreach ( $this->pending as $post_id => [ $language_id, $stamp ] ) {
+			$seen  = '';
+			$proof = in_array( $language_id, $live, true ) ? 'keep' : self::proof( $wpdb, $post_id, $language_id, $stamp, $seen );
 
-			if ( isset( $relinked[ $post_id ] ) ) {
+			if ( null === $proof ) {
 				continue;
 			}
 
-			$group->unlink_by_object_id( (int) $post_id );
-			wp_delete_post( (int) $post_id, true );
-			$removed[ (int) $post_id ] = $language_id;
+			if ( 'keep' !== $proof ) {
+				// The row as the proof read it (text included: an edit in the same second keeps the time), now unlinked.
+				$again = null;
+				$check = null;
+				$still = static function () use ( $wpdb, $post_id, $language_id, $stamp, $seen, &$again, &$check ): bool {
+					$check = self::proof( $wpdb, $post_id, $language_id, $stamp, $again );
+
+					return 'unlinked' === $check && $again === $seen;
+				};
+
+				if ( self::trash( $post_id, 'linked' === $proof, $still ) ) {
+					$removed[ $post_id ] = $language_id;
+				} elseif ( null === $check || ( 'unlinked' === $check && $again === $seen ) ) {
+					// A failed read, unlink or trash call is tried again; a re-check that read a change keeps the post.
+					continue;
+				}
+			}
+
+			unset( $this->pending[ $post_id ] );
 		}
 
 		return $removed;
 	}
 
 	/**
-	 * Whether the statement that just ran failed (wpdb clears last_error on every query).
+	 * Move a translation a run inserted to the trash (core deletes it at once when EMPTY_TRASH_DAYS is 0): unlinked first,
+	 * so a later run can create it again, and only while $still holds right before the call.
 	 *
-	 * @phpstan-impure
-	 *
-	 * @param \wpdb $wpdb Database.
+	 * @param int              $post_id Post id.
+	 * @param bool             $linked  Unlink it first.
+	 * @param callable(): bool $still   The re-check.
 	 * @return bool
 	 */
-	private static function failed( \wpdb $wpdb ): bool {
-		return '' !== $wpdb->last_error;
+	public static function trash( int $post_id, bool $linked, callable $still ): bool {
+		$group = $linked ? Plugin::get_instance()->get( 'group_repo' ) : null;
+
+		if ( $linked && ( ! $group instanceof TranslationGroupRepository || ! $group->unlink_by_object_id( $post_id ) ) ) {
+			return false;
+		}
+
+		return $still() && wp_trash_post( $post_id ) instanceof \WP_Post;
+	}
+
+	/**
+	 * What one recorded translation's rows prove now: 'keep' (not ours, gone, relinked or language back), 'linked' or
+	 * 'unlinked' (remove it, unlinking first when linked), null when a read failed.
+	 *
+	 * @param \wpdb       $wpdb        Database.
+	 * @param int         $post_id     Post id.
+	 * @param int         $language_id The gone language's id.
+	 * @param string      $stamp       The row's stamp as written ('' unread).
+	 * @param string|null $seen        Set to the row's stamp with its text hash as read now.
+	 * @return 'keep'|'linked'|'unlinked'|null
+	 */
+	private static function proof( \wpdb $wpdb, int $post_id, int $language_id, string $stamp, ?string &$seen = null ): ?string {
+		if ( '' === $stamp ) {
+			return 'keep';
+		}
+
+		$now = self::stamp( $wpdb, $post_id, true );
+
+		if ( null === $now ) {
+			return null;
+		}
+
+		$seen = $now;
+
+		// The hash is 64 characters after a "|".
+		if ( '' === $now || substr( $now, 0, -65 ) !== $stamp ) {
+			return 'keep';
+		}
+
+		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- The links as committed.
+		$links = self::read_rows( $wpdb, $wpdb->prepare( "SELECT object_id, language_id FROM %i WHERE type = 'post' AND object_id = %d", Schema::table( 'translation_links' ), $post_id ) );
+
+		if ( null === $links ) {
+			return null;
+		}
+
+		foreach ( $links as $link ) {
+			if ( ! is_numeric( $link['language_id'] ?? null ) || (int) $link['language_id'] !== $language_id ) {
+				return 'keep';
+			}
+		}
+
+		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- The language row as committed.
+		$language = self::read_rows( $wpdb, $wpdb->prepare( 'SELECT id FROM %i WHERE id = %d', Schema::table( 'languages' ), $language_id ) );
+
+		if ( null === $language ) {
+			return null;
+		}
+
+		if ( [] !== $language ) {
+			return 'keep';
+		}
+
+		return [] === $links ? 'unlinked' : 'linked';
+	}
+
+	/**
+	 * A post row's stamp past the object cache (modified time, status, type; with $text a hash of title, content and
+	 * excerpt, read only on the delete path); '' when the post does not exist, null when the read failed.
+	 *
+	 * @param \wpdb $wpdb    Database.
+	 * @param int   $post_id Post id.
+	 * @param bool  $text    Add the text hash.
+	 * @return string|null
+	 */
+	private static function stamp( \wpdb $wpdb, int $post_id, bool $text = false ): ?string {
+		$rows = self::read_rows(
+			$wpdb,
+			$text
+				// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- The row as committed, not the cached post.
+				? $wpdb->prepare( 'SELECT ID, post_modified_gmt, post_status, post_type, post_title, post_content, post_excerpt FROM %i WHERE ID = %d', $wpdb->posts, $post_id )
+				// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- The row as committed, not the cached post.
+				: $wpdb->prepare( 'SELECT ID, post_modified_gmt, post_status, post_type FROM %i WHERE ID = %d', $wpdb->posts, $post_id )
+		);
+
+		if ( null === $rows ) {
+			return null;
+		}
+
+		$row = $rows[0] ?? null;
+
+		if ( null === $row ) {
+			return '';
+		}
+
+		$str  = static fn( $v ): string => is_scalar( $v ) ? (string) $v : '';
+		$base = implode( '|', array_map( $str, [ $row['post_modified_gmt'] ?? '', $row['post_status'] ?? '', $row['post_type'] ?? '' ] ) );
+
+		return $text ? $base . '|' . StateHash::plain( $str( $row['post_title'] ?? '' ), $str( $row['post_content'] ?? '' ), $str( $row['post_excerpt'] ?? '' ) ) : $base;
+	}
+
+	/**
+	 * The rows of a read through query(), or null when it failed: get_results() answers [] or a `query` filter's stale
+	 * rows for a failed read; query() returns an int only on success.
+	 *
+	 * @param \wpdb       $wpdb Database.
+	 * @param string|null $sql  The prepare() result.
+	 * @return list<array<string, mixed>>|null
+	 */
+	private static function read_rows( \wpdb $wpdb, ?string $sql ): ?array {
+		if ( ! is_string( $sql ) || '' === $sql ) {
+			return null;
+		}
+
+		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.NotPrepared, PluginCheck.Security.DirectDB.UnescapedDBParameter -- $sql is the prepare() result.
+		if ( ! is_int( $wpdb->query( $sql ) ) ) {
+			return null;
+		}
+
+		$rows = [];
+
+		foreach ( (array) $wpdb->last_result as $row ) {
+			$fields = [];
+
+			foreach ( (array) $row as $key => $value ) {
+				$fields[ (string) $key ] = $value;
+			}
+
+			$rows[] = $fields;
+		}
+
+		return $rows;
 	}
 
 	/**

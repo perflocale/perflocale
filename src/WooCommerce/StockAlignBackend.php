@@ -93,6 +93,7 @@ interface StockAlignBackend {
 	 *
 	 * @param list<int> $ids Member ids.
 	 * @return array<int, array{0: int, 1: string}>
+	 * @throws \RuntimeException When the read failed (never answered as "no markers").
 	 */
 	public function markers( array $ids ): array;
 

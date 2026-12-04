@@ -46,7 +46,8 @@ final class Scope {
 
 		$settings     = \PerfLocale\Plugin::get_instance()->settings();
 		$translatable = Scalar::strings( $settings->get_site_translate_post_types() );
-		$excluded     = Scalar::strings( $settings->get( 'resync_excluded', [] ) );
+		// A host document (a form definition) is never text to resync.
+		$excluded     = array_merge( Scalar::strings( $settings->get( 'resync_excluded', [] ) ), \PerfLocale\MachineTranslation\HostDocuments::types() );
 		$types        = self::narrow( $translatable, $excluded, null );
 
 		/**

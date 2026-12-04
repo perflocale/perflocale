@@ -9,6 +9,8 @@ declare( strict_types=1 );
 
 namespace PerfLocale\Resync;
 
+use PerfLocale\Util\BlockGrammar;
+
 if ( ! defined( 'ABSPATH' ) ) {
 	exit;
 }
@@ -21,15 +23,10 @@ if ( ! defined( 'ABSPATH' ) ) {
  * @phpstan-type Range array{int, int}
  * @phpstan-type Frame array{name: string, open: Range, attrs_json: Range|null, attrs: array<mixed>|null, prev: int, leading: int|null, chunks: list<Range>, children: list<BlockNode>, path: BlockPath}
  * @phpstan-type Token array{string, string, Range|null, array<mixed>|null, int, int, bool}
+ * @phpstan-import-type Token from BlockGrammar as GrammarToken
  * @phpstan-type Parsed array{blockName: string|null, attrs: array<mixed>|null, innerBlocks: list<mixed>, innerHTML: string, innerContent: list<string|null>}
  */
 final class BlockScanner {
-
-	/**
-	 * The delimiter regex of WordPress 7.1.4's `WP_Block_Parser::next_token()`, byte for byte (a unit test compares it
-	 * with core's). Older cores use `\s` (also VT); guard 2 refuses a document on which the two disagree.
-	 */
-	public const DELIMITER_PATTERN = '/<!--[ \t\f\r\n]+(?P<closer>\/)?wp:(?P<namespace>[a-z][a-z0-9_-]*\/)?(?P<name>[a-z][a-z0-9_-]*)[ \t\f\r\n]+(?P<attrs>{(?:(?:[^}]+|}+(?=})|(?!}[ \t\f\r\n]+\/?-->).)*+)?}[ \t\f\r\n]+)?(?P<void>\/)?-->/s';
 
 	/** Reasons a document is unsupported. */
 	public const UNSUPPORTED_UNCLOSED        = 'unclosed';
@@ -37,6 +34,7 @@ final class BlockScanner {
 	public const UNSUPPORTED_TILING          = 'tiling';
 	public const UNSUPPORTED_PARITY          = 'parity';
 	public const UNSUPPORTED_DEPTH           = 'depth';
+	public const UNSUPPORTED_READ            = 'read';
 
 	/**
 	 * The one depth limit of the engine's walks: blocks and comment JSON deeper than this are refused while scanning
@@ -50,12 +48,9 @@ final class BlockScanner {
 	private const TOKEN_OPENER = 'block-opener';
 	private const TOKEN_CLOSER = 'block-closer';
 
-	/** The whitespace the delimiter regex matches. */
-	private const DELIMITER_WHITESPACE = " \t\n\r\f";
-
 	/**
-	 * Scan a document. Guard 2 runs through `WP_Block_Parser` when loaded (always inside WordPress) or the reference
-	 * given; without either `supported` rests on guard 1 alone.
+	 * Scan a document. Guard 2 compares with the site's parser (parse_blocks(), the filtered class) inside WordPress,
+	 * else core's WP_Block_Parser when loaded, or the reference given; without any, `supported` rests on guard 1.
 	 *
 	 * @param string        $document  The document bytes.
 	 * @param callable|null $reference The reference parse to verify against; null uses core's parser when it is loaded.
@@ -73,7 +68,13 @@ final class BlockScanner {
 			return new BlockTree( $document, false, self::UNSUPPORTED_TILING, [] );
 		}
 
-		if ( $reference === null && class_exists( '\WP_Block_Parser' ) ) {
+		if ( $reference === null && ! BlockGrammar::reference_ready() ) {
+			return new BlockTree( $document, false, self::UNSUPPORTED_PARITY, [] );
+		}
+
+		if ( $reference === null && function_exists( 'parse_blocks' ) ) {
+			$reference = static fn( string $doc ): array => (array) parse_blocks( $doc );
+		} elseif ( $reference === null && class_exists( '\WP_Block_Parser', false ) ) {
 			$reference = static fn( string $doc ): array => ( new \WP_Block_Parser() )->parse( $doc );
 		}
 
@@ -117,8 +118,7 @@ final class BlockScanner {
 	}
 
 	/**
-	 * The tree in parse_blocks() shape, with core's rules: a chunk before a child, and a top-level block's trailing chunk,
-	 * only when not `empty()` ("" or "0"); a nested block's trailing chunk always.
+	 * The tree in parse_blocks() shape, with the loaded core's chunk rule ({@see BlockGrammar::keeps_chunk()}).
 	 *
 	 * @param BlockTree $tree Tree.
 	 * @return array<int, array<string, mixed>>
@@ -164,7 +164,7 @@ final class BlockScanner {
 		foreach ( $node->chunks as $i => $chunk ) {
 			$html = $tree->slice( $chunk );
 
-			if ( ( $i === $last && $nested ) || ( $html !== '' && $html !== '0' ) ) {
+			if ( BlockGrammar::keeps_chunk( $html, $i === $last && $nested ) ) {
 				$inner_html     .= $html;
 				$inner_content[] = $html;
 			}
@@ -256,9 +256,10 @@ final class BlockScanner {
 		$offset = 0;
 		$output = [];
 		$stack  = [];
+		$walk   = BlockGrammar::each( $document );
 
 		while ( true ) {
-			[ $type, $name, $attrs_json, $attrs, $start, $token_length, $deep_json ] = self::next_token( $document, $offset );
+			[ $type, $name, $attrs_json, $attrs, $start, $token_length, $deep_json ] = self::next_token( $walk, $document );
 
 			$depth = count( $stack );
 			$end   = $start + $token_length;
@@ -272,6 +273,11 @@ final class BlockScanner {
 
 			switch ( $type ) {
 				case self::TOKEN_NONE:
+					// A PCRE failure ended the walk: the rest of the document was not read.
+					if ( false === $walk->getReturn() ) {
+						return new BlockTree( $document, false, self::UNSUPPORTED_READ, [] );
+					}
+
 					if ( $depth > 0 ) {
 						return new BlockTree( $document, false, $depth > 1 ? self::UNSUPPORTED_UNCLOSED_NESTED : self::UNSUPPORTED_UNCLOSED, [] );
 					}
@@ -386,51 +392,35 @@ final class BlockScanner {
 	}
 
 	/**
-	 * Core's `next_token()`: the next delimiter from an offset, and whether its comment JSON nests deeper than MAX_DEPTH.
+	 * Core's `next_token()`: the next delimiter of the walk, and whether its comment JSON nests deeper than MAX_DEPTH.
 	 *
-	 * @param string $document Document.
-	 * @param int    $offset   Offset to search from.
+	 * @param \Generator $walk     {@see BlockGrammar::each()} of the document.
+	 * @param string     $document Document.
 	 * @return array{string, string, array{int, int}|null, array<mixed>|null, int, int, bool} Type, name, attribute JSON range, decoded attributes, start, length, deeper JSON.
+	 * @phpstan-param \Generator<int, GrammarToken, mixed, bool> $walk
 	 */
-	private static function next_token( string $document, int $offset ): array {
-		$matches = [];
-		$found   = preg_match( self::DELIMITER_PATTERN, $document, $matches, PREG_OFFSET_CAPTURE, $offset );
-
-		// No match, or a PCRE error (core treats both as the end of the tokens).
-		if ( $found !== 1 ) {
+	private static function next_token( \Generator $walk, string $document ): array {
+		// The walk ends at the last token, or at a PCRE error (build() refuses the document then).
+		if ( ! $walk->valid() ) {
 			return [ self::TOKEN_NONE, '', null, null, 0, 0, false ];
 		}
 
-		$start  = (int) $matches[0][1];
-		$length = strlen( $matches[0][0] );
+		$t = $walk->current();
+		$walk->next();
 
-		// The groups before `name` are always present (unmatched: offset -1); `attrs` and `void` may be absent.
-		$is_closer = -1 !== $matches['closer'][1];
-		$is_void   = isset( $matches['void'] ) && -1 !== $matches['void'][1];
-		$namespace = -1 !== $matches['namespace'][1] ? $matches['namespace'][0] : 'core/';
-		$name      = $namespace . $matches['name'][0];
+		$start = $t['start'];
+		$range = $t['json'];
+		$deep  = is_array( $range ) && BlockJson::deeper_than( substr( $document, $range[0], $range[1] - $range[0] ), self::MAX_DEPTH, BlockGrammar::decode_flags() );
 
-		$attrs_json = null;
-		$attrs      = [];
-		$deep       = false;
-
-		if ( isset( $matches['attrs'] ) && -1 !== $matches['attrs'][1] ) {
-			// The group ends with the whitespace after the JSON; the range stops at the JSON's last brace.
-			$json       = rtrim( $matches['attrs'][0], self::DELIMITER_WHITESPACE );
-			$attrs_json = [ (int) $matches['attrs'][1], (int) $matches['attrs'][1] + strlen( $json ) ];
-			$attrs      = BlockJson::decode_assoc( $matches['attrs'][0] );
-			$deep       = BlockJson::deeper_than( $json, self::MAX_DEPTH );
+		if ( BlockGrammar::VOID === $t['kind'] ) {
+			return [ self::TOKEN_VOID, $t['name'], $range, $t['attrs'], $start, $t['end'] - $start, $deep ];
 		}
 
-		if ( $is_void ) {
-			return [ self::TOKEN_VOID, $name, $attrs_json, $attrs, $start, $length, $deep ];
+		if ( BlockGrammar::CLOSER === $t['kind'] ) {
+			return [ self::TOKEN_CLOSER, $t['name'], null, null, $start, $t['end'] - $start, false ];
 		}
 
-		if ( $is_closer ) {
-			return [ self::TOKEN_CLOSER, $name, null, null, $start, $length, false ];
-		}
-
-		return [ self::TOKEN_OPENER, $name, $attrs_json, $attrs, $start, $length, $deep ];
+		return [ self::TOKEN_OPENER, $t['name'], $range, $t['attrs'], $start, $t['end'] - $start, $deep ];
 	}
 
 	/**

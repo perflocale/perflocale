@@ -10,6 +10,7 @@ declare( strict_types=1 );
 namespace PerfLocale\Background;
 
 use PerfLocale\Database\NotOptions;
+use PerfLocale\Database\Readback;
 use PerfLocale\Helper;
 
 if ( ! defined( 'ABSPATH' ) ) {
@@ -104,36 +105,26 @@ final class JobLock {
 	}
 
 	/**
-	 * Extend the lock of a long-running worker, keeping its token; a no-op (logged) when another worker took it over.
+	 * Extend the lock of a long-running worker, keeping its token. False when this request does not hold it (lost to a
+	 * takeover, lapsed, or never acquired here): the caller must stop acting as its owner and write nothing more.
 	 *
 	 * @param string $job_id Job identifier.
 	 * @param int    $ttl    New TTL window from now.
-	 * @return void
+	 * @return bool
 	 */
-	public static function refresh( string $job_id, int $ttl = self::DEFAULT_TTL ): void {
+	public static function refresh( string $job_id, int $ttl = self::DEFAULT_TTL ): bool {
 		if ( ! JobState::is_safe_id( $job_id ) ) {
-			return;
+			return false;
 		}
 
 		$key         = self::PREFIX . $job_id;
 		$owned_key   = self::owned_key( $key );
 		$owned_value = self::$owned[ $owned_key ] ?? null;
+		$wpdb        = $GLOBALS['wpdb'] ?? null;
 
-		if ( $owned_value === null && isset( self::$lost[ $owned_key ] ) ) {
-			// Held and provably lost: the ownerless overwrite below would give the lease to two workers at once.
-			return;
-		}
-
-		if ( $owned_value === null ) {
-			// No acquire in this request (static state reset between batches): best-effort overwrite.
-			update_option( $key, self::format_value( time() + max( 30, $ttl ), self::generate_token() ), false );
-			return;
-		}
-
-		global $wpdb;
-
-		if ( ! $wpdb instanceof \wpdb ) {
-			return;
+		// Not acquired in this request: nothing to compare, so no write could be proven ours (an overwrite could take a live lease).
+		if ( $owned_value === null || ! $wpdb instanceof \wpdb ) {
+			return false;
 		}
 
 		// Keep the token and update only while the stored value is ours.
@@ -141,68 +132,123 @@ final class JobLock {
 		$new_expires = time() + max( 30, $ttl );
 		$new_value   = self::format_value( $new_expires, $token );
 
-		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
-		$updated = $wpdb->query(
-			$wpdb->prepare(
-				"UPDATE {$wpdb->options}
+		$sql = $wpdb->prepare(
+			"UPDATE {$wpdb->options}
 				 SET option_value = %s
 				 WHERE option_name = %s
 				 AND option_value = %s",
-				$new_value,
-				$key,
-				$owned_value
-			)
+			$new_value,
+			$key,
+			$owned_value
 		);
 
-		if ( 1 === (int) $updated ) {
+		// 0 affected rows is also an UPDATE to identical bytes (refresh in the acquire's second, equal TTL): settle() reads
+		// it back, or release() would stop matching and the lock would leak for its TTL.
+		if ( self::settle( $wpdb, $key, $new_value, $new_expires, $sql, self::write( $wpdb, $sql ) )['held'] ) {
 			self::$owned[ $owned_key ] = $new_value;
-			self::forget_cached( $key );
-			return;
+			return true;
 		}
 
-		// 0 affected rows is also an UPDATE to identical bytes (refresh in the acquire's second, equal TTL): re-read, or
-		// release() would stop matching and the lock would leak for its TTL.
-		if ( self::current_value( $key ) === $new_value ) {
-			self::$owned[ $owned_key ] = $new_value;
-			return;
-		}
-
-		// Lost ownership: logged, not thrown; callers do not expect this to fail mid-loop.
+		// Lost: error_log only. The job row may be the new owner's now, so nothing is written to it.
 		if ( function_exists( 'error_log' ) ) {
 			// phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log -- Diagnostic on lock-loss path.
 			error_log( '[perflocale][job-lock] refresh() lost ownership of ' . $key . ' (another worker took over after TTL expiry)' );
 		}
 
-		// Also in the Jobs log: error_log is often unreachable on managed hosting.
-		JobState::append_log( $job_id, __( 'Lock refresh lost - another worker took over after the lock TTL expired.', 'perflocale' ) );
-
 		unset( self::$owned[ $owned_key ] );
 		// Lost, not merely absent: keeps the next refresh() and the finally release() off the new owner's lease.
 		self::$lost[ $owned_key ] = true;
+
+		return false;
 	}
 
 	/**
 	 * A lock row's value read past the options cache (lock rows are written with raw SQL).
 	 *
 	 * @param string $key Full option name (already prefixed).
-	 * @return string|null Stored value, or null when the row is gone.
+	 * @return string|false|null Stored value, null when the row is gone, false when it could not be read.
 	 */
-	private static function current_value( string $key ): ?string {
-		global $wpdb;
+	private static function current_value( string $key ): string|false|null {
+		$wpdb = $GLOBALS['wpdb'] ?? null;
 
 		if ( ! $wpdb instanceof \wpdb ) {
+			return false;
+		}
+
+		$rows = Readback::select( $wpdb, self::read_sql( $wpdb, $key ) );
+
+		if ( null === $rows || count( $rows ) > 1 ) {
+			return false;
+		}
+
+		$value = $rows[0]['option_value'] ?? null;
+
+		return [] === $rows ? null : ( is_string( $value ) ? $value : false );
+	}
+
+	/**
+	 * The lock row's read.
+	 *
+	 * @param \wpdb  $wpdb Database.
+	 * @param string $key  Full option name.
+	 * @return string|null
+	 */
+	private static function read_sql( \wpdb $wpdb, string $key ): ?string {
+		$sql = $wpdb->prepare( "SELECT option_value FROM {$wpdb->options} WHERE option_name = %s", $key );
+
+		return is_string( $sql ) ? $sql : null;
+	}
+
+	/**
+	 * Run one guarded lock write.
+	 *
+	 * @param \wpdb       $wpdb Database.
+	 * @param string|null $sql  What prepare() returned, passed on as is.
+	 * @return int|bool|null What wpdb::query() returned; null when prepare() refused it.
+	 */
+	private static function write( \wpdb $wpdb, $sql ): int|bool|null {
+		if ( null === $sql || '' === $sql ) {
 			return null;
 		}
 
-		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
-		$value = $wpdb->get_var(
-			$wpdb->prepare(
-				"SELECT option_value FROM {$wpdb->options} WHERE option_name = %s",
-				$key
-			)
-		);
+		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.NotPrepared, PluginCheck.Security.DirectDB.UnescapedDBParameter -- Prepared by the caller.
+		return $wpdb->query( $sql );
+	}
 
-		return is_string( $value ) ? $value : null;
+	/**
+	 * Whether a lock write of $value holds: the cache is dropped first (the one step that may block), then its own
+	 * answer, else one read-back, judged by the clock after both (a resent write counts 0 rows, as does an UPDATE to
+	 * identical bytes). A value of ours that lapsed before the verdict is deleted again (CAS on our value).
+	 *
+	 * @param \wpdb         $wpdb    Database.
+	 * @param string        $key     Full option name.
+	 * @param string        $value   Value this call wrote.
+	 * @param int           $expires Its expiry.
+	 * @param mixed         $sql     The write as prepared.
+	 * @param int|bool|null $rows    The write's answer.
+	 * @return array{held: bool, reason: string, row: array<string, mixed>|null, read_at: int}
+	 */
+	private static function settle( \wpdb $wpdb, string $key, string $value, int $expires, $sql, int|bool|null $rows ): array {
+		self::forget_cached( $key );
+
+		$proof = Readback::written( $wpdb, is_string( $sql ) ? $sql : null, $rows, $expires );
+
+		if ( 'unknown' === $proof['reason'] ) {
+			$proof = Readback::row(
+				$wpdb,
+				self::read_sql( $wpdb, $key ),
+				static fn( array $row ): bool => ( $row['option_value'] ?? null ) === $value,
+				static fn( array $row ): int => self::parse_expiry( is_string( $row['option_value'] ?? null ) ? $row['option_value'] : '' )
+			);
+		}
+
+		if ( 'expired' === $proof['reason'] ) {
+			// phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- Core's own table name.
+			self::write( $wpdb, $wpdb->prepare( "DELETE FROM {$wpdb->options} WHERE option_name = %s AND option_value = %s", $key, $value ) );
+			self::forget_cached( $key );
+		}
+
+		return $proof;
 	}
 
 	/**
@@ -255,7 +301,10 @@ final class JobLock {
 			return false;
 		}
 
-		return self::parse_expiry( (string) self::current_value( self::PREFIX . $job_id ) ) > time();
+		$value = self::current_value( self::PREFIX . $job_id );
+
+		// An unread row is held: the callers then leave the job alone (rule A).
+		return false === $value || self::parse_expiry( (string) $value ) > time();
 	}
 
 	/**
@@ -313,29 +362,12 @@ final class JobLock {
 		}
 
 		// Raw INSERT IGNORE, atomic through the UNIQUE option_name key; add_option() reports success to every racer.
-		// phpcs:disable WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.InterpolatedNotPrepared, PluginCheck.Security.DirectDB.UnescapedDBParameter
-		$inserted = $wpdb->query(
-			$wpdb->prepare(
-				"INSERT IGNORE INTO {$wpdb->options} (option_name, option_value, autoload) VALUES (%s, %s, %s)",
-				$key,
-				$value,
-				'no'
-			)
-		);
-		// phpcs:enable WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.InterpolatedNotPrepared, PluginCheck.Security.DirectDB.UnescapedDBParameter
+		$insert = $wpdb->prepare( "INSERT IGNORE INTO {$wpdb->options} (option_name, option_value, autoload) VALUES (%s, %s, %s)", $key, $value, 'no' );
+		$proof  = self::settle( $wpdb, $key, $value, $expires, $insert, self::write( $wpdb, $insert ) );
 
-		if ( 1 === (int) $inserted ) {
-			self::forget_cached( $key );
-			self::$owned[ self::owned_key( $key ) ] = $value;
-			// A fresh acquire ends any recorded loss.
-			unset( self::$lost[ self::owned_key( $key ) ] );
-			return true;
-		}
-
-		// Take the row only while its stored expiry is past; INSTR()/SUBSTR() so SQLite reclaims too.
-		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
-		$updated = $wpdb->query(
-			$wpdb->prepare(
+		if ( 'other_owner' === $proof['reason'] ) {
+			// Take the row only while its stored expiry is past; INSTR()/SUBSTR() so SQLite reclaims too.
+			$reclaim = $wpdb->prepare(
 				"UPDATE {$wpdb->options}
 				 SET option_value = %s
 				 WHERE option_name = %s
@@ -343,17 +375,17 @@ final class JobLock {
 				$value,
 				$key,
 				time()
-			)
-		);
+			);
+			$proof   = self::settle( $wpdb, $key, $value, $expires, $reclaim, self::write( $wpdb, $reclaim ) );
+		}
 
-		if ( (int) $updated !== 1 ) {
+		if ( ! $proof['held'] ) {
 			return false;
 		}
 
-		self::forget_cached( $key );
-
+		// Only assignments between the verdict and the return (the cache was dropped before the verdict).
 		self::$owned[ self::owned_key( $key ) ] = $value;
-		// A successful reclaim ends any recorded loss.
+		// A fresh acquire or reclaim ends any recorded loss.
 		unset( self::$lost[ self::owned_key( $key ) ] );
 		return true;
 	}
@@ -378,15 +410,9 @@ final class JobLock {
 		$owned_key   = self::owned_key( $key );
 		$owned_value = self::$owned[ $owned_key ] ?? null;
 
-		if ( $owned_value === null && isset( self::$lost[ $owned_key ] ) ) {
-			// Provably lost (as in refresh()): an overwrite would break one-job-at-a-time for the type.
-			return false;
-		}
-
+		// Lost, or not acquired in this request: nothing to compare, so no write could be proven ours.
 		if ( $owned_value === null ) {
-			// No acquire in this request: best-effort overwrite, as refresh().
-			update_option( $key, self::format_value( time() + max( 30, $ttl ), self::generate_token() ), false );
-			return true;
+			return false;
 		}
 
 		global $wpdb;
@@ -395,28 +421,14 @@ final class JobLock {
 			return false;
 		}
 
-		$token     = self::parse_token( $owned_value );
-		$new_value = self::format_value( time() + max( 30, $ttl ), $token );
+		$token       = self::parse_token( $owned_value );
+		$new_expires = time() + max( 30, $ttl );
+		$new_value   = self::format_value( $new_expires, $token );
+		$sql         = $wpdb->prepare( "UPDATE {$wpdb->options} SET option_value = %s WHERE option_name = %s AND option_value = %s", $new_value, $key, $owned_value );
 
-		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
-		$updated = $wpdb->query(
-			$wpdb->prepare(
-				"UPDATE {$wpdb->options} SET option_value = %s WHERE option_name = %s AND option_value = %s",
-				$new_value,
-				$key,
-				$owned_value
-			)
-		);
-
-		if ( 1 === (int) $updated ) {
-			self::$owned[ $owned_key ] = $new_value;
-			self::forget_cached( $key );
-			return true;
-		}
-
-		// 0 affected can be an identical-bytes UPDATE (acquire_type then refresh_type in one second, equal TTLs): re-read,
-		// or the type lock leaks and defers every job of the type as busy.
-		if ( self::current_value( $key ) === $new_value ) {
+		// 0 affected can be an identical-bytes UPDATE (acquire_type then refresh_type in one second, equal TTLs): settle()
+		// reads it back, or the type lock leaks and defers every job of the type as busy.
+		if ( self::settle( $wpdb, $key, $new_value, $new_expires, $sql, self::write( $wpdb, $sql ) )['held'] ) {
 			self::$owned[ $owned_key ] = $new_value;
 			return true;
 		}
@@ -476,12 +488,10 @@ final class JobLock {
 		if ( null !== $owned && $wpdb instanceof \wpdb ) {
 			$value = self::format_value( $expires, self::parse_token( $owned ) );
 
-			// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
-			$updated = $wpdb->query( $wpdb->prepare( 'UPDATE %i SET option_value = %s WHERE option_name = %s AND option_value = %s', $wpdb->options, $value, $key, $owned ) );
+			$sql = $wpdb->prepare( 'UPDATE %i SET option_value = %s WHERE option_name = %s AND option_value = %s', $wpdb->options, $value, $key, $owned );
 
-			if ( 1 === (int) $updated || self::current_value( $key ) === $value ) {
+			if ( self::settle( $wpdb, $key, $value, $expires, $sql, self::write( $wpdb, $sql ) )['held'] ) {
 				self::$owned[ $owned_key ] = $value;
-				self::forget_cached( $key );
 
 				return true;
 			}
@@ -500,12 +510,40 @@ final class JobLock {
 	 *
 	 * @param string $job_id Job identifier.
 	 * @param int    $ttl    Seconds.
-	 * @return void
+	 * @return bool False when this process held the hold and lost it.
 	 */
-	public static function extend_cli_lane( string $job_id, int $ttl ): void {
-		if ( isset( self::$owned[ self::owned_key( self::PREFIX . self::CLI_LANE . $job_id ) ] ) ) {
-			self::hold_cli_lane( $job_id, $ttl );
+	public static function extend_cli_lane( string $job_id, int $ttl ): bool {
+		$owned_key = self::owned_key( self::PREFIX . self::CLI_LANE . $job_id );
+
+		// Lost once: stays lost for this run (the hold is another process's now).
+		if ( isset( self::$lost[ $owned_key ] ) ) {
+			return false;
 		}
+
+		if ( ! isset( self::$owned[ $owned_key ] ) ) {
+			return true;
+		}
+
+		if ( self::hold_cli_lane( $job_id, $ttl ) ) {
+			return true;
+		}
+
+		self::$lost[ $owned_key ] = true;
+
+		return false;
+	}
+
+	/**
+	 * Whether this process holds the WP-CLI hold on a job: the job runs in the foreground (`wp perflocale jobs run`),
+	 * not as a scheduler's action, which may be a CLI process too.
+	 *
+	 * @since 1.0.8.1
+	 *
+	 * @param string $job_id Job identifier.
+	 * @return bool
+	 */
+	public static function holds_cli_lane( string $job_id ): bool {
+		return isset( self::$owned[ self::owned_key( self::PREFIX . self::CLI_LANE . $job_id ) ] );
 	}
 
 	/**
@@ -520,7 +558,7 @@ final class JobLock {
 		$key       = self::PREFIX . self::CLI_LANE . $job_id;
 		$owned_key = self::owned_key( $key );
 		$owned     = self::$owned[ $owned_key ] ?? null;
-		unset( self::$owned[ $owned_key ] );
+		unset( self::$owned[ $owned_key ], self::$lost[ $owned_key ] );
 
 		if ( null !== $owned ) {
 			self::release_key( $key, $owned );
@@ -542,7 +580,14 @@ final class JobLock {
 			return 0;
 		}
 
-		$expires = self::parse_expiry( (string) self::current_value( $key ) );
+		$value = self::current_value( $key );
+
+		// An unread row counts as held for a minute: this event waits rather than run beside a CLI run (rule A).
+		if ( false === $value ) {
+			return time() + MINUTE_IN_SECONDS;
+		}
+
+		$expires = self::parse_expiry( (string) $value );
 
 		return $expires > time() ? $expires : 0;
 	}

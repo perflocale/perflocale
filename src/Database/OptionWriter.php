@@ -206,10 +206,13 @@ final class OptionWriter {
 	 * @param bool      $same_end  The end state is the same whoever wrote it (never a claim): a write that reports no
 	 *                             row while a successful re-read shows the new bytes counts as written (rule F).
 	 * @param string    $condition ConnectionGuard::condition() of the caller's transaction, added to the write; '' for none.
+	 * @param ?\Closure $settle    Runs on the value after the filters (not on one they turned into $old_value): the
+	 *                             value to write, or null to write nothing. Filters cannot undo the caller's checks.
+	 * @phpstan-param (\Closure(mixed): mixed)|null $settle
 	 * @return bool|null True when written; false when there was nothing to write; null when the row did not
 	 *                   hold $expected, when a row was added after the read that found none (or the write failed).
 	 */
-	public static function compare_and_set( string $option, mixed $value, mixed $old_value, ?string $expected, ?bool $autoload = null, bool $same_end = false, string $condition = '' ): ?bool {
+	public static function compare_and_set( string $option, mixed $value, mixed $old_value, ?string $expected, ?bool $autoload = null, bool $same_end = false, string $condition = '', ?\Closure $settle = null ): ?bool {
 		global $wpdb;
 
 		if ( ! $wpdb instanceof \wpdb ) {
@@ -223,8 +226,10 @@ final class OptionWriter {
 		$value = apply_filters( "pre_update_option_{$option}", $value, $old_value, $option );
 		// phpcs:ignore WordPress.NamingConventions.PrefixAllGlobals.NonPrefixedHooknameFound -- core's own filter.
 		$value = apply_filters( 'pre_update_option', $value, $option, $old_value );
+		$keep  = null === $settle || $value === $old_value;
+		$value = $keep ? $value : $settle( $value );
 
-		if ( $value === $old_value || maybe_serialize( $value ) === maybe_serialize( $old_value ) ) {
+		if ( ( ! $keep && null === $value ) || $value === $old_value || maybe_serialize( $value ) === maybe_serialize( $old_value ) ) {
 			self::$failures[ $option ] = [
 				'option' => $option,
 				'reason' => 'unchanged',
@@ -262,13 +267,7 @@ final class OptionWriter {
 
 		self::publish(
 			static function () use ( $option, $serialized, $autoload ): void {
-				$notoptions = wp_cache_get( 'notoptions', 'options' );
-
-				if ( is_array( $notoptions ) && isset( $notoptions[ $option ] ) ) {
-					unset( $notoptions[ $option ] );
-					wp_cache_set( 'notoptions', $notoptions, 'options' );
-				}
-
+				NotOptions::unlist( [ $option ] );
 				self::update_cache( $option, $serialized, $autoload );
 			},
 			static function () use ( $option, $old_value, $value ): void {
@@ -325,11 +324,7 @@ final class OptionWriter {
 					}
 
 					wp_cache_delete( $option, 'options' );
-
-					$notoptions            = wp_cache_get( 'notoptions', 'options' );
-					$notoptions            = is_array( $notoptions ) ? $notoptions : [];
-					$notoptions[ $option ] = true;
-					wp_cache_set( 'notoptions', $notoptions, 'options' );
+					NotOptions::list_local( [ $option ] );
 				}
 			},
 			static function () use ( $option ): void {
@@ -341,6 +336,56 @@ final class OptionWriter {
 		);
 
 		return true;
+	}
+
+	/**
+	 * Store $value only over an empty row ('' or an empty array) or no row: the check is in the statement, so it holds under
+	 * the row lock. Autoload as core decides it (add_option(); update_option() for an 'auto*' row); no other hooks run. A
+	 * second run (a lost reply) finds its own bytes and counts as written.
+	 *
+	 * @param string $option Option name.
+	 * @param mixed  $value  Value, as maybe_serialize() stores it.
+	 * @return bool|null True when the row holds $value; null when it holds anything else or a query failed.
+	 */
+	public static function store_if_empty( string $option, mixed $value ): ?bool {
+		global $wpdb;
+
+		if ( ! $wpdb instanceof \wpdb ) {
+			return null;
+		}
+
+		$bytes = self::bytes( $value );
+		$table = $wpdb->options;
+		// Core's wp_default_autoload_value filters (the size check) run here; a callback that switched blogs refuses.
+		$autoload = self::add_autoload_value( $option, $value, $bytes, null );
+
+		if ( $table !== $wpdb->options ) {
+			return null;
+		}
+
+		try {
+			// Core re-decides only automatic values on update; before 6.6 it keeps the column. The prepared branch comes last:
+			// Plugin Check reads a ternary that ends in a literal as unescaped.
+			$set   = $wpdb->prepare( 'UPDATE %i SET option_value = %s', $table, $bytes );
+			$auto  = ! function_exists( 'wp_determine_option_autoload_value' ) ? '' : $wpdb->prepare( ", autoload = CASE WHEN autoload IN ('auto', 'auto-on', 'auto-off') THEN %s ELSE autoload END", $autoload );
+			$where = $wpdb->prepare( ' WHERE option_name = %s AND CAST(option_value AS BINARY) IN (CAST(%s AS BINARY), CAST(%s AS BINARY))', $option, '', self::bytes( [] ) );
+			// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.NotPrepared -- Compare-and-set over an empty row; the cached copy is dropped below. Each part is prepared above; a failed part sends nothing.
+			$done = is_string( $set ) && is_string( $auto ) && is_string( $where ) && 1 === $wpdb->query( $set . $auto . $where );
+
+			if ( ! $done ) {
+				// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- Insert of an absent row that never replaces one.
+				$done = 1 === $wpdb->query( $wpdb->prepare( 'INSERT IGNORE INTO %i (option_name, option_value, autoload) VALUES (%s, %s, %s)', $table, $option, $bytes, $autoload ) ?? '' );
+			}
+
+			if ( ! $done ) {
+				$now  = OptionRead::of( $option );
+				$done = ! $now->failed && $bytes === $now->bytes;
+			}
+		} finally {
+			self::forget( $option );
+		}
+
+		return $done ? true : null;
 	}
 
 	/**
@@ -389,12 +434,7 @@ final class OptionWriter {
 		$deferred = null !== self::$held;
 
 		if ( ! $deferred ) {
-			$notoptions = wp_cache_get( 'notoptions', 'options' );
-
-			if ( is_array( $notoptions ) && isset( $notoptions[ $option ] ) ) {
-				unset( $notoptions[ $option ] );
-				wp_cache_set( 'notoptions', $notoptions, 'options' );
-			}
+			NotOptions::unlist( [ $option ] );
 		}
 
 		if ( 1 !== $inserted && ! self::landed( $option, $inserted, $serialized, $same_end ) ) {

@@ -206,6 +206,16 @@ final class LanguageRouter {
 		// Flush rewrite rules if the flag is set (after activation or settings change).
 		add_action( 'init', [ $this, 'maybe_flush_rules' ], 99 );
 
+		// Every rule generation, not only ours, without the visitor's language. Class strings: loaded only when rules generate.
+		add_filter( 'post_rewrite_rules', [ RuleGeneration::class, 'begin' ], PHP_INT_MIN );
+		add_filter( 'pre_update_option_rewrite_rules', [ RuleGeneration::class, 'gate' ], PHP_INT_MAX );
+		add_action( 'generate_rewrite_rules', [ RuleGeneration::class, 'root_rules' ], PHP_INT_MIN );
+
+		// Before core's priority-10 check of a saved or deleted page against the base.
+		add_action( 'wp_after_insert_post', [ RuleGeneration::class, 'assert_base' ], 9, 0 );
+		add_action( 'after_delete_post', [ RuleGeneration::class, 'assert_base' ], 9, 0 );
+		add_action( 'perflocale_rules_repair', [ RuleProof::class, 'verify' ] );
+
 		// Browser-language redirect. Priority 9 + index in `redirect_priority_order`, so the owner's first
 		// method runs first and stays clear of core's template_redirect hooks. Mirror in GeoRedirect.
 		if ( (bool) $this->settings->get( 'redirect_browser_lang', false ) ) {
@@ -1131,7 +1141,7 @@ final class LanguageRouter {
 		if ( $url_mode === 'subdomain' ) {
 			$slug = $this->detect_from_subdomain( $slug_map );
 		} elseif ( $url_mode === 'domain' ) {
-			$slug = $this->detect_from_domain( $slug_map );
+			$slug = $this->detect_from_domain();
 		} elseif ( $url_mode === 'query' ) {
 			$slug = $this->detect_from_query_param( $slug_map );
 		} else {
@@ -1187,12 +1197,14 @@ final class LanguageRouter {
 			return null;
 		}
 
-		$request_path = (string) wp_parse_url(
-			esc_url_raw( wp_unslash( (string) ( $_SERVER['REQUEST_URI'] ?? '' ) ) ),
-			PHP_URL_PATH
-		);
+		$uri = $_SERVER['REQUEST_URI'] ?? null; // phpcs:ignore WordPress.Security.ValidatedSanitizedInput -- Compared, never output.
 
-		if ( ! str_contains( $request_path, '/wc/store/' ) ) {
+		// phpcs:ignore WordPress.Security.NonceVerification -- Presence only; the route core resolves, read as core reads it.
+		$routed = isset( $_POST['rest_route'] ) || isset( $_GET['rest_route'] );
+
+		// An explicit rest_route decides before any path (core's order). Else a cheap case-blind test of the query-stripped
+		// path (decoded: it holds every raw match), then the cold classes judge the path as core's request parsing does.
+		if ( ( ! $routed && ( ! is_string( $uri ) || false === stripos( urldecode( explode( '?', $uri, 2 )[0] ), 'wc/store/' ) ) ) || ! StoreApiNoStore::store_request( $routed ? '' : CorePath::request_path() ) ) {
 			return null;
 		}
 
@@ -1324,7 +1336,7 @@ final class LanguageRouter {
 		}
 
 		if ( $url_mode === 'domain' ) {
-			return $this->detect_from_domain( $slug_map );
+			return $this->detect_from_domain();
 		}
 
 		if ( $url_mode === 'query' ) {
@@ -1692,39 +1704,37 @@ final class LanguageRouter {
 	/**
 	 * Detect language from per-language domain (e.g., example.fr → 'fr').
 	 *
-	 * @param array<string, object> $slug_map Language slug map.
 	 * @return string|null Detected language slug or null.
 	 */
-	private function detect_from_domain( array $slug_map ): ?string {
-		// Strip any :port so a ported HTTP_HOST still matches the (typically
-		// portless) configured domain values - see detect_from_subdomain().
-		$host    = self::normalize_host( sanitize_text_field( wp_unslash( $_SERVER['HTTP_HOST'] ?? '' ) ) );
-		$domains = $this->settings->get_language_domains();
+	private function detect_from_domain(): ?string {
+		require_once __DIR__ . '/HostMap.php';
 
-		// Build a reverse map: domain → slug, port-stripped on both sides so an
-		// admin who entered `example.fr:8443` still matches a ported host.
-		$domain_map = [];
+		return HostMap::hosts()[ self::normalize_host( sanitize_text_field( wp_unslash( $_SERVER['HTTP_HOST'] ?? '' ) ) ) ] ?? null;
+	}
 
-		foreach ( $domains as $slug => $domain ) {
-			$domain = self::normalize_host( (string) $domain );
-
-			if ( $domain !== '' ) {
-				$domain_map[ $domain ] = $slug;
-			}
+	/**
+	 * These languages without, in domain mode, those no host serves.
+	 *
+	 * @param array<int, object> $languages Language rows.
+	 * @return array<int, object>
+	 */
+	public function routable( array $languages ): array {
+		if ( $this->settings->get_url_mode() !== 'domain' ) {
+			return $languages;
 		}
 
-		if ( isset( $domain_map[ $host ] ) && isset( $slug_map[ $domain_map[ $host ] ] ) ) {
-			return $domain_map[ $host ];
-		}
+		require_once __DIR__ . '/HostMap.php';
 
-		// Fallback: if host matches home_url, use default language.
-		$base_host = self::normalize_host( (string) ( wp_parse_url( home_url(), PHP_URL_HOST ) ?? '' ) );
+		return HostMap::routable( $languages );
+	}
 
-		if ( $host === $base_host && self::$default_language !== null ) {
-			return self::$default_language->slug;
-		}
-
-		return null;
+	/**
+	 * Active languages a visitor can reach.
+	 *
+	 * @return array<int, object>
+	 */
+	public function get_routable_languages(): array {
+		return $this->routable( $this->get_active_languages() );
 	}
 
 	/**
@@ -1941,6 +1951,15 @@ final class LanguageRouter {
 			return;
 		}
 
+		// Skip only when the last queued language cookie has this value: the browser keeps the last one. Read from
+		// the queue, not a flag: the redirect sender may withdraw a queued cookie.
+		$queued = preg_grep( '/^Set-Cookie: perflocale_lang=/', headers_list() );
+		$last   = $queued ? end( $queued ) : null;
+
+		if ( is_string( $last ) && str_starts_with( $last, 'Set-Cookie: perflocale_lang=' . $slug . ';' ) ) {
+			return;
+		}
+
 		/** @hook perflocale/cookie_lifetime Filter the language cookie lifetime in days. */
 		$lifetime = (int) apply_filters( 'perflocale/cookie_lifetime', (int) $this->settings->get( 'cookie_lifetime', 365 ) );
 
@@ -1975,6 +1994,9 @@ final class LanguageRouter {
 	/** The detection loop resolves the language FROM it on unprefixed URLs. */
 	private const COOKIE_CONSUMER_DETECTION = 'detection';
 
+	/** The edge worker stops steering on it. */
+	private const COOKIE_CONSUMER_EDGE = 'edge';
+
 	/**
 	 * Which active code path can READ the language cookie.
 	 *
@@ -2007,6 +2029,10 @@ final class LanguageRouter {
 			if ( in_array( 'cookie', $order, true ) || in_array( 'edge_hint', $order, true ) ) {
 				return self::COOKIE_CONSUMER_DETECTION;
 			}
+		}
+
+		if ( $this->settings->edge_integration_enabled() ) {
+			return self::COOKIE_CONSUMER_EDGE;
 		}
 
 		// WooCommerce: the Store API (unprefixed REST base) and EmailTranslation (the classic checkout posts
@@ -2049,18 +2075,14 @@ final class LanguageRouter {
 	}
 
 	/**
-	 * Whether an edge worker may be steering this visitor by language.
+	 * Whether an edge worker may be steering this visitor by language while the integration is off.
 	 *
-	 * Both bundled workers stop steering once they see a perflocale_lang cookie. Strategy A is silent but
-	 * needs `edge_integration_enabled` (its /config endpoint); the header covers a worker with a cached config.
+	 * Both bundled workers stop steering once they see a perflocale_lang cookie. With the integration on the worker
+	 * is a cookie reader (language_cookie_consumer()); the header covers a worker with a cached config.
 	 *
 	 * @return bool
 	 */
 	private function edge_worker_may_steer(): bool {
-		if ( $this->settings->edge_integration_enabled() ) {
-			return true;
-		}
-
 		// Same filter and default detect_from_edge_hint() resolves the header
 		// name with. Never hard-code the name here: an operator who renamed it
 		// would silently lose the exemption and with it the default language.
@@ -2141,12 +2163,11 @@ final class LanguageRouter {
 	 * @return void
 	 */
 	public function maybe_flush_rules(): void {
-		// The row stays, autoloaded, as '0' (a missing row is a query per request). The claim is a compare-and-set,
-		// true for exactly one concurrent claimer, so a busy site does not flush in a herd.
+		// The row stays, autoloaded, as '0' (a missing row is a query per request). Claim, flush and clear: SiteLocaleFlush.
 		$due = get_option( 'perflocale_flush_rules' );
 
-		if ( $due && is_scalar( $due ) && true === \PerfLocale\Database\OptionWriter::compare_and_set( 'perflocale_flush_rules', 0, $due, (string) $due, true ) ) {
-			flush_rewrite_rules();
+		if ( $due && is_scalar( $due ) ) {
+			SiteLocaleFlush::flagged( (string) $due );
 		}
 	}
 

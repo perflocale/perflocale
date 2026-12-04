@@ -54,6 +54,18 @@ final class TermSlugFollow {
 	private static array $messages = [];
 
 	/**
+	 * The language each key's messages name through NAME, resolved when shown (writes may run on the front end).
+	 *
+	 * @var array<string, object>
+	 */
+	private static array $named = [];
+
+	/**
+	 * Stands for the language name in a stored message until it is shown.
+	 */
+	private const NAME = "\u{E000}perflocale-language\u{E000}";
+
+	/**
 	 * Filter rest_pre_insert_{taxonomy}: note whether this REST update of the term also sends perflocale_url_slug.
 	 *
 	 * @param mixed $prepared Term prepared for the database (returned unchanged).
@@ -243,7 +255,9 @@ final class TermSlugFollow {
 	 * @return array<int, string>
 	 */
 	public static function messages( int $term_id ): array {
-		return self::$messages[ self::key( $term_id ) ] ?? [];
+		$key = self::key( $term_id );
+
+		return self::shown( self::$messages[ $key ] ?? [], self::$named[ $key ] ?? null );
 	}
 
 	/**
@@ -260,8 +274,7 @@ final class TermSlugFollow {
 	 */
 	private static function write( string $key, string $taxonomy, int $term_id, int $lang_id, object $lang, string $cur, string $to ): void {
 		$r    = SlugTranslationWrites::write_term_url_slug( $taxonomy, $term_id, $lang_id, $to, false, 3, 200, $cur );
-		$name = $lang->native_name ?? $lang->name ?? $lang->slug ?? '';
-		$name = is_string( $name ) ? $name : '';
+		$name = self::NAME;
 
 		if ( 'conflict' === $r['error'] ) {
 			$holder = get_term( Typed::int( $r['conflict_term_id'] ) );
@@ -275,7 +288,7 @@ final class TermSlugFollow {
 			$msgs = $r['ok'] ? $r['notes'] : [];
 		}
 
-		self::notify( $key, $msgs );
+		self::notify( $key, $msgs, $lang );
 	}
 
 	/**
@@ -299,12 +312,12 @@ final class TermSlugFollow {
 			3,
 			200
 		);
-		$name = $lang->native_name ?? $lang->name ?? $lang->slug ?? '';
-		$name = is_string( $name ) ? $name : '';
+		$name = self::NAME;
+		$key  = self::key( $term_id );
 
 		if ( false === $r ) {
 			/* translators: %s: language name. */
-			self::notify( self::key( $term_id ), [ sprintf( __( 'Language not changed to %s: an import or another URL slug change is running. Try again in a few seconds.', 'perflocale' ), $name ) ] );
+			self::notify( $key, [ sprintf( __( 'Language not changed to %s: an import or another URL slug change is running. Try again in a few seconds.', 'perflocale' ), $name ) ], $lang );
 
 			return false;
 		}
@@ -312,7 +325,7 @@ final class TermSlugFollow {
 		// A failed link write is the caller's false, as without URL slug rows.
 		if ( empty( $r['ok'] ) && $linked ) {
 			/* translators: %s: language name. */
-			self::notify( self::key( $term_id ), array_merge( [ sprintf( __( 'Language not changed to %s: the term\'s URL slug could not move with it.', 'perflocale' ), $name ) ], self::messages( $term_id ) ) );
+			self::notify( $key, array_merge( [ sprintf( __( 'Language not changed to %s: the term\'s URL slug could not move with it.', 'perflocale' ), $name ) ], self::$messages[ $key ] ?? [] ), $lang );
 		}
 
 		return ! empty( $r['ok'] );
@@ -336,8 +349,7 @@ final class TermSlugFollow {
 		}
 
 		$r    = SlugTranslationWrites::move_term_url_slug( $term->taxonomy, $term_id, $old_lang, Typed::int( $lang->id ), $term->slug );
-		$name = $lang->native_name ?? $lang->name ?? $lang->slug ?? '';
-		$name = is_string( $name ) ? $name : '';
+		$name = self::NAME;
 		$held = null !== $r['conflict_term_id'] ? get_term( $r['conflict_term_id'] ) : null;
 		$held = $held instanceof \WP_Term ? $held->name : '#' . Typed::int( $r['conflict_term_id'] );
 
@@ -359,7 +371,7 @@ final class TermSlugFollow {
 			$msgs = $r['ok'] ? $r['notes'] : [];
 		}
 
-		self::notify( self::key( $term_id ), $msgs );
+		self::notify( self::key( $term_id ), $msgs, $lang );
 
 		return $r['ok'];
 	}
@@ -368,15 +380,17 @@ final class TermSlugFollow {
 	 * Messages of a follow or move to the term screen, the Quick Edit row or WP-CLI.
 	 *
 	 * @param string             $key  Pending key.
-	 * @param array<int, string> $msgs Messages.
+	 * @param array<int, string> $msgs Messages; NAME stands for the language's name.
+	 * @param object             $lang The language they name.
 	 * @return void
 	 */
-	private static function notify( string $key, array $msgs ): void {
+	private static function notify( string $key, array $msgs, object $lang ): void {
 		if ( [] === $msgs ) {
 			return;
 		}
 
 		self::$messages[ $key ] = $msgs;
+		self::$named[ $key ]    = $lang;
 
 		// phpcs:ignore WordPress.Security.NonceVerification.Missing -- Read only to pick the notice channel; core checked the nonce.
 		$action  = isset( $_POST['action'] ) && is_string( $_POST['action'] ) ? sanitize_key( $_POST['action'] ) : '';
@@ -384,12 +398,29 @@ final class TermSlugFollow {
 
 		// MetaBox::maybe_show_language_save_error() shows it on the term screen the form redirects to.
 		if ( 'editedtag' === $action && $user_id > 0 ) {
-			set_transient( 'perflocale_lang_save_error_' . $user_id, implode( ' ', $msgs ), 60 );
+			set_transient( 'perflocale_lang_save_error_' . $user_id, implode( ' ', self::shown( $msgs, $lang ) ), 60 );
 		} elseif ( defined( 'WP_CLI' ) && WP_CLI && class_exists( '\WP_CLI' ) ) {
-			foreach ( $msgs as $msg ) {
+			foreach ( self::shown( $msgs, $lang ) as $msg ) {
 				\WP_CLI::warning( $msg );
 			}
 		}
+	}
+
+	/**
+	 * Messages as shown: NAME becomes the language's name in the admin's language (loads LanguageLabel only then).
+	 *
+	 * @param array<int, string> $msgs Messages.
+	 * @param object|null        $lang The language they name.
+	 * @return array<int, string>
+	 */
+	private static function shown( array $msgs, ?object $lang ): array {
+		if ( null === $lang || ! str_contains( implode( '', $msgs ), self::NAME ) ) {
+			return $msgs;
+		}
+
+		$name = \PerfLocale\Admin\LanguageLabel::get( $lang );
+
+		return array_map( static fn( string $m ): string => str_replace( self::NAME, $name, $m ), $msgs );
 	}
 
 	/**

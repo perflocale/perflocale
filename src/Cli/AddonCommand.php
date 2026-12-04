@@ -533,14 +533,13 @@ final class AddonCommand {
 		}
 
 		$registry = Plugin::get_instance()->has( 'addon_registry' )
-			? Plugin::get_instance()->get( 'addon_registry' )
+			? Plugin::get_instance()->addon_registry()
 			: null;
 
-		if ( ! $registry ) {
-			\WP_CLI::error( 'Addon registry unavailable.' );
+		// One error call for both refusals (an unavailable registry, or a change that did not land).
+		if ( ! $registry || ! $registry->reset_quarantine( $id ) ) {
+			\WP_CLI::error( $registry ? "Nothing was changed for '{$id}': another request is changing the add-on boot records, or they could not be read. Try again." : 'Addon registry unavailable.' );
 		}
-
-		$registry->reset_quarantine( $id );
 
 		\WP_CLI::success( "Failure counter cleared for '{$id}'. The addon will retry boot on the next request." );
 	}

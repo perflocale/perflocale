@@ -100,7 +100,7 @@ final class TermMetaBox {
 				'<option value="' . esc_attr( $lang->slug ) . '"' . selected( $default && $default->slug === $lang->slug, true, false ) . '>',
 				$option_allowed
 			);
-			echo esc_html( ( $lang->native_name ?? $lang->name ?? '' ) ?: ( $lang->name ?? '' ) );
+			echo esc_html( LanguageLabel::get( $lang ) );
 			echo '</option>';
 		}
 
@@ -151,7 +151,7 @@ final class TermMetaBox {
 			// Left: badge + name.
 			echo '<div class="perflocale-mb__lang">';
 			echo '<span class="perflocale-mb__badge">' . esc_html( \PerfLocale\Helper::format_locale_as_bcp47( $lang->slug ) ) . '</span>';
-			echo '<span class="perflocale-mb__name">' . esc_html( ( $lang->native_name ?? $lang->name ?? '' ) ?: ( $lang->name ?? '' ) ) . '</span>';
+			echo '<span class="perflocale-mb__name">' . esc_html( LanguageLabel::get( $lang ) ) . '</span>';
 			echo '</div>';
 
 			// Right: action.
@@ -216,7 +216,7 @@ final class TermMetaBox {
 				'<option value="' . esc_attr( $lang->slug ) . '"' . selected( $term_lang && $term_lang->slug === $lang->slug, true, false ) . '>',
 				$option_allowed
 			);
-			echo esc_html( ( $lang->native_name ?? $lang->name ?? '' ) ?: ( $lang->name ?? '' ) );
+			echo esc_html( LanguageLabel::get( $lang ) );
 			echo '</option>';
 		}
 

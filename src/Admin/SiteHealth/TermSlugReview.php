@@ -74,7 +74,7 @@ final class TermSlugReview {
 		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
 		$rows   = $wpdb->get_results(
 			$wpdb->prepare(
-				"SELECT st.object_id, st.object_subtype, st.slug, t.slug AS db_slug, t.name, g.slug AS lang, g.name AS lang_name
+				"SELECT st.object_id, st.object_subtype, st.slug, t.slug AS db_slug, t.name, g.slug AS lang, g.locale AS lang_locale, g.name AS lang_name
 				FROM %i st
 				INNER JOIN %i l ON l.type = 'term' AND l.object_id = st.object_id AND l.language_id = st.language_id
 				INNER JOIN %i t ON t.term_id = st.object_id
@@ -153,7 +153,7 @@ final class TermSlugReview {
 			$link   = get_edit_term_link( Typed::int( $r['object_id'] ?? 0 ), Typed::str( $r['object_subtype'] ?? '' ) );
 			$name   = esc_html( Typed::str( $r['name'] ?? '' ) );
 			$items .= '<li>' . ( is_string( $link ) && '' !== $link ? '<a href="' . esc_url( $link . '#perflocale_url_slug' ) . '">' . $name . '</a>' : $name )
-				. ' (' . esc_html( Typed::str( $r['lang_name'] ?? '' ) ) . '): '
+				. ' (' . esc_html( self::language( $r, 'lang' ) ) . '): '
 				/* translators: 1: URL slug, 2: Slug. */
 				. sprintf( esc_html__( 'URL slug %1$s, Slug %2$s', 'perflocale' ), '<code>' . esc_html( urldecode( Typed::str( $r['slug'] ?? '' ) ) ) . '</code>', '<code>' . esc_html( urldecode( Typed::str( $r['db_slug'] ?? '' ) ) ) . '</code>' ) . '</li>';
 		}
@@ -176,11 +176,11 @@ final class TermSlugReview {
 	 *
 	 * @param \wpdb  $wpdb Database.
 	 * @param string $st   slug_translations table.
-	 * @return list<array{0: int, 1: string, 2: string, 3: int, 4: string}> Term id, taxonomy, slug, holder id, language name.
+	 * @return list<array{0: int, 1: string, 2: string, 3: int, 4: array{lang_slug: string, lang_locale: string, lang_name: string}}> Term id, taxonomy, slug, holder id, language.
 	 */
 	private static function hidden( \wpdb $wpdb, string $st ): array {
 		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
-		$shown = Typed::rows( $wpdb->get_results( $wpdb->prepare( "SELECT st.object_id, st.object_subtype, st.language_id, st.slug, g.name AS lang_name FROM %i st INNER JOIN %i t ON t.term_id = st.object_id INNER JOIN %i g ON g.id = st.language_id LEFT JOIN %i l ON l.type = 'term' AND l.object_id = st.object_id WHERE st.object_type = 'term' AND ( l.id IS NULL OR l.language_id = st.language_id ) ORDER BY st.id LIMIT %d", $st, $wpdb->terms, Schema::table( 'languages' ), Schema::table( 'translation_links' ), self::CAP ), ARRAY_A ) );
+		$shown = Typed::rows( $wpdb->get_results( $wpdb->prepare( "SELECT st.object_id, st.object_subtype, st.language_id, st.slug, g.slug AS lang_slug, g.locale AS lang_locale, g.name AS lang_name FROM %i st INNER JOIN %i t ON t.term_id = st.object_id INNER JOIN %i g ON g.id = st.language_id LEFT JOIN %i l ON l.type = 'term' AND l.object_id = st.object_id WHERE st.object_type = 'term' AND ( l.id IS NULL OR l.language_id = st.language_id ) ORDER BY st.id LIMIT %d", $st, $wpdb->terms, Schema::table( 'languages' ), Schema::table( 'translation_links' ), self::CAP ), ARRAY_A ) );
 		$by    = [];
 		$has   = [];
 
@@ -202,7 +202,7 @@ final class TermSlugReview {
 				$holder = $by[ $lang . '|' . Typed::str( $t['taxonomy'] ?? '' ) . '|' . SlugTranslationWrites::fold( Typed::str( $t['slug'] ?? '' ) ) ] ?? null;
 
 				if ( null !== $holder && Typed::int( $holder['object_id'] ?? 0 ) !== $id && ! isset( $has[ $id . '|' . $lang ] ) ) {
-					$out[] = [ $id, Typed::str( $t['taxonomy'] ?? '' ), Typed::str( $t['slug'] ?? '' ), Typed::int( $holder['object_id'] ?? 0 ), Typed::str( $holder['lang_name'] ?? '' ) ];
+					$out[] = [ $id, Typed::str( $t['taxonomy'] ?? '' ), Typed::str( $t['slug'] ?? '' ), Typed::int( $holder['object_id'] ?? 0 ), [ 'lang_slug' => Typed::str( $holder['lang_slug'] ?? '' ), 'lang_locale' => Typed::str( $holder['lang_locale'] ?? '' ), 'lang_name' => Typed::str( $holder['lang_name'] ?? '' ) ] ];
 				}
 			}
 		}
@@ -211,9 +211,20 @@ final class TermSlugReview {
 	}
 
 	/**
+	 * A row's language as the admin's language names it (the stored name only without a standard one).
+	 *
+	 * @param array<string, mixed> $row  Query row with the language's slug, lang_locale and lang_name.
+	 * @param string               $slug Column of the slug.
+	 * @return string
+	 */
+	private static function language( array $row, string $slug ): string {
+		return \PerfLocale\Admin\LanguageLabel::get( (object) [ 'slug' => Typed::str( $row[ $slug ] ?? '' ), 'locale' => Typed::str( $row['lang_locale'] ?? '' ), 'name' => Typed::str( $row['lang_name'] ?? '' ) ] );
+	}
+
+	/**
 	 * The hidden terms as a list.
 	 *
-	 * @param list<array{0: int, 1: string, 2: string, 3: int, 4: string}> $hidden Rows of hidden().
+	 * @param list<array{0: int, 1: string, 2: string, 3: int, 4: array{lang_slug: string, lang_locale: string, lang_name: string}}> $hidden Rows of hidden().
 	 * @return string HTML.
 	 */
 	private static function hidden_html( array $hidden ): string {
@@ -224,7 +235,7 @@ final class TermSlugReview {
 			$other  = get_term( $holder, $taxonomy );
 			$link   = get_edit_term_link( $id, $taxonomy );
 			$name   = esc_html( $term instanceof \WP_Term ? $term->name : '#' . $id );
-			$items .= '<li>' . ( is_string( $link ) && '' !== $link ? '<a href="' . esc_url( $link . '#perflocale_url_slug' ) . '">' . $name . '</a>' : $name ) . ' (' . esc_html( $lang ) . '): '
+			$items .= '<li>' . ( is_string( $link ) && '' !== $link ? '<a href="' . esc_url( $link . '#perflocale_url_slug' ) . '">' . $name . '</a>' : $name ) . ' (' . esc_html( self::language( $lang, 'lang_slug' ) ) . '): '
 				/* translators: 1: Slug, 2: name of the other term. */
 				. sprintf( esc_html__( 'Slug %1$s is the URL slug of %2$s', 'perflocale' ), '<code>' . esc_html( urldecode( $slug ) ) . '</code>', esc_html( $other instanceof \WP_Term ? $other->name : '#' . $holder ) ) . '</li>';
 		}

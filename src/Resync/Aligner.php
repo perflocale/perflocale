@@ -134,6 +134,13 @@ final class Aligner {
 	private array $translation_flags = [];
 
 	/**
+	 * Translation block path keys paired by position inside a group of two or more blocks of one signature.
+	 *
+	 * @var array<string, true>
+	 */
+	private array $positional = [];
+
+	/**
 	 * Constructor.
 	 *
 	 * @param Segmentation $base        Base.
@@ -166,7 +173,7 @@ final class Aligner {
 		ksort( $run->base_flags, SORT_NATURAL );
 		ksort( $run->translation_flags, SORT_NATURAL );
 
-		return new Alignment( $base, $translation, $run->pairs, $run->unit_pairs, $run->removed, $run->translation_only, $run->base_flags, $run->translation_flags, $run->unsure, $run->carried );
+		return new Alignment( $base, $translation, $run->pairs, $run->unit_pairs, $run->removed, $run->translation_only, $run->base_flags, $run->translation_flags, $run->unsure, $run->carried, $run->positional );
 	}
 
 	/**
@@ -679,7 +686,8 @@ final class Aligner {
 
 	/**
 	 * Resolve the block map to anchors: translation blocks in document order whose canon hash equals an entry's take its
-	 * base block, equal hashes in entry order; a malformed entry or one naming no block of that name is ignored.
+	 * base block, equal hashes in entry order; a malformed entry or one naming no block of that name is ignored. A hash
+	 * anchors only when the map has it as often as the translation (else no block of it can be told apart).
 	 *
 	 * @param array<mixed> $block_map Block map.
 	 * @return void
@@ -718,12 +726,18 @@ final class Aligner {
 		}
 
 		$next = [];
+		$live = [];
+
+		foreach ( $translation_blocks as $t ) {
+			$hash16          = substr( $hashes[ spl_object_id( $t ) ], 0, 16 );
+			$live[ $hash16 ] = ( $live[ $hash16 ] ?? 0 ) + 1;
+		}
 
 		foreach ( $translation_blocks as $t ) {
 			$hash16 = substr( $hashes[ spl_object_id( $t ) ], 0, 16 );
 			$at     = $next[ $hash16 ] ?? 0;
 
-			if ( ! isset( $by_hash[ $hash16 ][ $at ] ) ) {
+			if ( ! isset( $by_hash[ $hash16 ][ $at ] ) || count( $by_hash[ $hash16 ] ) !== $live[ $hash16 ] ) {
 				continue;
 			}
 
@@ -801,11 +815,12 @@ final class Aligner {
 	 *
 	 * @param array<int, BlockNode> $b_nodes Base nodes.
 	 * @param array<int, BlockNode> $t_nodes Translation nodes.
+	 * @param bool                  $guess   Whether the parent pair is a guess (positional or ambiguous).
 	 * @return void
 	 * @phpstan-param list<BlockNode> $b_nodes
 	 * @phpstan-param list<BlockNode> $t_nodes
 	 */
-	private function align_lists( array $b_nodes, array $t_nodes ): void {
+	private function align_lists( array $b_nodes, array $t_nodes, bool $guess = false ): void {
 		$bs = self::elements( $b_nodes, $this->base );
 		$ts = self::elements( $t_nodes, $this->translation );
 
@@ -909,6 +924,8 @@ final class Aligner {
 				$pair_b[ $gap_b[ $k ] ] = $gap_t[ $l ];
 				$pair_t[ $gap_t[ $l ] ] = $gap_b[ $k ];
 			}
+
+			$this->positional( $ts, $tok_b, $tok_t, $gap_t, $lcs );
 		}
 
 		// Leftovers with equal signatures crossed the LCS: the translator moved them. They pair in order per signature.
@@ -918,11 +935,15 @@ final class Aligner {
 		$moved_coarse = [];
 
 		if ( $left_b !== [] && $left_t !== [] ) {
-			foreach ( self::in_order( $left_b, $left_t, $full_b, $full_t ) as [ $i, $j ] ) {
+			$moved = self::in_order( $left_b, $left_t, $full_b, $full_t );
+
+			foreach ( $moved as [ $i, $j ] ) {
 				$pair_b[ $i ]     = $j;
 				$pair_t[ $j ]     = $i;
 				$moved_full[ $i ] = true;
 			}
+
+			$this->positional_pairs( $ts, $left_b, $left_t, $full_b, $full_t, $moved );
 		}
 
 		// A signature with more blocks on one side than on the other, both sides having some, was paired by guess.
@@ -968,6 +989,8 @@ final class Aligner {
 				$moved_coarse[ $left_b[ $k ] ] = true;
 			}
 
+			$this->positional( $ts, $tok_b, $tok_t, $left_t, $lcs );
+
 			$this->guesses( array_intersect_key( $bs, array_flip( $left_b ) ), array_intersect_key( $ts, array_flip( $left_t ) ), [], $pair_t, $coarse_b, $coarse_t, $flag_b, $flag_t );
 		}
 
@@ -985,7 +1008,57 @@ final class Aligner {
 			$this->flag( $ts[ $j ], false );
 		}
 
-		$this->emit( $bs, $ts, $pair_b, $pair_t );
+		$this->emit( $bs, $ts, $pair_b, $pair_t, $guess );
+	}
+
+	/**
+	 * Record the translation blocks of an LCS pass paired by position: their token occurs two or more times on a side.
+	 *
+	 * @param array<int, BlockNode>   $ts    Translation elements.
+	 * @param array<int, int>         $tok_b Base tokens of the pass.
+	 * @param array<int, int>         $tok_t Translation tokens of the pass.
+	 * @param array<int, int>         $idx_t Translation element index per token position.
+	 * @param array<int, array{int, int}> $lcs Token position pairs.
+	 * @return void
+	 * @phpstan-param list<int> $tok_b
+	 * @phpstan-param list<int> $tok_t
+	 * @phpstan-param list<int> $idx_t
+	 * @phpstan-param list<array{int, int}> $lcs
+	 */
+	private function positional( array $ts, array $tok_b, array $tok_t, array $idx_t, array $lcs ): void {
+		$n_b = array_count_values( $tok_b );
+		$n_t = array_count_values( $tok_t );
+
+		foreach ( $lcs as [ $k, $l ] ) {
+			if ( max( $n_b[ $tok_b[ $k ] ] ?? 0, $n_t[ $tok_t[ $l ] ] ?? 0 ) >= 2 ) {
+				$this->positional[ Segmentation::path_key( $ts[ $idx_t[ $l ] ] ) ] = true;
+			}
+		}
+	}
+
+	/**
+	 * Record the translation blocks of an in-order pass paired by position: their signature occurs twice or more on a side.
+	 *
+	 * @param array<int, BlockNode>  $ts     Translation elements.
+	 * @param array<int, int>        $left_b Base indexes of the pass.
+	 * @param array<int, int>        $left_t Translation indexes of the pass.
+	 * @param array<int, string>     $sig_b  Signature per base index.
+	 * @param array<int, string>     $sig_t  Signature per translation index.
+	 * @param array<int, array{int, int}> $pairs Element index pairs.
+	 * @return void
+	 * @phpstan-param list<int> $left_b
+	 * @phpstan-param list<int> $left_t
+	 * @phpstan-param list<array{int, int}> $pairs
+	 */
+	private function positional_pairs( array $ts, array $left_b, array $left_t, array $sig_b, array $sig_t, array $pairs ): void {
+		$n_b = array_count_values( array_map( static fn( int $i ): string => $sig_b[ $i ], $left_b ) );
+		$n_t = array_count_values( array_map( static fn( int $j ): string => $sig_t[ $j ], $left_t ) );
+
+		foreach ( $pairs as [ $i, $j ] ) {
+			if ( max( $n_b[ $sig_b[ $i ] ] ?? 0, $n_t[ $sig_t[ $j ] ] ?? 0 ) >= 2 ) {
+				$this->positional[ Segmentation::path_key( $ts[ $j ] ) ] = true;
+			}
+		}
 	}
 
 	/**
@@ -1240,11 +1313,12 @@ final class Aligner {
 	 * @param array<int, BlockNode> $ts     Translation elements.
 	 * @param array<int, int>       $pair_b Translation index per base index.
 	 * @param array<int, int>       $pair_t Base index per translation index.
+	 * @param bool                  $guess  Whether the parent pair is a guess: every pair below it is recorded positional.
 	 * @return void
 	 * @phpstan-param list<BlockNode> $bs
 	 * @phpstan-param list<BlockNode> $ts
 	 */
-	private function emit( array $bs, array $ts, array $pair_b, array $pair_t ): void {
+	private function emit( array $bs, array $ts, array $pair_b, array $pair_t, bool $guess = false ): void {
 		foreach ( $bs as $i => $b ) {
 			if ( ! isset( $pair_b[ $i ] ) ) {
 				$this->removed[] = $b;
@@ -1254,6 +1328,13 @@ final class Aligner {
 			$t = $ts[ $pair_b[ $i ] ];
 
 			$this->pairs[] = [ $b, $t ];
+
+			// A pair below a guess rests on it: its 1:1 placement proves nothing (unit ambiguity inside one block passes no guess down).
+			if ( $guess ) {
+				$this->positional[ Segmentation::path_key( $t ) ] = true;
+			}
+
+			$below = $guess || isset( $this->positional[ Segmentation::path_key( $t ) ] ) || in_array( self::FLAG_AMBIGUOUS, array_merge( $this->base_flags[ Segmentation::path_key( $b ) ] ?? [], $this->translation_flags[ Segmentation::path_key( $t ) ] ?? [] ), true );
 
 			if ( self::is_list( $b ) && self::is_list( $t ) && ( $b->children === [] ) !== ( $t->children === [] ) ) {
 				$this->cross_shape( $b, $t );
@@ -1279,7 +1360,7 @@ final class Aligner {
 			}
 
 			if ( $b->children !== [] || $t->children !== [] ) {
-				$this->align_lists( $b->children, $t->children );
+				$this->align_lists( $b->children, $t->children, $below );
 			}
 		}
 

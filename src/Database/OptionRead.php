@@ -48,19 +48,20 @@ final class OptionRead {
 			$sql = $wpdb->prepare( 'SELECT option_value FROM %i WHERE option_name = %s LIMIT 1', $wpdb->options, $option );
 		}
 
-		if ( ! is_string( $sql ) || '' === $sql ) {
+		// The rows of this statement only: a cancelled read (earlier rows left) or an error is failed, never absent.
+		$rows = Readback::select( $wpdb, is_string( $sql ) ? $sql : null );
+
+		if ( null === $rows || count( $rows ) > 1 ) {
 			return new self( null, true );
 		}
 
-		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.NotPrepared -- The row itself, past any cache; prepared above.
-		$row = $wpdb->get_var( $sql );
-
-		// An error with a result still proves nothing.
-		if ( '' !== $wpdb->last_error ) {
-			return new self( null, true );
+		if ( [] === $rows ) {
+			return new self( null, false );
 		}
 
-		return new self( is_string( $row ) ? $row : null, false );
+		$bytes = $rows[0]['option_value'] ?? null;
+
+		return is_string( $bytes ) ? new self( $bytes, false ) : new self( null, true );
 	}
 
 	/**

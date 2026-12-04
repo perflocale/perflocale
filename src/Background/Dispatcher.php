@@ -44,7 +44,7 @@ final class Dispatcher {
 	 *
 	 * @param AbstractJob          $job  Job descriptor.
 	 * @param array<string, mixed> $args Worker args.
-	 * @return array{mode: string, job_id?: string, duplicate?: bool, status?: string, updated_at?: int, replaced?: string, result?: array<string,mixed>, error?: string, busy?: bool, elsewhere?: bool}
+	 * @return array{mode: string, job_id?: string, duplicate?: bool, status?: string, updated_at?: int, replaced?: string, result?: array<string,mixed>, error?: string, busy?: bool, elsewhere?: bool, unconfirmed?: bool}
 	 */
 	public static function dispatch( AbstractJob $job, array $args ): array {
 		// The worker re-checks as the stored `created_by`; failing here returns a clean error without enqueueing.
@@ -106,7 +106,7 @@ final class Dispatcher {
 	 *
 	 * @param AbstractJob          $job  Job descriptor.
 	 * @param array<string, mixed> $args Worker args.
-	 * @return array{mode: string, job_id: string, duplicate?: bool, status?: string, updated_at?: int, replaced?: string, elsewhere?: bool}|array{mode: string, error: string, busy?: bool}
+	 * @return array{mode: string, job_id: string, duplicate?: bool, status?: string, updated_at?: int, replaced?: string, elsewhere?: bool}|array{mode: string, error: string, busy?: bool, unconfirmed?: bool}
 	 */
 	public static function enqueue( AbstractJob $job, array $args ): array {
 		if ( ! current_user_can( $job->required_capability_for( $args ) ) || ! $job->holds_also_required() ) {
@@ -118,7 +118,7 @@ final class Dispatcher {
 
 		// The args are stored in the job row, which must not grow by megabytes per call.
 		$encoded = wp_json_encode( $args );
-		$limit   = (int) apply_filters( 'perflocale/jobs/max_args_bytes', self::MAX_ARGS_BYTES );
+		$limit   = \PerfLocale\Util\FilterCount::clamp( apply_filters( 'perflocale/jobs/max_args_bytes', self::MAX_ARGS_BYTES ), self::MAX_ARGS_BYTES, false );
 
 		if ( $encoded === false || strlen( $encoded ) > max( 1024, $limit ) ) {
 			return [
@@ -132,7 +132,7 @@ final class Dispatcher {
 		}
 
 		// Deep nesting fits the size cap but can trip xdebug.max_nesting_level and slows every encode and decode.
-		$max_depth = (int) apply_filters( 'perflocale/jobs/max_args_depth', 20 );
+		$max_depth = \PerfLocale\Util\FilterCount::clamp( apply_filters( 'perflocale/jobs/max_args_depth', 20 ), 20, false );
 		if ( self::array_depth( $args ) > max( 4, $max_depth ) ) {
 			return [
 				'mode'  => 'error',
@@ -220,21 +220,21 @@ final class Dispatcher {
 			$hook   = self::worker_hook( $job->get_type() );
 
 			// INSERT IGNORE on the UNIQUE uuid fails on a collision: three fresh UUIDs, then a hard error, never a reused row.
+			// An unread outcome stops: a fresh uuid could leave this one's row queued with no worker.
 			$job_id  = '';
 			$created = false;
-			for ( $attempt = 0; $attempt < 3; $attempt++ ) {
-				$job_id = wp_generate_uuid4();
-				if ( JobState::create(
+			$outcome = 'taken';
+			for ( $attempt = 0; $attempt < 3 && 'taken' === $outcome; $attempt++ ) {
+				$job_id  = wp_generate_uuid4();
+				$outcome = JobState::insert(
 					$job_id,
 					$job->get_type(),
 					$args,
 					(int) get_current_user_id(),
 					$hook,
 					$runner->get_engine_name()
-				) ) {
-					$created = true;
-					break;
-				}
+				);
+				$created = 'created' === $outcome;
 			}
 		} finally {
 			if ( $admission !== '' ) {
@@ -242,30 +242,27 @@ final class Dispatcher {
 			}
 		}
 
+		// `unconfirmed`: a row may exist (its INSERT ran, the read back failed), so the caller deletes nothing it names.
 		if ( ! $created ) {
 			return [
 				'mode'  => 'error',
-				'error' => __( 'Could not allocate a unique job id after 3 attempts; please retry the operation.', 'perflocale' ),
-			];
+				'error' => 'unknown' === $outcome
+					? __( 'The background job could not be confirmed in the database; please check the Jobs list before you retry.', 'perflocale' )
+					: __( 'Could not allocate a unique job id after 3 attempts; please retry the operation.', 'perflocale' ),
+			] + ( 'unknown' === $outcome ? [ 'unconfirmed' => true ] : [] );
 		}
 
 		// The worker switches to this blog before reading its job row; single site adds no sentinel.
 		$blog_id     = function_exists( 'get_current_blog_id' ) ? (int) get_current_blog_id() : 0;
 		$worker_args = WorkerRegistry::with_blog_sentinel( $args, $blog_id );
 
-		// A runner failure would leave a queued row with no worker event until the stuck sweep: delete it and report now.
+		// A runner error can follow a stored event (a lost reply) that WP-Cron may already have run, so an empty store
+		// proves nothing: the row always stays (the watchdog schedules a queued row that has no event).
 		try {
 			$runner->enqueue( $hook, $worker_args, $job_id );
 		} catch ( \Throwable $e ) {
-			JobState::delete( $job_id );
-			return [
-				'mode'  => 'error',
-				'error' => sprintf(
-					/* translators: %s is the runner's error message. */
-					__( 'Failed to enqueue background job: %s', 'perflocale' ),
-					$e->getMessage()
-				),
-			];
+			unset( $e );
+			JobState::append_log( $job_id, __( 'The scheduler reported an error while this job was queued, but its event may be stored, so the job was kept. If it has no event, the hourly watchdog schedules it again.', 'perflocale' ) );
 		}
 
 		// With DISABLE_WP_CRON the WP-Cron runner needs an external cron, which cannot be probed: say so in the job log.

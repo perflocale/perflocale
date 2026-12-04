@@ -29,13 +29,15 @@ final class ObjectFingerprint {
 	/**
 	 * Fingerprints of objects that exist, by ID. IDs with no object are absent.
 	 *
-	 * @param string          $kind `post`, `term` or `order`.
-	 * @param array<int, int> $ids  Object IDs.
+	 * @param string          $kind   `post`, `term` or `order`.
+	 * @param array<int, int> $ids    Object IDs.
+	 * @param string          $unread Set to the table whose read failed (the rest unread; wpdb answers it as empty), else ''.
 	 * @return array<int, array<int, string>>
 	 */
-	public static function for_ids( string $kind, array $ids ): array {
+	public static function for_ids( string $kind, array $ids, string &$unread = '' ): array {
 		$ids = array_values( array_unique( array_filter( array_map( 'intval', $ids ), static fn( int $id ): bool => $id > 0 ) ) );
-		$out = [];
+		$out    = [];
+		$unread = '';
 
 		if ( [] === $ids ) {
 			return $out;
@@ -50,6 +52,11 @@ final class ObjectFingerprint {
 				// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.InterpolatedNotPrepared, WordPress.DB.PreparedSQLPlaceholders.UnfinishedPrepare, WordPress.DB.PreparedSQLPlaceholders.ReplacementsWrongNumber -- Core table bound with %i; ids bound one %d each.
 				$rows = $wpdb->get_results( $wpdb->prepare( "SELECT ID, post_type, guid, post_name, post_date_gmt FROM %i WHERE ID IN ({$placeholders})", $wpdb->posts, ...$chunk ), ARRAY_A );
 
+				if ( '' !== Typed::str( $wpdb->last_error ) ) {
+					$unread = 'posts';
+					break;
+				}
+
 				foreach ( Typed::rows( $rows ) as $row ) {
 					$out[ Typed::int( $row['ID'] ?? 0 ) ] = [ 'post', Typed::str( $row['post_type'] ?? '' ), self::part( $row['guid'] ?? '' ), self::part( $row['post_name'] ?? '' ), self::part( $row['post_date_gmt'] ?? '' ) ];
 				}
@@ -63,12 +70,22 @@ final class ObjectFingerprint {
 					$rows = $wpdb->get_results( $wpdb->prepare( "SELECT ID AS id, post_type AS type, post_date_gmt AS created FROM %i WHERE ID IN ({$placeholders})", $wpdb->posts, ...$chunk ), ARRAY_A );
 				}
 
+				if ( '' !== Typed::str( $wpdb->last_error ) ) {
+					$unread = ExportItems::hpos() ? 'wc_orders' : 'posts';
+					break;
+				}
+
 				foreach ( Typed::rows( $rows ) as $row ) {
 					$out[ Typed::int( $row['id'] ?? 0 ) ] = [ 'order', Typed::str( $row['type'] ?? '' ), self::part( $row['created'] ?? '' ) ];
 				}
 			} elseif ( 'term' === $kind ) {
 				// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.InterpolatedNotPrepared, WordPress.DB.PreparedSQLPlaceholders.UnfinishedPrepare, WordPress.DB.PreparedSQLPlaceholders.ReplacementsWrongNumber -- Core tables bound with %i; ids bound one %d each.
 				$rows = $wpdb->get_results( $wpdb->prepare( "SELECT t.term_id, tt.taxonomy, t.slug, t.name FROM %i t INNER JOIN %i tt ON tt.term_id = t.term_id WHERE t.term_id IN ({$placeholders}) ORDER BY tt.term_taxonomy_id ASC", $wpdb->terms, $wpdb->term_taxonomy, ...$chunk ), ARRAY_A );
+
+				if ( '' !== Typed::str( $wpdb->last_error ) ) {
+					$unread = 'terms';
+					break;
+				}
 
 				foreach ( Typed::rows( $rows ) as $row ) {
 					$out[ Typed::int( $row['term_id'] ?? 0 ) ] ??= [ 'term', Typed::str( $row['taxonomy'] ?? '' ), self::part( $row['slug'] ?? '' ), self::part( $row['name'] ?? '' ) ];

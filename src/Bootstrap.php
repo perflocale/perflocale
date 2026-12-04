@@ -227,6 +227,11 @@ final class Bootstrap {
 		$write_context = $writer && ( ! Helper::is_rest_request() || Util\RestRead::writes() );
 		self::$writes  = $write_context;
 
+		// Account mails in the recipient's language: a GET page view or REST read sends none; the mail code loads on first use.
+		if ( $write_context || 'POST' === ( $_SERVER['REQUEST_METHOD'] ?? '' ) ) { // phpcs:ignore WordPress.Security.ValidatedSanitizedInput -- Compared with a literal only.
+			Mail\UserMailHooks::register();
+		}
+
 		// Content sync: registered whatever this blog's Sync Fields list holds, since a request
 		// can switch blogs and write there. Booted up front in write contexts, else on the first
 		// write ({@see self::boot_write_services_on_first_write()}).
@@ -660,7 +665,7 @@ final class Bootstrap {
 				if ( class_exists( 'ActionScheduler' ) || class_exists( 'ActionScheduler_Store' ) ) {
 					// Raise AS's 5-minute failure period to STUCK_TIMEOUT so long jobs are not
 					// re-claimed while alive. The filter is store-wide (no action context), so raise
-					// it only while one of our jobs has a live worker; otherwise pass it through.
+					// it only while one of our unsliced jobs has a live worker; otherwise pass it through.
 					add_filter(
 						'action_scheduler_failure_period',
 						static function ( $time_limit ) {

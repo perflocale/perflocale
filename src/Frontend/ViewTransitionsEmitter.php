@@ -91,21 +91,27 @@ final class ViewTransitionsEmitter {
 			return;
 		}
 
-		/**
-		 * Filter the CSS block emitted for View Transitions.
-		 *
-		 * Returning '' disables output.
-		 *
-		 * @hook perflocale/view_transitions/css
-		 * @param string $css Default CSS block.
-		 */
 		$default_css = "@view-transition { navigation: auto; }\n"
 			// Root crossfade timing.
 			. "::view-transition-old(root),::view-transition-new(root){animation-duration:.24s;animation-timing-function:cubic-bezier(.4,0,.2,1);}\n"
 			// Reduced motion: no crossfade (WCAG 2.1 SC 2.3.3).
 			. "@media (prefers-reduced-motion: reduce){::view-transition-old(root),::view-transition-new(root){animation-duration:0s;animation:none;}}\n";
 
+		/**
+		 * Filter the CSS block emitted for View Transitions.
+		 *
+		 * Returning '' disables output. The default is served as a stylesheet file; a changed block is printed inline.
+		 *
+		 * @hook perflocale/view_transitions/css
+		 * @param string $css Default CSS block.
+		 */
 		$css = (string) apply_filters( 'perflocale/view_transitions/css', $default_css );
+
+		if ( $css === $default_css ) {
+			wp_enqueue_style( 'perflocale-view-transitions', VisitorAssets::url( 'assets/css/view-transitions.css' ), [], defined( 'PERFLOCALE_VERSION' ) && is_string( PERFLOCALE_VERSION ) ? PERFLOCALE_VERSION : null );
+
+			return;
+		}
 
 		// Filtered CSS may be untrusted: stripping tags stops a </style> break-out; real CSS has no `<`.
 		$css = wp_strip_all_tags( $css );
@@ -119,7 +125,7 @@ final class ViewTransitionsEmitter {
 		wp_register_style( $handle, false, [], defined( 'PERFLOCALE_VERSION' ) ? PERFLOCALE_VERSION : null );
 		wp_enqueue_style( $handle );
 
-		// No esc_* exists for a stylesheet body (HTML escaping corrupts CSS); the tag strip above guards it.
+		// A site's own CSS from the filter (no file holds it); no esc_* exists for a stylesheet body, the tag strip guards it.
 		wp_add_inline_style( $handle, $css );
 	}
 }

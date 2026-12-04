@@ -79,7 +79,9 @@ final class ResyncNotices {
 		$actions = [];
 
 		foreach ( $view['lines'] as $line ) {
-			$texts[] = $line['text'];
+			if ( '' !== $line['text'] ) {
+				$texts[] = $line['text'];
+			}
 
 			if ( '' !== $line['url'] && count( $actions ) < 4 ) {
 				$actions[] = [
@@ -226,7 +228,11 @@ final class ResyncNotices {
 				$status  = Scalar::str( $item[3] ?? '' );
 				$line    = self::item_line( Scalar::int( $item[1] ?? 0 ), $status, Scalar::int( $item[5] ?? 0 ), Scalar::str( $r['retry'] ?? '' ), Scalar::str( $item[4] ?? '' ) );
 				$lines[] = $line;
-				$warn    = $warn || ! in_array( $status, [ 'applied', 'held', 'held_same', 'unchanged', 'outdated', 'confirmed', 'filled', 'created' ], true );
+				$warn    = $warn || ! in_array( $status, [ 'applied', 'held', 'held_same', 'unchanged', 'outdated', 'confirmed', 'filled', 'created', 'started' ], true );
+
+				if ( 'no_base' === $status && Scalar::int( $item[0] ?? 0 ) > 0 && Scalar::int( $item[2] ?? 0 ) > 0 ) {
+					$lines[] = self::from_now_line( Scalar::int( $item[0] ?? 0 ), Scalar::int( $item[1] ?? 0 ), Scalar::int( $item[2] ?? 0 ) );
+				}
 			}
 
 			if ( [] === $items ) {
@@ -347,7 +353,8 @@ final class ResyncNotices {
 				$html .= '<li>' . esc_html( $line['text'] );
 
 				if ( '' !== $line['url'] ) {
-					$html .= ' <a href="' . esc_url( $line['url'] ) . '"' . ResyncLinks::post_link_attributes( $line['url'] ) . '>' . esc_html( $line['label'] ) . '</a>';
+					// A line that is only an action shows it as a button.
+					$html .= ' <a' . ( '' === $line['text'] ? ' class="button"' : '' ) . ' href="' . esc_url( $line['url'] ) . '"' . ResyncLinks::post_link_attributes( $line['url'] ) . '>' . esc_html( $line['label'] ) . '</a>';
 				}
 
 				$html .= '</li>';
@@ -396,20 +403,11 @@ final class ResyncNotices {
 				)
 			),
 			self::line(
-				$parts
-					? sprintf(
-						/* translators: 1: translations to update, 2: parts reused, 3: parts left in the source language, 4: parts machine translated. */
-						__( 'Translations to update: %1$d. Parts reused: %2$d. Parts left in the source language for a translator: %3$d. Parts machine translated: %4$d.', 'perflocale' ),
-						Scalar::int( $e['proposals'] ?? 0 ),
-						Scalar::int( $e['reused'] ?? 0 ),
-						Scalar::int( $e['left_source'] ?? 0 ),
-						Scalar::int( $e['machine_translated'] ?? 0 )
-					)
-					: sprintf(
-						/* translators: %d: translations to update. */
-						__( 'Translations to update: %d. Parts are not counted in advance for a run this large.', 'perflocale' ),
-						Scalar::int( $e['proposals'] ?? 0 )
-					)
+				sprintf(
+					/* translators: %d: translations to update. */
+					__( 'Translations to update: %d.', 'perflocale' ),
+					Scalar::int( $e['proposals'] ?? 0 )
+				)
 			),
 			self::line(
 				sprintf(
@@ -419,6 +417,24 @@ final class ResyncNotices {
 				)
 			),
 		];
+
+		// One figure per line: the estimate shows as a short list.
+		if ( $parts ) {
+			foreach (
+				[
+					/* translators: %d: parts. */
+					'reused'             => __( 'Parts reused: %d.', 'perflocale' ),
+					/* translators: %d: parts. */
+					'left_source'        => __( 'Parts left in the source language for a translator: %d.', 'perflocale' ),
+					/* translators: %d: parts. */
+					'machine_translated' => __( 'Parts machine translated: %d.', 'perflocale' ),
+				] as $key => $format
+			) {
+				array_splice( $lines, -1, 0, [ self::line( sprintf( $format, Scalar::int( $e[ $key ] ?? 0 ) ) ) ] );
+			}
+		} else {
+			array_splice( $lines, -1, 0, [ self::line( __( 'Parts are not counted in advance for a run this large.', 'perflocale' ) ) ] );
+		}
 
 		$outdated = self::outdated_line( Scalar::int( $e['outdated'] ?? 0 ) );
 
@@ -713,7 +729,9 @@ final class ResyncNotices {
 	 * @return array{text: string, url: string, label: string, action: string}
 	 */
 	private static function item_line( int $language_id, string $status, int $change_id, string $retry, string $reason = '' ): array {
-		$memory = self::memory_text( $status, $reason );
+		$memory = 'unsupported' === $status && str_starts_with( $reason, \PerfLocale\MachineTranslation\BuilderLayout::RESYNC_REASON )
+			? self::builder_text( substr( $reason, strlen( \PerfLocale\MachineTranslation\BuilderLayout::RESYNC_REASON ) ) )
+			: self::memory_text( $status, $reason );
 		$text   = '' !== $memory ? $memory : match ( $status ) {
 			'applied'                                                      => __( 'updated', 'perflocale' ),
 			'held', 'held_same'                                            => __( 'held for review', 'perflocale' ),
@@ -731,6 +749,8 @@ final class ResyncNotices {
 			'needs_estimate'                                               => __( 'not processed: it now needs machine translation, so it needs the estimate first', 'perflocale' ),
 			'mt_unavailable'                                               => __( 'not changed: it needs machine translation, which is not available', 'perflocale' ),
 			'no_base'                                                      => self::no_base_text( $reason ),
+			'started'                                                      => __( 'Content ReSync now tracks changes from this point. Earlier changes were not added. Add them by hand, then save the translation', 'perflocale' ),
+			'has_base'                                                     => __( 'not started: an earlier source version exists to compare with. Use Resync from source', 'perflocale' ),
 			'unsupported', 'compose_error'                                 => __( 'not supported for resync', 'perflocale' ),
 			default                                                        => __( 'not processed; run it again', 'perflocale' ),
 		};
@@ -744,6 +764,9 @@ final class ResyncNotices {
 		} elseif ( 'needs_estimate' === $status && '' !== $retry ) {
 			$url   = $retry;
 			$label = __( 'Show the estimate', 'perflocale' );
+		} elseif ( 'has_base' === $status && '' !== $retry ) {
+			$url   = $retry;
+			$label = __( 'Resync from source', 'perflocale' );
 		}
 
 		$language = self::language_label( $language_id );
@@ -755,24 +778,55 @@ final class ResyncNotices {
 	}
 
 	/**
+	 * The text of a pair refused because a page builder holds its layout.
+	 *
+	 * @param string $builder Builder name.
+	 * @return string
+	 */
+	private static function builder_text( string $builder ): string {
+		/* translators: What happened to a translation, after a language name and a colon (e.g. "Español: ..."); the period follows. 1: page builder name, 2: page builder name. */
+		return sprintf( __( 'not changed: Content ReSync does not update %1$s layouts. Update this translation in %2$s', 'perflocale' ), $builder, $builder );
+	}
+
+	/**
+	 * The "Start from now" offer under a pair with no base.
+	 *
+	 * @param int $source_id      Source id.
+	 * @param int $language_id    Language id.
+	 * @param int $translation_id Translation id.
+	 * @return array{text: string, url: string, label: string, action: string}
+	 */
+	private static function from_now_line( int $source_id, int $language_id, int $translation_id ): array {
+		$url   = add_query_arg(
+			[
+				'action'      => ResyncLinks::FROM_NOW,
+				'source'      => $source_id,
+				'lang'        => $language_id,
+				'translation' => $translation_id,
+			],
+			admin_url( 'admin-post.php' )
+		);
+		/* translators: %s: language name. */
+		$label = sprintf( __( 'Track changes from now (%s)', 'perflocale' ), self::language_label( $language_id ) );
+
+		// The line above it says what the button does.
+		return self::line( '', $url, $label, $label );
+	}
+
+	/**
 	 * The text of a pair with no base to compare with: the next step depends on what is missing.
 	 *
 	 * @param string $reason The pair's reason.
 	 * @return string
 	 */
 	private static function no_base_text( string $reason ): string {
-		if ( 'no_revisions' === $reason ) {
-			/* translators: What happened to a translation, after a language name and a colon (e.g. "Español: ..."); the period follows. */
-			return __( 'the source keeps no revisions, so its changes cannot be worked out and nothing was changed. Update the translation by hand', 'perflocale' );
-		}
-
 		if ( 'unsaved_draft' === $reason ) {
 			/* translators: What happened to a translation, after a language name and a colon (e.g. "Español: ..."); the period follows. */
 			return __( 'this draft has never been saved, so the source text it was copied from is unknown and nothing was changed. Save it once, then resync; source changes made before that save must be added by hand', 'perflocale' );
 		}
 
-		/* translators: What happened to a translation, after a language name and a colon (e.g. "Español: ..."); the period follows. */
-		return __( 'no revision of the source is old enough to compare with, so nothing was changed. Save the source, then update the translation by hand and save it', 'perflocale' );
+		/* translators: What happened to a translation, after a language name and a colon (e.g. "Deutsch: ..."); the period follows. "Track changes from now" and "Resync from source" are button names. */
+		return __( 'Content ReSync has nothing to compare with yet, so nothing was changed. Bring this translation up to date by hand once, then choose Track changes from now. After that, Resync from source brings over the changes made to the original', 'perflocale' );
 	}
 
 	/**
@@ -979,7 +1033,7 @@ final class ResyncNotices {
 	}
 
 	/**
-	 * A language's name as notices and the Review screen show it: native name, else name, else slug.
+	 * A language's name as notices and the Review screen show it: the name in the admin's language.
 	 *
 	 * @param int $language_id Language.
 	 * @return string
@@ -992,10 +1046,7 @@ final class ResyncNotices {
 			return sprintf( __( 'Language %d', 'perflocale' ), $language_id );
 		}
 
-		$native = Scalar::str( Scalar::prop( $language, 'native_name' ) );
-		$name   = Scalar::str( Scalar::prop( $language, 'name' ) );
-
-		return '' !== $native ? $native : ( '' !== $name ? $name : Scalar::str( Scalar::prop( $language, 'slug' ) ) );
+		return LanguageLabel::get( $language );
 	}
 
 	/**

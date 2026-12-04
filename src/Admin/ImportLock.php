@@ -348,7 +348,9 @@ final class ImportLock {
 	 * @return bool
 	 */
 	private static function option_lock_held(): bool {
-		return Lock::seconds_remaining( self::OPTION_LOCK ) > 0 || '' !== Typed::wpdb()->last_error;
+		$left = Lock::remaining( self::OPTION_LOCK );
+
+		return null === $left || $left > 0;
 	}
 
 	/**

@@ -50,7 +50,11 @@ final class Proposal {
 	 * @phpstan-param list<string> $edited_fields
 	 * @phpstan-param list<string> $flags
 	 * @phpstan-param list<list<string>> $block_map
+	 * @param array<int, Unit>               $person_removed The units outside blocks of a sticky pair the proposal removes ({@see PersonBlocks::removed()}).
 	 * @phpstan-param list<int> $person_units
+	 * @phpstan-param list<Unit> $person_removed
+	 * @param array<int, string>             $withheld      On a guarded proposal: 'title', 'excerpt' and the field keys whose source change it leaves out.
+	 * @phpstan-param list<string> $withheld
 	 */
 	public function __construct(
 		public readonly string $status,
@@ -69,6 +73,8 @@ final class Proposal {
 		public readonly bool $one_to_one = false,
 		public readonly bool $reordered = false,
 		public readonly int $person_changed = 0,
-		public readonly array $person_units = []
+		public readonly array $person_units = [],
+		public readonly array $person_removed = [],
+		public readonly array $withheld = []
 	) {}
 }

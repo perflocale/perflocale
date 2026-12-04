@@ -13,21 +13,41 @@
  * It is printed in every mode so a save keeps the stored domains.
  *
  * URL & Routing tab: the GeoIP rows (`.perflocale-geo-field`) follow the
- * GeoIP checkbox (`#perflocale-geo-enabled`).
+ * GeoIP checkbox (`#perflocale-geo-enabled`); the Database File row
+ * (`.perflocale-geo-db-field`) also needs that provider selected.
  *
  * Export & Import tab: "Select All" (`#perflocale-export-all`) ticks or
  * clears every export section, and follows them when they change.
  *
- * URL & Routing > URL Bases, "Stop redirecting old addresses": "Select All"
- * (`#perflocale-ub-forget-all`) is shown and ticks or clears every row; without
- * this script it stays hidden and each row is ticked on its own. The import
- * form's upload in pieces is the first function below.
+ * URL & Routing > URL Bases, "Old addresses that still redirect": a row's Stop
+ * redirecting button asks to confirm (its data-perflocale-confirm question) and
+ * sends the confirmation; without this script the server asks instead.
+ *
+ * An old Content ReSync link and the import form's upload in pieces are the
+ * first two functions below. The tab strip ("More" menu) is in admin-actions.js.
  *
  * Translation tab: the three bulk tools are the last function below.
  *
  * Clipboard / confirm / submit-busy handlers for data-perflocale-* attrs
  * live in admin-actions.js (delegated, loaded on every plugin admin page).
  */
+
+/*
+ * An old link to the Content ReSync heading (#perflocale-content-resync): open its subtab.
+ */
+( function () {
+	'use strict';
+
+	if ( typeof document === 'undefined' || ! document.getElementById || ! window.location || ! window.location.hash ) {
+		return;
+	}
+
+	var target = document.getElementById( window.location.hash.slice( 1 ) );
+
+	if ( target && target.classList && target.classList.contains( 'perflocale-subtabs__item' ) && ! target.classList.contains( 'is-active' ) ) {
+		window.location.replace( target.href );
+	}
+}() );
 
 /*
  * Export & Import tab: data import upload in pieces. A file that PHP accepts
@@ -421,14 +441,21 @@
 			return;
 		}
 
+		var provider = document.getElementById( 'perflocale-geo-provider' );
+
 		function toggle() {
 			var on = geo.checked;
+			var file = on && !! provider && provider.value === 'local_mmdb';
 			document.querySelectorAll( '.perflocale-geo-field' ).forEach( function ( tr ) {
-				tr.hidden = ! on;
+				var db = ( ' ' + ( tr.getAttribute( 'class' ) || '' ) + ' ' ).indexOf( ' perflocale-geo-db-field ' ) !== -1;
+				tr.hidden = db ? ! file : ! on;
 			} );
 		}
 
 		geo.addEventListener( 'change', toggle );
+		if ( provider ) {
+			provider.addEventListener( 'change', toggle );
+		}
 		toggle();
 
 		return toggle;
@@ -457,30 +484,27 @@
 		} );
 	}
 
-	function syncUrlBasesForgetAll() {
-		var allCb = document.getElementById( 'perflocale-ub-forget-all' );
-		var boxes = document.querySelectorAll( 'input[name="ub_forget_entries[]"]' );
+	function confirmUrlBasesStop() {
+		document.querySelectorAll( 'button[data-perflocale-confirm]' ).forEach( function ( btn ) {
+			btn.addEventListener( 'click', function ( e ) {
+				var form = btn.form;
+				var input;
 
-		if ( ! allCb || ! boxes.length ) {
-			return;
-		}
+				if ( ! form || ! window.confirm( btn.getAttribute( 'data-perflocale-confirm' ) || '' ) ) {
+					e.preventDefault();
+					return;
+				}
 
-		allCb.parentNode.hidden = false;
+				input = form.querySelector( 'input[name="ub_forget_confirm"]' );
 
-		allCb.addEventListener( 'change', function () {
-			boxes.forEach( function ( cb ) {
-				cb.checked = allCb.checked;
-			} );
-		} );
+				if ( ! input ) {
+					input       = document.createElement( 'input' );
+					input.type  = 'hidden';
+					input.name  = 'ub_forget_confirm';
+					form.appendChild( input );
+				}
 
-		boxes.forEach( function ( cb ) {
-			cb.addEventListener( 'change', function () {
-				var ticked = [].filter.call( boxes, function ( c ) {
-					return c.checked;
-				} ).length;
-
-				allCb.checked       = ticked === boxes.length;
-				allCb.indeterminate = ticked > 0 && ticked < boxes.length;
+				input.value = '1';
 			} );
 		} );
 	}
@@ -489,7 +513,7 @@
 		var appliers = [ syncDisplayRows(), syncDomainConfig(), syncGeoFields() ].filter( Boolean );
 
 		syncExportSelectAll();
-		syncUrlBasesForgetAll();
+		confirmUrlBasesStop();
 
 		if ( ! appliers.length ) {
 			return;

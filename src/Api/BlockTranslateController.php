@@ -77,6 +77,10 @@ final class BlockTranslateController extends RestController {
 						'type'     => 'array',
 						'items'    => [ 'type' => 'integer' ],
 					],
+					// Optional name of the block the answer is written to; another block at the path is refused (409).
+					'block_name'     => [
+						'type' => 'string',
+					],
 					// Target language slug; the source language comes from the source post.
 					'target_lang'    => [
 						'required' => true,
@@ -193,7 +197,11 @@ final class BlockTranslateController extends RestController {
 		$texts_param = $request->get_param( 'texts' );
 		$source_lang = sanitize_key( (string) $request->get_param( 'source_lang' ) );
 		$target_lang = sanitize_key( (string) $request->get_param( 'target_lang' ) );
-		$provider_id = sanitize_key( (string) $request->get_param( 'provider' ) );
+		$provider_id = $this->requested_provider( $request );
+
+		if ( $provider_id instanceof \WP_Error ) {
+			return $provider_id;
+		}
 
 		// Batch mode for a non-empty `texts` array; anything else falls back to the single-text path.
 		$is_batch = is_array( $texts_param ) && count( $texts_param ) > 0;
@@ -243,9 +251,11 @@ final class BlockTranslateController extends RestController {
 		// The edited post: password-protected is sent unless the perflocale/mt/send_password_protected filter refuses it.
 		$post_id_param = $request->get_param( 'post_id' );
 		$post_id       = is_numeric( $post_id_param ) ? absint( $post_id_param ) : 0;
+		$gate_id       = 0;
 
 		if ( $post_id > 0 && current_user_can( 'edit_post', $post_id ) ) {
-			$edited = get_post( $post_id );
+			$edited  = get_post( $post_id );
+			$gate_id = $edited instanceof \WP_Post ? $post_id : 0;
 
 			if ( $edited instanceof \WP_Post && ! TranslationService::may_send_post( $edited, 'editor' ) ) {
 				return $this->error( 'password_protected', TranslationService::password_protected_skip_message(), 403 );
@@ -376,7 +386,7 @@ final class BlockTranslateController extends RestController {
 		$limited = $this->enforce_rate_limit( get_current_user_id() );
 
 		if ( $limited instanceof \WP_Error ) {
-			return $limited;
+			return self::paced( $limited );
 		}
 
 		// Single text only: a pre_translate_lookup hit answers before TranslationService and its providers are built.
@@ -398,6 +408,10 @@ final class BlockTranslateController extends RestController {
 			$plugin->get( 'settings' ),
 			$plugin->get( 'cache' )
 		);
+		// The actor's own text: cleaned unless they may post unfiltered HTML; with a post, that post's row is checked too.
+		$ungate       = \PerfLocale\MachineTranslation\SendGate::open( \PerfLocale\MachineTranslation\SendOrigin::typed( 'editor', $gate_id ) );
+		$batch_result = [];
+		$translated   = '';
 
 		try {
 			// The caps above hold for what is sent, after shortcode placeholders and provider filters.
@@ -418,7 +432,9 @@ final class BlockTranslateController extends RestController {
 				$translated = AbstractProvider::with_send_cap( self::MAX_INPUT_LENGTH, fn() => $service->translate_text( $text, $source_lang, $target_lang, $provider_id, true ) );
 			}
 		} catch ( \Throwable $e ) {
-			return $this->error( 'translation_failed', $e->getMessage(), \PerfLocale\MachineTranslation\AbstractProvider::rest_status( $e ) );
+			return self::paced( self::provider_error( 'translation_failed', $e ) );
+		} finally {
+			$ungate();
 		}
 
 		if ( $is_batch ) {
@@ -462,17 +478,17 @@ final class BlockTranslateController extends RestController {
 	}
 
 	/**
-	 * Walk a parsed-block tree to the position given by `$path`.
+	 * Walk a parsed-block tree to the position given by `$path`, counted as the editor counts (BlockAttributeSource::editor_blocks()).
 	 *
-	 * [3, 1, 2] is top-level block 3, inner block 1, inner block 2; null when a step is out of range.
+	 * [3, 1, 2] is top-level block 3, inner block 1, inner block 2; null when a step is out of range or a classic chunk.
 	 *
 	 * @param array<int, array<string, mixed>> $blocks Result of parse_blocks().
 	 * @param int[]                            $path Index path from root to target.
-	 * @return array<string, mixed>|null
+	 * @return array<mixed>|null
 	 */
 	private function walk_block_path( array $blocks, array $path ): ?array {
 		$node    = null;
-		$current = $this->filter_real_blocks( $blocks );
+		$current = BlockAttributeSource::editor_blocks( $blocks, true );
 
 		foreach ( $path as $idx ) {
 			$idx = (int) $idx;
@@ -483,7 +499,7 @@ final class BlockTranslateController extends RestController {
 
 			$node    = $current[ $idx ];
 			$current = isset( $node['innerBlocks'] ) && is_array( $node['innerBlocks'] )
-				? $this->filter_real_blocks( $node['innerBlocks'] )
+				? BlockAttributeSource::editor_blocks( $node['innerBlocks'], false )
 				: [];
 		}
 
@@ -491,27 +507,31 @@ final class BlockTranslateController extends RestController {
 	}
 
 	/**
-	 * Drop the whitespace entries parse_blocks() puts between blocks.
+	 * The name the block editor gives a saved block: core's legacy renames, as
+	 * convertLegacyBlockNameAndAttributes() in @wordpress/blocks (api/parser/convert-legacy-block.js, WP 6.4 to 7.2).
 	 *
-	 * The editor's block paths count real blocks only, so the server walk must too.
-	 *
-	 * @param array<int, array<string, mixed>> $blocks
-	 * @return array<int, array<string, mixed>> Re-indexed (0..n-1) array of real blocks.
+	 * @param string $name Saved block name.
+	 * @return string
 	 */
-	private function filter_real_blocks( array $blocks ): array {
-		$out = [];
-
-		foreach ( $blocks as $b ) {
-			$name = $b['blockName'] ?? null;
-
-			if ( $name === null || $name === '' ) {
-				continue;
-			}
-
-			$out[] = $b;
+	private static function editor_block_name( string $name ): string {
+		if ( str_starts_with( $name, 'core/social-link-' ) ) {
+			return 'core/social-link';
 		}
 
-		return $out;
+		if ( str_starts_with( $name, 'core-embed/' ) ) {
+			return 'core/embed';
+		}
+
+		return [
+			'core/cover-image'          => 'core/cover',
+			'core/text'                 => 'core/paragraph',
+			'core/cover-text'           => 'core/paragraph',
+			'core/post-comment-author'  => 'core/comment-author-name',
+			'core/post-comment-content' => 'core/comment-content',
+			'core/post-comment-date'    => 'core/comment-date',
+			'core/comments-query-loop'  => 'core/comments',
+			'core/post-comments'        => 'core/comments',
+		][ $name ] ?? $name;
 	}
 
 	/**
@@ -527,7 +547,11 @@ final class BlockTranslateController extends RestController {
 		$target_post_id = (int) $request->get_param( 'target_post_id' );
 		$block_path     = (array) $request->get_param( 'block_path' );
 		$target_lang    = sanitize_key( (string) $request->get_param( 'target_lang' ) );
-		$provider_id    = sanitize_key( (string) $request->get_param( 'provider' ) );
+		$provider_id    = $this->requested_provider( $request );
+
+		if ( $provider_id instanceof \WP_Error ) {
+			return $provider_id;
+		}
 
 		// Attribute names are camelCase: BlockAttributeSource validates them, sanitize_key() would lower-case them.
 		$source_attrs = array_values( array_filter( (array) $request->get_param( 'source_attrs' ), 'is_string' ) );
@@ -583,6 +607,11 @@ final class BlockTranslateController extends RestController {
 			return $this->error( 'password_protected', TranslationService::password_protected_skip_message(), 403 );
 		}
 
+		// A host document (a form definition) is never sent; this path reads the source without translate_post().
+		if ( \PerfLocale\MachineTranslation\HostDocuments::covers( $source_post->post_type ) ) {
+			return $this->error( 'host_document', \PerfLocale\MachineTranslation\HostDocuments::message(), 403 );
+		}
+
 		// Resolve the source post's language slug for the MT call.
 		$lang_repo    = new \PerfLocale\Database\Repository\LanguageRepository( $plugin->get( 'cache' ) );
 		$default_lang = $lang_repo->get_default();
@@ -612,6 +641,16 @@ final class BlockTranslateController extends RestController {
 				__( 'No matching block at this position in the source post. The source post structure may have diverged from this sibling.', 'perflocale' ),
 				404
 			);
+		}
+
+		// Read as the type the editor parses it to (core converts a legacy name before getBlockType()).
+		$matched_block['blockName'] = self::editor_block_name( (string) ( $matched_block['blockName'] ?? '' ) );
+
+		// The editor names the block it writes to: another block here means the two posts' blocks differ.
+		$block_name = $request->get_param( 'block_name' );
+
+		if ( null !== $block_name && (string) $block_name !== $matched_block['blockName'] ) {
+			return $this->error( 'block_mismatch', __( 'The source post has a different block at this position, so nothing was filled. Check that both posts have the same blocks in the same order.', 'perflocale' ), 409 );
 		}
 
 		$read = BlockAttributeSource::read( $matched_block, $source_attrs );
@@ -692,7 +731,7 @@ final class BlockTranslateController extends RestController {
 		$limited = $this->enforce_rate_limit( get_current_user_id() );
 
 		if ( $limited instanceof \WP_Error ) {
-			return $limited;
+			return self::paced( $limited );
 		}
 
 		// Lookup filter per value, as on the single-text path.
@@ -715,13 +754,19 @@ final class BlockTranslateController extends RestController {
 				$plugin->get( 'cache' )
 			);
 
+			// The stored text of the source: the send gate cleans an untrusted source's text.
+			$sent   = array_values( $pending );
+			$ungate = \PerfLocale\MachineTranslation\SendGate::open( \PerfLocale\MachineTranslation\SendOrigin::post( (int) $source_post->ID, 'editor' ) );
+
 			$names   = array_keys( $pending );
 			$formats = array_map( static fn( string $name ): string => (string) ( $read['formats'][ $name ] ?? BlockAttributeSource::FORMAT_HTML ), $names );
 
 			try {
-				$results = AbstractProvider::with_send_cap( self::MAX_INPUT_LENGTH * 4, fn() => $this->translate_by_format( $service, array_values( $pending ), $formats, $source_lang, $target_lang, $provider_id, $names ) );
+				$results = AbstractProvider::with_send_cap( self::MAX_INPUT_LENGTH * 4, fn() => $this->translate_by_format( $service, $sent, $formats, $source_lang, $target_lang, $provider_id, $names ) );
 			} catch ( \Throwable $e ) {
-				return $this->error( 'translation_failed', $e->getMessage(), \PerfLocale\MachineTranslation\AbstractProvider::rest_status( $e ) );
+				return self::paced( self::provider_error( 'translation_failed', $e ) );
+			} finally {
+				$ungate();
 			}
 
 			foreach ( $names as $i => $name ) {

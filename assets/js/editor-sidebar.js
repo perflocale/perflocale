@@ -12,7 +12,8 @@
 	'use strict';
 
 	var registerPlugin = wp.plugins.registerPlugin;
-	var PluginDocumentSettingPanel = wp.editPost.PluginDocumentSettingPanel;
+	// wp.editor's panel since 6.6; reading wp.editPost's copy there logs a deprecation.
+	var PluginDocumentSettingPanel = ( wp.editor && wp.editor.PluginDocumentSettingPanel ) || wp.editPost.PluginDocumentSettingPanel;
 	var el = wp.element.createElement;
 	var useState = wp.element.useState;
 	var useEffect = wp.element.useEffect;
@@ -111,17 +112,112 @@
 	}
 
 	/**
+	 * Fire perflocale.resync.started for a press that posts a run, before the page leaves.
+	 *
+	 * @param {string} lang Language slug, or 'all'.
+	 */
+	function resyncStarted( lang ) {
+		/**
+		 * @hook perflocale.resync.started
+		 * @kind action
+		 * @since 1.0.8
+		 * @cardinality run
+		 * @fires A press on a Resync link of the Translations panel that posts a run, before the page leaves (synchronous work only): a plain click, or in machine mode the Start beside the panel's inline estimate. Its result ends the run on the editor load after the redirect; a modifier click opens the handler's page and fires nothing.
+		 * @context {EditorContext} context
+		 * @property {?Language} context.targetLanguage The translation to update; null for Resync all translations.
+		 * @example wp.hooks.addAction( 'perflocale.resync.started', 'acme/log', function ( ctx ) {
+		 *     console.log( 'resync', ctx.post.id, ctx.targetLanguage ? ctx.targetLanguage.slug : 'all' );
+		 * } );
+		 */
+		doAction( 'perflocale.resync.started', editorContext( lastRows, {
+			targetLanguage: 'all' === lang ? null : rowLanguageBySlug( lastRows, lang )
+		} ) );
+	}
+
+	/**
+	 * Fire perflocale.resync.estimated for the panel's estimate of a press.
+	 *
+	 * @param {string} lang Language slug, or 'all'.
+	 * @param {Object} data The estimate's answer.
+	 */
+	function resyncEstimated( lang, data ) {
+		var notice = data && data.notice ? data.notice : null;
+
+		/**
+		 * @hook perflocale.resync.estimated
+		 * @kind action
+		 * @since 1.0.8.1
+		 * @cardinality per-response
+		 * @fires Once per estimate the Translations panel receives for Resync from source or Resync all translations, with machine translation as the changed parts, before it shows the estimate or starts a run that sends nothing.
+		 * @context {EditorContext} context
+		 * @property {?Language} context.targetLanguage The translation to update; null for Resync all translations.
+		 * @property {boolean} context.startsAtOnce The run sends nothing, so it starts without a Start.
+		 * @property {string} context.status The estimate's status: info, or warning when Start is refused.
+		 * @property {string} context.message The estimate's text as one string ('' when it starts at once).
+		 * @property {boolean} context.canStart The panel shows Start.
+		 * @example wp.hooks.addAction( 'perflocale.resync.estimated', 'acme/log', function ( ctx ) {
+		 *     console.log( 'resync estimate', ctx.canStart ? 'Start offered' : 'no Start', ctx.message );
+		 * } );
+		 */
+		doAction( 'perflocale.resync.estimated', editorContext( lastRows, {
+			targetLanguage: 'all' === lang ? null : rowLanguageBySlug( lastRows, lang ),
+			startsAtOnce:   !! ( data && 'now' === data.start ),
+			status:         notice ? String( notice.status || '' ) : '',
+			message:        notice ? String( notice.text || '' ) : '',
+			canStart:       !! ( notice && notice.start && notice.start.nonce )
+		} ) );
+	}
+
+	/**
+	 * Post a per-post press: the handler starts it at once or shows its estimate step.
+	 *
+	 * @param {string} lang Language slug, or 'all'.
+	 */
+	function postResync( lang ) {
+		postTo( resyncUrl( lang ), resync.nonce, function() {
+			resyncStarted( lang );
+		} );
+	}
+
+	/**
+	 * The inline estimate of a press (machine mode): `{start: 'now'}`, or `{notice}` with its text and Start.
+	 *
+	 * @param {string} lang Language slug, or 'all'.
+	 * @return {Promise<Object>} The answer's data.
+	 */
+	function fetchEstimate( lang ) {
+		var body = new window.FormData();
+		body.append( 'action', 'perflocale_resync_estimate' );
+		body.append( '_wpnonce', resync.nonce );
+		body.append( 'post', String( config.postId ) );
+		body.append( 'lang', lang );
+
+		return window.fetch( resync.estimate, { method: 'POST', credentials: 'same-origin', body: body } )
+			.then( function( response ) {
+				return response.json();
+			} )
+			.then( function( json ) {
+				if ( ! json || ! json.success || ! json.data ) {
+					throw new Error( 'estimate' );
+				}
+
+				return json.data;
+			} );
+	}
+
+	/**
 	 * A resync link, disabled while the post has unsaved changes (the run
 	 * reads the saved version); disabled, it stays focusable. A plain
-	 * click posts it with the nonce.
+	 * click posts it with the nonce, or calls `onPress` when given.
 	 *
-	 * @param {string}  lang  Language slug, or 'all'.
-	 * @param {string}  label Link text.
-	 * @param {boolean} dirty Unsaved changes.
-	 * @param {string}  extra Extra class.
+	 * @param {string}    lang      Language slug, or 'all'.
+	 * @param {string}    label     Link text.
+	 * @param {boolean}   dirty     Unsaved changes.
+	 * @param {string}    extra     Extra class.
+	 * @param {?Function} [onPress] Handles a plain click instead of posting.
 	 * @return {Object} Element.
 	 */
-	function resyncLink( lang, label, dirty, extra ) {
+	function resyncLink( lang, label, dirty, extra, onPress ) {
 		return el( 'a', {
 			key: 'resync-' + lang,
 			className: 'perflocale-panel-resync' + ( extra ? ' ' + extra : '' ) + ( dirty ? ' is-disabled' : '' ),
@@ -135,23 +231,12 @@
 					ev.preventDefault();
 				} else if ( plainClick( ev ) ) {
 					ev.preventDefault();
-					postTo( resyncUrl( lang ), resync.nonce, function() {
-						/**
-						 * @hook perflocale.resync.started
-						 * @kind action
-						 * @since 1.0.8
-						 * @cardinality run
-						 * @fires A plain click on a Resync link of the Translations panel posts the press, before the page leaves (synchronous work only). Its result ends the run on the editor load after the redirect; a modifier click opens the handler's page and fires nothing.
-						 * @context {EditorContext} context
-						 * @property {?Language} context.targetLanguage The translation to update; null for Resync all translations.
-						 * @example wp.hooks.addAction( 'perflocale.resync.started', 'acme/log', function ( ctx ) {
-						 *     console.log( 'resync', ctx.post.id, ctx.targetLanguage ? ctx.targetLanguage.slug : 'all' );
-						 * } );
-						 */
-						doAction( 'perflocale.resync.started', editorContext( lastRows, {
-							targetLanguage: 'all' === lang ? null : rowLanguageBySlug( lastRows, lang )
-						} ) );
-					} );
+
+					if ( onPress ) {
+						onPress();
+					} else {
+						postResync( lang );
+					}
 				}
 			}
 		}, label );
@@ -434,6 +519,127 @@
 		var busyState = useState( null );
 		var busySlug = busyState[0];
 		var setBusySlug = busyState[1];
+
+		// The resync bar's inline estimate: null, or {lang} plus loading, notice or error.
+		var estimateState = useState( null );
+		var estimate = estimateState[0];
+		var setEstimate = estimateState[1];
+		var estimateTokenRef = useRef( 0 );
+
+		// An unsaved change makes a shown estimate stale.
+		useEffect( function() {
+			if ( isDirty ) {
+				++estimateTokenRef.current;
+				setEstimate( null );
+			}
+		}, [ isDirty ] );
+
+		/**
+		 * The resync bar's press: without machine mode it posts at once; with it, the estimate shows beside Start,
+		 * and a press that sends nothing posts at once.
+		 *
+		 * @param {string} lang Language slug, or 'all'.
+		 */
+		function pressResync( lang ) {
+			if ( ! resync.estimate ) {
+				postResync( lang );
+				return;
+			}
+
+			var myToken = ++estimateTokenRef.current;
+
+			setEstimate( { lang: lang, loading: true } );
+			fetchEstimate( lang ).then( function( data ) {
+				if ( myToken !== estimateTokenRef.current ) {
+					return;
+				}
+
+				resyncEstimated( lang, data );
+
+				if ( 'now' === data.start ) {
+					setEstimate( null );
+					postResync( lang );
+					return;
+				}
+
+				setEstimate( { lang: lang, notice: data.notice || null } );
+			} ).catch( function() {
+				if ( myToken === estimateTokenRef.current ) {
+					setEstimate( { lang: lang, error: true } );
+				}
+			} );
+		}
+
+		/**
+		 * The inline estimate under the resync bar: its text, Start (posts the stored run) and Cancel (hides it).
+		 *
+		 * @return {?Object} Element.
+		 */
+		function estimateBox() {
+			if ( ! estimate || isDirty ) {
+				return null;
+			}
+
+			if ( estimate.loading ) {
+				return el( 'p', { className: 'perflocale-panel-resync-estimate', role: 'status' },
+					el( 'span', { className: 'perflocale-panel-spinner' } ),
+					' ',
+					i18n.estimating || __( 'Estimating...', 'perflocale' )
+				);
+			}
+
+			var notice = estimate.notice;
+			var text = estimate.error || ! notice ? ( i18n.estimateError || __( 'The estimate could not be loaded. Try again.', 'perflocale' ) ) : String( notice.text || '' );
+			var start = notice && notice.start && notice.start.nonce ? notice.start : null;
+			var lang = estimate.lang;
+
+			// The estimate's figures as a list; `text` is the fallback (an error or an older server).
+			var lines = ! estimate.error && notice && Array.isArray( notice.lines ) ? notice.lines : [];
+			var body = lines.length
+				? el( 'div', { 'aria-live': 'polite' },
+					notice.title ? el( 'p', null, el( 'strong', null, String( notice.title ) ) ) : null,
+					el( 'ul', { className: 'perflocale-panel-resync-estimate-lines' }, lines.map( function( line, i ) {
+						return el( 'li', { key: 'line-' + i }, String( line ) );
+					} ) ),
+					notice.refusal ? el( 'p', null, String( notice.refusal ) ) : null
+				)
+				: el( 'p', { 'aria-live': 'polite' }, text );
+
+			return el( 'div', { className: 'perflocale-panel-resync-estimate' },
+				body,
+				( notice && notice.links ? notice.links : [] ).map( function( link, i ) {
+					return el( 'p', { key: 'link-' + i },
+						el( 'a', {
+							href: link.url,
+							onClick: link.nonce ? function( ev ) {
+								ev.preventDefault();
+								postTo( link.url, link.nonce );
+							} : undefined
+						}, link.label )
+					);
+				} ),
+				el( 'p', { className: 'perflocale-panel-resync-estimate-actions' },
+					start ? el( 'button', {
+						type: 'button',
+						className: 'components-button is-primary',
+						onClick: function() {
+							postTo( start.url, start.nonce, function() {
+								resyncStarted( lang );
+							} );
+						}
+					}, start.label || i18n.start || __( 'Start', 'perflocale' ) ) : null,
+					start ? ' ' : null,
+					el( 'button', {
+						type: 'button',
+						className: 'components-button is-secondary',
+						onClick: function() {
+							++estimateTokenRef.current;
+							setEstimate( null );
+						}
+					}, i18n.cancel || __( 'Cancel', 'perflocale' ) )
+				)
+			);
+		}
 
 		// In-flight request token shared across every fetchTranslations()
 		// call site (mount, post-assign, post-publish, etc.). When a new
@@ -751,7 +957,7 @@
 				},
 					el( 'div', { className: 'perflocale-panel-row__info' },
 						el( 'span', { className: 'perflocale-panel-badge' }, lang.bcp47 || lang.slug.toUpperCase() ),
-						el( 'span', { className: 'perflocale-panel-name' }, lang.native_name || lang.name )
+						el( 'span', { className: 'perflocale-panel-name' }, lang.label || lang.native_name || lang.name )
 					),
 					el( 'div', { className: 'perflocale-panel-row__action' }, actionEl )
 				);
@@ -798,7 +1004,7 @@
 			},
 				el( 'div', { className: 'perflocale-panel-row__info' },
 					el( 'span', { className: 'perflocale-panel-badge' }, lang.bcp47 || lang.slug.toUpperCase() ),
-					el( 'span', { className: 'perflocale-panel-name' }, lang.native_name || lang.name )
+					el( 'span', { className: 'perflocale-panel-name' }, lang.label || lang.native_name || lang.name )
 				),
 				el( 'div', { className: 'perflocale-panel-row__action' }, actionEl )
 			);
@@ -868,12 +1074,20 @@
 			if ( resync && ! isUnassigned ) {
 				if ( isSource && editableTranslations.length ) {
 					resyncBar = el( 'p', { className: 'perflocale-panel-resync-bar' },
-						resyncLink( 'all', i18n.resyncAll || __( 'Resync all translations', 'perflocale' ), isDirty, 'components-button is-secondary' )
+						resyncLink( 'all', i18n.resyncAll || __( 'Resync all translations', 'perflocale' ), isDirty, 'components-button is-secondary', function() {
+							pressResync( 'all' );
+						} )
 					);
 				} else if ( currentRow && ! currentRow.is_default && defaultRow && defaultRow.has_translation ) {
 					resyncBar = el( 'p', { className: 'perflocale-panel-resync-bar' },
-						resyncLink( currentRow.slug, i18n.resyncSource || __( 'Resync from source', 'perflocale' ), isDirty, 'components-button is-secondary' )
+						resyncLink( currentRow.slug, i18n.resyncSource || __( 'Resync from source', 'perflocale' ), isDirty, 'components-button is-secondary', function() {
+							pressResync( currentRow.slug );
+						} )
 					);
+				}
+
+				if ( resyncBar ) {
+					resyncBar = el( 'div', null, resyncBar, estimateBox() );
 				}
 
 				if ( resyncBar && isDirty ) {

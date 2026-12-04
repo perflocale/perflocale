@@ -296,7 +296,7 @@ final class PerfLocaleWooCommerce implements \PerfLocale\Addon\AddonInterface {
 				}
 			}
 
-			// Per-product sync opt-out (Advanced tab), admin only; InventorySync reads the meta flag.
+			// Per-product sync opt-out (Advanced tab), admin only; with Inventory Sync off, catalog sync adds it (TermAssignmentFilter).
 			if ( is_admin() ) {
 				add_action( 'woocommerce_product_options_advanced', [ $this, 'render_sync_optout_field' ] );
 				// Priority 5: before InventorySync's sync at 100, so the save that ticks the box respects it.
@@ -384,9 +384,6 @@ final class PerfLocaleWooCommerce implements \PerfLocale\Addon\AddonInterface {
 
 		// Language in the wc-ajax URL: unprefixed, the fragment refresh falls back to the cookie language.
 		add_filter( 'woocommerce_ajax_get_endpoint', [ $this, 'add_language_to_ajax_url' ], 10, 2 );
-
-		// Clean up stale fragment entries from other languages in sessionStorage.
-		add_action( 'wp_footer', [ $this, 'clear_stale_cart_fragments' ], 1 );
 
 		// ---- Variation attribute translation ----
 
@@ -732,57 +729,6 @@ final class PerfLocaleWooCommerce implements \PerfLocale\Addon\AddonInterface {
 		}
 
 		return \PerfLocaleWooCommerceCoupons::expand( $ids, $type );
-	}
-
-	/**
-	 * Clear sessionStorage cart fragments that do not belong to the current language's keys.
-	 *
-	 * @return void
-	 */
-	public function clear_stale_cart_fragments(): void {
-		if ( is_admin() ) {
-			return;
-		}
-
-		if ( ! wp_script_is( 'wc-cart-fragments', 'enqueued' ) ) {
-			return;
-		}
-
-		// Every wc_fragments_* / wc_cart_hash_* entry except the current language's two keys is stale.
-		// phpcs:disable WordPress.NamingConventions.PrefixAllGlobals.NonPrefixedHooknameFound -- Calling WooCommerce core filters to match their fragment key generation.
-		$current_fragment = apply_filters(
-			'woocommerce_cart_fragment_name',
-			'wc_fragments_' . md5( get_current_blog_id() . '_' . get_site_url( get_current_blog_id(), '/' ) . get_template() )
-		);
-
-		$current_hash_key = apply_filters(
-			'woocommerce_cart_hash_key',
-			'wc_cart_hash_' . md5( get_current_blog_id() . '_' . get_site_url( get_current_blog_id(), '/' ) . get_template() )
-		);
-		// phpcs:enable WordPress.NamingConventions.PrefixAllGlobals.NonPrefixedHooknameFound
-
-		// The keys come through woocommerce_* filters: hex-encode them for the inline script context.
-		$keep_json = wp_json_encode(
-			[ $current_fragment, $current_hash_key ],
-			JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT
-		);
-
-		wp_add_inline_script(
-			'wc-cart-fragments',
-			'(function(){' .
-				'try{' .
-					'var keep=' . $keep_json . ';' .
-					'var keys=Object.keys(sessionStorage);' .
-					'for(var i=0;i<keys.length;i++){' .
-						'var k=keys[i];' .
-						'if((k.indexOf("wc_fragments_")===0||k.indexOf("wc_cart_hash_")===0)&&keep.indexOf(k)===-1){' .
-							'sessionStorage.removeItem(k);' .
-						'}' .
-					'}' .
-				'}catch(e){}' .
-			'})();',
-			'before'
-		);
 	}
 
 	/**
@@ -2378,7 +2324,7 @@ final class PerfLocaleWooCommerce implements \PerfLocale\Addon\AddonInterface {
 	}
 
 	/**
-	 * Render the WooCommerce settings subtab content (PerfLocale > Settings > Addons).
+	 * Render the WooCommerce settings subtab content (PerfLocale > Settings > Integrations).
 	 *
 	 * Fields POST to perflocale-settings with the perflocale_save_settings nonce and land in
 	 * perflocale_settings under wc_* keys; data-perflocale-show-if drives row visibility.

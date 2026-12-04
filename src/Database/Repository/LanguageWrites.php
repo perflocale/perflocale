@@ -40,9 +40,59 @@ final class LanguageWrites {
 	 */
 	private const SLUG_LOCK_TTL = 60;
 
+	/** The locale shape the Languages form and WP-CLI accept (every WordPress locale: de_DE_formal, pt_PT_ao90, art_xemoji). */
+	public const LOCALE_PATTERN = '/^[a-z]{2,3}(?:_[A-Za-z0-9]{2,8})*$/';
+
+	/**
+	 * Whether a locale may be stored by the Languages form: LOCALE_PATTERN within the VARCHAR(20) column, so nothing
+	 * routing, hreflang or translation file names read is cut or path-like.
+	 *
+	 * @param string $locale Locale as posted, sanitized.
+	 * @return bool
+	 */
+	public static function locale_ok( string $locale ): bool {
+		return strlen( $locale ) <= 20 && 1 === preg_match( self::LOCALE_PATTERN, $locale );
+	}
+
+	/** Longest name, native name and flag, in characters as their VARCHAR columns count. */
+	public const FIELD_MAX = [
+		'name'        => 100,
+		'native_name' => 100,
+		'flag'        => 10,
+	];
+
+	/**
+	 * The first of name, native_name and flag longer than its column, '' when all fit: refused, never cut.
+	 *
+	 * @param array<string, mixed> $data Language columns (sanitized).
+	 * @return string
+	 */
+	public static function too_long( array $data ): string {
+		foreach ( self::FIELD_MAX as $field => $max ) {
+			if ( isset( $data[ $field ] ) && is_string( $data[ $field ] ) && mb_strlen( $data[ $field ] ) > $max ) {
+				return $field;
+			}
+		}
+
+		return '';
+	}
+
+	/**
+	 * The notice for a too_long() field.
+	 *
+	 * @param string $field 'name', 'native_name' or 'flag'.
+	 * @return string
+	 */
+	public static function too_long_notice( string $field ): string {
+		return 'flag' === $field
+			? __( 'The flag can have at most 10 characters, so nothing was saved.', 'perflocale' )
+			: __( 'The name can have at most 100 characters, so nothing was saved.', 'perflocale' );
+	}
+
 	/**
 	 * Why the last slug change was not done ('busy', 'data', 'data_new', 'changed', 'unknown', 'failed'), '' when it was or
-	 * when the slug was invalid; 'delete_data' after a refused delete, 'delete_unknown' after an unconfirmed one.
+	 * when the slug was invalid; 'delete_data' after a refused delete, 'delete_unknown' after an unconfirmed one;
+	 * 'default_inactive' after an update that would deactivate the default language.
 	 *
 	 * @var string
 	 */
@@ -106,9 +156,18 @@ final class LanguageWrites {
 	public function insert( array $data ): int|false {
 		$sanitized = self::sanitize_data( $data );
 
+		if ( '' !== self::too_long( $sanitized ) ) {
+			return false;
+		}
+
 		// The full slug shape, as update() and rename_slug() check it: an empty or odd slug matches no rewrite rule and could
 		// never be edited (sanitize_key() empties a non-ASCII slug).
 		if ( ! isset( $sanitized['slug'] ) || ! is_string( $sanitized['slug'] ) || ! preg_match( LanguageRepository::SLUG_PATTERN, $sanitized['slug'] ) ) {
+			return false;
+		}
+
+		// The slug the caller checked is the one stored: a sanitize_key filter that changes it refuses the insert.
+		if ( ( $data['slug'] ?? null ) !== $sanitized['slug'] ) {
 			return false;
 		}
 
@@ -276,7 +335,7 @@ final class LanguageWrites {
 	 * @param string               $new_slug  Slug after the change.
 	 * @param array<string, mixed> $data      Columns to write.
 	 * @param bool                 $attempted Set when the caller's caches may hold a row that is not the stored one.
-	 * @return string 'done', 'data', 'data_new', 'busy', 'changed', 'conflict', 'failed' or 'unknown'.
+	 * @return string 'done', 'data', 'data_new', 'content', 'busy', 'changed', 'conflict', 'failed' or 'unknown'.
 	 */
 	private static function slug_change_transaction( \wpdb $wpdb, string $table, int $id, string $old_slug, string $new_slug, array $data, bool &$attempted ): string {
 		$outcome = 'busy';
@@ -328,6 +387,21 @@ final class LanguageWrites {
 					return false;
 				}
 
+				// Check again under the lock: a page, post or term may have taken the address since the caller checked it.
+				$held = LanguageSlugInput::content_at( $new_slug, true );
+
+				if ( ! $guard->holds() || null === $held ) {
+					$outcome = 'failed';
+
+					return false;
+				}
+
+				if ( '' !== $held['kind'] ) {
+					$outcome = 'content';
+
+					return false;
+				}
+
 				$attempted = true;
 				// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.NotPrepared, PluginCheck.Security.DirectDB.UnescapedDBParameter -- slug_update_sql(): prepared, plus the guard condition.
 				$rows = $wpdb->query( self::slug_update_sql( $wpdb, $table, $id, $old_slug, $data, $guard->condition() ) );
@@ -340,6 +414,24 @@ final class LanguageWrites {
 				}
 
 				$outcome = is_int( $rows ) && $rows > 0 ? 'done' : self::slug_reread( $wpdb, $table, $id, $data, $old_slug, $new_slug, false );
+
+				// Check again after the UPDATE: core inserts terms outside this lock, and at READ COMMITTED an empty locking read
+				// locks no gap. A hit or a failed read rolls the change back.
+				if ( 'done' === $outcome ) {
+					$held = LanguageSlugInput::content_at( $new_slug, true );
+
+					if ( ! $guard->holds() || null === $held ) {
+						$outcome = 'failed';
+
+						return false;
+					}
+
+					if ( '' !== $held['kind'] ) {
+						$outcome = 'content';
+
+						return false;
+					}
+				}
 
 				// A connection lost on the way: the server rolled the transaction back, so nothing was saved.
 				if ( 'done' !== $outcome ) {
@@ -405,8 +497,10 @@ final class LanguageWrites {
 
 		$args[] = $id;
 		$args[] = $old_slug;
+		// A deactivation matches a non-default row only (a row made the default meanwhile re-reads as 'changed').
+		$where = isset( $data['is_active'] ) && 0 === $data['is_active'] ? ' WHERE `id` = %d AND `slug` = %s AND `is_default` = 0' : ' WHERE `id` = %d AND `slug` = %s';
 		// phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared, WordPress.DB.PreparedSQL.InterpolatedNotPrepared, WordPress.DB.PreparedSQLPlaceholders.UnfinishedPrepare, WordPress.DB.PreparedSQLPlaceholders.ReplacementsWrongNumber -- One placeholder per column; names checked above.
-		$sql = $wpdb->prepare( 'UPDATE %i SET ' . implode( ', ', $set ) . ' WHERE `id` = %d AND `slug` = %s', ...$args );
+		$sql = $wpdb->prepare( 'UPDATE %i SET ' . implode( ', ', $set ) . $where, ...$args );
 
 		return ( is_string( $sql ) ? $sql : '' ) . ( '' !== $condition ? ' AND ' . $condition : '' );
 	}
@@ -805,8 +899,8 @@ final class LanguageWrites {
 	/**
 	 * The notice for a refused slug change (refused() when no reason is given); '' for none.
 	 *
-	 * @param string|null $reason 'busy', 'data', 'data_new', 'changed', 'unknown', 'failed', 'delete_data' or 'delete_unknown'.
-	 * @param string      $slug   The new slug, named by 'data_new'.
+	 * @param string|null $reason 'busy', 'data', 'data_new', 'content', 'changed', 'unknown', 'failed', 'delete_data', 'delete_unknown' or 'default_inactive'.
+	 * @param string      $slug   The new slug, named by 'data_new' and 'content'.
 	 * @return string
 	 */
 	public static function refusal( ?string $reason = null, string $slug = '' ): string {
@@ -820,6 +914,11 @@ final class LanguageWrites {
 					/* translators: %s: the new language slug. */
 					? sprintf( __( 'The language slug was not changed: the slug %s still has translated URL bases. Choose another slug.', 'perflocale' ), $slug )
 					: __( 'The language slug was not changed: the new slug still has translated URL bases. Choose another slug.', 'perflocale' );
+			case 'content':
+				return '' !== $slug
+					/* translators: %s: the new language slug. */
+					? sprintf( __( 'The language slug was not changed: a page, post or term took the address /%s/ at the same time. Choose another slug.', 'perflocale' ), $slug )
+					: __( 'The language slug was not changed: a page, post or term took its address at the same time. Choose another slug.', 'perflocale' );
 			case 'changed':
 				return __( 'The language slug was not changed: this language was changed somewhere else at the same time. Check it and try again.', 'perflocale' );
 			case 'busy':
@@ -832,6 +931,8 @@ final class LanguageWrites {
 				return __( 'The language was not deleted: it has translated URL bases, and this site\'s database cannot remove them together with the language. Under Settings > URL & Routing > URL Bases, clear them and stop redirecting their old addresses, then delete the language.', 'perflocale' );
 			case 'delete_unknown':
 				return __( 'Deleting the language could not be confirmed: the database did not answer. Reload the Languages list to see whether it was deleted.', 'perflocale' );
+			case 'default_inactive':
+				return __( 'The language was not saved: the default language must stay active. Make another language the default first.', 'perflocale' );
 		}
 
 		return '';
@@ -1187,12 +1288,7 @@ final class LanguageWrites {
 		wp_cache_delete( 'alloptions', 'options' );
 		wp_cache_delete( LanguageRepository::REDIRECTS_OPTION, 'options' );
 
-		$notoptions = wp_cache_get( 'notoptions', 'options' );
-
-		if ( is_array( $notoptions ) && isset( $notoptions[ LanguageRepository::REDIRECTS_OPTION ] ) ) {
-			unset( $notoptions[ LanguageRepository::REDIRECTS_OPTION ] );
-			wp_cache_set( 'notoptions', $notoptions, 'options' );
-		}
+		\PerfLocale\Database\NotOptions::unlist( [ LanguageRepository::REDIRECTS_OPTION ] );
 	}
 
 	/**
@@ -1507,13 +1603,27 @@ final class LanguageWrites {
 		}
 
 		$sanitized = self::sanitize_data( $data );
-		$before    = (array) $old;
-		$old_slug  = isset( $before['slug'] ) && is_string( $before['slug'] ) ? $before['slug'] : '';
-		$posted    = isset( $sanitized['slug'] ) && is_string( $sanitized['slug'] ) ? $sanitized['slug'] : '';
+
+		if ( '' !== self::too_long( $sanitized ) ) {
+			return false;
+		}
+
+		$before   = (array) $old;
+		$old_slug = isset( $before['slug'] ) && is_string( $before['slug'] ) ? $before['slug'] : '';
+		$posted   = isset( $sanitized['slug'] ) && is_string( $sanitized['slug'] ) ? $sanitized['slug'] : '';
 
 		// An unchanged slug is never written: a resubmitted form, or a resent statement, would undo a concurrent rename.
 		if ( isset( $sanitized['slug'] ) && $posted === $old_slug ) {
 			unset( $sanitized['slug'] );
+		}
+
+		// The default stays active: get_default() reads active rows only, so an inactive default resolves to null.
+		$deactivate = isset( $sanitized['is_active'] ) && 0 === $sanitized['is_active'];
+
+		if ( $deactivate && ! empty( $before['is_default'] ) ) {
+			self::$refused = 'default_inactive';
+
+			return false;
 		}
 
 		$slug_changed = isset( $sanitized['slug'] );
@@ -1521,6 +1631,11 @@ final class LanguageWrites {
 
 		// A changed slug matches SLUG_PATTERN ('' included); an unchanged legacy slug keeps saving the other columns.
 		if ( $slug_changed && ! preg_match( LanguageRepository::SLUG_PATTERN, $new_slug ) ) {
+			return false;
+		}
+
+		// A new slug is stored as the caller checked it: a sanitize_key filter that changes it refuses the update.
+		if ( $slug_changed && ( $data['slug'] ?? null ) !== $new_slug && ( $data['slug'] ?? null ) !== $old_slug ) {
 			return false;
 		}
 
@@ -1544,15 +1659,26 @@ final class LanguageWrites {
 		} elseif ( [] === $sanitized ) {
 			return true;
 		} else {
-			// The id alone: SET never holds the slug here.
+			// The id alone: SET never holds the slug here. A deactivation also needs a non-default row at write time.
 			// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
 			$result = $this->wpdb->update(
 				$this->table(),
 				$sanitized,
-				[ 'id' => $id ],
+				[ 'id' => $id ] + ( $deactivate ? [ 'is_default' => 0 ] : [] ),
 				null,
-				[ '%d' ]
+				$deactivate ? [ '%d', '%d' ] : [ '%d' ]
 			);
+
+			// 0 rows: values unchanged, or made the default since the read (set_default() needs an active row, so not both).
+			if ( $deactivate && 0 === $result ) {
+				// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.NotPrepared -- Prepared in place.
+				$flag = $this->wpdb->get_var( $this->wpdb->prepare( 'SELECT is_default FROM %i WHERE id = %d', $this->table(), $id ) );
+
+				if ( '' !== $this->wpdb->last_error || ! is_scalar( $flag ) || 0 !== (int) $flag ) {
+					self::$refused = '' === $this->wpdb->last_error && is_scalar( $flag ) ? 'default_inactive' : 'failed';
+					$result        = false;
+				}
+			}
 		}
 
 		$this->cache->flush_languages();
@@ -2212,10 +2338,6 @@ final class LanguageWrites {
 
 		if ( isset( $sanitized['locale'] ) ) {
 			$sanitized['locale'] = mb_substr( $sanitized['locale'], 0, 20 );
-		}
-
-		if ( isset( $sanitized['flag'] ) ) {
-			$sanitized['flag'] = mb_substr( $sanitized['flag'], 0, 10 );
 		}
 
 		// Text direction.

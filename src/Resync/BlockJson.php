@@ -61,22 +61,23 @@ final class BlockJson {
 	 *
 	 * @param string $json   The `{...}` bytes.
 	 * @param int    $levels Container levels allowed.
+	 * @param int    $flags  json_decode() flags of the active grammar ({@see \PerfLocale\Util\BlockGrammar::decode_flags()}).
 	 * @return bool
 	 * @phpstan-param int<0, max> $levels
 	 */
-	public static function deeper_than( string $json, int $levels ): bool {
+	public static function deeper_than( string $json, int $levels, int $flags = 0 ): bool {
 		if ( substr_count( $json, '{' ) + substr_count( $json, '[' ) <= $levels ) {
 			return false;
 		}
 
 		// PHP's depth counts the containers plus one.
-		json_decode( $json, true, $levels + 1 );
+		json_decode( $json, true, $levels + 1, $flags );
 
 		if ( json_last_error() !== JSON_ERROR_DEPTH ) {
 			return false;
 		}
 
-		json_decode( $json, true );
+		json_decode( $json, true, 512, $flags );
 
 		return in_array( json_last_error(), [ JSON_ERROR_NONE, JSON_ERROR_DEPTH ], true );
 	}

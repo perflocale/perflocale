@@ -980,8 +980,44 @@ final class UpgradeRunner {
 			// The default is browser first since 1.0.8: a row that never stored an order keeps the old one, geo first.
 			'redirect_order' => static function () use ( $stored ): void {
 				if ( version_compare( $stored, '1.0.8', '<' ) ) {
-					self::pin_redirect_order();
+					self::pin_setting( 'redirect_priority_order', [ 'geo', 'browser', 'edge_hint' ] );
 				}
+			},
+			// Auto insert is off for new installs since 1.0.8.1: a row that never stored it keeps the old default, on.
+			'switcher_auto'  => static function () use ( $stored ): void {
+				if ( version_compare( $stored, '1.0.8.1', '<' ) ) {
+					self::pin_setting( 'switcher_auto_insert', true );
+				}
+			},
+			// 1.0.8 took a live URL base offline when later content claimed its address (its map row may be gone, so no admin
+			// check compiles): the next admin page load compiles and restores it. A marker write, so it may run twice.
+			'url_bases_live' => static function () use ( $stored ): void {
+				if ( version_compare( $stored, '1.0.8.1', '>=' ) ) {
+					return;
+				}
+
+				\PerfLocale\Router\UrlBases\Lifecycle::validate_none();
+				$row = \PerfLocale\Router\UrlBases\Values::read();
+
+				if ( $row->failed ) {
+					throw new \RuntimeException( __( 'The URL bases settings could not be read.', 'perflocale' ), self::OWN_ERROR ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- An int constant; the notice escapes the message.
+				}
+
+				if ( null !== $row->bytes && \PerfLocale\Router\UrlBases\Lifecycle::uses( maybe_unserialize( $row->bytes ) )
+					&& ! \PerfLocale\Router\UrlBases\Lifecycle::mark_dirty( 'upgrade' ) ) {
+					throw new \RuntimeException( __( 'The URL bases could not be marked for the next compile.', 'perflocale' ), self::OWN_ERROR ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- An int constant; the notice escapes the message.
+				}
+			},
+			// Bricks templates translated before 1.0.8.1 hold copied conditions: the add-on's removal is owed whether or not the
+			// add-on loaded on this request (its daily jobs GC queues it once it does).
+			'bricks_owed'    => static function () use ( $stored ): void {
+				if ( version_compare( $stored, '1.0.8.1', '<' ) && ! self::owe_bricks_cleanup() ) {
+					throw new \RuntimeException( __( 'The background removal of copied Bricks display conditions could not be recorded.', 'perflocale' ), self::OWN_ERROR ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- An int constant; the notice escapes the message.
+				}
+			},
+			// Currency rows from before each kept the store currency its rate is for: the store currency now.
+			'currency_base'  => static function (): void {
+				self::stamp_currency_base();
 			},
 			// A guard file holding only "Deny from all" answers 500 on Apache 2.4 without mod_access_compat.
 			'guards'         => static function (): void {
@@ -1037,24 +1073,113 @@ final class UpgradeRunner {
 	}
 
 	/**
-	 * Store the pre-1.0.8 default redirect order in a settings row that has none, under the settings lock.
+	 * Store an earlier default in a settings row that has no $key, under the settings lock; a failed read throws.
 	 *
+	 * @param string $key   Settings key.
+	 * @param mixed  $value The earlier default.
 	 * @return void
 	 */
-	private static function pin_redirect_order(): void {
+	private static function pin_setting( string $key, mixed $value ): void {
 		$done = Lock::with(
 			'settings_update',
 			10,
-			static function (): bool {
+			static function () use ( $key, $value ): bool {
 				wp_cache_delete( 'perflocale_settings', 'options' );
 				wp_cache_delete( 'alloptions', 'options' );
-				$row = get_option( 'perflocale_settings' );
+				$raw = self::stored( 'perflocale_settings' );
 
-				if ( ! is_array( $row ) || array_key_exists( 'redirect_priority_order', $row ) ) {
+				if ( false === $raw ) {
+					return false;
+				}
+
+				$row = null === $raw ? null : maybe_unserialize( $raw );
+
+				if ( ! is_array( $row ) || array_key_exists( $key, $row ) ) {
 					return true;
 				}
 
-				$row['redirect_priority_order'] = [ 'geo', 'browser', 'edge_hint' ];
+				$row[ $key ] = $value;
+
+				return update_option( 'perflocale_settings', $row );
+			}
+		);
+
+		if ( true !== $done ) {
+			throw new \RuntimeException( __( 'The settings could not be saved; another save may be running.', 'perflocale' ), self::OWN_ERROR ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- An int constant; the notice escapes the message.
+		}
+	}
+
+	/**
+	 * Record the Bricks add-on's conditions removal as owed (PerfLocaleBricksAdmin::owe(), the add-on owns the row); true
+	 * without the add-on's file.
+	 *
+	 * @return bool
+	 */
+	private static function owe_bricks_cleanup(): bool {
+		$file = dirname( __DIR__, 2 ) . '/addons/bricks/PerfLocaleBricksAdmin.php';
+
+		if ( ! is_file( $file ) ) {
+			return true;
+		}
+
+		require_once $file;
+
+		return \PerfLocaleBricksAdmin::owe();
+	}
+
+	/**
+	 * Give every wc_currencies row without a base_currency the store currency now (MultiCurrency::row_base()), so a
+	 * later store-currency change stops pricing it; idempotent, under the settings lock on a fresh read. A failed read throws.
+	 *
+	 * @return void
+	 */
+	private static function stamp_currency_base(): void {
+		$raw = self::stored( 'woocommerce_currency' );
+
+		if ( false === $raw ) {
+			throw new \RuntimeException( __( 'The store currency could not be read.', 'perflocale' ), self::OWN_ERROR ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- An int constant; the notice escapes the message.
+		}
+
+		$base = strtoupper( Scalar::str( null === $raw ? '' : maybe_unserialize( $raw ) ) );
+
+		if ( 1 !== preg_match( '/^[A-Z]{3}$/', $base ) ) {
+			return;
+		}
+
+		$done = Lock::with(
+			'settings_update',
+			10,
+			static function () use ( $base ): bool {
+				wp_cache_delete( 'perflocale_settings', 'options' );
+				wp_cache_delete( 'alloptions', 'options' );
+				$raw = self::stored( 'perflocale_settings' );
+
+				if ( false === $raw ) {
+					return false;
+				}
+
+				$row  = null === $raw ? null : maybe_unserialize( $raw );
+				$rows = is_array( $row ) ? ( $row['wc_currencies'] ?? null ) : null;
+
+				if ( ! is_array( $rows ) ) {
+					return true;
+				}
+
+				$changed = false;
+
+				foreach ( $rows as $slug => $data ) {
+					if ( is_array( $data ) && ! isset( $data['base_currency'] ) ) {
+						$data['base_currency'] = $base;
+						$rows[ $slug ]         = $data;
+						$changed               = true;
+					}
+				}
+
+				if ( ! $changed ) {
+					return true;
+				}
+
+				$row['wc_currencies'] = $rows;
 
 				return update_option( 'perflocale_settings', $row );
 			}

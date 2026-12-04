@@ -17,6 +17,9 @@ use PerfLocale\Helper;
 use PerfLocale\MachineTranslation\CostEstimator;
 use PerfLocale\Resync\Estimator;
 use PerfLocale\Resync\GroupLinks;
+use PerfLocale\Resync\PairRunner;
+use PerfLocale\Resync\PostReads;
+use PerfLocale\Resync\RunOptions;
 use PerfLocale\Resync\RunRequest;
 use PerfLocale\Resync\Scope;
 use PerfLocale\Resync\Store;
@@ -28,7 +31,7 @@ if ( ! defined( 'ABSPATH' ) ) {
 
 /**
  * The handlers behind every Content ReSync button: per-post "Resync from source", the Translations page bulk
- * action and dialog, the Strings page run, and the estimate step's Start and Cancel.
+ * action and dialog, the Strings page run, the estimate step's Start and Cancel, and "Start from now".
  * Order in every handler: method, nonce, capability, objects, then act; a run acts as the person who pressed it.
  *
  * @phpstan-import-type Args from ContentResyncJob
@@ -46,6 +49,9 @@ final class ResyncEntry {
 
 	/** The nonce action of the Strings page dialog. */
 	public const STRINGS_NONCE = 'perflocale_strings_update';
+
+	/** The admin-post action of "Start from now"; its nonce action adds `_<translation id>`. */
+	public const FROM_NOW = ResyncLinks::FROM_NOW;
 
 	/**
 	 * The admin-post handler `perflocale_resync`: "Resync from source" for one post.
@@ -213,6 +219,59 @@ final class ResyncEntry {
 		}
 
 		return self::dispatch_content( $kind, $args, $request['retry'] );
+	}
+
+	/**
+	 * The admin-post handler `perflocale_resync_from_now`: a pair with no base records the current source as its
+	 * starting point, through the pair runner's own checks and target lock; nothing is written to the translation.
+	 *
+	 * @return void
+	 */
+	public static function handle_from_now(): void {
+		// phpcs:disable WordPress.Security.NonceVerification.Recommended -- The translation id scopes the nonce verified next; nothing is acted upon before.
+		$translation_id = max( 0, Scalar::int( wp_unslash( $_GET['translation'] ?? 0 ) ) ); // phpcs:ignore WordPress.Security.ValidatedSanitizedInput.InputNotSanitized -- A non-negative integer through Scalar::int().
+		self::require_post( self::FROM_NOW . '_' . $translation_id, current_user_can( 'perflocale_translate' ), __( 'Track changes from now', 'perflocale' ) );
+		$source_id   = max( 0, Scalar::int( wp_unslash( $_GET['source'] ?? 0 ) ) ); // phpcs:ignore WordPress.Security.ValidatedSanitizedInput.InputNotSanitized -- A non-negative integer through Scalar::int().
+		$language_id = max( 0, Scalar::int( wp_unslash( $_GET['lang'] ?? 0 ) ) ); // phpcs:ignore WordPress.Security.ValidatedSanitizedInput.InputNotSanitized -- A non-negative integer through Scalar::int().
+		// phpcs:enable WordPress.Security.NonceVerification.Recommended
+
+		if ( ! current_user_can( 'perflocale_translate' ) ) {
+			wp_die( esc_html__( 'You do not have permission to do this.', 'perflocale' ), '', [ 'response' => 403 ] );
+		}
+
+		$back = self::back_url( 'referer', 0 );
+
+		if ( true !== \PerfLocale\Util\ResyncSwitch::fresh() ) {
+			\PerfLocale\Util\ResyncOff::refuse();
+		}
+
+		if ( ! Store::available() ) {
+			self::done( $back, self::message( RunRequest::KIND_POST, Store::unavailable_text() ) );
+		}
+
+		$slug = Scalar::str( Scalar::prop( \PerfLocale\Plugin::get_instance()->lang_repo()->find( $language_id ), 'slug' ) );
+
+		// The nonce names one translation: the pair must still link it.
+		if ( $translation_id <= 0 || '' === $slug || Scalar::int( GroupLinks::of( $source_id )[ $slug ] ?? 0 ) !== $translation_id ) {
+			self::done( $back, self::message( RunRequest::KIND_POST, __( 'This translation is no longer linked to that source. Run Resync from source again.', 'perflocale' ) ) );
+		}
+
+		$limit   = \PerfLocale\Util\WorkBudget::work_limit();
+		$bound   = null === $limit ? PHP_INT_MAX : PostReads::post_bound( ContentResyncJob::memory_ceiling( $limit, memory_get_usage( true ) ) );
+		$outcome = PairRunner::run( $source_id, $language_id, new RunOptions( per_post: true, post_bound: $bound, start_now: true ) );
+
+		self::done(
+			$back,
+			[
+				'kind'    => RunRequest::KIND_POST,
+				'mode'    => 'sync',
+				'job_id'  => '',
+				'message' => '',
+				'retry'   => ResyncLinks::resync_url( $translation_id, $slug, 'referer' ),
+				'counts'  => [],
+				'items'   => [ [ $source_id, $language_id, $translation_id, $outcome->status, $outcome->reason, 0 ] ],
+			]
+		);
 	}
 
 	/**

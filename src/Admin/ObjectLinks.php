@@ -29,9 +29,10 @@ final class ObjectLinks {
 	 *
 	 * @param int         $post_id   Object to link.
 	 * @param string|null $post_type Its post type; resolved when null.
+	 * @param bool        $core_only Only shape a link core gave, and only an admin URL on this site (before the filter and after).
 	 * @return string
 	 */
-	public static function edit_url( int $post_id, ?string $post_type = null ): string {
+	public static function edit_url( int $post_id, ?string $post_type = null, bool $core_only = false ): string {
 		if ( $post_id <= 0 ) {
 			return '';
 		}
@@ -47,6 +48,10 @@ final class ObjectLinks {
 		$url       = get_edit_post_link( $post_id, 'raw' );
 		$url       = is_string( $url ) ? $url : '';
 
+		if ( $core_only && '' === self::site_admin( $url ) ) {
+			return '';
+		}
+
 		/**
 		 * Filter the admin URL used to edit a translatable object.
 		 *
@@ -59,7 +64,7 @@ final class ObjectLinks {
 		 */
 		$url = apply_filters( 'perflocale/admin/edit_post_link', $url, $post_id, $post_type );
 
-		return self::absolute( $url );
+		return $core_only ? self::site_admin( $url ) : self::absolute( $url );
 	}
 
 	/**
@@ -108,6 +113,45 @@ final class ObjectLinks {
 
 		if ( ! is_array( $parts ) || ! isset( $parts['host'] ) || $parts['host'] === '' ) {
 			return '';
+		}
+
+		return $url;
+	}
+
+	/**
+	 * An absolute URL under this site's admin_url(), read raw and as a browser decodes it; else ''.
+	 *
+	 * Userinfo, a backslash and dot segments are refused: PHP and a browser can read a different host or path from them.
+	 *
+	 * @param mixed $url Candidate.
+	 * @return string
+	 */
+	private static function site_admin( $url ): string {
+		$url   = self::absolute( $url );
+		$admin = wp_parse_url( admin_url() );
+
+		if ( '' === $url || ! is_array( $admin ) || ! isset( $admin['host'], $admin['path'] ) ) {
+			return '';
+		}
+
+		// Same origin: scheme, host and effective port (an omitted port is the scheme's default).
+		$scheme  = strtolower( $admin['scheme'] ?? '' );
+		$default = 'https' === $scheme ? 443 : 80;
+		$port    = $admin['port'] ?? $default;
+
+		foreach ( [ $url, \PerfLocale\Resync\MarkupRemoval::url_target( $url ) ] as $read ) {
+			$parts = wp_parse_url( $read );
+
+			if (
+				! is_array( $parts ) || 1 === preg_match( '/[\x00-\x20\x7f\\\\]/', $read ) || isset( $parts['user'] ) || isset( $parts['pass'] )
+				// The port is digits only: PHP reads "81x" or "+81" as 81, a browser rejects the URL.
+				|| 1 !== preg_match( '#^https?://(?:\[[0-9a-f:.]+\]|[^/?\#\[\]:@]+)(?::[0-9]*)?(?:[/?\#]|$)#i', $read )
+				|| ! in_array( $scheme, [ 'http', 'https' ], true ) || strtolower( $parts['scheme'] ?? '' ) !== $scheme
+				|| strtolower( $parts['host'] ?? '' ) !== strtolower( $admin['host'] ) || ( $parts['port'] ?? $default ) !== $port
+				|| ! str_starts_with( $parts['path'] ?? '', $admin['path'] ) || 1 === preg_match( '#/(?:\.|%2e){1,2}(?:/|$)#i', $parts['path'] ?? '' )
+			) {
+				return '';
+			}
 		}
 
 		return $url;

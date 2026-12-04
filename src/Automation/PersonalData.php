@@ -101,7 +101,7 @@ final class PersonalData {
 					],
 					[
 						'name'  => __( 'Status', 'perflocale' ),
-						'value' => ChangeService::status_label( $row['status'] ),
+						'value' => ChangeService::row_status_label( $row ),
 					],
 					[
 						'name'  => __( 'Created at (UTC)', 'perflocale' ),

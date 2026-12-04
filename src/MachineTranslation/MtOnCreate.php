@@ -184,7 +184,12 @@ final class MtOnCreate {
 			$service->hand_off_above( TranslationService::interactive_pieces() );
 
 			try {
-				$result = $service->translate_post( $copy_from, $target_lang, '', false, $meta, $inserted );
+				$result = SendGate::within(
+					SendOrigin::post( $copy_from, 'auto_create' ),
+					static function () use ( $service, $copy_from, $target_lang, $meta, &$inserted ): array {
+						return $service->translate_post( $copy_from, $target_lang, '', false, $meta, $inserted );
+					}
+				);
 			} catch ( PiecesHandOff $e ) {
 				// A long post, a provider wait or a slow provider goes to a job; a long one that cannot be queued is
 				// translated here, a stopped one fails named.
@@ -197,7 +202,12 @@ final class MtOnCreate {
 				}
 
 				$service->hand_off_above( 0 );
-				$result = '' === $queued ? $service->translate_post( $copy_from, $target_lang, '', false, $meta, $inserted ) : [ 'post_id' => $copy_from ];
+				$result = '' === $queued ? SendGate::within(
+					SendOrigin::post( $copy_from, 'auto_create' ),
+					static function () use ( $service, $copy_from, $target_lang, $meta, &$inserted ): array {
+						return $service->translate_post( $copy_from, $target_lang, '', false, $meta, $inserted );
+					}
+				) : [ 'post_id' => $copy_from ];
 			}
 
 			$out['id']       = is_numeric( $result['post_id'] ?? null ) ? (int) $result['post_id'] : 0;

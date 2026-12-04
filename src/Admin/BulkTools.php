@@ -18,6 +18,7 @@ use PerfLocale\Migration\MigrationLock;
 use PerfLocale\Migration\MigrationState;
 use PerfLocale\Plugin;
 use PerfLocale\Translation\PostTranslationManager;
+use PerfLocale\Translation\TermNames;
 use PerfLocale\Translation\TermTranslationManager;
 
 if ( ! defined( 'ABSPATH' ) ) {
@@ -238,7 +239,7 @@ final class BulkTools {
 				$mt_translated_this = false;
 
 				if ( $needs_title ) {
-					$local_translation = self::find_local_translation( $original_title, $lang->locale );
+					$local_translation = TermNames::local( $original_title, \PerfLocale\Util\Scalar::str( \PerfLocale\Util\Scalar::prop( $lang, 'locale' ) ) );
 					$title_hash        = md5( $original_title );
 					$translated_title  = $original_title;
 
@@ -248,7 +249,9 @@ final class BulkTools {
 						// A title the provider already answered for is not sent again (an unchanged
 						// "Checkout" would be billed on every run).
 						try {
-							$mt_titles = $mt_service->translate_batch_texts( [ $original_title ], (string) $default->slug, (string) $lang->slug, '', false, 'text' );
+							// Least trust: an untrusted page's title is sent as such a user may store it.
+							// The page's own policy (a protected page keeps its title) and cleaning by the send gate.
+							$mt_titles = \PerfLocale\MachineTranslation\SendGate::within( \PerfLocale\MachineTranslation\SendOrigin::post( (int) $source_post->ID, 'tool' ), fn() => $mt_service->translate_batch_texts( [ $original_title ], (string) $default->slug, (string) $lang->slug, '', false, 'text' ) );
 							$mt_title  = sanitize_text_field( (string) ( $mt_titles[0] ?? '' ) );
 
 							if ( $mt_title !== '' ) {
@@ -565,6 +568,12 @@ final class BulkTools {
 		);
 		// phpcs:enable WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.InterpolatedNotPrepared, PluginCheck.Security.DirectDB.UnescapedDBParameter
 
+		// A failed read would make every term look unassigned and relabel translations as the default language.
+		if ( ! $wpdb instanceof \wpdb || '' !== $wpdb->last_error || ! is_array( $all_term_links ) ) {
+			Lock::release( $lock_name );
+			wp_send_json_error( [ 'message' => __( 'The term languages could not be read, so nothing was changed. Try again.', 'perflocale' ) ] );
+		}
+
 		// term_lang_map: term_id to language slug; term_group_map: term_id to group_id;
 		// group_lang_map: group_id to slug to term_id. The idempotency check uses the last,
 		// since create_translation() returns the same int for an existing translation.
@@ -673,6 +682,9 @@ final class BulkTools {
 					if ( ! $term_manager->set_term_language( $tid, $default->slug ) ) {
 						// phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log -- Diagnostic at a silent-failure point; the term batch continues with remaining terms.
 						error_log( sprintf( 'PerfLocale: default-language assignment failed for term %d during term-translation batch.', $tid ) );
+						// Its language is unknown, so it is no copy source.
+						++$tax_skipped;
+						continue;
 					}
 					$term_lang_map[ $tid ] = $default->slug;
 
@@ -736,7 +748,7 @@ final class BulkTools {
 					// Local translations first (no network): core's .mo files carry curated names such
 					// as "Uncategorized", which MT must not replace.
 					if ( ! isset( $local_cache[ $lang->locale ][ $term->name ] ) ) {
-						$local_cache[ $lang->locale ][ $term->name ] = self::find_local_translation( $term->name, $lang->locale );
+						$local_cache[ $lang->locale ][ $term->name ] = TermNames::local( $term->name, \PerfLocale\Util\Scalar::str( \PerfLocale\Util\Scalar::prop( $lang, 'locale' ) ) );
 					}
 
 					$translated_name = $local_cache[ $lang->locale ][ $term->name ];
@@ -805,63 +817,13 @@ final class BulkTools {
 		wp_defer_term_counting( false );
 
 		// Second pass: batched MT rename, one call per (language, taxonomy, 50-term chunk).
-		if ( $mt_service !== null && ! empty( $mt_pending ) ) {
-			foreach ( $mt_pending as $lang_slug => $by_taxonomy ) {
-				foreach ( $by_taxonomy as $taxonomy => $pending_terms ) {
-					// A name without a letter keeps its source, unsent.
-					$source_names = array_values( array_filter( array_unique( array_map( 'strval', $pending_terms ) ), static fn( string $name ): bool => TranslationService::sends_item( $name, 'term_name', (string) $lang_slug ) ) );
-					$name_map     = [];
+		// By reference: the gate memo admits once and carries a refusal into the message.
+		$admit = static function () use ( &$mt_gate ): bool {
+			return self::mt_admitted( $mt_gate );
+		};
 
-					foreach ( array_chunk( $source_names, 50 ) as $chunk ) {
-						// Refused: no name is sent in this request, every term keeps its source name.
-						if ( ! self::mt_admitted( $mt_gate ) ) {
-							break 3;
-						}
-
-						// Each chunk is checked against the monthly limit; a refused one keeps its source names.
-						try {
-							$translated_chunk = $mt_service->translate_batch_texts(
-								$chunk,
-								(string) $default->slug,
-								(string) $lang_slug,
-								'',
-								false,
-								'text'
-							);
-						} catch ( \Throwable $e ) {
-							continue;
-						}
-
-						$n = min( count( $chunk ), count( $translated_chunk ) );
-
-						for ( $i = 0; $i < $n; $i++ ) {
-							$translated = trim( (string) ( $translated_chunk[ $i ] ?? '' ) );
-
-							if ( $translated !== '' && $translated !== $chunk[ $i ] ) {
-								$name_map[ $chunk[ $i ] ] = $translated;
-							}
-						}
-					}
-
-					if ( empty( $name_map ) ) {
-						continue;
-					}
-
-					foreach ( $pending_terms as $new_id => $source_name ) {
-						if ( isset( $name_map[ $source_name ] ) ) {
-							$mt_result = wp_update_term( $new_id, $taxonomy, [ 'name' => wp_slash( $name_map[ $source_name ] ) ] );
-							if ( is_wp_error( $mt_result ) ) {
-								if ( defined( 'WP_DEBUG' ) && WP_DEBUG ) {
-									// phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log -- Diagnostic; MT name not applied, term keeps its source name.
-									error_log( sprintf( 'PerfLocale migration: MT term-name update failed for term %d: %s', (int) $new_id, $mt_result->get_error_message() ) );
-								}
-							} else {
-								$mt_used = true;
-							}
-						}
-					}
-				}
-			}
+		if ( $mt_service !== null && ! empty( $mt_pending ) && TermNames::machine( $mt_pending, $mt_service, (string) $default->slug, $admit ) ) {
+			$mt_used = true;
 		}
 
 		$message = $more
@@ -1423,47 +1385,5 @@ final class BulkTools {
 				'after_id'           => $next_after,
 			]
 		);
-	}
-
-	/**
-	 * Find a local WordPress translation for a string across all loaded text domains.
-	 *
-	 * A locale WordPress cannot switch to counts as a miss.
-	 *
-	 * @param string $text Original text to translate.
-	 * @param string $locale Target WordPress locale (e.g., 'de_DE', 'ar').
-	 * @return string Translated text, or empty string if no local translation found.
-	 */
-	private static function find_local_translation( string $text, string $locale ): string {
-		// switch_to_locale() returns false without pushing a frame both when the locale is already
-		// current and when it has no language pack; in the second case $l10n answers in the current
-		// locale, and callers would save that as the target's title or name.
-		$switched = switch_to_locale( $locale );
-
-		if ( ! $switched && determine_locale() !== $locale ) {
-			return '';
-		}
-
-		$result = '';
-
-		global $l10n;
-
-		if ( is_array( $l10n ) ) {
-			foreach ( $l10n as $translations ) {
-				$translated = $translations->translate( $text );
-
-				if ( $translated !== $text && $translated !== '' ) {
-					$result = $translated;
-					break;
-				}
-			}
-		}
-
-		// Pop only a frame this call pushed.
-		if ( $switched ) {
-			restore_previous_locale();
-		}
-
-		return $result;
 	}
 }

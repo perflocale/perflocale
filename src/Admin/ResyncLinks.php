@@ -29,6 +29,9 @@ final class ResyncLinks {
 	/** The nonce action of the per-post link. */
 	public const NONCE = 'perflocale_resync';
 
+	/** The admin-post action of "Start from now". */
+	public const FROM_NOW = 'perflocale_resync_from_now';
+
 	/**
 	 * Types the current user may resync, per blog and user (render checks).
 	 *
@@ -119,6 +122,12 @@ final class ResyncLinks {
 
 		if ( 'perflocale_resync' === $action ) {
 			return self::nonce();
+		}
+
+		if ( self::FROM_NOW === $action ) {
+			$translation = Scalar::int( $args['translation'] ?? 0 );
+
+			return $translation > 0 ? wp_create_nonce( self::FROM_NOW . '_' . $translation ) : '';
 		}
 
 		if ( ! in_array( $action, [ 'perflocale_resync_start', 'perflocale_resync_cancel' ], true ) ) {

@@ -23,13 +23,19 @@ if ( ! defined( 'ABSPATH' ) ) {
 final class BulkStringCap {
 
 	/**
-	 * 5000, through the `perflocale/mt/bulk_string_max_per_dispatch` filter.
+	 * 5000, through the `perflocale/mt/bulk_string_max_per_dispatch` filter; a value that is not a whole number of 1 or more
+	 * keeps the default.
 	 *
 	 * @return int
 	 */
 	public static function max_per_dispatch(): int {
-		$cap = apply_filters( 'perflocale/mt/bulk_string_max_per_dispatch', 5000 );
-
-		return is_scalar( $cap ) || null === $cap ? (int) $cap : 0;
+		/**
+		 * Filter the most strings one bulk string translation dispatch touches.
+		 * A value that is not a whole number of 1 or more keeps the default.
+		 *
+		 * @hook perflocale/mt/bulk_string_max_per_dispatch
+		 * @param int $max Default 5000.
+		 */
+		return \PerfLocale\Util\FilterCount::clamp( apply_filters( 'perflocale/mt/bulk_string_max_per_dispatch', 5000 ), 5000, false );
 	}
 }

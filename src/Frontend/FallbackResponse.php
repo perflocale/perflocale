@@ -31,20 +31,21 @@ final class FallbackResponse {
 	/**
 	 * The missing-translation action for this request after `perflocale/fallback/action`.
 	 *
-	 * @param \WP_Post $post          Post reached without a published translation in the URL's language.
-	 * @param string   $language_slug The URL's language.
-	 * @param string   $action        The setting.
+	 * @param \WP_Post|\WP_Term $post          Post, or term archive, reached without a translation in the URL's language.
+	 * @param string            $language_slug The URL's language.
+	 * @param string            $action        The setting.
 	 * @return string One of Settings::MISSING_ACTIONS.
 	 */
-	public static function action( \WP_Post $post, string $language_slug, string $action ): string {
+	public static function action( \WP_Post|\WP_Term $post, string $language_slug, string $action ): string {
 		/**
 		 * Filter the missing-translation action of one request; any value but the four known ones keeps the setting.
 		 *
 		 * @hook perflocale/fallback/action
 		 * @since 1.0.8
-		 * @param string   $action        The setting: show_default, show_default_noindex, show_404 or redirect_default.
-		 * @param \WP_Post $post          The post reached without a published translation in the URL's language.
-		 * @param string   $language_slug The URL's language.
+		 * @since 1.0.8.1 Also on term archives: $post is then the WP_Term (only when every callback can take one).
+		 * @param string           $action        The setting: show_default, show_default_noindex, show_404 or redirect_default.
+		 * @param \WP_Post|\WP_Term $post          The post or term reached without a translation in the URL's language.
+		 * @param string           $language_slug The URL's language.
 		 */
 		$filtered = apply_filters( 'perflocale/fallback/action', $action, $post, $language_slug );
 
@@ -105,8 +106,8 @@ final class FallbackResponse {
 	}
 
 	/**
-	 * The opt-in hreflang entries of languages reached through a fallback: a singular alias only where it serves
-	 * indexable content (the handler's own decision); archives, outside the singular policy, under show_default or a chain.
+	 * The opt-in hreflang entries of languages reached through a fallback: a singular alias or a linked term archive only
+	 * where it serves indexable content (the handler's own decision); other archives under show_default or a chain.
 	 *
 	 * @param array<string, string>  $urls        Alternates by language slug.
 	 * @param array<int, object>     $languages   Active languages.
@@ -142,6 +143,10 @@ final class FallbackResponse {
 		$plugin = \PerfLocale\Plugin::get_instance();
 		$single = is_singular() && $queried instanceof \WP_Post ? $queried : null;
 		$filter = $single !== null && $plugin->has( 'post_query_filter' ) ? $plugin->get( 'post_query_filter' ) : null;
+		$repo   = $queried instanceof \WP_Term && $plugin->has( 'group_repo' ) ? $plugin->get( 'group_repo' ) : null;
+
+		// A linked term's missing languages get the action (TermFallback); an unlinked term is shared by every language.
+		$term = $repo instanceof \PerfLocale\Database\Repository\TranslationGroupRepository && [] !== $repo->get_translations( (int) $queried->term_id, \PerfLocale\Enum\ObjectType::Term ) ? $queried : null;
 
 		foreach ( $languages as $lang ) {
 			$slug = isset( $lang->slug ) && is_string( $lang->slug ) ? $lang->slug : '';
@@ -155,6 +160,12 @@ final class FallbackResponse {
 				$filter->serves_in_language( $single, $lang, $kind );
 
 				if ( $kind !== 'serve' ) {
+					continue;
+				}
+			} elseif ( $term instanceof \WP_Term ) {
+				require_once __DIR__ . '/../Translation/TermFallback.php';
+
+				if ( \PerfLocale\Translation\TermFallback::action( $term, $slug, $action ) !== 'show_default' ) {
 					continue;
 				}
 			} elseif ( ! in_array( $action, [ 'show_default', 'show_default_noindex' ], true ) && empty( $fallbacks[ $slug ] ) ) {

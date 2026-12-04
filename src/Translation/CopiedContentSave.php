@@ -18,8 +18,8 @@ if ( ! defined( 'ABSPATH' ) ) {
 /**
  * Puts back the source markup the saving user's content filters (kses) stripped from a copied translation.
  *
- * Only while the given column is byte for byte the copied post's stored one, untrashed and still in the source's
- * group; written through SourceBoundWrite. See docs-ai/11-code-rationale.md, "CopiedContentSave: restored markup".
+ * Only while the given column is byte for byte the copied post's stored one (or what the copy path derived from it),
+ * untrashed and still in the source's group; written through SourceBoundWrite. See docs-ai/11-code-rationale.md, "CopiedContentSave: restored markup".
  */
 final class CopiedContentSave {
 
@@ -85,6 +85,13 @@ final class CopiedContentSave {
 	private ?\Closure $filter = null;
 
 	/**
+	 * What the copy path makes of a stored column ( value, column ): only removes, so it holds no markup the source lacks.
+	 *
+	 * @var \Closure|null
+	 */
+	private ?\Closure $derive;
+
+	/**
 	 * Conditional writes armed by restores.
 	 *
 	 * @var array<int, SourceBoundWrite>
@@ -94,29 +101,32 @@ final class CopiedContentSave {
 	/**
 	 * Constructor.
 	 *
-	 * @param int $copy_id   Post whose content and excerpt were copied.
-	 * @param int $source_id Post the translation is created from.
-	 * @param int $target_id Post the save updates; 0 for an insert.
+	 * @param int           $copy_id   Post whose content and excerpt were copied.
+	 * @param int           $source_id Post the translation is created from.
+	 * @param int           $target_id Post the save updates; 0 for an insert.
+	 * @param \Closure|null $derive    What the copy path made of a stored column ( string $value, string $column ): string.
 	 */
-	public function __construct( int $copy_id, int $source_id, int $target_id = 0 ) {
+	public function __construct( int $copy_id, int $source_id, int $target_id = 0, ?\Closure $derive = null ) {
 		$this->copy_id   = $copy_id;
 		$this->source_id = $source_id;
 		$this->target_id = $target_id;
+		$this->derive    = $derive;
 	}
 
 	/**
 	 * The restore for a copying insert of these post fields; null when neither the content nor the excerpt has text.
 	 *
-	 * @param array<mixed>         $post_data The insert's post fields.
-	 * @param int                  $copy_id   Post whose content and excerpt were copied.
-	 * @param int                  $source_id Post the translation is created from.
+	 * @param array<mixed>  $post_data The insert's post fields.
+	 * @param int           $copy_id   Post whose content and excerpt were copied.
+	 * @param int           $source_id Post the translation is created from.
+	 * @param \Closure|null $derive    What the copy path made of a stored column (see the constructor).
 	 * @return self|null
 	 */
-	public static function for_insert( array $post_data, int $copy_id, int $source_id ): ?self {
+	public static function for_insert( array $post_data, int $copy_id, int $source_id, ?\Closure $derive = null ): ?self {
 		$has_text = static fn( mixed $value ): bool => is_string( $value ) && '' !== $value;
 
 		return $has_text( $post_data['post_content'] ?? null ) || $has_text( $post_data['post_excerpt'] ?? null )
-			? new self( $copy_id, $source_id )
+			? new self( $copy_id, $source_id, 0, $derive )
 			: null;
 	}
 
@@ -250,19 +260,21 @@ final class CopiedContentSave {
 		}
 
 		foreach ( $changed as $column => $given ) {
-			if ( ! isset( $stored[ $column ] ) || $given !== $stored[ $column ] ) {
+			$source = $stored[ $column ] ?? null;
+
+			if ( ! is_string( $source ) || ( $given !== $source && ( null === $this->derive || $given !== ( $this->derive )( $source, $column ) ) ) ) {
 				continue;
 			}
 
-			// The database writes the source's bytes only while the copied
-			// post still holds them (and is still linked); otherwise what the
-			// filters made of them.
+			// The database writes the given bytes only while the copied post
+			// still holds the source bytes checked (and is still linked);
+			// otherwise what the filters made of them.
 			$write = new SourceBoundWrite(
 				$column,
 				$post_id,
 				$given,
 				wp_unslash( is_string( $data[ $column ] ?? null ) ? $data[ $column ] : '' ),
-				SourceBoundWrite::source_holds( $this->copy_id, $column, $given, $stored['post_status'], $this->copy_id === $this->source_id ? 0 : $this->source_id )
+				SourceBoundWrite::source_holds( $this->copy_id, $column, $source, $stored['post_status'], $this->copy_id === $this->source_id ? 0 : $this->source_id )
 			);
 			$write->arm();
 

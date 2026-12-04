@@ -77,15 +77,19 @@
 	transition: background-color 0.12s ease, box-shadow 0.12s ease, color 0.12s ease;
 }
 
-/* The "Update waiting" badge: on its own line under the status badge, so it
-   stays inside the fixed-width language cell, its label wrapping when the
-   cell is narrower than the label. */
-.perflocale-translations-table .perflocale-status-badge--update-waiting {
-	display: flex;
-	justify-content: center;
-	width: fit-content;
+/* A status badge with an "Update waiting" pill under it: one column as wide
+   as the wider of the two, inside the fixed-width language cell; a label
+   wraps when the cell is narrower than the label. */
+.perflocale-translations-table .perflocale-status-stack {
+	display: inline-grid;
+	gap: 4px;
 	max-width: 100%;
-	margin: 4px auto 0;
+	vertical-align: middle;
+}
+
+.perflocale-translations-table .perflocale-status-stack .perflocale-status-badge {
+	justify-content: center;
+	min-width: 0;
 	white-space: normal;
 	text-align: center;
 	box-sizing: border-box;

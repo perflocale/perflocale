@@ -127,6 +127,23 @@ abstract class RestController extends \WP_REST_Controller {
 	}
 
 	/**
+	 * The request's provider id, or the refusal when ProviderChoice::allowed() says no.
+	 *
+	 * @param \WP_REST_Request $request Request.
+	 * @param string           $param   Parameter name.
+	 * @return string|\WP_Error Provider id ('' = the selected one), or the refusal.
+	 */
+	protected function requested_provider( \WP_REST_Request $request, string $param = 'provider' ): string|\WP_Error {
+		$id = sanitize_key( \PerfLocale\Util\Scalar::str( $request->get_param( $param ) ) );
+
+		if ( \PerfLocale\MachineTranslation\ProviderChoice::allowed( $id ) ) {
+			return $id;
+		}
+
+		return $this->error( 'rest_forbidden_provider', __( 'Only an administrator can choose a provider other than the one selected in the settings.', 'perflocale' ), 403 );
+	}
+
+	/**
 	 * Format an error response.
 	 *
 	 * @param string $code    Error code.
@@ -136,6 +153,51 @@ abstract class RestController extends \WP_REST_Controller {
 	 */
 	protected function error( string $code, string $message, int $status = 400 ): \WP_Error {
 		return new \WP_Error( $code, $message, [ 'status' => $status ] );
+	}
+
+	/**
+	 * A failed translation as an error; a 429 also carries its wait as `retry_after` (seconds).
+	 *
+	 * @param string     $code Error code.
+	 * @param \Throwable $e    What the translation threw.
+	 * @return \WP_Error
+	 */
+	protected static function provider_error( string $code, \Throwable $e ): \WP_Error {
+		$status = \PerfLocale\MachineTranslation\AbstractProvider::rest_status( $e );
+		$data   = [ 'status' => $status ];
+
+		if ( 429 === $status ) {
+			$data['retry_after'] = \PerfLocale\MachineTranslation\AbstractProvider::rest_wait( $e );
+		}
+
+		return new \WP_Error( $code, $e->getMessage(), $data );
+	}
+
+	/**
+	 * A 429 whose error data has `retry_after` as a response with that `Retry-After` header; the body is the error's,
+	 * as WordPress sends it.
+	 *
+	 * @since 1.0.8.1
+	 *
+	 * @param \WP_REST_Response|\WP_Error $out Route result.
+	 * @return \WP_REST_Response|\WP_Error
+	 */
+	protected static function paced( \WP_REST_Response|\WP_Error $out ): \WP_REST_Response|\WP_Error {
+		if ( ! $out instanceof \WP_Error ) {
+			return $out;
+		}
+
+		$data = $out->get_error_data();
+		$wait = is_array( $data ) && 429 === ( $data['status'] ?? null ) && is_int( $data['retry_after'] ?? null ) ? $data['retry_after'] : 0;
+
+		if ( $wait < 1 || ! function_exists( 'rest_convert_error_to_response' ) ) {
+			return $out;
+		}
+
+		$response = rest_convert_error_to_response( $out );
+		$response->header( 'Retry-After', (string) $wait );
+
+		return $response;
 	}
 
 	/**

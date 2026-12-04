@@ -200,7 +200,8 @@ final class ProtectedBlockSave {
 		/**
 		 * Whether a translation save keeps its "Do not translate" blocks' markup for a user without unfiltered_html.
 		 *
-		 * Only bytes identical to the source's stored ones are kept; changed or unverified bytes are always filtered.
+		 * Only bytes identical to the source's stored ones (a copy: less the values it leaves out) are kept; changed or
+		 * unverified bytes are always filtered.
 		 * Return false for core's filtering. Paths: docs-ai/11-code-rationale.md, "ProtectedBlockSave: keep_markup paths".
 		 *
 		 * @hook perflocale/protected_blocks/keep_markup

@@ -118,7 +118,12 @@ final class CliLane {
 				__( 'Failed to enqueue background job: %s', 'perflocale' ),
 				\PerfLocale\Util\PathRedactor::redact( $e->getMessage() )
 			);
-			JobState::fail_queued( $job_id, $message );
+			// Its event may be stored: the job stays queued (the watchdog schedules it if not).
+			if ( ! JobState::fail_queued_unless_stored( $job_id, $message, $state ) ) {
+				return '';
+			}
+
+			JobState::fire_failed( $job_id, $message );
 
 			return "Could not retry job {$job_id}. {$message}";
 		}

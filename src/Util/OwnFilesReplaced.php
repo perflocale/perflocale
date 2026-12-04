@@ -102,6 +102,9 @@ final class OwnFilesReplaced {
 			return;
 		}
 
+		// Loaded while our files are intact: is_own() needs it after they change.
+		require_once __DIR__ . '/FilePath.php';
+
 		self::$before = self::fingerprint();
 		self::flush_buffered();
 
@@ -253,7 +256,8 @@ final class OwnFilesReplaced {
 
 		$dir = self::own_dir();
 
-		return '' !== $dir && is_string( $file ) && str_starts_with( $file, $dir );
+		// Normalised: on Windows PERFLOCALE_DIR ends in '/' and the file names use '\'.
+		return '' !== $dir && is_string( $file ) && null !== FilePath::relative( $file, $dir, true );
 	}
 
 	/**

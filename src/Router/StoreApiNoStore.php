@@ -53,7 +53,7 @@ final class StoreApiNoStore {
 	 */
 	public static function seal( mixed $served ): mixed {
 		// Core sent its no-cache headers on this route already (send_nocache()): merge only, no second filter pass.
-		if ( ! $served && self::store_route() ) {
+		if ( ! $served && ( self::$marked || self::store_route() ) ) {
 			Redirect\CacheHeaders::seal();
 		}
 
@@ -61,7 +61,7 @@ final class StoreApiNoStore {
 	}
 
 	/**
-	 * True on a Store API route, else core's value.
+	 * True on a Store API route or for a response whose language came from the cookie (marked), else core's value.
 	 *
 	 * @since 1.0.7.5
 	 *
@@ -69,7 +69,50 @@ final class StoreApiNoStore {
 	 * @return mixed
 	 */
 	public static function send_nocache( mixed $send ): mixed {
-		return self::store_route() ? true : $send;
+		return self::$marked || self::store_route() ? true : $send;
+	}
+
+	/**
+	 * Whether the request addresses the Store API: a rest_route form or query value first, as core's request parsing, else
+	 * the path (store_path()).
+	 *
+	 * @param string $path Request path as core matches it.
+	 */
+	public static function store_request( string $path ): bool {
+		// phpcs:ignore WordPress.Security.NonceVerification -- Read-only routing evidence, as core reads it.
+		foreach ( [ $_POST, $_GET ] as $source ) {
+			if ( isset( $source['rest_route'] ) ) {
+				return is_string( $source['rest_route'] ) && 0 === strncasecmp( '/' . ltrim( wp_unslash( $source['rest_route'] ), '/' ), '/wc/store/', 10 );
+			}
+		}
+
+		return self::store_path( $path );
+	}
+
+	/**
+	 * Whether a request path addresses the Store API: optional index.php/, the REST prefix, then wc/store/.
+	 *
+	 * Read at plugin load, so a REST prefix filtered later is not known here (store_route() judges the response).
+	 *
+	 * @param string $path Request path as core matches it (CorePath::request_path()).
+	 */
+	public static function store_path( string $path ): bool {
+		$prefix = trim( (string) rest_get_url_prefix(), '/' );
+
+		if ( '' === $prefix ) {
+			return false;
+		}
+
+		// Core also matches the decoded path; the namespace in any case, as the REST server.
+		foreach ( [ $path, urldecode( $path ) ] as $candidate ) {
+			foreach ( [ $prefix . '/', 'index.php/' . $prefix . '/' ] as $base ) {
+				if ( str_starts_with( $candidate, $base ) && 0 === strncasecmp( substr( $candidate, strlen( $base ) ), 'wc/store/', 9 ) ) {
+					return true;
+				}
+			}
+		}
+
+		return false;
 	}
 
 	/**
@@ -116,7 +159,7 @@ final class StoreApiNoStore {
 	 * @return mixed
 	 */
 	public static function cache_control( mixed $headers ): mixed {
-		if ( ! is_array( $headers ) || ! self::store_route() ) {
+		if ( ! is_array( $headers ) || ! ( self::$marked || self::store_route() ) ) {
 			return $headers;
 		}
 

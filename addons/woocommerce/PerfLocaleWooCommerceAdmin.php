@@ -79,6 +79,11 @@ final class PerfLocaleWooCommerceAdmin {
 				'label'   => __( 'Sync Interval', 'perflocale' ),
 				'default' => 'daily',
 			],
+			'wc_sync_catalog_terms'     => $global + [
+				'type'    => 'checkbox',
+				'label'   => __( 'Keep catalog settings in step with the original', 'perflocale' ),
+				'default' => false,
+			],
 		];
 	}
 
@@ -101,6 +106,7 @@ final class PerfLocaleWooCommerceAdmin {
 		$out                 = [];
 		self::$refused_rates = [];
 		$auto_sync           = isset( $_POST['wc_exchange_rate_auto'] );
+		$base                = strtoupper( \PerfLocale\Util\Scalar::str( get_option( 'woocommerce_currency', '' ) ) );
 
 		foreach ( wp_unslash( $_POST['wc_currencies'] ) as $slug => $data ) { // phpcs:ignore WordPress.Security.ValidatedSanitizedInput
 			$slug = sanitize_key( (string) $slug );
@@ -111,9 +117,10 @@ final class PerfLocaleWooCommerceAdmin {
 
 			// Validated, never byte-truncated: a broken UTF-8 sequence corrupts the serialized settings
 			// option and every plugin setting is lost. ISO 4217 codes are three ASCII letters.
-			$raw_code = sanitize_text_field( (string) ( $data['currency_code'] ?? '' ) );
+			$raw_code = sanitize_text_field( \PerfLocale\Util\Scalar::str( $data['currency_code'] ?? '' ) );
 			$code     = preg_match( '/^[A-Za-z]{3}$/', $raw_code ) === 1 ? strtoupper( $raw_code ) : '';
 
+			// An empty or malformed code is no edit: the stored row stays.
 			if ( $code === '' ) {
 				continue;
 			}
@@ -122,16 +129,19 @@ final class PerfLocaleWooCommerceAdmin {
 			$position = sanitize_key( (string) ( $data['position'] ?? 'default' ) );
 			$manual   = ! empty( $data['manual_rate'] );
 			$rate     = \PerfLocale\WooCommerce\MultiCurrency::rate_to_store( $data['exchange_rate'] ?? 1.0, $existing[ $slug ] ?? null, $code );
+			// The store currency needs no rate.
+			$rate = null === $rate && $code === $base ? 1.0 : $rate;
 
-			// No usable rate, and none will come (manual, or auto-sync off): refused; the merge below keeps the stored row.
-			if ( null === $rate && ( $manual || ! $auto_sync ) ) {
+			// No usable rate, and none will come (manual, or auto-sync off), or another currency at 1 without Manual
+			// (\PerfLocale\WooCommerce\MultiCurrency::meant_rate()): refused; the merge below keeps the stored row.
+			if ( ( null === $rate && ( $manual || ! $auto_sync ) ) || ! \PerfLocale\WooCommerce\MultiCurrency::meant_rate( $rate, $manual, $auto_sync, $code, $base ) ) {
 				self::$refused_rates[] = $slug . ' (' . $code . ')';
 				continue;
 			}
 
 			$out[ $slug ] = [
 				'currency_code' => $code,
-				// The 1.0 placeholder is never priced while auto-sync has no rate for it (MultiCurrency::load_currencies()).
+				// The 1.0 placeholder is never priced without Manual (MultiCurrency::load_currencies()).
 				'exchange_rate' => $rate ?? 1.0,
 				// Carry the manual-rate pin, or auto-sync overwrites a user-entered rate.
 				'manual_rate'   => $manual,
@@ -202,7 +212,7 @@ final class PerfLocaleWooCommerceAdmin {
 	}
 
 	/**
-	 * Render the per-product sync opt-out checkbox on the product data Advanced tab.
+	 * Render the per-product sync opt-out checkbox on the product data Advanced tab (Inventory Sync or catalog sync on).
 	 *
 	 * @return void
 	 */
@@ -212,7 +222,7 @@ final class PerfLocaleWooCommerceAdmin {
 				'id'          => \PerfLocale\WooCommerce\InventorySync::SYNC_OPTOUT_META,
 				'value'       => get_post_meta( (int) get_the_ID(), \PerfLocale\WooCommerce\InventorySync::SYNC_OPTOUT_META, true ),
 				'label'       => __( 'Independent across languages', 'perflocale' ),
-				'description' => __( 'Do not synchronize this product\'s shared data (prices, stock, dimensions, SKU) with its translations. Tick it on a single language\'s product to give only that language independent values - for example a promotional price in one language.', 'perflocale' ),
+				'description' => __( 'Changes to this product\'s prices, stock, dimensions, SKU and catalog settings (shipping class, brand, featured, catalog visibility) are not copied to or from its translations. Tick it on one language\'s product to give only that language its own values, for example a sale price.', 'perflocale' ),
 			]
 		);
 

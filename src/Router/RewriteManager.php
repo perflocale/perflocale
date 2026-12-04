@@ -177,7 +177,7 @@ final class RewriteManager {
 		// name is filterable (UrlConverter::query_var()), so the scan must
 		// look for whatever filter_rewrite_rules() actually writes.
 		$lang_needle = UrlConverter::query_var() . '=$matches[1]';
-		foreach ( $rules as $pattern => $rewrite ) {
+		foreach ( $rules as $rewrite ) {
 			if ( str_contains( $rewrite, $lang_needle ) ) {
 				$this->mark_verified();
 				return; // Rules exist, no flush needed.
@@ -217,7 +217,7 @@ final class RewriteManager {
 
 		$lang_needle = UrlConverter::query_var() . '=$matches[1]';
 
-		foreach ( $rules as $pattern => $rewrite ) {
+		foreach ( $rules as $rewrite ) {
 			if ( str_contains( $rewrite, $lang_needle ) ) {
 				// Rules are present - set a flag so we don't check again.
 				$this->mark_verified();
@@ -225,11 +225,8 @@ final class RewriteManager {
 			}
 		}
 
-		// Mark before flushing so concurrent requests skip their own flush. The flush's
-		// `rewrite_rules_array` closure clears the flag again; the next request re-scans and
-		// re-marks (one extra scan, never a loop).
-		$this->mark_verified();
-		flush_rewrite_rules( false );
+		// Only a scan that finds the rules marks them verified; the flush claim keeps concurrent requests to one flush.
+		SiteLocaleFlush::heal();
 	}
 
 	/**

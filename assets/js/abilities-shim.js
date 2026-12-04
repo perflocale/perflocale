@@ -44,21 +44,70 @@
 	}
 
 	var apiFetch = window.wp.apiFetch;
+	var wpUrl    = window.wp.url;
 
-	if ( typeof apiFetch !== 'function' ) {
+	if ( typeof apiFetch !== 'function' || ! wpUrl || typeof wpUrl.buildQueryString !== 'function' ) {
 		return;
 	}
 
 	/**
-	 * Invoke a single ability via core's Abilities run-controller.
+	 * Whether value is a plain object from any realm (an editor iframe has its own Object).
 	 *
-	 * WP 7.x ships the run route at
-	 * `/wp-abilities/v1/abilities/{namespace}/{slug}/run`. The controller
-	 * chooses the HTTP method from the ability's annotations - readonly
-	 * runs as GET, destructive-and-idempotent as DELETE, everything else
-	 * as POST - and reads the payload from a single wrapped `input` key
-	 * (JSON body for POST/DELETE, `?input=<json>` for GET). We mirror that
-	 * contract using the annotations localized alongside each ability.
+	 * @param {*} value Value.
+	 * @returns {boolean} True for {} literals and Object.create( null ).
+	 */
+	function isPlainObject( value ) {
+		if ( Object.prototype.toString.call( value ) !== '[object Object]' ) {
+			return false;
+		}
+
+		var proto = Object.getPrototypeOf( value );
+
+		return proto === null || Object.getPrototypeOf( proto ) === null;
+	}
+
+	/**
+	 * Copies plain objects and arrays into this realm, so wp.url.buildQueryString (its check is
+	 * `constructor === Object`) nests them as core does. Depth 16; deeper values pass through.
+	 *
+	 * @param {*}      value Input value.
+	 * @param {number} depth Current depth.
+	 * @returns {*} The value, with plain objects and arrays from this realm.
+	 */
+	function toLocal( value, depth ) {
+		if ( depth > 16 || ! value || typeof value !== 'object' ) {
+			return value;
+		}
+
+		if ( Array.isArray( value ) ) {
+			return value.map( function ( item ) {
+				return toLocal( item, depth + 1 );
+			} );
+		}
+
+		if ( ! isPlainObject( value ) ) {
+			return value;
+		}
+
+		var copy = {};
+
+		Object.keys( value ).forEach( function ( key ) {
+			// Assignment would run the __proto__ setter for an own "__proto__" key.
+			Object.defineProperty( copy, key, {
+				value:        toLocal( value[ key ], depth + 1 ),
+				enumerable:   true,
+				writable:     true,
+				configurable: true
+			} );
+		} );
+
+		return copy;
+	}
+
+	/**
+	 * Invoke one ability through core's run route; the method follows its annotations.
+	 * Core reads GET/DELETE input from query args `input[key]`, POST from the JSON body
+	 * (7.2 class-wp-rest-abilities-v1-run-controller.php get_input_from_request()).
 	 *
 	 * @param {object} ability Config entry ({ name, readonly, destructive, idempotent }).
 	 * @param {object} input   Ability input payload.
@@ -77,17 +126,19 @@
 			method = 'DELETE';
 		}
 
-		if ( method === 'GET' ) {
+		if ( method === 'POST' ) {
 			return apiFetch( {
-				path:   path + '?input=' + encodeURIComponent( JSON.stringify( payload ) ),
-				method: 'GET'
+				path:   path,
+				method: method,
+				data:   { input: payload }
 			} );
 		}
 
+		var query = wpUrl.buildQueryString( { input: toLocal( payload, 0 ) } );
+
 		return apiFetch( {
-			path:   path,
-			method: method,
-			data:   { input: payload }
+			path:   query ? path + '?' + query : path,
+			method: method
 		} );
 	}
 

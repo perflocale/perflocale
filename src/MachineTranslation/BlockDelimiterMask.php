@@ -34,7 +34,7 @@ final class BlockDelimiterMask {
 	/**
 	 * The delimiters as BlockStructureGuard::delimiters() read them from the content.
 	 *
-	 * @var array<int, array{kind: string, name: string, attrs: bool, start: int, end: int}>
+	 * @var array<int, array{kind: string, name: string, attrs: bool, start: int, end: int, decoded: array<mixed>|null, json: array{int, int}|null}>
 	 */
 	private array $tokens = [];
 
@@ -92,12 +92,14 @@ final class BlockDelimiterMask {
 	/**
 	 * Mask the block delimiters of a content.
 	 *
-	 * @param string $content  Content as it is sent.
-	 * @param bool   $elements Placeholders as empty `<pfl-b>` elements ({@see AbstractProvider::placeholders_as_elements()}).
+	 * @param string        $content  Content as it is sent.
+	 * @param bool          $elements Placeholders as empty `<pfl-b>` elements ({@see AbstractProvider::placeholders_as_elements()}).
+	 * @param callable|null $holds    Whether an opener's bytes hold a shortcode the content mask would hold back.
 	 * @return self|null Null when the content has no readable block delimiter: it is sent as it is.
+	 * @phpstan-param (callable(string): bool)|null $holds
 	 */
-	public static function mask( string $content, bool $elements = false ): ?self {
-		if ( ! str_contains( $content, '<!-- wp:' ) && ! str_contains( $content, '<!-- /wp:' ) ) {
+	public static function mask( string $content, bool $elements = false, ?callable $holds = null ): ?self {
+		if ( ! \PerfLocale\Util\BlockGrammar::may_hold( $content ) ) {
 			return null;
 		}
 
@@ -120,15 +122,15 @@ final class BlockDelimiterMask {
 			$mask->trusted[ $text ] = true;
 			$offset                 = $t['end'];
 
-			// An opener holding a shortcode placeholder stays whole: re-serializing escapes the placeholder.
-			if ( 'end' === $t['kind'] || ! $t['attrs'] || str_contains( $text, '<!-- pfl-s-' ) ) {
+			// An opener holding a shortcode (or its placeholder) stays whole: re-serializing would change it.
+			if ( 'end' === $t['kind'] || ! $t['attrs'] || null === $t['json'] || str_contains( $text, '<!-- pfl-s-' ) || ( null !== $holds && $holds( $text ) ) ) {
 				continue;
 			}
 
-			$open  = (int) strpos( $text, '{' );
-			$attrs = json_decode( substr( $text, $open, (int) strrpos( $text, '}' ) - $open + 1 ), true );
+			// Segments only when the raw JSON decodes to core's attributes (no substitution): else the opener stays whole.
+			$attrs = json_decode( substr( $content, $t['json'][0], $t['json'][1] - $t['json'][0] ), true );
 
-			if ( ! is_array( $attrs ) ) {
+			if ( ! is_array( $attrs ) || $attrs !== $t['decoded'] ) {
 				continue;
 			}
 
@@ -186,6 +188,11 @@ final class BlockDelimiterMask {
 		}
 
 		$damaged = PlaceholderCheck::damaged( $translated, $sent, $this->any_pattern() );
+
+		// Each once and in the order sent: a provider never moves block structure.
+		if ( 0 === $damaged && ( false === preg_match_all( $this->any_pattern(), $translated, $found ) || $found[0] !== $sent ) ) {
+			throw new NotSavedException( esc_html( BlockStructureGuard::reason( __( 'the block markers sent to the provider came back in another order', 'perflocale' ) ) ) );
+		}
 
 		if ( $damaged > 0 ) {
 			throw new NotSavedException(
@@ -273,6 +280,59 @@ final class BlockDelimiterMask {
 	 */
 	public function trusted(): array {
 		return $this->trusted;
+	}
+
+	/**
+	 * Byte ranges of the delimiters of a content.
+	 *
+	 * @param string $html Content.
+	 * @return list<array{int, int}>
+	 */
+	public static function ranges( string $html ): array {
+		$out = [];
+
+		foreach ( BlockStructureGuard::delimiters( $html ) ?? [] as $t ) {
+			$out[] = [ $t['start'], $t['end'] ];
+		}
+
+		return $out;
+	}
+
+	/**
+	 * Whether preparing a content added no delimiter: those of the prepared text are, in order and by bytes, a
+	 * subsequence of the original's (a delimiter held back whole inside other markup may be missing).
+	 *
+	 * @param string $original Content before the placeholders.
+	 * @param string $prepared Content after them.
+	 * @return bool
+	 */
+	public static function kept_by( string $original, string $prepared ): bool {
+		$was = BlockStructureGuard::delimiters( $original );
+		$now = BlockStructureGuard::delimiters( $prepared );
+
+		// A failed read never grants.
+		if ( null === $was || null === $now ) {
+			return false;
+		}
+
+		$i     = 0;
+		$count = count( $was );
+
+		foreach ( $now as $t ) {
+			$text = substr( $prepared, $t['start'], $t['end'] - $t['start'] );
+
+			while ( $i < $count && substr( $original, $was[ $i ]['start'], $was[ $i ]['end'] - $was[ $i ]['start'] ) !== $text ) {
+				++$i;
+			}
+
+			if ( $i >= $count ) {
+				return false;
+			}
+
+			++$i;
+		}
+
+		return true;
 	}
 
 	/**

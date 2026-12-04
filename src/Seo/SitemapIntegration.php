@@ -138,25 +138,17 @@ final class SitemapIntegration {
 	}
 
 	/**
-	 * Include posts in all languages in sitemaps.
+	 * Include the posts of every active language in core's post sitemap (SitemapRequest).
 	 *
 	 * @param array<string, mixed> $args Query arguments.
 	 * @return array<string, mixed>
 	 */
 	public function include_all_languages( array $args ): array {
-		$args['perflocale_all_languages']       = true;
-		$args[ SitemapRequest::PAGE_QUERY_VAR ] = true;
-
-		// Only sitemap requests gain a the_posts callback; re-adding it is a no-op.
-		add_filter( 'the_posts', [ $this, 'capture_page_posts' ], 10, 2 );
-
-		return $args;
+		return $this->request()->include_all_languages( $args );
 	}
 
 	/**
-	 * Record the IDs of the posts a core post sitemap page lists (marked query only).
-	 *
-	 * Over the bulk-prime cap, the page's first entry primes the siblings of exactly these posts.
+	 * Kept for direct callers of 1.0.8: forwards to SitemapRequest, which now registers its own callback.
 	 *
 	 * @param mixed $posts Posts the query returned.
 	 * @param mixed $query The query.

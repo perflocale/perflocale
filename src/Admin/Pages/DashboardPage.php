@@ -78,6 +78,8 @@ final class DashboardPage {
 			)
 			: [];
 
+		$total_live_outdated = self::visible_total( $status_matrix );
+
 		foreach ( $non_default_langs as $lang ) {
 			foreach ( $post_types as $pt ) {
 				$total_translated += (int) ( $status_matrix[ (int) $lang->id ][ $pt ]['published'] ?? 0 );
@@ -139,7 +141,8 @@ final class DashboardPage {
 						$source_counts,
 						$total_translated,
 						$overall_target,
-						$overall_percentage
+						$overall_percentage,
+						$total_live_outdated
 					);
 					$this->render_progress_section( $post_types, $non_default_langs, $source_counts, $status_matrix );
 					?>
@@ -159,9 +162,10 @@ final class DashboardPage {
 	 * @param object|null        $default_lang       Default language.
 	 * @param array<int, string> $post_types         Translatable post types.
 	 * @param array<string, int> $source_counts      Published source items per post type.
-	 * @param int                $total_translated   Published translations across all languages.
+	 * @param int                $total_translated   Published translations across all languages, outdated ones too.
 	 * @param int                $overall_target     Source items × target languages.
 	 * @param int                $overall_percentage Overall completion percentage.
+	 * @param int                $live_outdated      Published translations marked Outdated (in the percentage too).
 	 * @return void
 	 */
 	private function render_overview_rows(
@@ -171,7 +175,8 @@ final class DashboardPage {
 		array $source_counts,
 		int $total_translated,
 		int $overall_target,
-		int $overall_percentage
+		int $overall_percentage,
+		int $live_outdated = 0
 	): void {
 		?>
 		<table class="form-table" role="presentation">
@@ -191,7 +196,7 @@ final class DashboardPage {
 								?>
 								<a href="<?php echo esc_url( $edit_url ); ?>" class="perflocale-dash-langs__row">
 									<span class="perflocale-dash-langs__flag" aria-hidden="true"><?php echo esc_html( $flag ); ?></span>
-									<span class="perflocale-dash-langs__name"><?php echo esc_html( $language->native_name ?: $language->name ); ?></span>
+									<span class="perflocale-dash-langs__name" title="<?php echo esc_attr( \PerfLocale\Admin\LanguageLabel::described( $language ) ); ?>"><?php echo \PerfLocale\Admin\LanguageLabel::name_html( $language ); // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped -- escaped inside. ?></span>
 									<span class="perflocale-dash-langs__code"><?php echo esc_html( $code ); ?></span>
 									<?php if ( $is_default ) : ?>
 										<span class="perflocale-dash-langs__badge"><?php echo esc_html__( 'Default', 'perflocale' ); ?></span>
@@ -238,7 +243,7 @@ final class DashboardPage {
 									? sprintf(
 										/* translators: %s: default language name */
 										__( 'Published content in %s, the default language. Translations do not count toward these totals.', 'perflocale' ),
-										$default_lang->native_name ?: $default_lang->name
+										\PerfLocale\Admin\LanguageLabel::get( $default_lang )
 									)
 									: __( 'Published content in the default language.', 'perflocale' )
 							);
@@ -261,6 +266,15 @@ final class DashboardPage {
 								esc_html( number_format_i18n( $overall_target ) ),
 								absint( $overall_percentage )
 							);
+
+							if ( $live_outdated > 0 ) {
+								echo ' ';
+								printf(
+									/* translators: %s: number of published translations marked Outdated */
+									esc_html( _n( '%s published but outdated.', '%s published but outdated.', $live_outdated, 'perflocale' ) ),
+									esc_html( number_format_i18n( $live_outdated ) )
+								);
+							}
 							?>
 						</p>
 					</td>
@@ -268,6 +282,37 @@ final class DashboardPage {
 			</tbody>
 		</table>
 		<?php
+	}
+
+	/**
+	 * The "published but outdated" total over the post types whose Outdated counts the user may see.
+	 *
+	 * @param array<int, array<string, array<string, int>>> $status_matrix lang_id => post_type => status counts.
+	 * @return int
+	 */
+	private static function visible_total( array $status_matrix ): int {
+		$total = 0;
+
+		foreach ( $status_matrix as $by_type ) {
+			foreach ( $by_type as $post_type => $counts ) {
+				$total += self::may_see_status( (string) $post_type ) ? (int) ( $counts['published_outdated'] ?? 0 ) : 0;
+			}
+		}
+
+		return $total;
+	}
+
+	/**
+	 * Drafts, Pending and Outdated (also "published but outdated") count every author's posts: core's edit.php threshold.
+	 *
+	 * @param string $post_type Post type.
+	 * @return bool
+	 */
+	private static function may_see_status( string $post_type ): bool {
+		$pto      = get_post_type_object( $post_type );
+		$edit_cap = $pto ? ( $pto->cap->edit_posts ?? null ) : null;
+
+		return is_string( $edit_cap ) && current_user_can( $edit_cap );
 	}
 
 	/**
@@ -330,6 +375,8 @@ final class DashboardPage {
 			if ( $published === 0 ) {
 				continue;
 			}
+
+			$show_status = self::may_see_status( $post_type );
 			?>
 			<h3 class="perflocale-dash-h3">
 				<?php echo esc_html( $pto->labels->name ); ?>
@@ -350,9 +397,11 @@ final class DashboardPage {
 							<th scope="col" class="perflocale-dash-table__lang-col"><?php echo esc_html__( 'Language', 'perflocale' ); ?></th>
 							<th scope="col" class="perflocale-dash-table__bar-col"><?php echo esc_html__( 'Progress', 'perflocale' ); ?></th>
 							<th scope="col" class="perflocale-dash-table__num"><?php echo esc_html__( 'Published', 'perflocale' ); ?></th>
+							<?php if ( $show_status ) : ?>
 							<th scope="col" class="perflocale-dash-table__num"><?php echo esc_html__( 'Drafts', 'perflocale' ); ?></th>
 							<th scope="col" class="perflocale-dash-table__num"><?php echo esc_html__( 'Pending', 'perflocale' ); ?></th>
 							<th scope="col" class="perflocale-dash-table__num"><?php echo esc_html__( 'Outdated', 'perflocale' ); ?></th>
+							<?php endif; ?>
 						</tr>
 					</thead>
 					<tbody>
@@ -363,6 +412,7 @@ final class DashboardPage {
 							$drafts     = (int) ( $sc['draft'] ?? 0 );
 							$pending    = (int) ( $sc['pending'] ?? 0 );
 							$outdated   = (int) ( $sc['needs_update'] ?? 0 );
+							$live_old   = $show_status ? (int) ( $sc['published_outdated'] ?? 0 ) : 0;
 							$pct        = $published > 0 ? min( 100, (int) round( ( $translated / $published ) * 100 ) ) : 0;
 
 							$flag = Helper::get_flag_emoji( $language );
@@ -370,7 +420,7 @@ final class DashboardPage {
 							<tr>
 								<td class="perflocale-dash-table__lang-col">
 									<span class="perflocale-dash-langs__flag" aria-hidden="true"><?php echo esc_html( $flag ); ?></span>
-									<span class="perflocale-dash-langs__name"><?php echo esc_html( $language->native_name ?: $language->name ); ?></span>
+									<span class="perflocale-dash-langs__name" title="<?php echo esc_attr( \PerfLocale\Admin\LanguageLabel::described( $language ) ); ?>"><?php echo \PerfLocale\Admin\LanguageLabel::name_html( $language ); // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped -- escaped inside. ?></span>
 								</td>
 								<td class="perflocale-dash-table__bar-col">
 									<div class="perflocale-dash-table__bar-wrap">
@@ -378,12 +428,25 @@ final class DashboardPage {
 											<div class="perflocale-dash-bar__fill" style="width: <?php echo esc_attr( (string) $pct ); ?>%;"></div>
 										</div>
 										<span class="perflocale-dash-table__pct"><?php echo esc_html( $pct . '%' ); ?></span>
+										<?php if ( $live_old > 0 ) : ?>
+											<span class="perflocale-dash-table__warn">
+												<?php
+												printf(
+													/* translators: %s: number of published translations marked Outdated */
+													esc_html( _n( '%s published but outdated', '%s published but outdated', $live_old, 'perflocale' ) ),
+													esc_html( number_format_i18n( $live_old ) )
+												);
+												?>
+											</span>
+										<?php endif; ?>
 									</div>
 								</td>
 								<td class="perflocale-dash-table__num"><?php echo $translated > 0 ? esc_html( number_format_i18n( $translated ) ) : '<span class="perflocale-dash-table__zero">0</span>'; ?></td>
+								<?php if ( $show_status ) : ?>
 								<td class="perflocale-dash-table__num"><?php echo $drafts > 0 ? esc_html( number_format_i18n( $drafts ) ) : '<span class="perflocale-dash-table__zero">0</span>'; ?></td>
 								<td class="perflocale-dash-table__num"><?php echo $pending > 0 ? '<span class="perflocale-dash-table__attn">' . esc_html( number_format_i18n( $pending ) ) . '</span>' : '<span class="perflocale-dash-table__zero">0</span>'; ?></td>
 								<td class="perflocale-dash-table__num"><?php echo $outdated > 0 ? '<span class="perflocale-dash-table__warn">' . esc_html( number_format_i18n( $outdated ) ) . '</span>' : '<span class="perflocale-dash-table__zero">0</span>'; ?></td>
+								<?php endif; ?>
 							</tr>
 						<?php endforeach; ?>
 					</tbody>
@@ -391,7 +454,7 @@ final class DashboardPage {
 			</div>
 		<?php endforeach; ?>
 		<p class="description perflocale-dash-legend">
-			<?php echo esc_html__( 'Progress counts published translations against published default-language content. Drafts and pending translations are underway; outdated ones need review after their source changed.', 'perflocale' ); ?>
+			<?php echo esc_html__( 'Progress counts published translations, outdated ones too, against published default-language content. "Published but outdated" ones are live but need an update after their source changed; the Outdated column counts them as well, with outdated drafts. Drafts and pending translations are underway.', 'perflocale' ); ?>
 		</p>
 		<?php
 	}

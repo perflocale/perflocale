@@ -9,6 +9,7 @@ declare( strict_types=1 );
 
 namespace PerfLocale\Background;
 
+use PerfLocale\Database\Readback;
 use PerfLocale\Database\Schema;
 
 if ( ! defined( 'ABSPATH' ) ) {
@@ -35,14 +36,41 @@ final class JobState {
 	public const MAX_ACTIVE = 50;
 
 	/**
-	 * Age after which the daily GC prunes complete, failed and canceled rows.
+	 * Age after which the daily GC prunes complete and canceled rows.
 	 */
 	public const HISTORY_TTL = DAY_IN_SECONDS;
+
+	/**
+	 * Age after which the daily GC prunes failed rows: a failure stays on the Jobs page over a weekend.
+	 *
+	 * @since 1.0.8.1
+	 */
+	public const FAILED_TTL = 7 * DAY_IN_SECONDS;
 
 	/**
 	 * How long a queued or running job may go without an `updated_at` bump before the GC declares it stuck.
 	 */
 	public const STUCK_TIMEOUT = 6 * HOUR_IN_SECONDS;
+
+	/**
+	 * Job types whose every action ends within its slice budget: a live one does not raise Action Scheduler's failure
+	 * period (has_live_job_in_flight()). Any other type, an add-on's too, may run a whole job in one action.
+	 *
+	 * @since 1.0.8.1
+	 */
+	public const SLICED_TYPES = [
+		'auto_translate',
+		'bulk_string_translate',
+		'bulk_translate',
+		'content_resync',
+		'site_translate',
+		'sqlite_group_repair',
+		'template_refs_backfill',
+		'template_refs_fanout',
+		'wc_stock_align',
+		'wc_stock_check',
+		'xliff_import',
+	];
 
 	/**
 	 * Seconds a running job must go without a status update before worker_gone() considers it: covers the moment
@@ -126,11 +154,12 @@ final class JobState {
 	public static function active_index_max(): int {
 		/**
 		 * Cap on the active-jobs list. Default 50.
+		 * A value that is not a whole number of 1 or more keeps the default.
 		 *
 		 * @hook perflocale/jobs/active_index_max
 		 * @param int $max Default 50.
 		 */
-		$max = (int) apply_filters( 'perflocale/jobs/active_index_max', self::MAX_ACTIVE );
+		$max = \PerfLocale\Util\FilterCount::clamp( apply_filters( 'perflocale/jobs/active_index_max', self::MAX_ACTIVE ), self::MAX_ACTIVE, false );
 		return max( 10, $max );
 	}
 
@@ -143,52 +172,95 @@ final class JobState {
 	 * @param int                  $created_by Dispatcher user ID.
 	 * @param string               $hook       Worker hook name.
 	 * @param string               $engine     'action_scheduler' | 'wp_cron'.
-	 * @return bool True on insert; false on UUID collision.
+	 * @return bool True on insert; false on UUID collision or when the write could not be proven.
 	 */
 	public static function create( string $job_id, string $type, array $args, int $created_by, string $hook, string $engine ): bool {
+		return 'created' === self::insert( $job_id, $type, $args, $created_by, $hook, $engine );
+	}
+
+	/**
+	 * Insert a queued job row. A 0-row INSERT IGNORE is read back once (wpdb resends a write after a lost reply): the
+	 * row is ours only when it holds this uuid and exactly this call's columns.
+	 *
+	 * @since 1.0.8.1
+	 *
+	 * @param string               $job_id     UUID v4.
+	 * @param string               $type       Type slug.
+	 * @param array<string, mixed> $args       Worker args (JSON-encoded).
+	 * @param int                  $created_by Dispatcher user ID.
+	 * @param string               $hook       Worker hook name.
+	 * @param string               $engine     'action_scheduler' | 'wp_cron'.
+	 * @return string 'created'; 'taken' (no row, or another job's: try a fresh uuid); 'unknown' (unread: stop, rule A).
+	 */
+	public static function insert( string $job_id, string $type, array $args, int $created_by, string $hook, string $engine ): string {
 		if ( ! self::is_safe_id( $job_id ) ) {
-			return false;
+			return 'taken';
 		}
 
-		global $wpdb;
+		$wpdb = $GLOBALS['wpdb'] ?? null;
+
+		if ( ! $wpdb instanceof \wpdb ) {
+			return 'unknown';
+		}
+
 		$table = Schema::table( 'jobs' );
 		$now   = current_time( 'mysql', true );
+		$blog  = function_exists( 'get_current_blog_id' ) ? (int) get_current_blog_id() : 0;
+		$json  = wp_json_encode( $args ) ?: '[]';
 
-		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, PluginCheck.Security.DirectDB.UnescapedDBParameter -- $table is Schema::table('jobs'), class-controlled, and bound via the %i identifier placeholder.
-		$inserted = $wpdb->query(
-			$wpdb->prepare(
-				"INSERT IGNORE INTO %i
-				(uuid, type, hook, engine, status, progress, total, processed,
-				 attempts, created_by, blog_id, version, created_at, updated_at,
-				 args, result, error, log)
-			 VALUES (%s, %s, %s, %s, 'queued', 0, 0, 0,
-				 0, %d, %d, 0, %s, %s,
-				 %s, '[]', '', '[]')",
-				$table,
-				$job_id,
-				$type,
-				$hook,
-				$engine,
-				$created_by,
-				function_exists( 'get_current_blog_id' ) ? (int) get_current_blog_id() : 0,
-				$now,
-				$now,
-				wp_json_encode( $args ) ?: '[]'
+		$insert = $wpdb->prepare(
+			"INSERT IGNORE INTO %i
+			(uuid, type, hook, engine, status, progress, total, processed,
+			 attempts, created_by, blog_id, version, created_at, updated_at,
+			 args, result, error, log)
+		 VALUES (%s, %s, %s, %s, 'queued', 0, 0, 0,
+			 0, %d, %d, 0, %s, %s,
+			 %s, '[]', '', '[]')",
+			$table,
+			$job_id,
+			$type,
+			$hook,
+			$engine,
+			$created_by,
+			$blog,
+			$now,
+			$now,
+			$json
+		);
+
+		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.NotPrepared -- $table is Schema::table('jobs'), class-controlled, bound via %i above.
+		$inserted = null !== $insert && '' !== $insert ? $wpdb->query( $insert ) : false;
+
+		// One row from this very INSERT (a filter's rewrite to another statement is read back below).
+		if ( Readback::written( $wpdb, is_string( $insert ) ? $insert : null, $inserted, PHP_INT_MAX )['held'] ) {
+			return 'created';
+		}
+
+		$mine  = [ $job_id, $type, $hook, $engine, (string) $created_by, (string) $blog, $now, $json ];
+		$sql   = $wpdb->prepare( 'SELECT uuid, type, hook, engine, created_by, blog_id, created_at, args FROM %i WHERE uuid = %s LIMIT 2', $table, $job_id );
+		$proof = Readback::row(
+			$wpdb,
+			is_string( $sql ) ? $sql : null,
+			static fn( array $row ): bool => array_map( static fn( mixed $v ): string => is_scalar( $v ) ? (string) $v : '', array_values( $row ) ) === $mine
+		);
+
+		if ( $proof['held'] ) {
+			return 'created';
+		}
+
+		if ( 'no_row' !== $proof['reason'] && 'other_owner' !== $proof['reason'] ) {
+			return 'unknown';
+		}
+
+		// phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log -- Diagnostic for UUID collision; rare error path.
+		error_log(
+			sprintf(
+				'[PerfLocale] JobState::create UUID collision for %s - dispatcher should retry with a fresh ID',
+				$job_id
 			)
 		);
 
-		if ( (int) $inserted !== 1 ) {
-			// phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log -- Diagnostic for UUID collision; rare error path.
-			error_log(
-				sprintf(
-					'[PerfLocale] JobState::create UUID collision for %s - dispatcher should retry with a fresh ID',
-					$job_id
-				)
-			);
-			return false;
-		}
-
-		return true;
+		return 'taken';
 	}
 
 	/**
@@ -480,15 +552,17 @@ final class JobState {
 		);
 		$expires = (int) strtok( $stored, '|' );
 
+		// A failed lock read is no free lock.
+		if ( self::last_read_failed() ) {
+			return false;
+		}
+
 		if ( $stored !== '' ) {
 			return $expires > 0 && $expires <= time();
 		}
 
-		try {
-			return ! JobRunnerFactory::for_engine( (string) ( $state['engine'] ?? '' ) )->is_scheduled( $job_id );
-		} catch ( \Throwable $e ) {
-			return false;
-		}
+		// Gone only when the store is proven to hold no event.
+		return false === JobRunnerFactory::probe( $state );
 	}
 
 	/**
@@ -537,8 +611,22 @@ final class JobState {
 		}
 
 		self::run_ended( $job_id );
+		self::fire_failed( $job_id, __( 'The worker stopped without finishing: its lock expired and nothing continued the job. The job was marked failed; run it again or retry it from the Jobs page.', 'perflocale' ) );
 
 		return true;
+	}
+
+	/**
+	 * The failure actions for a job this request moved to failed outside a run (JobFailedHooks); nothing loads unhooked.
+	 *
+	 * @param string $job_id Job identifier.
+	 * @param string $error  The stored error.
+	 * @return void
+	 */
+	public static function fire_failed( string $job_id, string $error ): void {
+		if ( has_action( 'perflocale/jobs/failed' ) || has_action( 'perflocale/jobs/ended_failed' ) ) {
+			JobFailedHooks::both( $job_id, $error );
+		}
 	}
 
 	/**
@@ -592,8 +680,8 @@ final class JobState {
 
 		self::append_log( $job_id, __( 'The background worker stopped; the job was queued again and continues from its last checkpoint.', 'perflocale' ), 'requeued' );
 
-		if ( ! JobResume::reschedule( $job_id, $hook, WorkerRegistry::with_blog_sentinel( $args, $blog ), time(), is_string( $state['engine'] ?? null ) ? $state['engine'] : '' ) ) {
-			self::fail_queued( $job_id, __( 'The worker stopped before finishing.', 'perflocale' ) );
+		if ( ! JobResume::reschedule( $job_id, $hook, WorkerRegistry::with_blog_sentinel( $args, $blog ), time(), is_string( $state['engine'] ?? null ) ? $state['engine'] : '' ) && self::fail_queued_unless_stored( $job_id, __( 'The worker stopped before finishing.', 'perflocale' ), $state ) ) {
+			self::fire_failed( $job_id, __( 'The worker stopped before finishing.', 'perflocale' ) );
 		}
 
 		return true;
@@ -847,6 +935,65 @@ final class JobState {
 	}
 
 	/**
+	 * Fail a stuck queued or running job (GC, watchdog) only when it is proven dead: its job lock free and taken here,
+	 * then the store of its recorded engine proven to hold no event (JobRunnerFactory::probe(): no answer keeps the
+	 * job), then a write fenced on the version read and the cutoff: every write to the row (a scheduling, a new engine)
+	 * moves both, so the write is the check under the lock.
+	 *
+	 * @param string               $uuid   Job id.
+	 * @param array<string, mixed> $state  The row read (get()).
+	 * @param string               $cutoff GMT datetime the row's last update must be before.
+	 * @param string               $error  Stored error.
+	 * @return bool True when this call failed the job.
+	 */
+	private static function fail_stuck( string $uuid, array $state, string $cutoff, string $error ): bool {
+		global $wpdb;
+		$version = $state['version'] ?? null;
+
+		if ( ! $wpdb instanceof \wpdb || ! is_int( $version ) || ! JobLock::acquire( $uuid, 60 ) ) {
+			return false;
+		}
+
+		try {
+			if ( false !== JobRunnerFactory::probe( $state ) ) {
+				return false;
+			}
+
+			$now = current_time( 'mysql', true );
+			$sql = $wpdb->prepare(
+				"UPDATE %i
+			 SET status = 'failed',
+			     completed_at = %s,
+			     updated_at = %s,
+			     error = %s,
+			     version = version + 1
+			 WHERE uuid = %s AND status IN ('queued', 'running') AND version = %d AND updated_at < %s",
+				Schema::table( 'jobs' ),
+				$now,
+				$now,
+				self::truncate_error( $error ),
+				$uuid,
+				$version,
+				$cutoff
+			);
+
+			// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.NotPrepared, PluginCheck.Security.DirectDB.UnescapedDBParameter -- Prepared above; the table is Schema::table('jobs'), bound via %i.
+			$affected = is_string( $sql ) ? $wpdb->query( $sql ) : false;
+		} finally {
+			JobLock::release( $uuid );
+		}
+
+		if ( 1 !== $affected ) {
+			return false;
+		}
+
+		self::run_ended( $uuid );
+		self::fire_failed( $uuid, $error );
+
+		return true;
+	}
+
+	/**
 	 * Run a Cancel or Retry of this job (status write plus its event and lock cleanup) under the job's control lock, so
 	 * one cannot land inside the other. Null when another request holds it or the lock could not be written (busy).
 	 *
@@ -961,6 +1108,27 @@ final class JobState {
 		);
 
 		return 1 === (int) $affected;
+	}
+
+	/**
+	 * As fail_queued() after a scheduling call that threw or was not confirmed: only when the current runner's store is
+	 * proven to hold no event of the job (a lost reply can follow a stored one); else the row stays queued, logged, and
+	 * the watchdog schedules a queued row that has none.
+	 *
+	 * @param string               $job_id  UUID.
+	 * @param string               $error   Human-readable error message (truncated).
+	 * @param array<string, mixed> $state   The job's hook, args and blog_id.
+	 * @param bool                 $own_run The caller runs inside the job's own action (its running action is not a stored event).
+	 * @return bool True when the row moved queued -> failed.
+	 */
+	public static function fail_queued_unless_stored( string $job_id, string $error, array $state, bool $own_run = false ): bool {
+		if ( false !== JobRunnerFactory::probe_with( JobRunnerFactory::pick(), $job_id, $state, $own_run ) ) {
+			self::append_log( $job_id, __( 'The scheduler reported an error while this job was queued, but its event may be stored, so the job was kept. If it has no event, the hourly watchdog schedules it again.', 'perflocale' ) );
+
+			return false;
+		}
+
+		return self::fail_queued( $job_id, $error );
 	}
 
 	/**
@@ -1079,7 +1247,7 @@ final class JobState {
 			)
 		);
 
-		if ( (int) $affected !== 1 ) {
+		if ( (int) $affected !== 1 && ! ( 0 === $affected && self::reset_landed( $job_id, $version, $owner ) ) ) {
 			return false;
 		}
 
@@ -1088,6 +1256,26 @@ final class JobState {
 		}
 
 		return true;
+	}
+
+	/**
+	 * Whether a versioned reset that matched 0 rows had already landed: wpdb resends a statement after a lost reply, and
+	 * the resend finds the row it wrote (queued, the next version, the new owner).
+	 *
+	 * @param string $job_id  UUID.
+	 * @param int    $version The version the reset expected; -1 for an unversioned reset (never counted as landed).
+	 * @param int    $owner   New owner, or -1.
+	 * @return bool
+	 */
+	private static function reset_landed( string $job_id, int $version, int $owner ): bool {
+		if ( $version < 0 ) {
+			return false;
+		}
+
+		$row = self::get( $job_id );
+
+		return is_array( $row ) && 'queued' === ( $row['status'] ?? null ) && $version + 1 === ( $row['version'] ?? null )
+			&& ( $owner <= 0 || $owner === \PerfLocale\Util\Scalar::int( $row['created_by'] ?? 0 ) );
 	}
 
 	/**
@@ -1207,11 +1395,11 @@ final class JobState {
 	}
 
 	/**
-	 * Whether a job runs with a live worker (a status update within WORKER_GONE_GRACE, or an unexpired JobLock): scopes
-	 * the store-wide `action_scheduler_failure_period` filter, so other plugins keep Action Scheduler's cadence. A
-	 * failed read answers true. Why: docs-ai/11-code-rationale.md, "JobState: the in-flight answers".
+	 * Whether a job of a type outside SLICED_TYPES runs with a live worker (a status update within WORKER_GONE_GRACE, or
+	 * an unexpired JobLock): scopes the store-wide `action_scheduler_failure_period` filter, so other plugins keep Action
+	 * Scheduler's cadence. A failed read answers true. Why: docs-ai/11-code-rationale.md, "JobState: the in-flight answers".
 	 *
-	 * @return bool True when a job on the CURRENT blog is running with a live worker.
+	 * @return bool True when such a job on the CURRENT blog is running with a live worker.
 	 */
 	public static function has_live_job_in_flight(): bool {
 		global $wpdb;
@@ -1220,12 +1408,13 @@ final class JobState {
 			return true;
 		}
 
-		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, PluginCheck.Security.DirectDB.UnescapedDBParameter -- Job state is not cacheable; the table is Schema::table('jobs'), class-controlled, and bound via the %i identifier placeholder.
+		$sliced = implode( ',', array_fill( 0, count( self::SLICED_TYPES ), '%s' ) );
+
+		// The same range on `status_updated`; the type test runs on those rows only. $sliced is one %s per type.
 		$rows = $wpdb->get_results(
-			$wpdb->prepare(
-				'SELECT uuid, updated_at FROM %i WHERE status = %s ORDER BY updated_at DESC LIMIT 50',
-				Schema::table( 'jobs' ),
-				'running'
+			$wpdb->prepare( // phpcs:ignore WordPress.DB.PreparedSQLPlaceholders.ReplacementsWrongNumber -- The array holds one value per placeholder.
+				"SELECT uuid, updated_at FROM %i WHERE status = %s AND type NOT IN ({$sliced}) ORDER BY updated_at DESC LIMIT 50",
+				array_merge( [ Schema::table( 'jobs' ), 'running' ], self::SLICED_TYPES )
 			),
 			ARRAY_A
 		);
@@ -1388,11 +1577,12 @@ final class JobState {
 
 		/**
 		 * Most jobs resumed in one sweep: far above the display cap, bounded so a runaway table cannot exhaust memory.
+		 * A value that is not a whole number of 1 or more keeps the default.
 		 *
 		 * @hook perflocale/jobs/resume_max
 		 * @param int $max Default 1000.
 		 */
-		$cap = max( 1, (int) apply_filters( 'perflocale/jobs/resume_max', 1000 ) );
+		$cap = \PerfLocale\Util\FilterCount::clamp( apply_filters( 'perflocale/jobs/resume_max', 1000 ), 1000, false );
 
 		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, PluginCheck.Security.DirectDB.UnescapedDBParameter -- $table is Schema::table('jobs'), class-controlled, and bound via the %i identifier placeholder.
 		$rows = $wpdb->get_results(
@@ -1695,11 +1885,16 @@ final class JobState {
 	 * @internal
 	 *
 	 * @param int $user_id User whose jobs lose their `created_by`.
-	 * @return int|null Number of rows affected, or null when the UPDATE or the log scrub failed.
+	 * @return int|null Number of rows affected, or null when the UPDATE, the log scrub or the auto-translate stop failed.
 	 */
 	public static function try_anonymize_for_user( int $user_id ): ?int {
 		if ( $user_id <= 0 ) {
 			return 0;
+		}
+
+		// An auto-translate run left without its user would spend as the post author; a failed stop anonymizes nothing.
+		if ( ! Jobs\AutoTranslateJob::stop_for_user( $user_id ) ) {
+			return null;
 		}
 
 		global $wpdb;
@@ -1768,9 +1963,9 @@ final class JobState {
 	}
 
 	/**
-	 * Daily GC: prune terminal rows older than HISTORY_TTL and force-fail queued or running rows idle past
-	 * STUCK_TIMEOUT (both range scans on `status_updated`). Finished `data_export` and `xliff_import` rows go first, one
-	 * by one with their files.
+	 * Daily GC: prune terminal rows older than HISTORY_TTL (failed ones: FAILED_TTL) and force-fail queued or running
+	 * rows idle past STUCK_TIMEOUT (range scans on `status_updated`). Finished `data_export` and `xliff_import` rows go
+	 * first, one by one with their files.
 	 *
 	 * @return int Rows removed.
 	 */
@@ -1788,6 +1983,7 @@ final class JobState {
 		$stuck_cutoff  = $now - (int) apply_filters( 'perflocale/jobs/stuck_timeout_seconds', self::STUCK_TIMEOUT );
 		$stuck_mysql   = gmdate( 'Y-m-d H:i:s', $stuck_cutoff );
 		$history_mysql = gmdate( 'Y-m-d H:i:s', $now - self::HISTORY_TTL );
+		$failed_mysql  = gmdate( 'Y-m-d H:i:s', $now - self::FAILED_TTL );
 
 		// Stuck jobs: each is probed against the runner of its own stored engine, so a long backoff event is not stuck
 		// and the wrong runner never fails a job.
@@ -1816,26 +2012,18 @@ final class JobState {
 				continue;
 			}
 
-			// The runner of the job's own engine, not pick(): see watchdog().
-			try {
-				if ( JobRunnerFactory::for_engine( (string) ( $state['engine'] ?? '' ) )->is_scheduled( $uuid ) ) {
-					continue;
-				}
-			} catch ( \Throwable $e ) {
-				unset( $e ); // Fall through to force-fail without the probe.
-			}
-
 			$updated = (int) ( $state['updated_at'] ?? 0 );
 			$stale_h = (int) ceil( ( $now - $updated ) / HOUR_IN_SECONDS );
 
-			self::mark_failed(
-				$uuid,
-				sprintf(
+			$stalled = sprintf(
 				/* translators: %d is hours since last status update. */
-					__( '[daily GC] Worker stalled or never ran (no status update in %d hours). Job was force-failed.', 'perflocale' ),
-					$stale_h
-				)
+				__( '[daily GC] Worker stalled or never ran (no status update in %d hours). Job was force-failed.', 'perflocale' ),
+				$stale_h
 			);
+
+			if ( ! self::fail_stuck( $uuid, $state, $stuck_mysql, $stalled ) ) {
+				continue;
+			}
 
 			if ( defined( 'WP_DEBUG' ) && WP_DEBUG ) {
 				// phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log -- Debug-mode-gated diagnostic.
@@ -1851,18 +2039,27 @@ final class JobState {
 
 		// Rows that name a file first (exports, XLIFF imports): only a row this call deleted has its file removed; a row
 		// changed since the read stays, with its file.
-		$removed = self::gc_file_jobs( $history_mysql );
+		$removed  = self::gc_file_jobs( [ 'complete', 'canceled' ], $history_mysql );
+		$removed += self::gc_file_jobs( [ 'failed' ], $failed_mysql );
 
-		// Terminal-row pruning.
-		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, PluginCheck.Security.DirectDB.UnescapedDBParameter -- $table is Schema::table('jobs'), class-controlled, and bound via the %i identifier placeholder.
-		$removed += (int) $wpdb->query(
-			$wpdb->prepare(
-				"DELETE FROM %i
-			 WHERE status IN ('complete', 'failed', 'canceled') AND updated_at < %s",
-				$table,
-				$history_mysql
-			)
-		);
+		// Terminal-row pruning: one range on the (status, updated_at) index per retention. File owners go only through
+		// gc_file_jobs() (a row whose read failed, or past its 500, waits for the next GC with its file).
+		foreach ( [ [ [ 'complete', 'canceled' ], $history_mysql ], [ [ 'failed' ], $failed_mysql ] ] as [ $statuses, $cutoff ] ) {
+			$in = self::terminal_in( $statuses );
+
+			// phpcs:disable WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, PluginCheck.Security.DirectDB.UnescapedDBParameter, WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- $table is Schema::table('jobs'), bound via %i; $in is terminal_in()'s fixed literals.
+			$removed += (int) $wpdb->query(
+				$wpdb->prepare(
+					"DELETE FROM %i
+				 WHERE status IN ({$in}) AND updated_at < %s AND type NOT IN (%s, %s)",
+					$table,
+					$cutoff,
+					'data_export',
+					'xliff_import'
+				)
+			);
+			// phpcs:enable
+		}
 
 		// Stale lock sweep - keeps wp_options clean of dead JobLock rows.
 		self::sweep_expired_locks();
@@ -1873,21 +2070,23 @@ final class JobState {
 	}
 
 	/**
-	 * Delete finished export and XLIFF import jobs older than the cutoff, with their files: at most 500 per call; gc()'s
-	 * bulk prune takes the remaining rows and the daily sweeps the remaining files.
+	 * Delete finished export and XLIFF import jobs older than the cutoff, with their files: at most 500 per call; the
+	 * rest wait for the next GC (gc()'s bulk prune skips these types).
 	 *
-	 * @param string $cutoff GMT datetime; terminal rows last updated before it are deleted.
+	 * @param string[] $statuses Terminal statuses.
+	 * @param string   $cutoff   GMT datetime; rows last updated before it are deleted.
 	 * @return int Rows deleted.
 	 */
-	private static function gc_file_jobs( string $cutoff ): int {
+	private static function gc_file_jobs( array $statuses, string $cutoff ): int {
 		global $wpdb;
 		$table = Schema::table( 'jobs' );
+		$in    = self::terminal_in( $statuses );
 
-		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, PluginCheck.Security.DirectDB.UnescapedDBParameter -- $table is Schema::table('jobs'), class-controlled, and bound via the %i identifier placeholder.
+		// phpcs:disable WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, PluginCheck.Security.DirectDB.UnescapedDBParameter, WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- $table is Schema::table('jobs'), bound via %i; $in is terminal_in()'s fixed literals.
 		$ids = (array) $wpdb->get_col(
 			$wpdb->prepare(
 				"SELECT uuid FROM %i
-			 WHERE type IN (%s, %s) AND status IN ('complete', 'failed', 'canceled') AND updated_at < %s
+			 WHERE type IN (%s, %s) AND status IN ({$in}) AND updated_at < %s
 			 LIMIT 500",
 				$table,
 				'data_export',
@@ -1895,6 +2094,7 @@ final class JobState {
 				$cutoff
 			)
 		);
+		// phpcs:enable
 
 		$removed = 0;
 
@@ -1906,16 +2106,17 @@ final class JobState {
 				continue;
 			}
 
-			// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, PluginCheck.Security.DirectDB.UnescapedDBParameter -- $table is Schema::table('jobs'), class-controlled, and bound via the %i identifier placeholder.
+			// phpcs:disable WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, PluginCheck.Security.DirectDB.UnescapedDBParameter, WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- $table is Schema::table('jobs'), bound via %i; $in is terminal_in()'s fixed literals.
 			$deleted = $wpdb->query(
 				$wpdb->prepare(
 					"DELETE FROM %i
-				 WHERE uuid = %s AND status IN ('complete', 'failed', 'canceled') AND updated_at < %s",
+				 WHERE uuid = %s AND status IN ({$in}) AND updated_at < %s",
 					$table,
 					$uuid,
 					$cutoff
 				)
 			);
+			// phpcs:enable
 
 			if ( 1 !== (int) $deleted ) {
 				continue;
@@ -1934,6 +2135,18 @@ final class JobState {
 		}
 
 		return $removed;
+	}
+
+	/**
+	 * SQL list of the given terminal statuses; any other value is dropped.
+	 *
+	 * @param string[] $statuses Statuses.
+	 * @return string
+	 */
+	private static function terminal_in( array $statuses ): string {
+		$known = array_values( array_intersect( $statuses, [ 'complete', 'canceled', 'failed' ] ) );
+
+		return [] === $known ? "''" : "'" . implode( "', '", $known ) . "'";
 	}
 
 	/**
@@ -2011,27 +2224,19 @@ final class JobState {
 				continue;
 			}
 
-			// The runner of the job's own engine, not pick(): background_engine can change after a job is queued, and
-			// the wrong runner would report a live job unscheduled. As cancel() and is_scheduled().
-			try {
-				if ( JobRunnerFactory::for_engine( (string) ( $state['engine'] ?? '' ) )->is_scheduled( $uuid ) ) {
-					continue;
-				}
-			} catch ( \Throwable $e ) {
-				unset( $e ); // Fall through to force-fail without the probe.
-			}
-
 			$updated = (int) ( $state['updated_at'] ?? 0 );
 			$stale_h = (int) ceil( ( $now - $updated ) / HOUR_IN_SECONDS );
 
-			self::mark_failed(
-				$uuid,
-				sprintf(
+			$stalled = sprintf(
 				/* translators: %d is hours since last status update. */
-					__( '[watchdog] Worker stalled (no status update in %d hours). Job was force-failed by hourly watchdog.', 'perflocale' ),
-					$stale_h
-				)
+				__( '[watchdog] Worker stalled (no status update in %d hours). Job was force-failed by hourly watchdog.', 'perflocale' ),
+				$stale_h
 			);
+
+			if ( ! self::fail_stuck( $uuid, $state, $stuck_mysql, $stalled ) ) {
+				continue;
+			}
+
 			++$surfaced;
 
 			if ( defined( 'WP_DEBUG' ) && WP_DEBUG ) {
@@ -2366,10 +2571,11 @@ final class JobState {
 	 * to that read.
 	 *
 	 * @phpstan-impure
+	 * @since 1.0.8.1
 	 *
 	 * @return bool
 	 */
-	private static function last_read_failed(): bool {
+	public static function last_read_failed(): bool {
 		global $wpdb;
 
 		return $wpdb instanceof \wpdb && '' !== $wpdb->last_error;

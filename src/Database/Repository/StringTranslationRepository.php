@@ -110,12 +110,15 @@ final class StringTranslationRepository {
 	}
 
 	/**
-	 * Upsert one translation; an empty value deletes the row (no row is "no translation").
+	 * Upsert one translation while its string row exists; an empty value deletes the row (no row is "no translation").
+	 *
+	 * The write reads the string row in the same statement, locked on MySQL/MariaDB: a StringDeletion holding that row
+	 * makes it wait, then it writes nothing, so no translation outlives its string.
 	 *
 	 * @param int    $string_id String ID.
 	 * @param int    $language_id Language ID.
 	 * @param string $translation Translation text.
-	 * @return bool True on success.
+	 * @return bool True on success; false when the string row is gone or a statement failed.
 	 */
 	public function set( int $string_id, int $language_id, string $translation ): bool {
 		if ( $string_id <= 0 || $language_id <= 0 ) {
@@ -126,24 +129,55 @@ final class StringTranslationRepository {
 			return $this->delete( $string_id, $language_id );
 		}
 
-		// Atomic upsert on the (string_id, language_id) primary key, not REPLACE INTO: REPLACE is DELETE+INSERT and
-		// would reset extra_forms (plural forms 2..N), which only set_extra_forms() and plural imports may change.
-		// phpcs:disable WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, PluginCheck.Security.DirectDB.UnescapedDBParameter, WordPress.DB.PreparedSQL.NotPrepared
-		$result = $this->wpdb->query(
-			$this->wpdb->prepare(
-				'INSERT INTO %i (string_id, language_id, translation)
-				 VALUES (%d, %d, %s)
-				 ON DUPLICATE KEY UPDATE
-					translation = VALUES(translation)' . Schema::touch_write_time( [ [ 'translation', 'VALUES(translation)', 'text' ] ] ),
-				$this->table(),
-				$string_id,
-				$language_id,
-				$translation
-			)
-		);
-		// phpcs:enable WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, PluginCheck.Security.DirectDB.UnescapedDBParameter, WordPress.DB.PreparedSQL.NotPrepared
+		$strings = Schema::table( 'strings' );
 
-		return $result !== false;
+		// phpcs:disable WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, PluginCheck.Security.DirectDB.UnescapedDBParameter, WordPress.DB.PreparedSQL.NotPrepared, WordPress.DB.PreparedSQLPlaceholders.ReplacementsWrongNumber -- Prepared here; the replacements arrive as one array.
+		$run = fn( ?string $sql ): int|bool => is_string( $sql ) && '' !== $sql ? $this->wpdb->query( $sql ) : false;
+
+		if ( \PerfLocale\Database\ConnectionGuard::applies() ) {
+			// Atomic upsert on the (string_id, language_id) primary key, not REPLACE INTO: REPLACE is DELETE+INSERT and
+			// would reset extra_forms (plural forms 2..N), which only set_extra_forms() and plural imports may change.
+			$result = $run(
+				$this->wpdb->prepare(
+					'INSERT INTO %i (string_id, language_id, translation)
+					 SELECT id, %d, %s FROM %i WHERE id = %d FOR UPDATE
+					 ON DUPLICATE KEY UPDATE
+						translation = VALUES(translation)' . Schema::touch_write_time( [ [ 'translation', 'VALUES(translation)', 'text' ] ] ),
+					$this->table(),
+					$language_id,
+					$translation,
+					$strings,
+					$string_id
+				)
+			);
+		} else {
+			// SQLite: one writer at a time; an UPDATE of an existing row, else an INSERT ... SELECT, each gated on the string.
+			$touch  = Schema::touch_write_time( [ [ 'translation', '%s', 'text' ] ] );
+			$result = $run(
+				$this->wpdb->prepare(
+					'UPDATE %i SET translation = %s' . $touch . ' WHERE string_id = %d AND language_id = %d AND string_id IN ( SELECT id FROM %i WHERE id = %d )',
+					array_merge( [ $this->table(), $translation ], '' === $touch ? [] : [ $translation ], [ $string_id, $language_id, $strings, $string_id ] )
+				)
+			);
+			$result = 0 === $result ? $run(
+				$this->wpdb->prepare(
+					'INSERT INTO %i (string_id, language_id, translation) SELECT id, %d, %s FROM %i WHERE id = %d',
+					$this->table(),
+					$language_id,
+					$translation,
+					$strings,
+					$string_id
+				)
+			) : $result;
+		}
+
+		if ( 0 === $result ) {
+			// Nothing written: the same value already stored, or the string is gone (a read failure is no proof).
+			$result = $run( $this->wpdb->prepare( 'SELECT id FROM %i WHERE id = %d', $strings, $string_id ) );
+		}
+		// phpcs:enable WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, PluginCheck.Security.DirectDB.UnescapedDBParameter, WordPress.DB.PreparedSQL.NotPrepared, WordPress.DB.PreparedSQLPlaceholders.ReplacementsWrongNumber
+
+		return is_int( $result ) ? $result > 0 : false !== $result;
 	}
 
 	/**

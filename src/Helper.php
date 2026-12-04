@@ -553,8 +553,8 @@ final class Helper {
 	 * @since 1.0.7.5 $public_only.
 	 *
 	 * @param int  $post_id     Post ID.
-	 * @param bool $public_only Only published members of a viewable post type (core visibility: not passwords, other
-	 *                          plugins' access rules or the current user's rights).
+	 * @param bool $public_only Only published members of a viewable post type in an active language (core visibility:
+	 *                          not passwords, other plugins' access rules or the current user's rights).
 	 * @return array<string, int> [language_slug => post_id] map.
 	 */
 	public function translations( int $post_id, bool $public_only = false ): array {
@@ -803,27 +803,22 @@ final class Helper {
 			return true;
 		}
 
-		if ( empty( $_SERVER['REQUEST_URI'] ) ) {
+		$uri = $_SERVER['REQUEST_URI'] ?? null; // phpcs:ignore WordPress.Security.ValidatedSanitizedInput -- Compared, never output.
+
+		if ( ! is_string( $uri ) ) {
 			return false;
 		}
 
-		$path = wp_parse_url( esc_url_raw( wp_unslash( $_SERVER['REQUEST_URI'] ) ), PHP_URL_PATH );
-
-		if ( ! is_string( $path ) || $path === '' ) {
-			return false;
-		}
-
-		// The prefix may be customised and may sit beneath a subdirectory install.
+		// The prefix may be customised. Cheap prefilter on every request: no prefix in the path (raw or decoded, any case), not REST.
+		// The query is cut first, as WP::parse_request() cuts it.
+		$path   = explode( '?', $uri, 2 )[0];
 		$prefix = trim( rest_get_url_prefix(), '/' );
 
-		if ( $prefix === '' ) {
+		if ( '' === $prefix || ( false === stripos( $path, $prefix ) && false === stripos( urldecode( $path ), $prefix ) ) ) {
 			return false;
 		}
 
-		// Core also matches urldecode() of the path, so /%77p-json/ is REST too.
-		$pattern = '#(^|/)' . preg_quote( $prefix, '#' ) . '(/|$)#';
-
-		return (bool) preg_match( $pattern, $path ) || (bool) preg_match( $pattern, urldecode( $path ) );
+		return Router\CorePath::is_rest( $prefix );
 	}
 
 	/**
@@ -1019,16 +1014,15 @@ final class Helper {
 	}
 
 	/**
-	 * Sanitize an imported string translation from a user without unfiltered_html, as the Strings screen does.
+	 * Sanitize a string translation from a user without unfiltered_html, its original unknown (the strict side).
 	 *
-	 * Kses runs only on a value with `<`: without one no markup can form, and kses would encode `&` and `>`.
-	 * The caller decides who is untrusted; safe for HTML text only, other contexts still escape.
+	 * The caller decides who is untrusted; callers that know the original use Strings\UntrustedTranslation::clean().
 	 *
 	 * @param string $value Translation as supplied.
 	 * @return string
 	 */
 	public static function sanitize_untrusted_string_translation( string $value ): string {
-		return str_contains( $value, '<' ) ? wp_kses_post( $value ) : $value;
+		return Strings\UntrustedTranslation::clean( $value );
 	}
 
 	/**

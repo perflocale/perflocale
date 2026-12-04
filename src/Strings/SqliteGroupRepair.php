@@ -869,13 +869,7 @@ final class SqliteGroupRepair {
 	private static function forget_options(): void {
 		wp_cache_delete( self::PROGRESS_OPTION, 'options' );
 		wp_cache_delete( self::DONE_OPTION, 'options' );
-
-		$notoptions = wp_cache_get( 'notoptions', 'options' );
-
-		if ( is_array( $notoptions ) && ( isset( $notoptions[ self::PROGRESS_OPTION ] ) || isset( $notoptions[ self::DONE_OPTION ] ) ) ) {
-			unset( $notoptions[ self::PROGRESS_OPTION ], $notoptions[ self::DONE_OPTION ] );
-			wp_cache_set( 'notoptions', $notoptions, 'options' );
-		}
+		\PerfLocale\Database\NotOptions::unlist( [ self::PROGRESS_OPTION, self::DONE_OPTION ] );
 	}
 
 	/**

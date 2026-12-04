@@ -14,6 +14,7 @@ use PerfLocale\Background\AbstractJob;
 use PerfLocale\Background\Dispatcher;
 use PerfLocale\Background\JobResume;
 use PerfLocale\Background\JobState;
+use PerfLocale\Background\WorkerRunner;
 use PerfLocale\Cache\CacheManager;
 use PerfLocale\Database\Repository\LanguageRepository;
 use PerfLocale\MachineTranslation\CallDeadline;
@@ -31,8 +32,9 @@ if ( ! defined( 'ABSPATH' ) ) {
 
 /**
  * Translates a published default-language post into each due language, one language per unit, in slices that resume
- * after a kill. Args: `post_id`. Runs as the publishing user; a publish without one is a system job (user 0). When a run
- * ends, the next queued one starts.
+ * after a kill. Args: `post_id`; for a publish without a user `scheduled_by` and `grant` (scheduled) or `cli` (WP-CLI). Runs as the
+ * publishing user; a publish without one is a system job (user 0). Its actor needs perflocale_use_mt and edit_post (may_spend()). When a
+ * run ends, the next queued one starts.
  *
  * @phpstan-type Checkpoint array{languages: array<int, string>|null, next: int, translated: int, skipped: int, failed: int, first_error: string, failures: array<int, array<string, mixed>>, recipient: int, paced: int}
  */
@@ -49,21 +51,24 @@ final class AutoTranslateJob extends AbstractJob {
 	private const SLICE_SECONDS = 20;
 
 	/**
-	 * Times a 1.0.7.3 event is tried again when its job cannot be queued.
-	 */
-	private const LEGACY_RETRIES = 3;
-
-	/**
 	 * Provider waits in a row (Retry-After, no answer between) after which the remaining languages fail named.
 	 */
 	private const PACED_STOPS = 10;
 
 	/**
-	 * Posts published in this request, queued once their save is complete: blog id => post id => true.
+	 * Posts published in this request, queued once their save is complete: blog id => post id => [publishing user,
+	 * system-job args (actor_of())].
 	 *
-	 * @var array<int, array<int, bool>>
+	 * @var array<int, array<int, array{0: int, 1: array<string, mixed>}>>
 	 */
 	private static array $pending = [];
+
+	/**
+	 * User whose runs stop_for_user() is ending (0: none); they are not told.
+	 *
+	 * @var int
+	 */
+	private static int $leaving = 0;
 
 	/**
 	 * Translates one language (tests); null for TranslationService::translate_post().
@@ -75,7 +80,7 @@ final class AutoTranslateJob extends AbstractJob {
 	/**
 	 * A job; $translate replaces the provider call (tests).
 	 *
-	 * @param callable|null $translate `function( int $post_id, string $slug, bool $include_meta ): array`.
+	 * @param callable|null $translate `function( int $post_id, string $slug, bool $include_meta, string $grant, int $target_id ): array`.
 	 */
 	public function __construct( ?callable $translate = null ) {
 		$this->translate = $translate;
@@ -89,7 +94,8 @@ final class AutoTranslateJob extends AbstractJob {
 	/**
 	 * {@inheritDoc}
 	 *
-	 * Every user and none (a scheduled publish, WP-CLI): the publish itself was the permission.
+	 * Every user and none (a scheduled publish, WP-CLI); may_spend() checks the actor at queue time and each slice.
+	 * Never perflocale_use_mt here: user 0 lacks it, so every scheduled publish would fail at the worker gate.
 	 */
 	public function get_required_capability(): string {
 		return 'exist';
@@ -133,10 +139,11 @@ final class AutoTranslateJob extends AbstractJob {
 	 * Note a newly published post (transition_post_status, via Bootstrap::auto_translate_on_publish()); it is queued
 	 * once its save is complete, as save_post sets its language after this transition.
 	 *
-	 * @param \WP_Post $post Post that moved to publish from another status.
+	 * @param \WP_Post $post       Post that moved to publish from another status.
+	 * @param string   $old_status Its status before.
 	 * @return void
 	 */
-	public static function on_publish( \WP_Post $post ): void {
+	public static function on_publish( \WP_Post $post, string $old_status = '' ): void {
 		// A translation published while PerfLocale creates it is no source.
 		if ( null !== PostTranslationManager::$creating_translation_lang_slug ) {
 			return;
@@ -147,7 +154,25 @@ final class AutoTranslateJob extends AbstractJob {
 			add_action( 'shutdown', [ self::class, 'queue_pending' ], 1 );
 		}
 
-		self::$pending[ get_current_blog_id() ][ (int) $post->ID ] = true;
+		$user  = get_current_user_id();
+		$extra = [];
+
+		// A scheduled publish (no user, or cron whoever is logged in) is a system job under its grant.
+		if ( 'future' === $old_status && ( 0 === $user || \PerfLocale\Translation\ScheduledPublish::by_cron( $old_status ) ) ) {
+			// No record (0), an unreadable one or one for other text (-1) refuses; each send checks the grant again.
+			$user  = 0;
+			$row   = \PerfLocale\Translation\ScheduledPublish::row( (int) $post->ID );
+			$by    = is_string( $row ) && \PerfLocale\Translation\ScheduledPublish::covers( $row, $post ) ? \PerfLocale\Translation\ScheduledPublish::user( $row ) : ( null === $row ? 0 : -1 );
+			$extra = [
+				'scheduled_by' => $by,
+				'grant'        => $by > 0 && is_string( $row ) ? $row : '',
+			];
+		} elseif ( 0 === $user && defined( 'WP_CLI' ) && WP_CLI && ! ( defined( 'DOING_CRON' ) && DOING_CRON ) && ! wp_doing_cron() ) { // @phpstan-ignore phpstanWP.wpConstant.fetch (wp_doing_cron() is filterable)
+			// Only WP-CLI outside cron spends as the author (A4 S1); DOING_CRON as well: wp_doing_cron() is filterable.
+			$extra = [ 'cli' => true ];
+		}
+
+		self::$pending[ get_current_blog_id() ][ (int) $post->ID ] = [ $user, $extra ];
 	}
 
 	/**
@@ -161,8 +186,9 @@ final class AutoTranslateJob extends AbstractJob {
 		$blog    = get_current_blog_id();
 
 		if ( isset( self::$pending[ $blog ][ $post_id ] ) ) {
+			[ $publisher, $extra ] = self::$pending[ $blog ][ $post_id ];
 			unset( self::$pending[ $blog ][ $post_id ] );
-			self::queue_saved( $post_id );
+			self::queue_saved( $post_id, $publisher, $extra );
 		}
 	}
 
@@ -180,8 +206,8 @@ final class AutoTranslateJob extends AbstractJob {
 			}
 
 			try {
-				foreach ( array_keys( $posts ) as $post_id ) {
-					self::queue_saved( $post_id );
+				foreach ( $posts as $post_id => [ $publisher, $extra ] ) {
+					self::queue_saved( $post_id, $publisher, $extra );
 				}
 			} finally {
 				if ( $switch ) {
@@ -196,15 +222,17 @@ final class AutoTranslateJob extends AbstractJob {
 	/**
 	 * Queue a noted post that is still published; a failure is logged, never thrown into the save.
 	 *
-	 * @param int $post_id Post.
+	 * @param int                  $post_id   Post.
+	 * @param int                  $publisher User current at the publish.
+	 * @param array<string, mixed> $extra     System-job args (actor_of()).
 	 * @return void
 	 */
-	private static function queue_saved( int $post_id ): void {
+	private static function queue_saved( int $post_id, int $publisher, array $extra ): void {
 		try {
 			$post = get_post( $post_id );
 
 			if ( $post instanceof \WP_Post && 'publish' === $post->post_status ) {
-				self::queue_published( $post );
+				self::queue_published( $post, $publisher, $extra );
 			}
 		} catch ( \Throwable $e ) {
 			self::log_not_queued( $post_id, $e );
@@ -212,12 +240,14 @@ final class AutoTranslateJob extends AbstractJob {
 	}
 
 	/**
-	 * Queue a published post when it is due: as the publishing user, else as a system job.
+	 * Queue a published post when it is due and its actor may spend: as the publishing user, else as a system job.
 	 *
-	 * @param \WP_Post $post Published post.
+	 * @param \WP_Post             $post      Published post.
+	 * @param int                  $publisher User current at the publish.
+	 * @param array<string, mixed> $extra     System-job args (actor_of()).
 	 * @return void
 	 */
-	private static function queue_published( \WP_Post $post ): void {
+	private static function queue_published( \WP_Post $post, int $publisher, array $extra ): void {
 		// Template block markup is never machine-translated: it risks the delimiters and every Site Editor save pays.
 		if ( BlockTemplateSupport::is_template_type( $post->post_type ) || wp_is_post_revision( $post->ID ) || wp_is_post_autosave( $post->ID ) ) {
 			return;
@@ -235,6 +265,11 @@ final class AutoTranslateJob extends AbstractJob {
 			return;
 		}
 
+		// A host document (a form definition) is never sent; no failed job per new form.
+		if ( \PerfLocale\MachineTranslation\HostDocuments::covers( $post->post_type ) ) {
+			return;
+		}
+
 		$default = $langs->get_default();
 
 		if ( ! $default ) {
@@ -247,45 +282,71 @@ final class AutoTranslateJob extends AbstractJob {
 			return;
 		}
 
-		$error = self::queue( (int) $post->ID );
+		// The Dispatcher records the current user as the job's owner: it must be the publisher the check is about. A
+		// scheduled publish is queued as no user (on_publish()).
+		$system = array_key_exists( 'scheduled_by', $extra );
+		$user   = $system ? 0 : get_current_user_id();
+
+		if ( $user !== $publisher ) {
+			// phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log -- The publish goes on; nothing else reports it.
+			error_log( sprintf( '[PerfLocale] Post %d was not queued for auto-translation: the current user changed after the publish.', (int) $post->ID ) );
+			[ $actor, $origin ] = self::actor_of( $publisher, $post, $extra );
+			self::refuse( $post, $actor, $origin, 'queue' );
+			return;
+		}
+
+		[ $actor, $origin ] = self::actor_of( $user, $post, $extra );
+
+		if ( ! self::may_spend( $actor, (int) $post->ID ) ) {
+			self::refuse( $post, $actor, $origin, 'queue' );
+			return;
+		}
+
+		$error = self::as_user( $user, static fn(): ?string => self::queue( (int) $post->ID, $extra ) );
 
 		if ( null !== $error ) {
-			self::not_queued( $post, $error );
+			self::not_queued( $post, $error, $user );
 		}
 	}
 
 	/**
-	 * Queue a post whose perflocale_auto_translate_post event an earlier version scheduled.
+	 * Run $work as $user (0: no user), then restore the current user.
+	 *
+	 * @template T
+	 * @param int           $user User.
+	 * @param callable(): T $work Work.
+	 * @return T
+	 */
+	private static function as_user( int $user, callable $work ): mixed {
+		$current = get_current_user_id();
+
+		if ( $current === $user ) {
+			return $work();
+		}
+
+		wp_set_current_user( $user );
+
+		try {
+			return $work();
+		} finally {
+			wp_set_current_user( $current );
+		}
+	}
+
+	/**
+	 * A perflocale_auto_translate_post event an earlier version scheduled: refused, as it names no grant; its noted
+	 * publisher (else the author) is told.
 	 *
 	 * @param int $post_id Post.
-	 * @param int $attempt Handoffs tried before.
+	 * @param int $attempt Handoffs tried before (ignored).
 	 * @return void
 	 */
 	public static function from_legacy_event( int $post_id, int $attempt = 0 ): void {
 		$post = get_post( $post_id );
 
-		if ( ! $post instanceof \WP_Post ) {
-			return;
+		if ( $post instanceof \WP_Post ) {
+			self::refuse( $post, MtCreateNotice::take_publisher( $post_id, true ), 'legacy', 'legacy' );
 		}
-
-		try {
-			$error = self::queue( $post_id );
-		} catch ( \Throwable $e ) {
-			self::log_not_queued( $post_id, $e );
-			$error = $e->getMessage();
-		}
-
-		if ( null === $error ) {
-			return;
-		}
-
-		// The event is consumed: the handoff is tried again later, a few times, then its user is told.
-		if ( $attempt < self::LEGACY_RETRIES ) {
-			wp_schedule_single_event( time() + 10 * MINUTE_IN_SECONDS, \PerfLocale\Bootstrap::AUTO_TRANSLATE_CRON, [ $post_id, $attempt + 1 ] );
-			return;
-		}
-
-		self::not_queued( $post, $error );
 	}
 
 	/**
@@ -303,11 +364,12 @@ final class AutoTranslateJob extends AbstractJob {
 	/**
 	 * Dispatch the post's job as the current user (0: a system job).
 	 *
-	 * @param int $post_id Post.
+	 * @param int                  $post_id Post.
+	 * @param array<string, mixed> $extra   System-job args (actor_of()).
 	 * @return string|null Null when queued, else the dispatch's error.
 	 */
-	private static function queue( int $post_id ): ?string {
-		$queued = Dispatcher::enqueue( new self(), [ 'post_id' => $post_id ] );
+	private static function queue( int $post_id, array $extra = [] ): ?string {
+		$queued = Dispatcher::enqueue( new self(), array_merge( [ 'post_id' => $post_id ], $extra ) );
 
 		if ( ! empty( $queued['elsewhere'] ) ) {
 			self::queued_elsewhere( $post_id );
@@ -352,11 +414,12 @@ final class AutoTranslateJob extends AbstractJob {
 	 *
 	 * @param \WP_Post $post  Post.
 	 * @param string   $error The dispatch's error.
+	 * @param int      $user  Job user it was for (0: a system job).
 	 * @return void
 	 */
-	private static function not_queued( \WP_Post $post, string $error ): void {
+	private static function not_queued( \WP_Post $post, string $error, int $user ): void {
 		MtCreateNotice::remember_publish(
-			self::recipient( get_current_user_id(), $post, true ),
+			self::recipient( $user, $post, true ),
 			(int) $post->ID,
 			[
 				[
@@ -386,7 +449,7 @@ final class AutoTranslateJob extends AbstractJob {
 			return $state;
 		}
 
-		// A password-protected post is sent only when the perflocale/mt/send_password_protected filter allows it.
+		// A password-protected post is never sent on publish (may_send_post()).
 		if ( ! TranslationService::may_send_post( $source, 'auto_publish' ) ) {
 			$state['failures'] = [
 				[
@@ -434,28 +497,65 @@ final class AutoTranslateJob extends AbstractJob {
 			$scope              = (array) $settings->get( 'mt_auto_translate_languages', [] );
 			$state['languages'] = array_values( array_filter( array_keys( $active ), static fn( $slug ): bool => [] === $scope || in_array( $slug, $scope, true ) ) );
 
-			// Who is told about the run, kept when another user retries it.
-			$state['recipient'] = self::recipient( get_current_user_id(), $source, true );
+			// Who is told about the run, kept when another user retries it; a scheduled run tells its scheduler (as refuse()).
+			$told               = 0 === get_current_user_id() && is_int( $args['scheduled_by'] ?? null ) ? max( 0, $args['scheduled_by'] ) : get_current_user_id();
+			$state['recipient'] = self::recipient( $told, $source, true );
 		}
 
 		$languages = $state['languages'];
 		$total     = count( $languages );
-		$web       = null !== $slice && 'cli' !== PHP_SAPI;
-		$seconds   = 0.0;
-		$deadline  = null;
 
-		if ( $web ) {
-			[ $seconds, $deadline ] = CallDeadline::for_slice( self::SLICE_SECONDS );
+		// Every slice: a permission removed since the queue stops the run before its next send. A check that throws
+		// refuses for good (never retried).
+		$actor  = -1;
+		$origin = 'system';
+		$grant  = '';
+
+		try {
+			[ $actor, $origin ] = self::actor_of( self::job_user(), $source, $args );
+			// A scheduled run spends only on the text its grant names (TranslationService::translate_post()).
+			$grant   = 'scheduled' === $origin && is_string( $args['grant'] ?? null ) ? $args['grant'] : '';
+			$allowed = self::may_spend( $actor, $post_id ) && ( 'scheduled' !== $origin || '' !== $grant );
+		} catch ( \Throwable $e ) {
+			$allowed = false;
+			// phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log -- Why the run was refused.
+			error_log( sprintf( '[PerfLocale] Post %d was not auto-translated: the permission check failed: %s', $post_id, \PerfLocale\Util\PathRedactor::redact( $e->getMessage() ) ) );
 		}
 
-		$began        = microtime( true );
-		$first        = $state['next'];
-		$stopped      = false;
-		$unit_stop    = false;
-		$continue_at  = 0;
-		$translations = $manager->get_translations( $post_id );
-		$service      = null;
-		$previous     = null !== $deadline ? CallDeadline::set( $deadline ) : null;
+		if ( ! $allowed ) {
+			$refusal = new \RuntimeException( self::not_permitted() );
+
+			for ( $rest = $state['next']; $rest < $total; $rest++ ) {
+				$lang = $active[ $languages[ $rest ] ] ?? null;
+
+				if ( null === $lang ) {
+					++$state['skipped'];
+				} else {
+					self::failed( $state, $refusal, $lang );
+				}
+			}
+
+			$state['next'] = $total;
+			self::refused( $post_id, $actor, $origin, 'slice', $state['recipient'] );
+
+			return self::finish( $source, $state );
+		}
+
+		$web      = null !== $slice && empty( $slice['foreground'] );
+		$seconds  = 0.0;
+		$deadline = null;
+
+		if ( $web ) {
+			[ $seconds, $deadline ] = CallDeadline::for_slice( self::SLICE_SECONDS, empty( $slice['cli'] ) );
+		}
+
+		$began       = microtime( true );
+		$first       = $state['next'];
+		$stopped     = false;
+		$unit_stop   = false;
+		$continue_at = 0;
+		$service     = null;
+		$previous    = null !== $deadline ? CallDeadline::set( $deadline ) : null;
 
 		// The latency rule starts from this run's own calls, not another job's in the same request.
 		CallDeadline::times( [] );
@@ -483,8 +583,19 @@ final class AutoTranslateJob extends AbstractJob {
 					);
 				}
 
-				$lang        = $active[ $slug ] ?? null;
-				$existing_id = (int) ( $translations[ $slug ] ?? 0 );
+				$lang = $active[ $slug ] ?? null;
+				// The link as stored now (the post checked and written below); a failed read sends nothing.
+				$existing_id = null === $lang ? 0 : TranslationService::linked_now( $post_id, \PerfLocale\Util\Scalar::int( get_object_vars( $lang )['id'] ?? 0 ) );
+
+				if ( null === $existing_id && null !== $lang ) {
+					self::failed( $state, new \RuntimeException( esc_html__( 'Not translated: the link to this translation could not be read, so nothing was sent. Translate it from the post editor.', 'perflocale' ) ), $lang );
+					$state['next'] = $i + 1;
+					continue;
+				}
+
+				// An empty slot the post manager still links (a stale cache, a link row whose type is not 'post'): judged and
+				// bound as that post, so translate_post() refuses it before any send instead of writing it unchecked.
+				$existing_id = 0 === $existing_id && null !== $lang ? (int) $manager->get_translation_id( $post_id, $slug ) : (int) $existing_id;
 
 				// A language deactivated since the first slice, or the post's own slot.
 				if ( null === $lang || $existing_id === $post_id ) {
@@ -527,10 +638,36 @@ final class AutoTranslateJob extends AbstractJob {
 				}
 
 				try {
-					$service ??= new TranslationService( $settings, $cache );
-					// Unattended and billed: no meta by default.
-					$meta      = TranslationService::include_meta( false, 'publish', $post_id, $slug );
-					$done      = null !== $this->translate ? ( $this->translate )( $post_id, $slug, $meta ) : $service->translate_post( $post_id, $slug, '', false, $meta );
+					// The actor's right on the post written, host-aware as the REST route; translate_post() binds the
+					// write to it. A check that throws refuses this language.
+					if ( ! self::as_user( $actor, static fn(): bool => $existing_id > 0 ? \PerfLocale\Util\ObjectPermission::edit_narrowed( $existing_id ) : \PerfLocale\Helper::user_can_create_like( $post_id ) ) ) {
+						throw new \RuntimeException( $existing_id > 0 ? esc_html__( 'Not translated: the person who published this post cannot edit this translation, so nothing was sent.', 'perflocale' ) : esc_html__( 'Not translated: the person who published this post cannot create content of this type, so nothing was sent.', 'perflocale' ) );
+					}
+
+					if ( null === $service ) {
+						// Every send asks the publish policy again: a post protected or unpublished meanwhile sends no more.
+						$service = new TranslationService( $settings, $cache );
+					}
+
+					// Unattended and billed: no meta by default; never for a scheduled run (its grant covers the text only).
+					$meta     = 'scheduled' !== $origin && TranslationService::include_meta( false, 'publish', $post_id, $slug );
+					$scope    = \PerfLocale\MachineTranslation\SendOrigin::post( $post_id, 'auto_publish' );
+					$scope    = 'scheduled' === $origin ? $scope->granted() : $scope;
+					$withheld = null;
+					$done     = \PerfLocale\MachineTranslation\SendGate::within(
+						$scope,
+						function () use ( $service, $post_id, $slug, $meta, $grant, $scope, $existing_id, &$withheld ) {
+							$done = null !== $this->translate ? ( $this->translate )( $post_id, $slug, $meta, $grant, $existing_id ) : $service->translate_post( $post_id, $slug, '', false, $meta, target_id: $existing_id, expect: $grant );
+							// What the grant kept from a listener (a nested send refused, its text left for a person).
+							$withheld = $scope->granted ? \PerfLocale\MachineTranslation\SendGate::take_withheld() : null;
+
+							return $done;
+						}
+					);
+
+					if ( null !== $withheld ) {
+						$state['failures'][] = self::withheld( $withheld, $lang );
+					}
 
 					++$state['translated'];
 					$state['paced']    = 0;
@@ -540,11 +677,11 @@ final class AutoTranslateJob extends AbstractJob {
 						throw $e;
 					}
 
-					// A provider's own wait (Retry-After) is not counted as a stop, but 10 in a row end the run; other stops
-					// count with the language's kills.
+					// A provider's own wait (Retry-After) is not counted as a stop, but 10 in a row end the run (the site's
+					// pacing never counts); other stops count with the language's kills.
 					$stops          = $e->paced() ? 0 : 1 + self::stops_at( $slice, $i );
 					$limit          = JobResume::max_stops();
-					$state['paced'] = $e->paced() ? $state['paced'] + 1 : 0;
+					$state['paced'] = $e->paced() ? $state['paced'] + ( $e->pacing() ? 0 : 1 ) : 0;
 
 					if ( $state['paced'] >= self::PACED_STOPS ) {
 						$waited = new \RuntimeException(
@@ -584,6 +721,18 @@ final class AutoTranslateJob extends AbstractJob {
 					);
 				} catch ( \Throwable $e ) {
 					$state['paced'] = 0;
+
+					// Withheld by the send rule (protected, unpublished or unreadable since): no later language is sent.
+					if ( TranslationService::WITHHELD === $e->getCode() && $e instanceof \RuntimeException ) {
+						$state['failures'][] = [
+							'reason'   => $e->getMessage(),
+							'own'      => false,
+							'language' => '',
+						];
+						$state['next']       = $total;
+						break;
+					}
+
 					self::failed( $state, $e, $lang );
 				}
 
@@ -614,6 +763,162 @@ final class AutoTranslateJob extends AbstractJob {
 		$state['next'] = $total;
 
 		return self::finish( $source, $state );
+	}
+
+	/**
+	 * Who spends for a run, and how it was found: the job user; for a system job the user who scheduled it
+	 * (`scheduled_by`), else the post author only under WP-CLI (`cli`), else none. A user of 0 or less refuses
+	 * (may_spend()).
+	 *
+	 * @param int                  $user  Job user (0: system job).
+	 * @param \WP_Post             $post  The published post.
+	 * @param array<string, mixed> $extra System-job args: `scheduled_by`, `grant`, `cli`.
+	 * @return array{0: int, 1: string} Actor and origin: user, scheduled or system.
+	 */
+	private static function actor_of( int $user, \WP_Post $post, array $extra = [] ): array {
+		if ( 0 !== $user ) {
+			return [ $user, 'user' ];
+		}
+
+		if ( array_key_exists( 'scheduled_by', $extra ) ) {
+			return [ is_int( $extra['scheduled_by'] ) ? $extra['scheduled_by'] : -1, 'scheduled' ];
+		}
+
+		// A 1.0.7.3 publisher note is a notice recipient only (recipient()), never an actor.
+		return [ true === ( $extra['cli'] ?? null ) ? (int) $post->post_author : 0, 'system' ];
+	}
+
+	/**
+	 * Whether the actor may spend machine translation on the post (no user, or one that cannot be read, may not).
+	 *
+	 * @param int $actor   User.
+	 * @param int $post_id Post.
+	 * @return bool
+	 */
+	private static function may_spend( int $actor, int $post_id ): bool {
+		return $actor > 0 && user_can( $actor, 'perflocale_use_mt' ) && user_can( $actor, 'edit_post', $post_id );
+	}
+
+	/**
+	 * The job's stored user in a worker run (-1 when its row cannot be read); the current user in a direct run.
+	 *
+	 * @return int
+	 */
+	private static function job_user(): int {
+		$job_id = WorkerRunner::current_job_id( self::TYPE );
+
+		if ( '' === $job_id ) {
+			return get_current_user_id();
+		}
+
+		$row = JobState::get( $job_id );
+
+		return is_int( $row['created_by'] ?? null ) ? $row['created_by'] : -1;
+	}
+
+	/**
+	 * End a user's queued and running runs as refused before their jobs lose their owner (user deleted, removed from
+	 * the site, erased): a run without its user would spend as the post author.
+	 *
+	 * @param int $user_id User.
+	 * @return bool False when a read failed or a run is left: the caller must not anonymize.
+	 */
+	public static function stop_for_user( int $user_id ): bool {
+		self::$leaving = $user_id;
+
+		try {
+			foreach ( self::active_for( $user_id ) ?? [] as $job_id ) {
+				if ( JobState::mark_failed( $job_id, self::not_permitted() ) ) {
+					JobState::fire_failed( $job_id, self::not_permitted() );
+				}
+			}
+		} finally {
+			self::$leaving = 0;
+		}
+
+		// Read again: a failed read, a refused write or a run queued meanwhile leaves the jobs as they are.
+		return [] === self::active_for( $user_id );
+	}
+
+	/**
+	 * The user's queued and running runs (index created_by); null when the read failed.
+	 *
+	 * @param int $user_id User.
+	 * @return array<int, string>|null
+	 */
+	private static function active_for( int $user_id ): ?array {
+		$db = $GLOBALS['wpdb'] ?? null;
+
+		if ( ! $db instanceof \wpdb ) {
+			return null;
+		}
+
+		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- User removal only; the jobs table is never cached.
+		$ids = $db->get_col( $db->prepare( "SELECT uuid FROM %i WHERE created_by = %d AND type = %s AND status IN ('queued', 'running')", \PerfLocale\Database\Schema::table( 'jobs' ), $user_id, self::TYPE ) );
+
+		return '' === $db->last_error ? array_values( array_map( static fn( $id ): string => \PerfLocale\Util\Scalar::str( $id ), $ids ) ) : null;
+	}
+
+	/**
+	 * A refused queue: its user is told, as for a job that could not be queued.
+	 *
+	 * @param \WP_Post $post   Published post.
+	 * @param int      $actor  Refused actor.
+	 * @param string   $origin user, scheduled, legacy or system.
+	 * @param string   $stage  queue or legacy.
+	 * @return void
+	 */
+	private static function refuse( \WP_Post $post, int $actor, string $origin, string $stage ): void {
+		$user = 'user' === $origin ? $actor : ( 'scheduled' === $origin ? max( 0, $actor ) : 0 );
+
+		self::not_queued( $post, 'legacy' === $origin ? __( 'This post was not machine-translated automatically: an earlier version of PerfLocale queued it. Translate it from the post editor.', 'perflocale' ) : self::not_permitted(), $user );
+		self::refused( (int) $post->ID, $actor, $origin, $stage, self::recipient( $user, $post, true ) );
+	}
+
+	/**
+	 * Report a refusal: the action, and a log line when no user can be told.
+	 *
+	 * @param int    $post_id   Post.
+	 * @param int    $actor     Refused actor (-1: the job row could not be read).
+	 * @param string $origin    user, scheduled, legacy or system.
+	 * @param string $stage     queue, legacy or slice.
+	 * @param int    $recipient User told (0: none).
+	 * @return void
+	 */
+	private static function refused( int $post_id, int $actor, string $origin, string $stage, int $recipient ): void {
+		if ( $recipient <= 0 ) {
+			// phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log -- No user can be told.
+			error_log( sprintf( '[PerfLocale] Post %d was not auto-translated: its publisher may not use machine translation (perflocale_use_mt).', $post_id ) );
+		}
+
+		if ( has_action( 'perflocale/mt/auto_translate_refused' ) ) {
+			/**
+			 * Auto-translate on publish was refused: the actor lacks perflocale_use_mt or edit_post on the post.
+			 *
+			 * @hook perflocale/mt/auto_translate_refused
+			 * @since 1.0.8.1
+			 * @param int    $post_id  Post ID.
+			 * @param int    $actor_id Refused user (0: none).
+			 * @param string $origin   user (the publisher), scheduled (the user who scheduled it), legacy (a 1.0.7.3 event,
+			 *                         always refused; its noted publisher) or system (the post author under WP-CLI, else none).
+			 * @param string $stage    queue, legacy (a 1.0.7.3 event) or slice (a queued run).
+			 */
+			try {
+				do_action( 'perflocale/mt/auto_translate_refused', $post_id, max( 0, $actor ), $origin, $stage );
+			} catch ( \Throwable $e ) {
+				// phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log -- A listener must not undo the refusal.
+				error_log( sprintf( '[PerfLocale] Post %d: a perflocale/mt/auto_translate_refused listener failed: %s', $post_id, \PerfLocale\Util\PathRedactor::redact( $e->getMessage() ) ) );
+			}
+		}
+	}
+
+	/**
+	 * The reason shown when the actor may not spend.
+	 *
+	 * @return string
+	 */
+	public static function not_permitted(): string {
+		return __( 'This post was not machine-translated because the person who published it does not have the "Use machine translation" permission.', 'perflocale' );
 	}
 
 	/**
@@ -661,6 +966,27 @@ final class AutoTranslateJob extends AbstractJob {
 	}
 
 	/**
+	 * A send the grant refused after a language was translated: logged on the job; returns the scheduler's warning.
+	 *
+	 * @param string $why  Refusal.
+	 * @param object $lang Language.
+	 * @return array<string, mixed>
+	 */
+	private static function withheld( string $why, object $lang ): array {
+		$job_id = WorkerRunner::current_job_id( self::TYPE );
+
+		if ( '' !== $job_id ) {
+			JobState::append_log( $job_id, self::name_of( $lang ) . ': ' . $why, 'grant' );
+		}
+
+		return [
+			'reason'   => self::cut( $why ),
+			'warning'  => true,
+			'language' => self::name_of( $lang ),
+		];
+	}
+
+	/**
 	 * End before any language: as finish() once the run has started, else without touching the post's notice.
 	 *
 	 * @param \WP_Post   $source The published post.
@@ -679,11 +1005,39 @@ final class AutoTranslateJob extends AbstractJob {
 	 * @return Checkpoint
 	 */
 	private static function finish( \WP_Post $source, array $state ): array {
-		$user = self::recipient( get_current_user_id(), $source, false );
+		$job_id  = WorkerRunner::current_job_id( self::TYPE );
+		$current = get_current_user_id();
+
+		// A worker run keeps the noted publisher until its completion is saved: a replay must find the same actor.
+		$user = self::recipient( $current, $source, '' !== $job_id );
+
+		if ( $current <= 0 ) {
+			self::forget_publisher_when_complete( $job_id, (int) $source->ID );
+		}
 
 		MtCreateNotice::remember_publish( $state['recipient'] > 0 ? $state['recipient'] : $user, (int) $source->ID, $state['failures'] );
 
 		return $state;
+	}
+
+	/**
+	 * Delete the post's noted publisher once the worker has saved this job's completion (deleting twice is harmless).
+	 *
+	 * @param string $job_id  Job.
+	 * @param int    $post_id Post.
+	 * @return void
+	 */
+	private static function forget_publisher_when_complete( string $job_id, int $post_id ): void {
+		$listener = static function ( $done ) use ( $job_id, $post_id, &$listener ): void {
+			if ( $done !== $job_id ) {
+				return;
+			}
+
+			remove_action( 'perflocale/jobs/completed', $listener );
+			MtCreateNotice::take_publisher( $post_id );
+		};
+
+		add_action( 'perflocale/jobs/completed', $listener );
 	}
 
 	/**
@@ -777,8 +1131,14 @@ final class AutoTranslateJob extends AbstractJob {
 		}
 
 		$user = is_int( $row['created_by'] ?? null ) ? $row['created_by'] : 0;
+		$to   = $state['recipient'] > 0 ? $state['recipient'] : self::recipient( $user, $post, true );
 
-		MtCreateNotice::remember_publish( $state['recipient'] > 0 ? $state['recipient'] : self::recipient( $user, $post, true ), (int) $post->ID, $state['failures'] );
+		// A user who is leaving gets nothing stored; the post author is told instead.
+		if ( $to === self::$leaving ) {
+			$to = (int) $post->post_author === $to ? 0 : (int) $post->post_author;
+		}
+
+		MtCreateNotice::remember_publish( $to, (int) $post->ID, $state['failures'] );
 	}
 
 	/**

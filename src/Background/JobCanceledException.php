@@ -16,9 +16,10 @@ if ( ! defined( 'ABSPATH' ) ) {
 /**
  * Thrown by the worker's progress callback (WorkerRunner::run()) once the job is canceled, taken over or paused, so
  * WorkerRunner's catch cancels, re-queues (pause) or logs the takeover instead of mark_failed() and a retry. A job that never reports progress finishes.
- * set_result() attaches the counts reached before the cancel.
+ * set_result() attaches the counts reached before the cancel. Not final: JobLeaseLostException rides the jobs' existing
+ * pass-through of this one.
  */
-final class JobCanceledException extends \RuntimeException {
+class JobCanceledException extends \RuntimeException {
 
 	/**
 	 * Partial result attached by the job, if any.

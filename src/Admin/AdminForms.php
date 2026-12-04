@@ -24,6 +24,13 @@ if ( ! defined( 'ABSPATH' ) ) {
 final class AdminForms {
 
 	/**
+	 * The slug form_slug() saved when it differs from what was typed ('' otherwise), for the "Slug saved as" notice.
+	 *
+	 * @var string
+	 */
+	private static string $slug_saved_as = '';
+
+	/**
 	 * Built-in features shown as Addons cards but not registered through AddonRegistry => their Settings flag.
 	 *
 	 * @var array<string, string>
@@ -134,6 +141,7 @@ final class AdminForms {
 		// wpdb refuses a too-long or invalid-UTF-8 value instead of storing it, so the notice carries the real result;
 		// update() also returns false for a save that changed nothing, hence the no-op signal.
 		$settings_saved = $this->settings->update( $values ) || \PerfLocale\Settings::last_update_was_noop();
+		$network_cap    = 'machine-translation' === $tab ? self::save_network_mt_cap() : true;
 
 		// The performance tab may change the string translation mode.
 		if ( $tab === 'performance' ) {
@@ -150,7 +158,7 @@ final class AdminForms {
 			}
 		}
 
-		// Add-on sub-tabs (built-in and filtered) redirect back to the Addons tab.
+		// Add-on sub-tabs (built-in and filtered) redirect back to the Integrations tab.
 		$addon_subtabs = array_keys(
 			(array) apply_filters(
 				'perflocale/settings/addon_subtabs',
@@ -176,8 +184,31 @@ final class AdminForms {
 			$redirect_args['mt-address-refused'] = '1';
 		}
 
+		// Loaded only by a save that turned Content ReSync on.
+		if ( class_exists( \PerfLocale\Resync\StartPoints::class, false ) && '' !== \PerfLocale\Resync\StartPoints::last() ) {
+			$redirect_args['resync-start'] = \PerfLocale\Resync\StartPoints::last();
+		}
+
 		if ( Pages\SettingsPage::last_refused_agency_url() || \PerfLocale\Util\OutboundUrl::refused_plain_http() ) {
 			$redirect_args['mt-agency-http'] = '1';
+		}
+
+		// A refused domain save: kept per user on the server, the redirect names the record.
+		$domain_refused = class_exists( DomainRows::class, false ) ? DomainRows::redirect_arg() : '';
+
+		if ( '' !== $domain_refused ) {
+			$redirect_args['domain-shared'] = $domain_refused;
+		}
+
+		// A refused GeoIP database path keeps the stored one; the notice names the file and the cause.
+		$geo_refusal = class_exists( SiteHealth\GeoDatabase::class, false ) ? SiteHealth\GeoDatabase::refusal() : [ '', '' ];
+
+		// The path stays server-side (UserNotice): a link cannot put text into the notice.
+		if ( '' !== $geo_refusal[0] ) {
+			$geo_path                          = strlen( $geo_refusal[1] ) > 300 ? substr( $geo_refusal[1], 0, 300 ) . '...' : $geo_refusal[1];
+			$redirect_args['geo-path-refused'] = $geo_refusal[0];
+			UserNotice::queue( 'error', SiteHealth\GeoDatabase::refusal_text( $geo_refusal[0], $geo_path ) );
+			$redirect_args += UserNotice::args();
 		}
 
 		// Both currency writers run on this save; either may refuse a row.
@@ -193,8 +224,10 @@ final class AdminForms {
 			$redirect_args['slug-clash'] = '1';
 		}
 
-		if ( [] !== Pages\SettingsPage::last_refused_numbers() ) {
-			$redirect_args['number-refused'] = rawurlencode( implode( ',', Pages\SettingsPage::last_refused_numbers() ) );
+		$refused_numbers = array_merge( Pages\SettingsPage::last_refused_numbers(), $network_cap ? [] : [ 'mt_network_char_limit' ] );
+
+		if ( [] !== $refused_numbers ) {
+			$redirect_args['number-refused'] = rawurlencode( implode( ',', $refused_numbers ) );
 		}
 
 		if ( [] !== Pages\SettingsPage::last_refused_sync_fields() ) {
@@ -202,7 +235,7 @@ final class AdminForms {
 		}
 
 		if ( in_array( $tab, $addon_subtabs, true ) ) {
-			$redirect_args['tab']    = 'addons';
+			$redirect_args['tab']    = 'integrations';
 			$redirect_args['subtab'] = $tab;
 		} else {
 			$redirect_args['tab'] = $tab;
@@ -231,6 +264,133 @@ final class AdminForms {
 	}
 
 	/**
+	 * The slug the Languages form saves, through LanguageSlugInput; a refusal keeps the typed fields and the notice for
+	 * this user and redirects back to the form (no return). An unchanged stored slug on edit is kept as it is.
+	 *
+	 * @param string                                             $action  'add' or 'edit'.
+	 * @param int                                                $lang_id Language being edited (0 on add).
+	 * @param string                                             $stored  Its stored slug ('' on add).
+	 * @param string                                             $locale  Locale for the suggested slug.
+	 * @param \PerfLocale\Database\Repository\LanguageRepository $repo    Languages.
+	 * @return string
+	 */
+	private function form_slug( string $action, int $lang_id, string $stored, string $locale, \PerfLocale\Database\Repository\LanguageRepository $repo ): string {
+		// phpcs:ignore WordPress.Security.NonceVerification.Missing, WordPress.Security.ValidatedSanitizedInput.InputNotSanitized -- Nonce verified by the caller; LanguageSlugInput::normalize() is the sanitizer.
+		$raw = isset( $_POST['slug'] ) && is_string( $_POST['slug'] ) ? wp_unslash( $_POST['slug'] ) : '';
+
+		self::$slug_saved_as = '';
+
+		if ( 'edit' === $action && $raw === $stored ) {
+			return $stored;
+		}
+
+		$n = \PerfLocale\Database\Repository\LanguageSlugInput::normalize( $raw );
+
+		// The slug as the writer will store it (sanitize_key() and its filter) must be the one checked, before any rename commits.
+		$stored_as = \PerfLocale\Database\Repository\LanguageRepository::sanitize_data( [ 'slug' => $n['slug'] ] )['slug'] ?? null;
+
+		if ( '' !== $n['error'] || $stored_as !== $n['slug'] ) {
+			self::refuse_language_form( $action, $lang_id, 'invalid_slug', \PerfLocale\Database\Repository\LanguageSlugInput::refusal( $locale ) );
+		}
+
+		if ( 'edit' !== $action || $n['slug'] !== $stored ) {
+			[ $code, $why ] = \PerfLocale\Database\Repository\LanguageSlugInput::clash( $n['slug'], $lang_id, $repo );
+
+			if ( '' !== $why ) {
+				self::refuse_language_form( $action, $lang_id, 'duplicate' === $code ? 'duplicate_slug' : 'slug_refused', $why );
+			}
+		}
+
+		self::$slug_saved_as = $n['slug'] !== $raw ? $n['slug'] : '';
+
+		return $n['slug'];
+	}
+
+	/**
+	 * A rename box's new slug through LanguageSlugInput; a refusal redirects back to the Add Language form (no return).
+	 *
+	 * @param string                                             $old  Slug of the language moved out of the way.
+	 * @param string                                             $raw  Typed new slug.
+	 * @param \PerfLocale\Database\Repository\LanguageRepository $repo Languages.
+	 * @return string
+	 */
+	private static function rename_slug_of( string $old, string $raw, \PerfLocale\Database\Repository\LanguageRepository $repo ): string {
+		$lang = $repo->find_by_slug( $old );
+		$n    = \PerfLocale\Database\Repository\LanguageSlugInput::normalize( $raw );
+
+		if ( '' !== $n['error'] ) {
+			self::refuse_language_form( 'add', 0, 'invalid_slug', \PerfLocale\Database\Repository\LanguageSlugInput::refusal( is_object( $lang ) && is_string( $lang->locale ?? null ) ? $lang->locale : '' ) );
+		}
+
+		if ( $n['slug'] !== $old ) {
+			$why = \PerfLocale\Database\Repository\LanguageSlugInput::clash( $n['slug'], \PerfLocale\Util\Scalar::int( \PerfLocale\Util\Scalar::prop( $lang, 'id' ) ), $repo )[1];
+
+			if ( '' !== $why ) {
+				self::refuse_language_form( 'add', 0, 'slug_refused', $why );
+			}
+		}
+
+		return $n['slug'];
+	}
+
+	/**
+	 * Keep the typed Languages form fields and the refusal for this user, then back to the form; the URL carries a flag only.
+	 *
+	 * @param string $action  'add' or 'edit'.
+	 * @param int    $lang_id Language being edited (0 on add).
+	 * @param string $code    Message code of the screen.
+	 * @param string $text    Refusal text (plain).
+	 * @return void
+	 */
+	private static function refuse_language_form( string $action, int $lang_id, string $code, string $text ): void {
+		$fields = [];
+
+		foreach ( LanguageFormKeep::FIELDS as $field ) {
+			// phpcs:ignore WordPress.Security.NonceVerification.Missing -- Nonce verified by the caller.
+			$fields[ $field ] = isset( $_POST[ $field ] ) && is_string( $_POST[ $field ] ) ? sanitize_text_field( wp_unslash( $_POST[ $field ] ) ) : '';
+		}
+
+		// The ticked rename boxes, by the slug each would rename.
+		// phpcs:ignore WordPress.Security.NonceVerification.Missing, WordPress.Security.ValidatedSanitizedInput.InputNotSanitized -- Nonce verified by the caller; only the keys are read, sanitize_key()'d below.
+		$ticked                      = isset( $_POST['perflocale_rename'] ) && is_array( $_POST['perflocale_rename'] ) ? array_keys( wp_unslash( $_POST['perflocale_rename'] ) ) : [];
+		$fields['perflocale_rename'] = implode( ',', array_filter( array_map( static fn( $old ): string => sanitize_key( (string) $old ), $ticked ) ) );
+
+		LanguageFormKeep::keep( $action, $lang_id, $fields );
+		UserNotice::queue( 'error', $text );
+
+		wp_safe_redirect(
+			add_query_arg(
+				array_filter(
+					[
+						'page'        => 'perflocale-languages',
+						'action'      => $action,
+						'language_id' => 'edit' === $action ? $lang_id : 0,
+						'message'     => $code,
+					]
+				) + UserNotice::args(),
+				admin_url( 'admin.php' )
+			)
+		);
+		exit;
+	}
+
+	/**
+	 * Redirect arguments for "Slug saved as": the flag when form_slug() changed the typed slug (the notice is queued).
+	 *
+	 * @return array<string, string>
+	 */
+	private static function saved_as_args(): array {
+		if ( '' === self::$slug_saved_as ) {
+			return [];
+		}
+
+		/* translators: %s: the language slug as saved, e.g. pt-br. */
+		UserNotice::queue( 'success', __( 'Slug saved as %s.', 'perflocale' ), [ self::$slug_saved_as ] );
+
+		return UserNotice::args();
+	}
+
+	/**
 	 * The first root path an active language with this slug and locale would take from a published root post, or ''.
 	 *
 	 * @param string             $slug   Language slug.
@@ -254,6 +414,29 @@ final class AdminForms {
 	}
 
 	/**
+	 * Store the posted network MT cap (MtBudget); only a super admin may. The caller checked the nonce and manage_options.
+	 *
+	 * @return bool False when a posted value was refused (not a whole number).
+	 */
+	private static function save_network_mt_cap(): bool {
+		// phpcs:ignore WordPress.Security.NonceVerification.Missing -- The settings save verified the nonce.
+		if ( ! isset( $_POST['mt_network_char_limit'] ) || ! is_multisite() || ! is_super_admin() ) {
+			return true;
+		}
+
+		// phpcs:ignore WordPress.Security.NonceVerification.Missing -- As above.
+		$raw = is_string( $_POST['mt_network_char_limit'] ) ? trim( sanitize_text_field( wp_unslash( $_POST['mt_network_char_limit'] ) ) ) : '';
+
+		if ( 1 !== preg_match( '/^[0-9]{1,12}$/D', $raw ) ) {
+			return false;
+		}
+
+		update_network_option( null, \PerfLocale\MachineTranslation\MtBudget::NETWORK_LIMIT_OPTION, (int) $raw );
+
+		return true;
+	}
+
+	/**
 	 * Why the settings save stored nothing, for the screen's notice: busy, or OptionWriter's reason for the settings row.
 	 *
 	 * @return string 'busy', 'database', 'changed', 'unchanged', or '' when unknown.
@@ -264,6 +447,49 @@ final class AdminForms {
 		}
 
 		return \PerfLocale\Database\OptionWriter::last_failure( 'perflocale_settings' )['reason'] ?? '';
+	}
+
+	/**
+	 * The notice of a finished inline WPML import: [ type, message ]; a warning when a line needs attention.
+	 *
+	 * @param array<string, mixed> $r Import result.
+	 * @return array{0: string, 1: string}
+	 */
+	private static function wpml_import_notice( array $r ): array {
+		$msg = sprintf(
+			/* translators: %1$d: number of posts imported, %2$d: number of terms imported, %3$d: number of strings imported */
+			__( 'WPML import complete. %1$d posts, %2$d terms, %3$d strings imported.', 'perflocale' ),
+			(int) ( $r['posts'] ?? 0 ),
+			(int) ( $r['terms'] ?? 0 ),
+			(int) ( $r['strings'] ?? 0 )
+		);
+
+		if ( ! empty( $r['errors'] ) ) {
+			$msg .= ' ' . sprintf(
+				/* translators: %d: number of errors */
+				__( '%d errors occurred.', 'perflocale' ),
+				count( $r['errors'] )
+			);
+		}
+
+		$skipped_lines = \PerfLocale\Migration\WpmlImporter::skipped_lines( $r );
+
+		if ( $skipped_lines !== [] ) {
+			$msg .= ' ' . implode( ' ', $skipped_lines );
+		}
+
+		$strings_sanitized = $r['strings_sanitized'] ?? 0;
+		$msg              .= self::sanitized_import_note( is_int( $strings_sanitized ) ? $strings_sanitized : 0 );
+		$strings_rejected  = $r['strings_rejected'] ?? 0;
+		$rejected_note     = \PerfLocale\Migration\WpmlImporter::rejected_strings_note( is_int( $strings_rejected ) ? $strings_rejected : 0 );
+
+		if ( $rejected_note !== '' ) {
+			$msg .= ' ' . $rejected_note;
+		}
+
+		$clashes = array_merge( \PerfLocale\Migration\MigrationRunner::protection_lines( $r ), \PerfLocale\Migration\MigrationRunner::clash_lines( $r ) );
+
+		return [ [] !== $clashes ? 'warning' : 'success', implode( ' ', array_merge( [ $msg ], $clashes ) ) ];
 	}
 
 	/**
@@ -292,7 +518,7 @@ final class AdminForms {
 
 	/**
 	 * Import an uploaded PO file at the uploading user's trust level: without `unfiltered_html` the Strings screen's
-	 * markup rules apply (Helper::sanitize_untrusted_string_translation()). Decided here, so WP-CLI is unaffected.
+	 * markup rules apply (Strings\UntrustedTranslation::clean()). Decided here, so WP-CLI is unaffected.
 	 *
 	 * @internal
 	 *
@@ -316,7 +542,7 @@ final class AdminForms {
 	public static function import_po_upload( string $path, string $lang, bool $replace ): array {
 		$sanitize = current_user_can( 'unfiltered_html' )
 			? null
-			: [ \PerfLocale\Helper::class, 'sanitize_untrusted_string_translation' ];
+			: [ \PerfLocale\Strings\UntrustedTranslation::class, 'clean' ];
 
 		return \PerfLocale\Admin\PoSync::import_from_file( $path, $lang, $replace, $sanitize, \PerfLocale\Strings\Domains::restricted_for_current_user() );
 	}
@@ -765,41 +991,9 @@ final class AdminForms {
 				exit;
 			}
 
-			$r   = $result['result'] ?? [];
-			$msg = sprintf(
-				/* translators: %1$d: number of posts imported, %2$d: number of terms imported, %3$d: number of strings imported */
-				__( 'WPML import complete. %1$d posts, %2$d terms, %3$d strings imported.', 'perflocale' ),
-				(int) ( $r['posts'] ?? 0 ),
-				(int) ( $r['terms'] ?? 0 ),
-				(int) ( $r['strings'] ?? 0 )
-			);
+			[ $type, $message ] = self::wpml_import_notice( $result['result'] ?? [] );
 
-			if ( ! empty( $r['errors'] ) ) {
-				$msg .= ' ' . sprintf(
-					/* translators: %d: number of errors */
-					__( '%d errors occurred.', 'perflocale' ),
-					count( $r['errors'] )
-				);
-			}
-
-			$skipped_lines = \PerfLocale\Migration\WpmlImporter::skipped_lines( $r );
-
-			if ( $skipped_lines !== [] ) {
-				$msg .= ' ' . implode( ' ', $skipped_lines );
-			}
-
-			$strings_sanitized = $r['strings_sanitized'] ?? 0;
-			$msg              .= self::sanitized_import_note( is_int( $strings_sanitized ) ? $strings_sanitized : 0 );
-			$strings_rejected  = $r['strings_rejected'] ?? 0;
-			$rejected_note     = \PerfLocale\Migration\WpmlImporter::rejected_strings_note( is_int( $strings_rejected ) ? $strings_rejected : 0 );
-
-			if ( $rejected_note !== '' ) {
-				$msg .= ' ' . $rejected_note;
-			}
-
-			$clashes = \PerfLocale\Migration\MigrationRunner::clash_lines( $r );
-
-			wp_safe_redirect( ImportNotice::url( $redirect_url, [] !== $clashes ? 'warning' : 'success', implode( ' ', array_merge( [ $msg ], $clashes ) ) ) );
+			wp_safe_redirect( ImportNotice::url( $redirect_url, $type, $message ) );
 			exit;
 		}
 
@@ -1000,7 +1194,7 @@ final class AdminForms {
 			// URL prefixes change with the default: flush rewrite rules.
 			update_option( 'perflocale_flush_rules', 1, true );
 
-			// Clear the language cookie so visitors detect the new default.
+			// Expires the language cookie of this browser on this host only: no response reaches other hosts' or visitors' cookies.
 			if ( ! headers_sent() ) {
 				setcookie(
 					'perflocale_lang',
@@ -1125,16 +1319,17 @@ final class AdminForms {
 		$action_type = sanitize_text_field( wp_unslash( $_POST['perflocale_language_action'] ) );
 
 		if ( $action_type === 'add' ) {
-			// The slug must survive sanitize_key() (no /u: a non-ASCII slug becomes ''), checked against the repository's own
-			// pattern before the rename loop below commits renames and 301s; the notice names what was typed.
-			if ( $data['slug'] === '' || ! preg_match( \PerfLocale\Database\Repository\LanguageRepository::SLUG_PATTERN, $data['slug'] ) ) {
+			// LanguageSlugInput: normalized, or refused with the typed fields kept (no return).
+			$data['slug'] = $this->form_slug( 'add', 0, '', $data['locale'], $repo );
+
+			if ( ! \PerfLocale\Database\Repository\LanguageWrites::locale_ok( $data['locale'] ) ) {
 				wp_safe_redirect(
 					add_query_arg(
 						[
 							'page'    => 'perflocale-languages',
 							'action'  => 'add',
-							'message' => 'invalid_slug',
-							'dup'     => rawurlencode( isset( $_POST['slug'] ) ? sanitize_text_field( wp_unslash( $_POST['slug'] ) ) : '' ),
+							'message' => 'invalid_locale',
+							'dup'     => rawurlencode( $data['locale'] ),
 						],
 						admin_url( 'admin.php' )
 					)
@@ -1142,15 +1337,16 @@ final class AdminForms {
 				exit;
 			}
 
-			// Slug and locale are UNIQUE: a friendly notice instead of the raw "Duplicate entry" SQL error.
-			if ( $data['slug'] !== '' && $repo->find_by_slug( $data['slug'] ) ) {
+			$long = \PerfLocale\Database\Repository\LanguageWrites::too_long( $data );
+
+			if ( '' !== $long ) {
 				wp_safe_redirect(
 					add_query_arg(
 						[
 							'page'    => 'perflocale-languages',
 							'action'  => 'add',
-							'message' => 'duplicate_slug',
-							'dup'     => rawurlencode( $data['slug'] ),
+							'message' => 'too_long',
+							'field'   => $long,
 						],
 						admin_url( 'admin.php' )
 					)
@@ -1158,6 +1354,7 @@ final class AdminForms {
 				exit;
 			}
 
+			// Locale is UNIQUE: a friendly notice instead of the raw "Duplicate entry" SQL error (the slug was checked above).
 			if ( $data['locale'] !== '' && $repo->find_by_locale( $data['locale'] ) ) {
 				wp_safe_redirect(
 					add_query_arg(
@@ -1202,9 +1399,14 @@ final class AdminForms {
 
 				foreach ( $rename_raw as $old => $new ) {
 					$old_clean = sanitize_key( (string) $old );
-					$new_clean = sanitize_key( (string) $new );
 
-					if ( $old_clean === '' || $new_clean === '' || $old_clean === $new_clean ) {
+					if ( $old_clean === '' || ! is_string( $new ) || '' === trim( $new ) ) {
+						continue;
+					}
+
+					$new_clean = self::rename_slug_of( $old_clean, $new, $repo );
+
+					if ( $old_clean === $new_clean ) {
 						continue;
 					}
 
@@ -1282,7 +1484,7 @@ final class AdminForms {
 						[
 							'page'    => 'perflocale-languages',
 							'message' => $renamed_count > 0 ? 'added_renamed' : 'added',
-						],
+						] + self::saved_as_args(),
 						admin_url( 'admin.php' )
 					)
 				);
@@ -1293,14 +1495,58 @@ final class AdminForms {
 		if ( $action_type === 'edit' && isset( $_POST['language_id'] ) ) {
 			$lang_id = absint( $_POST['language_id'] );
 			$before  = $repo->find( $lang_id );
-			$old     = $before->slug ?? null;
-			$old     = is_string( $old ) ? $old : '';
-			$code    = '' !== $data['slug'] ? $data['slug'] : $old;
-			$locale  = $before->locale ?? null;
-			$locale  = is_string( $locale ) ? $locale : '';
+
+			// A failed read never saves: the slug checks need the stored row, and a later read could succeed.
+			if ( ! $before ) {
+				UserNotice::queue( 'error', __( 'The language could not be read, so nothing was saved. Reload the Languages list and try again.', 'perflocale' ) );
+				wp_safe_redirect( add_query_arg( [ 'page' => 'perflocale-languages' ] + UserNotice::args(), admin_url( 'admin.php' ) ) );
+				exit;
+			}
+
+			$old          = $before->slug ?? null;
+			$old          = is_string( $old ) ? $old : '';
+			$locale       = $before->locale ?? null;
+			$locale       = is_string( $locale ) ? $locale : '';
+			$data['slug'] = $this->form_slug( 'edit', $lang_id, $old, '' !== $data['locale'] ? $data['locale'] : $locale, $repo );
+			$code         = '' !== $data['slug'] ? $data['slug'] : $old;
+
+			// A changed locale must have the locale shape; an unchanged legacy one keeps saving the other columns.
+			if ( $data['locale'] !== $locale && ! \PerfLocale\Database\Repository\LanguageWrites::locale_ok( $data['locale'] ) ) {
+				wp_safe_redirect(
+					add_query_arg(
+						[
+							'page'        => 'perflocale-languages',
+							'action'      => 'edit',
+							'language_id' => $lang_id,
+							'message'     => 'invalid_locale',
+							'dup'         => rawurlencode( $data['locale'] ),
+						],
+						admin_url( 'admin.php' )
+					)
+				);
+				exit;
+			}
+
+			$long = \PerfLocale\Database\Repository\LanguageWrites::too_long( $data );
+
+			if ( '' !== $long ) {
+				wp_safe_redirect(
+					add_query_arg(
+						[
+							'page'        => 'perflocale-languages',
+							'action'      => 'edit',
+							'language_id' => $lang_id,
+							'message'     => 'too_long',
+							'field'       => $long,
+						],
+						admin_url( 'admin.php' )
+					)
+				);
+				exit;
+			}
 
 			// An activation takes the language's root paths; a new code or locale its new ones.
-			$dup = $before && 1 === $data['is_active'] ? self::code_clash( $code, '' !== $data['locale'] ? $data['locale'] : $locale, empty( $before->is_active ) ? [] : self::paths_of( $old, $locale ) ) : '';
+			$dup = 1 === $data['is_active'] ? self::code_clash( $code, '' !== $data['locale'] ? $data['locale'] : $locale, empty( $before->is_active ) ? [] : self::paths_of( $old, $locale ) ) : '';
 
 			if ( '' !== $dup ) {
 				wp_safe_redirect(
@@ -1389,7 +1635,7 @@ final class AdminForms {
 							$this->swap_front_page_to_language( $new_default );
 						}
 
-						// Clear the language cookie so visitors get the new default.
+						// Expires the language cookie of this browser on this host only: no response reaches other hosts' or visitors' cookies.
 						if ( ! headers_sent() ) {
 							setcookie(
 								'perflocale_lang',
@@ -1415,7 +1661,7 @@ final class AdminForms {
 						[
 							'page'    => 'perflocale-languages',
 							'message' => 'updated',
-						],
+						] + self::saved_as_args(),
 						admin_url( 'admin.php' )
 					)
 				);
@@ -1598,6 +1844,19 @@ final class AdminForms {
 			foreach ( (array) $current_rows as $row ) {
 				$current_map[ (int) $row->string_id ][ (int) $row->language_id ]       = (string) $row->translation;
 				$current_extra_map[ (int) $row->string_id ][ (int) $row->language_id ] = null === $row->extra_forms ? null : (string) $row->extra_forms;
+			}
+		}
+
+		// Without unfiltered_html no raw `"` the original lacks (L-9224 stopgap; remove with MUST #10, L-9225).
+		if ( ! \PerfLocale\Strings\UntrustedTranslation::trusted() ) {
+			foreach ( $translations as $string_id => $lang_translations ) {
+				$quotes = static fn( $value ) => is_string( $value ) ? \PerfLocale\Strings\UntrustedTranslation::quotes( $value, $tuples[ absint( $string_id ) ][2] ?? '' ) : $value;
+
+				$translations[ $string_id ] = map_deep( $lang_translations, $quotes );
+
+				if ( isset( $extra_forms_post[ $string_id ] ) ) {
+					$extra_forms_post[ $string_id ] = map_deep( $extra_forms_post[ $string_id ], $quotes );
+				}
 			}
 		}
 
@@ -1964,8 +2223,8 @@ final class AdminForms {
 
 	/**
 	 * Process the Translations screen's bulk actions: mt_translate (selected posts into a language or all, existing
-	 * pairs skipped; inline below the Settings > Performance threshold, else a job) and mark_needs_update (the selected
-	 * editable posts' links in the target languages).
+	 * pairs skipped; inline below the Settings > Performance threshold, else a job), mark_needs_update (the selected
+	 * editable posts' links in the target languages). resync_keep (Keep in bulk) is refused: Keep is decided one by one.
 	 *
 	 * @return void
 	 */
@@ -2104,6 +2363,11 @@ final class AdminForms {
 
 				ResyncEntry::translations_bulk( $ids, $target_lang_ids, $preserve );
 				break;
+
+			case 'resync_keep':
+				// Not offered on the screen; a form left open from an older version can still post it.
+				$redirect( 'bulk_keep_one_by_one' );
+				// The redirect closure exits: no break.
 
 			case 'mt_translate':
 				if ( ! AdminController::bulk_mt_translate_available() ) {
@@ -2677,6 +2941,11 @@ final class AdminForms {
 			wp_die( esc_html__( 'You do not have permission to create translations of this content.', 'perflocale' ), '', [ 'response' => 403 ] );
 		}
 
+		// Before any provider call: a trashed original is never copied.
+		if ( $copy_from > 0 && 'trash' === get_post( $copy_from )?->post_status ) {
+			wp_die( esc_html( \PerfLocale\Api\TranslationsController::trashed_source( $copy_from )->get_error_message() ), '', [ 'response' => 409, 'back_link' => true ] );
+		}
+
 		// Machine translation only for languages in mt_auto_translate_languages (empty: all); others get a clean stub.
 		$mt_in_scope   = \PerfLocale\MachineTranslation\MtOnCreate::in_scope( $plugin->settings(), $target_lang );
 		$mt_reason     = '';
@@ -2714,7 +2983,9 @@ final class AdminForms {
 		}
 
 		if ( $new_id === false ) {
-			wp_die( esc_html__( 'Failed to create translation.', 'perflocale' ) );
+			$trashed = \PerfLocale\Translation\PostTranslationWrites::create_refused_trashed();
+
+			wp_die( $trashed > 0 ? esc_html( \PerfLocale\Api\TranslationsController::trashed_source( $trashed )->get_error_message() ) : esc_html__( 'Failed to create translation.', 'perflocale' ) );
 		}
 
 		if ( '' !== $mt_reason ) {
@@ -2898,8 +3169,13 @@ final class AdminForms {
 		// phpcs:ignore WordPress.Security.NonceVerification.Missing,WordPress.Security.ValidatedSanitizedInput.InputNotSanitized -- nonce verified above; each value is sanitised per-field by AddonSettings::sanitize_field() below
 		$raw_settings = isset( $_POST['settings'] ) && is_array( $_POST['settings'] ) ? wp_unslash( $_POST['settings'] ) : [];
 
-		// Keep add-on-managed state (hidden and undeclared fields) the form does not carry.
-		$values = \PerfLocale\Addon\AddonSettings::get_addon( $addon_id );
+		// Before the field loop: a custom sanitize_callback reads the stored entry, and save() proves that read under the lock.
+		$seen   = AddonSettingsSave::begin( $addon_id );
+		$fields = null === $seen ? [] : $fields;
+
+		// The form's fields only: merge_addon() keeps the stored add-on-managed state (hidden and undeclared fields).
+		$values = [];
+		$keep   = [];
 
 		foreach ( $fields as $key => $field ) {
 			if ( ! is_string( $key ) || $key === '' || ! is_array( $field ) ) {
@@ -2913,17 +3189,28 @@ final class AdminForms {
 			$raw       = $raw_settings[ $key ] ?? null;
 			$sanitized = \PerfLocale\Addon\AddonSettings::sanitize_field( $field, $raw, $addon_id, $key );
 
+			// An empty password keeps the stored one as read under the lock, so a rotation since the memo read stays.
+			if ( 'password' === ( $field['type'] ?? 'text' ) && '' === ( is_string( $raw ) ? sanitize_text_field( $raw ) : '' ) ) {
+				$keep[ $key ] = $field['default'] ?? '';
+				continue;
+			}
+
 			// A 'custom' field without sanitize_callback means "leave the stored value".
 			if ( $sanitized !== \PerfLocale\Addon\AddonSettings::CUSTOM_NO_SANITIZE ) {
 				$values[ $key ] = $sanitized;
 			}
 		}
 
-		$saved = \PerfLocale\Addon\AddonSettings::set_addon( $addon_id, $values );
+		// The token of the entry the form showed; a missing or malformed one never matches, so it never skips the check.
+		$if_state = AddonSettingsSave::parse_token( $_POST['perflocale_state'] ?? null ); // phpcs:ignore WordPress.Security.NonceVerification.Missing,WordPress.Security.ValidatedSanitizedInput.InputNotSanitized,WordPress.Security.ValidatedSanitizedInput.MissingUnslash -- nonce verified above; matched whole against a fixed pattern.
+
+		// A failed read or a malformed entry: no field was sanitized from it, and nothing is written (CODING-RULES A).
+		$saved  = null !== $seen && AddonSettingsSave::save( $addon_id, $values, $keep, $if_state, $seen );
+		$reason = null === $seen ? 'unreadable' : AddonSettingsSave::last_failure();
 
 		$back = wp_get_referer();
 		if ( ! is_string( $back ) || $back === '' ) {
-			$back = admin_url( 'admin.php?page=perflocale-addons' );
+			$back = admin_url( 'admin.php?page=perflocale-integrations' );
 		}
 
 		$flash = [
@@ -2931,9 +3218,9 @@ final class AdminForms {
 			'perflocale_addon' => rawurlencode( $addon_id ),
 		];
 
-		// The cause the notice names: busy, too_large, database or unchanged.
-		if ( ! $saved && '' !== \PerfLocale\Addon\AddonSettings::last_failure() ) {
-			$flash['perflocale_reason'] = \PerfLocale\Addon\AddonSettings::last_failure();
+		// The cause the notice names: busy, too_large, database, unchanged, unreadable or changed.
+		if ( ! $saved && '' !== $reason ) {
+			$flash['perflocale_reason'] = $reason;
 		}
 
 		wp_safe_redirect( add_query_arg( $flash, $back ) );
@@ -2977,7 +3264,7 @@ final class AdminForms {
 
 		$back = wp_get_referer();
 		if ( ! is_string( $back ) || $back === '' ) {
-			$back = admin_url( 'admin.php?page=perflocale-addons' );
+			$back = admin_url( 'admin.php?page=perflocale-integrations' );
 		}
 
 		if ( ! $toggled ) {
@@ -3089,9 +3376,9 @@ final class AdminForms {
 	}
 
 	/**
-	 * Apply, reject or undo one held update (admin-post), then return to its screen.
+	 * Apply, reject, undo or keep one held update (admin-post), then return to its screen.
 	 *
-	 * @param string $kind 'apply', 'reject' or 'undo'.
+	 * @param string $kind 'apply', 'reject', 'undo' or 'keep'.
 	 * @return void
 	 */
 	public static function handle_review( string $kind ): void {
@@ -3100,13 +3387,22 @@ final class AdminForms {
 
 		$row = ( new \PerfLocale\Database\Repository\PendingChangeRepository() )->find( $id );
 
-		// A change the user may not decide answers as a missing one, so its existence is not disclosed.
+		// A change the user may not see answers as a missing one; one they see but may not decide gets decide()'s outcome.
+		$action = [
+			'apply'  => 'approve',
+			'reject' => 'reject',
+			'undo'   => 'undo',
+			'keep'   => 'keep',
+		][ $kind ] ?? '';
+
 		if ( null === $row || ! current_user_can( 'string' === $row['object_type'] ? 'perflocale_manage_translations' : 'perflocale_translate' )
-			|| ! \PerfLocale\Automation\ChangeService::may_decide( $row, 'approve' ) ) {
+			|| ! ( \PerfLocale\Automation\ChangeService::may_act_on( $row, $action ) || ( 'undo' === $action && \PerfLocale\Automation\ChangeService::may_see( $row ) ) ) ) {
 			wp_die( esc_html__( 'The change no longer exists.', 'perflocale' ), '', [ 'response' => 404 ] );
 		}
 
-		if ( 'apply' === $kind ) {
+		if ( 'keep' === $kind ) {
+			$outcome = \PerfLocale\Automation\ChangeService::keep( $id, true );
+		} elseif ( 'apply' === $kind ) {
 			$kses_ok = '1' === \PerfLocale\Util\Scalar::str( wp_unslash( $_POST['kses_ok'] ?? '' ) ); // phpcs:ignore WordPress.Security.ValidatedSanitizedInput.InputNotSanitized -- Compared as string === '1' only; never output, stored or used in SQL.
 			$edit    = '1' === \PerfLocale\Util\Scalar::str( wp_unslash( $_POST['edit'] ?? '' ) ); // phpcs:ignore WordPress.Security.ValidatedSanitizedInput.InputNotSanitized -- Compared as string === '1' only; never output, stored or used in SQL.
 			$outcome = \PerfLocale\Automation\ChangeService::approve( $id, null, $kses_ok );

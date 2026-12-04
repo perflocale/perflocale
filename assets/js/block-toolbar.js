@@ -73,7 +73,7 @@
 				// parenthetical (e.g. "English (UK) (en-GB)"). Falls back
 				// to uppercased slug for older payloads or untracked slugs.
 				var tag = LANGUAGES[ i ].bcp47 || String( slug ).toUpperCase();
-				return ( LANGUAGES[ i ].name || tag ) + ' (' + tag + ')';
+				return ( LANGUAGES[ i ].label || LANGUAGES[ i ].name || tag ) + ' (' + tag + ')';
 			}
 		}
 
@@ -709,13 +709,32 @@
 			var root = blockSelect.getBlock( rootClientId );
 			if ( root ) { walk( root ); }
 		} else {
-			var topLevel = blockSelect.getBlocks();
+			var postRoot = postRootClientId( blockSelect );
+			var topLevel = postRoot === null ? [] : blockSelect.getBlocks( postRoot );
 			for ( var i = 0; i < topLevel.length; i++ ) {
 				walk( topLevel[ i ] );
 			}
 		}
 
 		return collected;
+	}
+
+	/**
+	 * Root of the post's own blocks, as core finds it: '' unless "Show template" is on (WP 6.5+), then
+	 * core/post-content's id, null when the template has none (never the template's blocks).
+	 *
+	 * @param {Object} blockSelect - select( 'core/block-editor' )
+	 * @return {string|null}
+	 */
+	function postRootClientId( blockSelect ) {
+		var editor = wp.data.select( 'core/editor' );
+		var mode = editor && typeof editor.getRenderingMode === 'function' ? editor.getRenderingMode() : '';
+
+		if ( ! mode || mode === 'post-only' ) { return ''; }
+
+		var ids = typeof blockSelect.getBlocksByName === 'function' ? blockSelect.getBlocksByName( 'core/post-content' ) : [];
+
+		return ids && ids[ 0 ] ? ids[ 0 ] : null;
 	}
 
 	/**
@@ -866,7 +885,11 @@
 		var blockSelect = wp.data.select( 'core/block-editor' );
 		if ( ! blockSelect ) { return null; }
 
-		var topBlocks = blockSelect.getBlocks();
+		var postRoot = postRootClientId( blockSelect );
+
+		if ( postRoot === null ) { return null; }
+
+		var topBlocks = blockSelect.getBlocks( postRoot );
 
 		function descend( blocks, path ) {
 			for ( var i = 0; i < blocks.length; i++ ) {
@@ -960,6 +983,8 @@
 			data: {
 				target_post_id: TARGET_POST_ID,
 				block_path:     path,
+				// The server refuses another block at the path (409).
+				block_name:     realBlock.name,
 				target_lang:    targetLang,
 				// The editor's own chain for this block type, so a block
 				// extended through the perflocale.blockToolbar.textAttrs
@@ -1483,7 +1508,7 @@
 		var checkboxes = LANGUAGES.map( function ( lang ) {
 			return el( CheckboxControl, {
 				key: lang.slug,
-				label: ( lang.name || lang.slug ) + ' (' + ( lang.bcp47 || String( lang.slug ).toUpperCase() ) + ')',
+				label: ( lang.label || lang.name || lang.slug ) + ' (' + ( lang.bcp47 || String( lang.slug ).toUpperCase() ) + ')',
 				checked: !! selected[ lang.slug ],
 				onChange: function ( c ) { toggle( lang.slug, c ); }
 			} );
@@ -1663,7 +1688,7 @@
 							}, sprintf(
 								/* translators: %s: target language name (or BCP 47 tag fallback, e.g. "en-GB") */
 								__( 'Translate to %s', 'perflocale' ),
-								lang.name || lang.bcp47 || lang.slug
+								lang.label || lang.name || lang.bcp47 || lang.slug
 							) + providerSuffix + leafSuffix ) );
 						} );
 					}
@@ -1957,6 +1982,7 @@
 				data: {
 					target_post_id: TARGET_POST_ID,
 					block_path:     path,
+					block_name:     leaf.blockName,
 					target_lang:    targetLang,
 					source_attrs:   textAttrChain( leaf.blockName )
 				}

@@ -115,6 +115,11 @@ final class LifecycleHooks {
 			return;
 		}
 
+		// Durable first: the shutdown compile may see the same failure and write nothing.
+		if ( $row->failed ) {
+			Lifecycle::mark_dirty( 'shop_page' );
+		}
+
 		self::register();
 		Lifecycle::schedule( 'shop_page' );
 	}

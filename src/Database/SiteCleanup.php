@@ -44,6 +44,13 @@ final class SiteCleanup {
 	private static ?array $owned = null;
 
 	/**
+	 * Lock rows the running blog purge left: option name => seconds its holder still has (null: unread).
+	 *
+	 * @var array<string, int|null>
+	 */
+	private static array $held_locks = [];
+
+	/**
 	 * Whether this request already purged the blog's plugin data.
 	 *
 	 * @param int $blog_id Blog to check.
@@ -79,10 +86,7 @@ final class SiteCleanup {
 	private const NETWORK_LIKE_BATCH = 500;
 
 	/** The manifest's lists: option names, option LIKE patterns, table short names, network options, user transient and meta prefixes. */
-	private const OWNED_KEYS = [ 'options', 'likes', 'tables', 'network', 'user_transients', 'meta_post', 'meta_term', 'meta_user', 'meta_order', 'keys_post', 'keys_term', 'keys_user' ];
-
-	/** Meta lists that never hold a namespace-wide prefix: post, term and user meta go by enumerated keys and patterns. */
-	private const NARROW_META = [ 'meta_post', 'meta_term', 'meta_user' ];
+	private const OWNED_KEYS = [ 'options', 'likes', 'tables', 'network', 'user_transients', 'meta_post', 'meta_term', 'meta_user', 'meta_order', 'keys_post', 'keys_term', 'keys_user', 'keys_order', 'cron' ];
 
 	/**
 	 * Network option of the sweep's resume marker, on the main network: `[ 'last_site_id', 'updated', 'any_preserve',
@@ -97,6 +101,16 @@ final class SiteCleanup {
 	 * MtCreateNotice::WAITING_META_PREFIX, which uninstall does not load: "<prefix><blog id>_<post id>".
 	 */
 	private const MT_NOTICE_META_PREFIX = 'perflocale_mt_notice_';
+
+	/**
+	 * PerfLocale's own folders in uploads/perflocale (Util\Uploads); uninstall deletes only these and the guard files.
+	 */
+	private const UPLOADS_OWN_DIRS = [ 'translations', 'temp', 'exports' ];
+
+	/**
+	 * Admin\SwitcherNotice::DISMISSED_META_PREFIX, which uninstall does not load: "<prefix><blog id>".
+	 */
+	private const SWITCHER_NOTICE_META_PREFIX = 'perflocale_switcher_notice_';
 
 	/**
 	 * Seconds a resume marker is trusted: a forgotten one would skip blogs on an uninstall months later, while expiring
@@ -150,11 +164,23 @@ final class SiteCleanup {
 	/** Product ids read per query when the stored variation maps are deleted. */
 	private const VARIATION_MAP_BATCH = 500;
 
-	/** Name prefixes of the namespace sweep: rows a newer version left that this registry does not list. */
+	/** Global cache groups outside CacheManager::GROUPS (no generation): Router\UrlBases\Suggestions::GROUP. */
+	private const OTHER_CACHE_GROUPS = [ 'perflocale_ub_suggest' ];
+
+	/** Row-name forms of the bare namespace: a pattern this broad proves no row is PerfLocale's, so none is deleted by it. */
 	private const NAMESPACE_PREFIXES = [ 'perflocale_', '_perflocale_', '_transient_perflocale_', '_transient_timeout_perflocale_', '_site_transient_perflocale_', '_site_transient_timeout_perflocale_' ];
 
-	/** Bare name prefixes of PerfLocale Pro and the Visual Editor (the gate's foreign_namespaces): the free plugin deletes none of their rows, tables, meta, theme mods or events. */
-	public const FOREIGN_PREFIXES = [ 'perflocale_pro_', 'perflocale_ve_', 'perflocale_visual_editor' ];
+	/**
+	 * Theme mods PerfLocale registers, by owner ('' core's floating switcher, else the bundled add-on's id); a unit test
+	 * checks them against every add_setting()/get_theme_mod() name in src/ and addons/.
+	 */
+	private const THEME_MODS = [
+		''        => [ 'perflocale_floating_arrow_style', 'perflocale_floating_display', 'perflocale_floating_flag_size', 'perflocale_floating_font_size', 'perflocale_floating_gap', 'perflocale_floating_hide_current', 'perflocale_floating_layout', 'perflocale_floating_name_format', 'perflocale_floating_position', 'perflocale_floating_show_untranslated', 'perflocale_floating_style', 'perflocale_floating_switcher', 'perflocale_floating_trigger_format' ],
+		'kadence' => [ 'perflocale_kadence_arrow_style', 'perflocale_kadence_display', 'perflocale_kadence_flag_size', 'perflocale_kadence_font_size', 'perflocale_kadence_gap', 'perflocale_kadence_hide_current', 'perflocale_kadence_layout', 'perflocale_kadence_name_format', 'perflocale_kadence_show_untranslated', 'perflocale_kadence_style', 'perflocale_kadence_trigger_format' ],
+	];
+
+	/** Hashed transient names of long cache keys before 1.0.8.1 (`perflocale_` + md5), matched whole. */
+	private const LEGACY_HASHED_TRANSIENT = '/^_transient_(?:timeout_)?perflocale_[0-9a-f]{32}$/';
 
 
 	/**
@@ -450,7 +476,8 @@ final class SiteCleanup {
 	private static function purge_network_scope( bool $owned ): array {
 		$networks = self::network_ids();
 		$failed   = null === $networks ? [ 'the network list' ] : [];
-		$names    = DataRegistry::network_options();
+		// `data` options only when no site kept its data ($owned): a keep-data site's network settings stay with it.
+		$names = DataRegistry::network_options( $owned ? 'delete' : 'preserve' );
 
 		if ( $owned ) {
 			if ( null === self::$owned ) {
@@ -485,8 +512,8 @@ final class SiteCleanup {
 	}
 
 	/**
-	 * Delete one network's wp_sitemeta rows that match an owned option pattern (site transients on multisite), Pro's and
-	 * registered add-ons' aside, in keyset pages over the key index.
+	 * Delete one network's wp_sitemeta rows that match an owned option pattern (site transients on multisite), registered
+	 * add-ons' aside, in keyset pages over the key index.
 	 *
 	 * @param int $network_id Network id.
 	 * @return list<string> What failed, as purge_network_scope() reports it.
@@ -502,7 +529,7 @@ final class SiteCleanup {
 		$protected = self::protected_prefixes( array_map( 'strval', array_keys( self::$addon_shared ) ) );
 		$failed    = [];
 
-		// Unread add-on list: an add-on's or Pro's site options cannot be told apart, so none goes; the pass is retried.
+		// Unread add-on list: an add-on's site options cannot be told apart, so none goes; the pass is retried.
 		if ( null === $protected ) {
 			return [ $network_id . ':the add-on list' ];
 		}
@@ -618,7 +645,9 @@ final class SiteCleanup {
 
 		$out['meta_post']  = array_merge( $out['meta_post'], DataRegistry::uninstall_meta_likes( 'order', false ) );
 		$out['keys_post']  = array_merge( $out['keys_post'], DataRegistry::uninstall_meta_keys( 'order' ) );
-		$out['meta_order'] = DataRegistry::uninstall_meta_likes( 'order' );
+		$out['meta_order'] = DataRegistry::uninstall_meta_likes( 'order', false );
+		$out['keys_order'] = DataRegistry::uninstall_meta_keys( 'order' );
+		$out['cron']       = DataRegistry::uninstall_cron_hooks();
 
 		return self::owned_shape( $out );
 	}
@@ -726,7 +755,9 @@ final class SiteCleanup {
 	}
 
 	/**
-	 * Every OWNED_KEYS list, sorted and unique; a name outside PerfLocale's namespace (or a table name not [a-z0-9_]) is dropped.
+	 * Every OWNED_KEYS list, sorted and unique; a name outside PerfLocale's namespace (or a table name not [a-z0-9_]), a
+	 * pattern as broad as the namespace (an older manifest's) and one without `_` before its `%` (`perflocale_perflocale%`
+	 * covers `perflocale_perflocalex_*`) are dropped.
 	 *
 	 * @param mixed $value Manifest as read.
 	 * @return array<string, list<string>>
@@ -742,9 +773,7 @@ final class SiteCleanup {
 					? 1 === preg_match( '/^[a-z0-9_]{1,40}$/', $n )
 					: 1 === preg_match( '/(^|_)perflocale_/i', $n ) )
 			);
-			if ( in_array( $key, self::NARROW_META, true ) ) {
-				$list = array_diff( $list, self::NAMESPACE_PREFIXES );
-			}
+			$list = array_filter( $list, static fn( string $n ): bool => ! in_array( strtolower( rtrim( $n, '%' ) ), self::NAMESPACE_PREFIXES, true ) && ( ! str_contains( $n, '%' ) || 1 === preg_match( '/^[^%]*_%$/', $n ) ) );
 
 			$list = array_values( array_unique( $list ) );
 			sort( $list, SORT_STRING );
@@ -948,10 +977,21 @@ final class SiteCleanup {
 			return 'none';
 		}
 
-		// Present but undecodable counts as keep, never as delete.
+		// Present but undecodable, or a value that is not a clear yes (a stored "false"), counts as keep, never as delete.
 		$settings = maybe_unserialize( $row->bytes );
 
-		return ( is_array( $settings ) && ! empty( $settings['delete_data_on_uninstall'] ) ) ? 'delete' : 'preserve';
+		return self::consents( $settings ) ? 'delete' : 'preserve';
+	}
+
+	/**
+	 * Whether a settings row says delete: `delete_data_on_uninstall` read as the settings writes read a boolean
+	 * (WriteText::to_bool(), so "false", "0" and "" keep the data).
+	 *
+	 * @param mixed $settings Decoded settings row.
+	 * @return bool
+	 */
+	public static function consents( mixed $settings ): bool {
+		return is_array( $settings ) && \PerfLocale\Util\WriteText::to_bool( $settings['delete_data_on_uninstall'] ?? false );
 	}
 
 	/**
@@ -961,9 +1001,8 @@ final class SiteCleanup {
 	 * @return bool True if this blog opted in to full data deletion.
 	 */
 	public static function blog_wants_data_deleted(): bool {
-		$settings = get_option( 'perflocale_settings', [] );
-
-		return is_array( $settings ) && ! empty( $settings['delete_data_on_uninstall'] );
+		// The stored row, past every option filter and cache: a pre_option filter cannot turn a keep into a delete.
+		return 'delete' === self::blog_uninstall_mode();
 	}
 
 	/**
@@ -1039,6 +1078,7 @@ final class SiteCleanup {
 		// Blogs this request purged: core's wp_uninitialize_site() (priority 10, after our 5) then fires
 		// remove_user_from_blog per member, and Bootstrap::anonymize_jobs_on_blog() skips these dropped tables.
 		self::$purged_blogs[ get_current_blog_id() ] = true;
+		self::$held_locks                             = [];
 
 		$clean = true;
 
@@ -1079,7 +1119,7 @@ final class SiteCleanup {
 		// logged in full_purge().
 		if ( ! $clean && ! $single_site_teardown ) {
 			// phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log -- Diagnostic on the uninstall path.
-			error_log( '[PerfLocale] uninstall could not delete all of site ' . get_current_blog_id() . "'s PerfLocale tables, meta, scheduled actions or their history; its settings are kept so deleting the plugin again finishes the job." );
+			error_log( '[PerfLocale] uninstall could not delete all of site ' . get_current_blog_id() . "'s PerfLocale tables, meta, scheduled actions or their history" . self::held_locks_note() . '; its settings are kept so deleting the plugin again finishes the job.' );
 		}
 
 		return $clean;
@@ -1113,7 +1153,7 @@ final class SiteCleanup {
 
 		if ( null === $protected ) {
 			// phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log -- Diagnostic on the uninstall path.
-			error_log( '[PerfLocale] uninstall could not read the add-on list of site ' . get_current_blog_id() . ', so options and transients PerfLocale add-ons or Pro may own are kept; deleting the plugin again finishes the job.' );
+			error_log( '[PerfLocale] uninstall could not read the add-on list of site ' . get_current_blog_id() . ', so options and transients PerfLocale add-ons may own are kept; deleting the plugin again finishes the job.' );
 
 			if ( ! $single_site_teardown ) {
 				return false;
@@ -1147,19 +1187,27 @@ final class SiteCleanup {
 
 		// drop_tables() reports nothing and a DROP can fail (lock wait, metadata lock): ask what is left.
 		// A failed SHOW also returns no rows: last_error decides.
-		if ( [] !== self::tables_left( $tables, $keep['tables'] ) || '' !== $wpdb->last_error ) {
+		$left   = self::tables_left( $tables, $keep['tables'] );
+		$unread = '' !== $wpdb->last_error;
+
+		if ( [] !== $left || $unread ) {
 			$clean = false;
 
 			if ( $single_site_teardown ) {
+				// Owned names only: a prefix wildcard also matches a kept add-on's table.
+				$what = $unread
+					? 'whether its PerfLocale tables were dropped could not be checked; WordPress does not remove them, so check for each by hand: ' . implode( ', ', array_diff( $tables, $keep['tables'] ) )
+					: 'these PerfLocale tables could not be dropped and WordPress does not remove them, so drop each by hand: ' . implode( ', ', $left );
 				// phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log -- Diagnostic on the site-deletion path.
-				error_log( '[PerfLocale] site ' . get_current_blog_id() . ' is being deleted, but its ' . $wpdb->prefix . 'perflocale_* tables could not all be dropped (or checked); WordPress does not remove them, so drop any that remain by hand.' );
+				error_log( '[PerfLocale] site ' . get_current_blog_id() . ' is being deleted, but ' . $what . '.' );
 			}
 		}
 
 		// 3. The registry's option names and LIKE patterns (transient rows included). perflocale_settings is held back to the
 		// end (purge_current_site()): a purge dying part-way must resume in delete mode.
 		foreach ( self::owned( 'options' ) as $opt ) {
-			if ( self::MODE_OPTION === $opt || self::OWNED_OPTION === $opt ) {
+			// A kept add-on's option stays even when this version or an older one also lists it.
+			if ( self::MODE_OPTION === $opt || self::OWNED_OPTION === $opt || in_array( $opt, $keep['options'], true ) || self::sweep_lock_row( $opt ) ) {
 				continue;
 			}
 
@@ -1211,10 +1259,16 @@ final class SiteCleanup {
 			}
 		}
 
+		self::delete_legacy_hashed_transients();
+
 		// 3b. PerfLocale's entries inside WordPress's own rows (theme mods of every theme, placed switcher widgets); a
 		// deleted subsite's options table goes with it.
 		if ( ! $single_site_teardown ) {
-			self::purge_theme_mods_and_widgets();
+			$unread = false;
+
+			if ( ! self::purge_theme_mods_and_widgets( self::theme_mod_keepers( $keep, $unread ) ) || $unread ) {
+				$clean = false;
+			}
 		}
 
 		// 4. User meta by the registry's prefixes (the namespace is ours); DataRegistry::user_meta_keys() is the GDPR list.
@@ -1225,6 +1279,11 @@ final class SiteCleanup {
 
 		// 4b. This blog's MT notice markers: per blog, so they go with it whatever the shared sweep decides.
 		if ( ( $single_site_teardown || $network_sweep ) && ! self::delete_meta_like( $wpdb->usermeta, 'umeta_id', 'user_id', 'user_meta', self::MT_NOTICE_META_PREFIX . get_current_blog_id() . '_' ) ) {
+			$clean = false;
+		}
+
+		// 4c. This blog's switcher notice dismissals, the same way (one exact key per blog).
+		if ( ( $single_site_teardown || $network_sweep ) && ! self::delete_meta_like( $wpdb->usermeta, 'umeta_id', 'user_id', 'user_meta', self::SWITCHER_NOTICE_META_PREFIX . get_current_blog_id(), [], true ) ) {
 			$clean = false;
 		}
 
@@ -1246,7 +1305,7 @@ final class SiteCleanup {
 		// 7. Roles and caps; `true`: the full path also removes the Translator role assignment (sweep_orphan_user_caps()).
 		self::strip_role_and_caps( false, true );
 
-		// 8. Translation files in uploads/perflocale/translations.
+		// 8. PerfLocale's own folders and guard files in uploads/perflocale.
 		self::delete_translation_files();
 
 		// 9. Delete the cached rewrite rules, not flush_rewrite_rules(): inside switch_to_blog() $wp_rewrite is not
@@ -1262,6 +1321,11 @@ final class SiteCleanup {
 		// A failed delete or a failed read of a pattern's names leaves rows: checked after the flush, which rewrites and
 		// deletes the generation counters, so the settings row stays for a retry.
 		if ( null !== $protected && ! self::options_gone( $keep['options'], [] !== $keep['ids'] || $keep['unjournaled'], $protected ) ) {
+			$clean = false;
+		}
+
+		// The legacy rows are outside the registry's patterns: their own read (unread or left: the settings row stays).
+		if ( [] !== ( self::legacy_hashed_transients() ?? [ 'unread' ] ) ) {
 			$clean = false;
 		}
 
@@ -1522,12 +1586,41 @@ final class SiteCleanup {
 	}
 
 	/**
+	 * Add-ons whose theme mods stay: every THEME_MODS owner without a read "delete" decision, from its purge or, with no
+	 * manifest (Kadence), the per-add-on filter; one seen with no decision (a refused read, a throw) or an unread settings
+	 * row sets $unread.
+	 *
+	 * @param array{ids: array<int, string>, seen: array<int, string>, deleting: array<int, string>} $keep   purge_addons()' result.
+	 * @param bool                                                                                   $unread Set when a decision was unread.
+	 * @return string[]
+	 */
+	private static function theme_mod_keepers( array $keep, bool &$unread ): array {
+		$out = $keep['ids'];
+
+		foreach ( array_keys( self::THEME_MODS ) as $id ) {
+			if ( '' === $id || in_array( $id, $keep['deleting'], true ) || in_array( $id, $keep['ids'], true ) ) {
+				continue;
+			}
+
+			$wanted = ! in_array( $id, $keep['seen'], true ) && class_exists( \PerfLocale\Addon\AddonUninstaller::class ) ? \PerfLocale\Addon\AddonUninstaller::delete_wanted( $id, \PerfLocale\Addon\PurgePlan::empty( $id ) ) : null;
+
+			if ( true !== $wanted ) {
+				$out[]  = $id;
+				$unread = $unread || null === $wanted;
+			}
+		}
+
+		return $out;
+	}
+
+	/**
 	 * Remove PerfLocale's entries from every `theme_mods_<theme>` row (the floating switcher's settings, and switcher
 	 * widgets in the layout kept for a theme the site left) and from `sidebars_widgets`; rows without one are not written.
 	 *
-	 * @return void
+	 * @param string[] $kept_ids Add-ons that kept their data: their theme mods stay.
+	 * @return bool False when a row's read or write failed (the settings row stays for a retry).
 	 */
-	private static function purge_theme_mods_and_widgets(): void {
+	private static function purge_theme_mods_and_widgets( array $kept_ids = [] ): bool {
 		global $wpdb;
 		/**
 		 * WordPress database access object.
@@ -1545,14 +1638,10 @@ final class SiteCleanup {
 			)
 		);
 
-		foreach ( $names as $name ) {
-			$mods = is_string( $name ) ? get_option( $name ) : null;
+		$ok = '' === $wpdb->last_error;
 
-			if ( ! is_string( $name ) || ! is_array( $mods ) ) {
-				continue;
-			}
-
-			$kept = self::without_plugin_theme_mods( $mods );
+		$mods = static function ( array $mods ) use ( $kept_ids ): array {
+			$kept = self::without_plugin_theme_mods( $mods, $kept_ids );
 
 			// The sidebar layout switch_theme() keeps in the mods of the theme the site left.
 			$layout = $kept['sidebars_widgets'] ?? null;
@@ -1562,34 +1651,139 @@ final class SiteCleanup {
 				$kept['sidebars_widgets'] = $layout;
 			}
 
-			if ( $kept !== $mods ) {
-				update_option( $name, $kept );
+			return $kept;
+		};
+
+		foreach ( $ok ? $names : [] as $name ) {
+			if ( is_string( $name ) && ! self::strip_option_row( $name, $mods ) ) {
+				$ok = false;
 			}
 		}
 
-		$sidebars = get_option( 'sidebars_widgets' );
+		return self::strip_option_row( 'sidebars_widgets', static fn( array $sidebars ): array => self::without_switcher_widgets( $sidebars ) ) && $ok;
+	}
 
-		if ( is_array( $sidebars ) ) {
-			$kept = self::without_switcher_widgets( $sidebars );
+	/**
+	 * Strip one array option row by a write conditional on the bytes read, so another save in between is not undone (read
+	 * again and retried); a rerun after a lost reply matches no row and the next round reads the stripped one (rule F).
+	 *
+	 * @param string                                                       $name  Option name.
+	 * @param callable(array<int|string, mixed>): array<int|string, mixed> $strip The row without PerfLocale's entries.
+	 * @return bool False when a read or the write failed, or every round lost to another writer.
+	 */
+	private static function strip_option_row( string $name, callable $strip ): bool {
+		global $wpdb;
+		/**
+		 * WordPress database access object.
+		 *
+		 * @var \wpdb $wpdb
+		 */
 
-			if ( $kept !== $sidebars ) {
-				update_option( 'sidebars_widgets', $kept );
+		for ( $try = 0; $try < self::OWNED_TRIES; $try++ ) {
+			$read = OptionRead::of( $name );
+			$mods = null !== $read->bytes ? maybe_unserialize( $read->bytes ) : null;
+
+			if ( $read->failed ) {
+				return false;
 			}
+
+			if ( ! is_array( $mods ) ) {
+				return true;
+			}
+
+			$kept = $strip( $mods );
+
+			if ( $kept === $mods ) {
+				return true;
+			}
+
+			$sql = $wpdb->prepare( 'UPDATE %i SET option_value = %s WHERE option_name = %s AND CAST(option_value AS BINARY) = CAST(%s AS BINARY)', $wpdb->options, maybe_serialize( $kept ), $name, $read->bytes );
+
+			// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.NotPrepared -- a conditional write the option API cannot express (prepared above); caches cleared below.
+			$wrote = null === $sql ? false : $wpdb->query( $sql );
+
+			wp_cache_delete( $name, 'options' );
+			wp_cache_delete( 'alloptions', 'options' );
+
+			if ( false === $wrote ) {
+				return false;
+			}
+
+			// One row: written. None: another writer changed it, so read again.
+			if ( 0 < $wrote ) {
+				return true;
+			}
+		}
+
+		return false;
+	}
+
+	/**
+	 * Theme mods without those PerfLocale registers (THEME_MODS), a kept add-on's aside.
+	 *
+	 * @param array<int|string, mixed> $mods     One theme's mods.
+	 * @param string[]                 $kept_ids Add-ons that kept their data.
+	 * @return array<int|string, mixed>
+	 */
+	private static function without_plugin_theme_mods( array $mods, array $kept_ids = [] ): array {
+		$names = array_merge( ...array_values( array_diff_key( self::THEME_MODS, array_flip( $kept_ids ) ) ) );
+
+		return array_filter( $mods, static fn( $key ): bool => ! in_array( $key, $names, true ), ARRAY_FILTER_USE_KEY );
+	}
+
+	/**
+	 * The add-on folders this copy of the plugin ships.
+	 *
+	 * @return list<string>
+	 */
+	private static function bundled_addon_ids(): array {
+		$dir = dirname( __DIR__, 2 ) . '/addons';
+		$out = [];
+
+		foreach ( is_dir( $dir ) ? (array) scandir( $dir ) : [] as $entry ) {
+			if ( is_string( $entry ) && '' !== $entry && '.' !== $entry[0] && is_dir( $dir . '/' . $entry ) ) {
+				$out[] = $entry;
+			}
+		}
+
+		return $out;
+	}
+
+	/**
+	 * Delete the hashed cache transients older versions wrote (LEGACY_HASHED_TRANSIENT), by their exact shape; full_purge()
+	 * reads them again at its end.
+	 *
+	 * @return void
+	 */
+	private static function delete_legacy_hashed_transients(): void {
+		foreach ( self::legacy_hashed_transients() ?? [] as $name ) {
+			self::delete_option_row( $name );
 		}
 	}
 
 	/**
-	 * Theme mods without PerfLocale's (`perflocale_*` keys, Pro's kept).
+	 * The rows of the legacy hashed shape still in the options table.
 	 *
-	 * @param array<int|string, mixed> $mods One theme's mods.
-	 * @return array<int|string, mixed>
+	 * @return list<string>|null Null when the read failed.
 	 */
-	private static function without_plugin_theme_mods( array $mods ): array {
-		return array_filter(
-			$mods,
-			static fn( $key ): bool => ! ( is_string( $key ) && str_starts_with( $key, 'perflocale_' ) && ! self::is_foreign( $key ) ),
-			ARRAY_FILTER_USE_KEY
-		);
+	private static function legacy_hashed_transients(): ?array {
+		global $wpdb;
+		/**
+		 * WordPress database access object.
+		 *
+		 * @var \wpdb $wpdb
+		 */
+
+		$hash = str_repeat( '_', 32 );
+
+		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- Uninstall path; `_` is LIKE's one-character wildcard, the shape is checked below.
+		$names = $wpdb->get_col( $wpdb->prepare( 'SELECT option_name FROM %i WHERE option_name LIKE %s OR option_name LIKE %s', $wpdb->options, $wpdb->esc_like( '_transient_perflocale_' ) . $hash, $wpdb->esc_like( '_transient_timeout_perflocale_' ) . $hash ) );
+
+		if ( '' !== $wpdb->last_error ) {
+			return null;
+		}
+
+		return array_values( array_filter( (array) $names, static fn( $name ): bool => is_string( $name ) && 1 === preg_match( self::LEGACY_HASHED_TRANSIENT, $name ) ) );
 	}
 
 	/**
@@ -1618,7 +1812,7 @@ final class SiteCleanup {
 	}
 
 	/**
-	 * Flush PerfLocale's own object-cache groups (CacheManager::GROUPS) so a reinstall reads no ghost keys. Never the shared
+	 * Flush PerfLocale's own object-cache groups (CacheManager::GROUPS, OTHER_CACHE_GROUPS) so a reinstall reads no ghost keys. Never the shared
 	 * 'transient' groups: other plugins' keys live there; ours go by name or expire. On Redis a flush reaches every blog:
 	 * once per uninstall pass, never per blog, never on a pass that deleted nothing, never for one deleted subsite.
 	 *
@@ -1633,6 +1827,10 @@ final class SiteCleanup {
 			foreach ( \PerfLocale\Cache\CacheManager::GROUPS as $group ) {
 				wp_cache_flush_group( $group );
 			}
+		}
+
+		foreach ( self::OTHER_CACHE_GROUPS as $group ) {
+			wp_cache_flush_group( $group );
 		}
 	}
 
@@ -1679,7 +1877,7 @@ final class SiteCleanup {
 	}
 
 	/**
-	 * Delete one meta table's rows whose key starts with a prefix, Pro's aside, and the cached meta of their objects (the
+	 * Delete one meta table's rows whose key starts with a prefix, and the cached meta of their objects (the
 	 * DELETE bypasses the meta API, and a persistent cache would keep serving them): in pages of META_PAGE by row id with
 	 * such a cache, else one DELETE.
 	 *
@@ -1700,16 +1898,13 @@ final class SiteCleanup {
 		 * @var \wpdb $wpdb
 		 */
 
-		$like    = $exact ? $prefix : $wpdb->esc_like( $prefix ) . '%';
-		$op      = $exact ? '=' : 'LIKE';
-		$keep    = array_values( array_unique( array_filter( $keep, 'is_string' ) ) );
-		$foreign = self::foreign_meta_likes( $prefix );
-		$not_in  = ( [] === $keep ? '' : ' AND meta_key NOT IN (' . implode( ', ', array_fill( 0, count( $keep ), '%s' ) ) . ')' )
-			. implode( '', array_fill( 0, count( $foreign ), ' AND meta_key NOT LIKE %s' ) );
-		$keep    = array_merge( $keep, $foreign );
+		$like   = $exact ? $prefix : $wpdb->esc_like( $prefix ) . '%';
+		$op     = $exact ? '=' : 'LIKE';
+		$keep   = array_values( array_unique( array_filter( $keep, 'is_string' ) ) );
+		$not_in = [] === $keep ? '' : ' AND meta_key NOT IN (' . implode( ', ', array_fill( 0, count( $keep ), '%s' ) ) . ')';
 
 		if ( ! wp_using_ext_object_cache() ) {
-			// phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared, WordPress.DB.PreparedSQLPlaceholders.UnfinishedPrepare, WordPress.DB.PreparedSQLPlaceholders.ReplacementsWrongNumber -- $not_in is placeholders only; the kept keys and Pro's patterns are bound one %s each.
+			// phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared, WordPress.DB.PreparedSQLPlaceholders.UnfinishedPrepare, WordPress.DB.PreparedSQLPlaceholders.ReplacementsWrongNumber -- $not_in is placeholders only; the kept keys are bound one %s each.
 			$delete = $wpdb->prepare( "DELETE FROM %i WHERE meta_key {$op} %s{$not_in}", $table, $like, ...$keep );
 
 			// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.NotPrepared, PluginCheck.Security.DirectDB.UnescapedDBParameter -- prepared just above.
@@ -1719,7 +1914,7 @@ final class SiteCleanup {
 		$after = 0;
 
 		do {
-			// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.InterpolatedNotPrepared, WordPress.DB.PreparedSQLPlaceholders.UnfinishedPrepare, WordPress.DB.PreparedSQLPlaceholders.ReplacementsWrongNumber, PluginCheck.Security.DirectDB.UnescapedDBParameter -- the uninstall's own page of the rows it deletes next; $not_in is placeholders only, the kept keys and Pro's patterns bound one %s each.
+			// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.InterpolatedNotPrepared, WordPress.DB.PreparedSQLPlaceholders.UnfinishedPrepare, WordPress.DB.PreparedSQLPlaceholders.ReplacementsWrongNumber, PluginCheck.Security.DirectDB.UnescapedDBParameter -- the uninstall's own page of the rows it deletes next; $not_in is placeholders only, the kept keys bound one %s each.
 			$rows = $wpdb->get_results( $wpdb->prepare( "SELECT %i, %i FROM %i WHERE meta_key {$op} %s{$not_in} AND %i > %d ORDER BY %i LIMIT %d", $row_column, $id_column, $table, $like, ...array_merge( $keep, [ $row_column, $after, $row_column, self::META_PAGE ] ) ), ARRAY_N );
 
 			// last_error belongs to this SELECT (wpdb clears it per query).
@@ -1808,13 +2003,19 @@ final class SiteCleanup {
 			return null !== $exists;
 		}
 
-		foreach ( self::owned( 'meta_order' ) as $prefix ) {
-			$foreign = self::foreign_meta_likes( $prefix );
-			$not     = implode( '', array_fill( 0, count( $foreign ), ' AND meta_key NOT LIKE %s' ) );
-			// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.InterpolatedNotPrepared, WordPress.DB.PreparedSQLPlaceholders.UnfinishedPrepare, WordPress.DB.PreparedSQLPlaceholders.ReplacementsWrongNumber -- $not is placeholders only, Pro's patterns bound one %s each.
-			$deleted = $wpdb->query( $wpdb->prepare( "DELETE FROM %i WHERE meta_key LIKE %s{$not}", $table, $wpdb->esc_like( $prefix ) . '%', ...$foreign ) );
+		$deletes = [];
 
-			if ( false === $deleted ) {
+		foreach ( self::owned( 'keys_order' ) as $key ) {
+			$deletes[] = $wpdb->prepare( 'DELETE FROM %i WHERE meta_key = %s', $table, $key );
+		}
+
+		foreach ( self::owned( 'meta_order' ) as $prefix ) {
+			$deletes[] = $wpdb->prepare( 'DELETE FROM %i WHERE meta_key LIKE %s', $table, $wpdb->esc_like( $prefix ) . '%' );
+		}
+
+		foreach ( $deletes as $delete ) {
+			// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.NotPrepared -- Uninstall path; prepared above.
+			if ( false === $wpdb->query( $delete ) ) {
 				return false;
 			}
 		}
@@ -1995,8 +2196,7 @@ final class SiteCleanup {
 	}
 
 	/**
-	 * Remove every WP-Cron event whose hook starts with `perflocale_` (unexpected args, add-on hooks, an engine switch), Pro's
-	 * aside.
+	 * Remove every WP-Cron event (any args) of a hook this version or the owned-names manifest lists.
 	 *
 	 * @return void
 	 */
@@ -2007,6 +2207,8 @@ final class SiteCleanup {
 			return;
 		}
 
+		// Unread manifest: this version's hooks still go.
+		$listed           = ( self::$owned ?? self::owned_names() ?? self::owned_now() )['cron'] ?? [];
 		$perflocale_hooks = [];
 
 		foreach ( $cron as $hooks ) {
@@ -2015,9 +2217,7 @@ final class SiteCleanup {
 			}
 
 			foreach ( $hooks as $hook_name => $unused_events ) {
-				if ( is_string( $hook_name )
-					&& strpos( $hook_name, 'perflocale_' ) === 0
-					&& ! self::is_foreign( $hook_name ) ) {
+				if ( is_string( $hook_name ) && self::hook_listed( $hook_name, $listed ) ) {
 					$perflocale_hooks[ $hook_name ] = true;
 				}
 			}
@@ -2026,6 +2226,23 @@ final class SiteCleanup {
 		foreach ( array_keys( $perflocale_hooks ) as $hook ) {
 			wp_unschedule_hook( $hook );
 		}
+	}
+
+	/**
+	 * Whether a hook is one of $listed: an exact name, or a `<prefix>%` pattern.
+	 *
+	 * @param string   $hook   Hook name.
+	 * @param string[] $listed Names and patterns.
+	 * @return bool
+	 */
+	private static function hook_listed( string $hook, array $listed ): bool {
+		foreach ( $listed as $item ) {
+			if ( $item === $hook || ( str_ends_with( $item, '%' ) && str_starts_with( $hook, substr( $item, 0, -1 ) ) ) ) {
+				return true;
+			}
+		}
+
+		return false;
 	}
 
 	/**
@@ -2071,11 +2288,11 @@ final class SiteCleanup {
 	 *     and the network-wide cache flushes alone.
 	 * @param bool $network_sweep True on the network uninstall: the network-global
 	 *     targets are noted in self::$addon_shared for the end of the walk.
-	 * @return array{ids: array<int, string>, tables: array<int, string>, options: array<int, string>, meta: array<string, array<int, string>>, unjournaled: bool, manifests: bool}
+	 * @return array{ids: array<int, string>, tables: array<int, string>, options: array<int, string>, meta: array<string, array<int, string>>, unjournaled: bool, manifests: bool, seen: array<int, string>, deleting: array<int, string>}
 	 *     What the addons the delete_data_on_uninstall filter kept declared
 	 *     (none on a site deletion: the site goes); `unjournaled`: an add-on purge is not finished (a deferred target
 	 *     list not stored, a refused DROP or DELETE, a throw), so its manifest and the settings row stay for the next
-	 *     pass; `manifests`: the manifests could not be read, so every one stays.
+	 *     pass; `manifests`: the manifest list or one add-on's manifest could not be read, so the blog's dependent sweeps wait; `deleting`: purged on a read "delete" decision.
 	 */
 	private static function purge_addons( bool $single_site_teardown = false, bool $network_sweep = false ): array {
 		global $wpdb;
@@ -2092,6 +2309,8 @@ final class SiteCleanup {
 			'meta'        => [],
 			'unjournaled' => false,
 			'manifests'   => false,
+			'seen'        => [],
+			'deleting'    => [],
 		];
 
 		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
@@ -2124,6 +2343,8 @@ final class SiteCleanup {
 				continue;
 			}
 
+			$keep['seen'][] = $addon_id;
+
 			$live_addon = null;
 			if (
 				function_exists( 'perflocale' )
@@ -2150,16 +2371,30 @@ final class SiteCleanup {
 				);
 
 				// The blog keeps its settings and this manifest, so the next pass purges it again with the manifest.
-				if ( [] !== array_intersect( [ \PerfLocale\Addon\AddonUninstaller::JOURNAL_ERROR, \PerfLocale\Addon\AddonUninstaller::CLAIMS_ERROR, \PerfLocale\Addon\AddonUninstaller::SETTING_ERROR, \PerfLocale\Addon\AddonUninstaller::LEFT_ERROR ], $result->errors ) ) {
+				if ( [] !== array_intersect( [ \PerfLocale\Addon\AddonUninstaller::JOURNAL_ERROR, \PerfLocale\Addon\AddonUninstaller::CLAIMS_ERROR, \PerfLocale\Addon\AddonUninstaller::MANIFEST_ERROR, \PerfLocale\Addon\AddonUninstaller::BUSY_ERROR, \PerfLocale\Addon\AddonUninstaller::LOST_ERROR, \PerfLocale\Addon\AddonUninstaller::SETTING_ERROR, \PerfLocale\Addon\AddonUninstaller::LEFT_ERROR ], $result->errors ) ) {
 					$keep['unjournaled'] = true;
 					$keep['options'][]   = 'perflocale_addon_manifest_' . $addon_id;
+				}
+
+				// An unread plan names nothing to keep: no dependent sweep can tell its rows apart, so the blog waits.
+				if ( in_array( \PerfLocale\Addon\AddonUninstaller::MANIFEST_ERROR, $result->errors, true ) ) {
+					$keep['manifests'] = true;
 				}
 
 				if ( [] !== $shared ) {
 					self::note_addon_shared( $addon_id, $shared );
 				}
 
-				if ( ! $single_site_teardown && in_array( 'skipped_by_filter', $result->errors, true ) ) {
+
+				// Kept by the filter, or no decision (a failed read or a held lock never grants): it stays on the keep list, its
+				// theme mods too.
+				$kept = [] !== array_intersect( [ 'skipped_by_filter', \PerfLocale\Addon\AddonUninstaller::SETTING_ERROR, \PerfLocale\Addon\AddonUninstaller::CLAIMS_ERROR, \PerfLocale\Addon\AddonUninstaller::MANIFEST_ERROR, \PerfLocale\Addon\AddonUninstaller::BUSY_ERROR, \PerfLocale\Addon\AddonUninstaller::LOST_ERROR ], $result->errors );
+
+				if ( ! $kept ) {
+					$keep['deleting'][] = $addon_id;
+				}
+
+				if ( ! $single_site_teardown && $kept ) {
 					$keep['ids'][]   = $addon_id;
 					$keep['tables']  = array_merge( $keep['tables'], $result->plan->tables );
 					$keep['options'] = array_merge( $keep['options'], $result->plan->options, $result->plan->site_options, [ 'perflocale_addon_manifest_' . $addon_id ] );
@@ -2171,7 +2406,7 @@ final class SiteCleanup {
 
 				// Reported here: its AddonMigrationErrors record is deleted below with the options. Reporting only: failing the blog
 				// would skip its whole purge.
-				self::report_addon_purge_problems( $addon_id, $result );
+				self::report_addon_purge_problems( $addon_id, $result, $single_site_teardown );
 			} catch ( \Throwable $e ) {
 				// Unfinished: the manifest is the only record of what is left, so it stays with the settings for a retry.
 				$keep['unjournaled'] = true;
@@ -2263,15 +2498,33 @@ final class SiteCleanup {
 	 *
 	 * @param string                        $addon_id Addon identifier.
 	 * @param \PerfLocale\Addon\PurgeResult $result   What the purge did.
+	 * @param bool                          $deleted  Its site is being deleted: no next pass comes.
 	 * @return void
 	 */
-	private static function report_addon_purge_problems( string $addon_id, \PerfLocale\Addon\PurgeResult $result ): void {
+	private static function report_addon_purge_problems( string $addon_id, \PerfLocale\Addon\PurgeResult $result, bool $deleted = false ): void {
 		$problems = array_values(
 			array_filter(
 				array_map( 'strval', $result->errors ),
 				static fn( string $error ): bool => 'skipped_by_filter' !== $error
 			)
 		);
+
+		// A deleted site has no next pass. Only the lock proves which tables are this add-on's, so they are named unverified.
+		$lock = [
+			\PerfLocale\Addon\AddonUninstaller::BUSY_ERROR => 'the add-on schema lock could not be taken (held by another request, or its read or write failed), so add-on ' . $addon_id . ' was not purged',
+			\PerfLocale\Addon\AddonUninstaller::LOST_ERROR => 'the add-on schema lock was taken over before add-on ' . $addon_id . "'s tables were dropped, so they were kept",
+		];
+
+		foreach ( $deleted ? $lock : [] as $error => $what ) {
+			if ( ! in_array( $error, $problems, true ) ) {
+				continue;
+			}
+
+			$tables = [] === $result->plan->tables ? '' : '; its manifest lists these tables, which may belong to another add-on: ' . implode( ', ', $result->plan->tables ) . '; check each before dropping it';
+			// phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log -- Diagnostic on the site-deletion path.
+			error_log( '[PerfLocale] site ' . get_current_blog_id() . ' is being deleted, but ' . $what . $tables . '.' );
+			$problems = array_values( array_diff( $problems, [ $error ] ) );
+		}
 
 		if ( null !== $result->custom_uninstall_error ) {
 			$problems[] = 'before_uninstall() threw: ' . $result->custom_uninstall_error;
@@ -2356,7 +2609,7 @@ final class SiteCleanup {
 	 * @param string[]           $protected    Bare name prefixes to leave (self::protected_prefixes()).
 	 * @return void
 	 */
-	private static function delete_options_like( string $like_pattern, array $keep = [], array $protected = self::FOREIGN_PREFIXES ): void {
+	private static function delete_options_like( string $like_pattern, array $keep = [], array $protected = [] ): void {
 		global $wpdb;
 
 		$escaped = self::option_like( $like_pattern );
@@ -2372,10 +2625,50 @@ final class SiteCleanup {
 		foreach ( (array) $names as $name ) {
 			$name = (string) $name;
 
-			if ( ! in_array( $name, $keep, true ) && ! self::in_namespaces( $name, $protected ) ) {
+			if ( ! in_array( $name, $keep, true ) && ! self::in_namespaces( $name, $protected ) && ! self::sweep_lock_row( $name ) ) {
 				self::delete_option_row( $name );
 			}
 		}
+	}
+
+	/**
+	 * A Concurrency\Lock row goes only when expired, by its value (Lock::clear_expired()); one another request holds, or
+	 * an unread one, stays for the next pass (options_gone()) and is named in the log. Lock or Helper not loaded: it stays.
+	 *
+	 * @param string $name Option name.
+	 * @return bool Whether $name is a lock row (handled here).
+	 */
+	private static function sweep_lock_row( string $name ): bool {
+		if ( ! str_starts_with( $name, 'perflocale_lock_' ) ) {
+			return false;
+		}
+
+		// Lock parses the lease with Helper. Not autoloaded: the class map requires a missing file and fatals.
+		$left = class_exists( \PerfLocale\Concurrency\Lock::class, false ) && class_exists( \PerfLocale\Helper::class, false ) ? \PerfLocale\Concurrency\Lock::clear_expired( substr( $name, strlen( 'perflocale_lock_' ) ) ) : null;
+
+		// The log names each row as the last sweep of the pass left it (a lock may be listed exactly and by a pattern).
+		if ( 0 === $left ) {
+			unset( self::$held_locks[ $name ] );
+		} else {
+			self::$held_locks[ $name ] = $left;
+		}
+
+		return true;
+	}
+
+	/**
+	 * The log's note on the lock rows this blog's purge left: each name and its holder's seconds left.
+	 *
+	 * @return string
+	 */
+	private static function held_locks_note(): string {
+		$notes = [];
+
+		foreach ( self::$held_locks as $name => $left ) {
+			$notes[] = null === $left ? "lock {$name} could not be checked" : "another request holds lock {$name} for {$left} more seconds";
+		}
+
+		return [] === $notes ? '' : ' (' . implode( '; ', $notes ) . ')';
 	}
 
 	/**
@@ -2416,8 +2709,8 @@ final class SiteCleanup {
 	}
 
 	/**
-	 * Bare option and transient name prefixes no free sweep or cache flush deletes, lowercase: Pro's, and every registered
-	 * add-on's or extension's, active or not (stored manifests, schema versions, bundled add-on folders, extension entries).
+	 * Bare option and transient name prefixes no sweep deletes, lowercase: every registered add-on's or extension's, active
+	 * or not (stored manifests, schema versions, bundled add-on folders, extension entries).
 	 *
 	 * A prefix as broad as `perflocale_`, or one a core uninstall name starts with (add-on id `mt`), is dropped: it would
 	 * protect core rows.
@@ -2433,14 +2726,8 @@ final class SiteCleanup {
 		 * @var \wpdb $wpdb
 		 */
 
-		$out = self::FOREIGN_PREFIXES;
-		$dir = dirname( __DIR__, 2 ) . '/addons';
-
-		foreach ( is_dir( $dir ) ? (array) scandir( $dir ) : [] as $entry ) {
-			if ( is_string( $entry ) && '' !== $entry && '.' !== $entry[0] && is_dir( $dir . '/' . $entry ) ) {
-				$addon_ids[] = $entry;
-			}
-		}
+		$out       = [];
+		$addon_ids = array_merge( $addon_ids, self::bundled_addon_ids() );
 
 		$versions = OptionRead::of( 'perflocale_addon_schema_versions' );
 
@@ -2499,10 +2786,6 @@ final class SiteCleanup {
 							return false;
 						}
 
-						if ( in_array( $p, self::FOREIGN_PREFIXES, true ) ) {
-							return true;
-						}
-
 						foreach ( $core as $c ) {
 							if ( str_starts_with( $c, $p ) ) {
 								return false;
@@ -2518,13 +2801,13 @@ final class SiteCleanup {
 
 	/**
 	 * Names an add-on purge must not take (AddonUninstaller): the core registry's names and name prefixes (not its
-	 * namespace-wide entries), core's capabilities, and Pro's prefixes.
+	 * namespace-wide entries) and core's capabilities.
 	 *
 	 * @return array{exact: list<string>, prefixes: list<string>}
 	 */
 	public static function core_claims(): array {
 		$exact    = class_exists( \PerfLocale\Admin\TranslatorRole::class ) ? \PerfLocale\Admin\TranslatorRole::CAPABILITIES : [];
-		$prefixes = self::FOREIGN_PREFIXES;
+		$prefixes = [];
 
 		foreach ( [ 'option', 'network_option', 'transient', 'site_transient', 'post_meta', 'term_meta', 'user_meta', 'order_meta', 'cron' ] as $kind ) {
 			foreach ( DataRegistry::entries_of_kind( $kind ) as $e ) {
@@ -2571,28 +2854,6 @@ final class SiteCleanup {
 	}
 
 	/**
-	 * CacheManager's transient keep list: for the whole `perflocale_` namespace (flush_all()) also protected_prefixes().
-	 *
-	 * @param string   $transient_prefix The sweep's transient-name prefix.
-	 * @param string[] $keep             Its own keep list.
-	 * @return string[]
-	 */
-	public static function flush_keep( string $transient_prefix, array $keep ): array {
-		// An unread add-on list keeps the whole namespace: the sweep then deletes nothing.
-		return 'perflocale_' === $transient_prefix ? array_merge( $keep, self::protected_prefixes() ?? [ 'perflocale_' ] ) : $keep;
-	}
-
-	/**
-	 * Whether a row name (option, transient or their timeout row) is in Pro's namespaces (FOREIGN_PREFIXES).
-	 *
-	 * @param string $name Row name.
-	 * @return bool
-	 */
-	private static function is_foreign( string $name ): bool {
-		return self::in_namespaces( $name, self::FOREIGN_PREFIXES );
-	}
-
-	/**
 	 * The listed tables SHOW TABLES still has, the kept ones left out; compared without case, as
 	 * lower_case_table_names=1 answers an upper-case prefix in lower case.
 	 *
@@ -2613,50 +2874,6 @@ final class SiteCleanup {
 		$want  = array_diff( array_map( 'strtolower', $tables ), array_map( 'strtolower', $keep ) );
 
 		return array_values( array_filter( $found, static fn( string $name ): bool => in_array( strtolower( $name ), $want, true ) ) );
-	}
-
-	/**
-	 * Whether a table of the current blog (`<prefix>perflocale_pro_*`) is in Pro's namespaces.
-	 *
-	 * @param string $table Full table name.
-	 * @return bool
-	 */
-	public static function is_foreign_table( string $table ): bool {
-		global $wpdb;
-		/**
-		 * WordPress database access object.
-		 *
-		 * @var \wpdb $wpdb
-		 */
-
-		return str_starts_with( $table, $wpdb->prefix ) && self::is_foreign( substr( $table, strlen( $wpdb->prefix ) ) );
-	}
-
-	/**
-	 * NOT LIKE values for the meta keys of Pro's namespaces (bare or `_`-led) a meta sweep under $prefix would reach.
-	 *
-	 * @param string $prefix The sweep's literal key prefix.
-	 * @return string[]
-	 */
-	private static function foreign_meta_likes( string $prefix ): array {
-		global $wpdb;
-		/**
-		 * WordPress database access object.
-		 *
-		 * @var \wpdb $wpdb
-		 */
-
-		$out = [];
-
-		foreach ( self::FOREIGN_PREFIXES as $foreign ) {
-			foreach ( [ $foreign, '_' . $foreign ] as $key ) {
-				if ( str_starts_with( $key, $prefix ) ) {
-					$out[] = $wpdb->esc_like( $key ) . '%';
-				}
-			}
-		}
-
-		return $out;
 	}
 
 	/**
@@ -2876,7 +3093,8 @@ final class SiteCleanup {
 	}
 
 	/**
-	 * Remove the plugin's uploads tree (translations, temp, exports, and the uploads/perflocale/ parent).
+	 * Remove PerfLocale's own folders from uploads/perflocale, then its guard files and the folder when nothing else is
+	 * left. Anything else there is the site owner's and stays, guarded (CODING-RULES B).
 	 *
 	 * @return void
 	 */
@@ -2885,9 +3103,72 @@ final class SiteCleanup {
 		if ( empty( $upload_dir['basedir'] ) ) {
 			return;
 		}
-		$basedir = trailingslashit( (string) $upload_dir['basedir'] );
 
-		self::delete_dir_recursive( $basedir . 'perflocale' );
+		$base = self::real_inside_uploads( trailingslashit( (string) $upload_dir['basedir'] ) . 'perflocale' );
+
+		// phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged -- An unreadable folder deletes nothing.
+		$entries = null === $base ? false : @scandir( $base );
+		if ( ! is_array( $entries ) ) {
+			return;
+		}
+
+		$guards  = [];
+		$foreign = false;
+
+		foreach ( $entries as $entry ) {
+			$path = $base . DIRECTORY_SEPARATOR . $entry;
+
+			if ( '.' === $entry || '..' === $entry ) {
+				continue;
+			} elseif ( in_array( $entry, self::UPLOADS_OWN_DIRS, true ) && ! is_link( $path ) ) {
+				self::delete_dir_recursive( $path );
+			} elseif ( 1 === preg_match( '/^\.htaccess\.pfl-[0-9a-f]{16}\.tmp$/', $entry ) && is_file( $path ) ) {
+				// An interrupted guard replacement's temporary file (Util\Uploads::replace_legacy_guard()).
+				wp_delete_file( $path );
+			} elseif ( ( 'index.php' === $entry || '.htaccess' === $entry ) && is_file( $path ) ) {
+				$guards[] = $path;
+			} else {
+				$foreign = true;
+			}
+		}
+
+		// The guards stay while anything else does (an own folder that would not go, too): they protect it.
+		// phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged -- A failed read keeps them.
+		$left = $foreign ? false : @scandir( $base );
+		if ( ! is_array( $left ) || [] !== array_diff( $left, [ '.', '..', 'index.php', '.htaccess' ] ) ) {
+			return;
+		}
+
+		foreach ( $guards as $guard ) {
+			wp_delete_file( $guard );
+		}
+
+		// phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged, WordPress.WP.AlternativeFunctions.file_system_operations_rmdir -- Credential-free cleanup, as delete_dir_recursive().
+		@rmdir( $base );
+	}
+
+	/**
+	 * Real path of an existing directory strictly inside uploads/, else null.
+	 *
+	 * @param string $dir Absolute path.
+	 * @return string|null
+	 */
+	private static function real_inside_uploads( string $dir ): ?string {
+		$upload_dir = wp_upload_dir();
+		if ( $dir === '' || ! is_dir( $dir ) || empty( $upload_dir['basedir'] ) ) {
+			return null;
+		}
+
+		$uploads_real = realpath( (string) $upload_dir['basedir'] );
+		$dir_real     = realpath( $dir );
+
+		if ( $uploads_real === false || $dir_real === false
+			|| ! str_starts_with( $dir_real, rtrim( $uploads_real, '/' ) . DIRECTORY_SEPARATOR )
+		) {
+			return null;
+		}
+
+		return $dir_real;
 	}
 
 	/**
@@ -2897,20 +3178,8 @@ final class SiteCleanup {
 	 * @return void
 	 */
 	private static function delete_dir_recursive( string $dir ): void {
-		if ( $dir === '' || ! is_dir( $dir ) ) {
-			return;
-		}
-
-		$upload_dir = wp_upload_dir();
-		if ( empty( $upload_dir['basedir'] ) ) {
-			return;
-		}
-		$uploads_real = realpath( (string) $upload_dir['basedir'] );
-		$dir_real     = realpath( $dir );
-
-		if ( $uploads_real === false || $dir_real === false
-			|| ! str_starts_with( $dir_real, rtrim( $uploads_real, '/' ) . DIRECTORY_SEPARATOR )
-		) {
+		$dir_real = self::real_inside_uploads( $dir );
+		if ( null === $dir_real ) {
 			return;
 		}
 

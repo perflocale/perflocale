@@ -13,6 +13,9 @@ namespace PerfLocale\Resync;
 use PerfLocale\Automation\ChangeService;
 use PerfLocale\Automation\PostTarget;
 use PerfLocale\Concurrency\Lock;
+use PerfLocale\Database\CasOwner;
+use PerfLocale\Database\CasResult;
+use PerfLocale\Database\CasSeen;
 use PerfLocale\Database\Repository\PendingChangeRepository;
 use PerfLocale\Database\Repository\ResyncRepository;
 use PerfLocale\Enum\ObjectType;
@@ -49,6 +52,9 @@ final class SyncRecorder {
 	public const HOW_UNCHANGED = 'unchanged';
 	public const HOW_BOOTSTRAP = 'bootstrap';
 
+	/** confirm() / start_from_now(): the state or history read failed, nothing recorded (callers answer busy). */
+	public const READ_FAILED = -1;
+
 	/** A draft's post_date_gmt until it is first saved. */
 	private const NO_DATE = '0000-00-00 00:00:00';
 
@@ -56,6 +62,9 @@ final class SyncRecorder {
 	public const QUALITY_EXACT    = 'exact';
 	public const QUALITY_CONFIRM  = 'confirm';
 	public const QUALITY_REVISION = 'revision';
+
+	/** A person's "Start from now": the source as it was then; changes made before it are not in the translation. */
+	public const QUALITY_START = 'start';
 
 	/** Base origin. */
 	public const ORIGIN_LIVE     = 'live';
@@ -688,7 +697,7 @@ final class SyncRecorder {
 
 	/**
 	 * A translation's valid state with its base document, or null (no row, invalid row, failed integrity).
-	 * With a bound, a base over it is not read: null with $too_large set.
+	 * With a bound, a base over it is not read: null with $too_large set. A failed read: null with $read_failed set.
 	 *
 	 * @param int                            $translation_id Translation post id.
 	 * @param int                            $source_id      The current default-language member of the group.
@@ -697,14 +706,21 @@ final class SyncRecorder {
 	 * @param array<string, int|string>|null $row            Receives the state row as stored, valid or not; null when there is none.
 	 * @param int                            $bound          Most text bytes the base's document may hold; PHP_INT_MAX: no bound.
 	 * @param bool                           $too_large      Receives whether the base was not read for its size.
+	 * @param bool                           $read_failed    Receives whether the state row, the base's size or the base row could not be read.
 	 * @param-out StateRow|null $row
 	 * @param-out bool $too_large
+	 * @param-out bool $read_failed
 	 * @return array{state: array<string, int|string>, base: array<string, int|string>, document: array<string, mixed>}|null
 	 * @phpstan-return array{state: StateRow, base: BaseRow, document: Document}|null
 	 */
-	public static function valid_state( int $translation_id, int $source_id, int $language_id, \WP_Post $translation, ?array &$row = null, int $bound = PHP_INT_MAX, bool &$too_large = false ): ?array {
-		$row       = null;
-		$too_large = false;
+	public static function valid_state( int $translation_id, int $source_id, int $language_id, \WP_Post $translation, ?array &$row = null, int $bound = PHP_INT_MAX, bool &$too_large = false, bool &$read_failed = false ): ?array {
+		global $wpdb;
+
+		$row         = null;
+		$too_large   = false;
+		$read_failed = false;
+		// Null is no row or a failed read; the read ran last, so last_error tells which.
+		$failed = static fn (): bool => $wpdb instanceof \wpdb && '' !== $wpdb->last_error;
 
 		if ( ! Store::available() ) {
 			return null;
@@ -715,6 +731,8 @@ final class SyncRecorder {
 		$row   = $state;
 
 		if ( null === $state ) {
+			$read_failed = $translation_id > 0 && $failed();
+
 			return null;
 		}
 
@@ -725,13 +743,29 @@ final class SyncRecorder {
 			return null;
 		}
 
-		if ( PHP_INT_MAX !== $bound && $state['base_id'] > 0 && PostReads::too_large( [ $state['base_id'] => $repo->base_bytes( $state['base_id'] ) ], $state['base_id'], $bound ) ) {
-			$too_large = true;
+		if ( PHP_INT_MAX !== $bound && $state['base_id'] > 0 ) {
+			$bytes = $repo->base_bytes( $state['base_id'] );
 
-			return null;
+			if ( false === $bytes ) {
+				$read_failed = true;
+
+				return null;
+			}
+
+			if ( PostReads::too_large( [ $state['base_id'] => $bytes ], $state['base_id'], $bound ) ) {
+				$too_large = true;
+
+				return null;
+			}
 		}
 
 		$base = $state['base_id'] > 0 ? $repo->base( $state['base_id'] ) : null;
+
+		if ( null === $base && $state['base_id'] > 0 && $failed() ) {
+			$read_failed = true;
+
+			return null;
+		}
 
 		if ( ! self::state_valid( $state, $base, $source_id, $language_id, '' !== $translation->post_content ) || null === $base ) {
 			return null;
@@ -898,18 +932,76 @@ final class SyncRecorder {
 	 * Record a translation's state row, replacing any, and touch its old and new bases.
 	 * An intent on the row stays unless this write is its finish: only the finish or the reconciler clears it.
 	 *
-	 * @param int             $translation_id Translation id.
-	 * @param int             $source_id      Source id.
-	 * @param int             $language_id    Language id.
-	 * @param int             $base_id        The base.
-	 * @param array<mixed>    $values         Other state columns (how, base_quality, hashes, complete, fields_owned, fields_unknown, block_map, prev_base_id).
-	 * @param bool            $finish         Whether this write finishes the row's intent (cleared with it).
-	 * @param array<int>|null $touch          Bases to touch when the caller knows them; null: the new and the row's current ones.
+	 * @param int                  $translation_id Translation id.
+	 * @param int                  $source_id      Source id.
+	 * @param int                  $language_id    Language id.
+	 * @param int                  $base_id        The base.
+	 * @param array<string, mixed> $values         Other state columns (how, base_quality, hashes, complete, fields_owned, fields_unknown, block_map, prev_base_id).
+	 * @param bool                 $finish         Whether this write finishes the row's intent (cleared with it).
+	 * @param array<int>|null      $touch          Bases to touch when the caller knows them; null: the new and the row's current ones.
 	 * @return int State row id, 0 on failure.
 	 */
 	private static function record_state( int $translation_id, int $source_id, int $language_id, int $base_id, array $values, bool $finish = false, ?array $touch = null ): int {
 		$repo = new ResyncRepository();
-		$row  = array_merge(
+		$row  = self::state_values( $translation_id, $source_id, $language_id, $base_id, $values, $finish, $touch, $repo );
+
+		return null === $row ? 0 : $repo->upsert_state( $translation_id, $row );
+	}
+
+	/**
+	 * record_state() through RowCas: the same column values, written over the observed row (or inserted when none).
+	 *
+	 * @param CasOwner             $owner          The target lock, renewed right before the statement.
+	 * @param CasSeen|null         $seen           The row as observed; null only when observed absent (a failed observe is busy).
+	 * @param int                  $translation_id Translation id.
+	 * @param int                  $source_id      Source id.
+	 * @param int                  $language_id    Language id.
+	 * @param int                  $base_id        The base.
+	 * @param array<string, mixed> $values         Other state columns, as record_state().
+	 * @param bool                 $finish         Whether this write clears the row's intent.
+	 * @param array<int>|null      $touch          Bases to touch, as record_state().
+	 * @return CasResult `refused` when the bases could not be touched (nothing written).
+	 */
+	public static function record_state_cas( CasOwner $owner, ?CasSeen $seen, int $translation_id, int $source_id, int $language_id, int $base_id, array $values, bool $finish = false, ?array $touch = null ): CasResult {
+		$repo = new ResyncRepository();
+		$row  = self::state_values( $translation_id, $source_id, $language_id, $base_id, $values, $finish, $touch, $repo );
+
+		return null === $row ? new CasResult( CasResult::REFUSED, 'bases' ) : $repo->cas_state( $owner, $translation_id, $seen, $row );
+	}
+
+	/**
+	 * confirm_planned() through RowCas (Keep, "Start from now"): the plan written exactly as computed.
+	 *
+	 * @param CasOwner             $owner          The target lock.
+	 * @param CasSeen|null         $seen           The row as observed; null when observed absent.
+	 * @param int                  $translation_id Translation id.
+	 * @param int                  $source_id      Source id.
+	 * @param int                  $language_id    Language id.
+	 * @param array<string, mixed> $plan           confirm_plan()'s answer.
+	 * @return CasResult
+	 */
+	public static function confirm_planned_cas( CasOwner $owner, ?CasSeen $seen, int $translation_id, int $source_id, int $language_id, array $plan ): CasResult {
+		$base_id = Scalar::int( $plan['base_id'] ?? 0 );
+		unset( $plan['base_id'] );
+
+		return $base_id > 0 ? self::record_state_cas( $owner, $seen, $translation_id, $source_id, $language_id, $base_id, $plan ) : new CasResult( CasResult::REFUSED, 'no base' );
+	}
+
+	/**
+	 * The column values record_state() writes (bases touched first); null when the touch failed.
+	 *
+	 * @param int                  $translation_id Translation id.
+	 * @param int                  $source_id      Source id.
+	 * @param int                  $language_id    Language id.
+	 * @param int                  $base_id        The base.
+	 * @param array<string, mixed> $values         Other state columns.
+	 * @param bool                 $finish         Whether the write clears the intent.
+	 * @param array<int>|null      $touch          Bases to touch; null: the new and the row's current ones.
+	 * @param ResyncRepository     $repo           Repository.
+	 * @return array<string, mixed>|null
+	 */
+	private static function state_values( int $translation_id, int $source_id, int $language_id, int $base_id, array $values, bool $finish, ?array $touch, ResyncRepository $repo ): ?array {
+		$row = array_merge(
 			[
 				'prev_base_id'            => 0,
 				'translation_hash'        => '',
@@ -924,13 +1016,18 @@ final class SyncRecorder {
 				'source_id'   => $source_id,
 				'language_id' => $language_id,
 				'base_id'     => $base_id,
-				'synced_at'   => ResyncRepository::now(),
+				'synced_at'   => is_string( $values['synced_at'] ?? null ) && '' !== $values['synced_at'] ? $values['synced_at'] : ResyncRepository::now(),
 			]
 		);
 
 		if ( $finish ) {
 			$row['intent']    = '';
 			$row['intent_at'] = null;
+		}
+
+		// Every writer passes here: a map given as an array is sealed for this row's hash; a string is written verbatim.
+		if ( is_array( $row['block_map'] ) ) {
+			$row['block_map'] = OwnershipProof::seal( $row['block_map'], Scalar::str( $row['translation_hash'] ) );
 		}
 
 		// ASCII-only JSON (\uXXXX): a utf8mb3 table refuses 4-byte characters and wpdb would drop the whole write.
@@ -945,11 +1042,7 @@ final class SyncRecorder {
 			? $repo->touch_bases( [ $base_id, Scalar::int( $row['prev_base_id'] ) ], $translation_id )
 			: $repo->touch_bases( $touch );
 
-		if ( $touched < 0 ) {
-			return 0;
-		}
-
-		return $repo->upsert_state( $translation_id, $row );
+		return $touched < 0 ? null : $row;
 	}
 
 	/**
@@ -961,11 +1054,212 @@ final class SyncRecorder {
 	 * @param int                            $language_id The translation's language.
 	 * @param array<int, array<int, string>> $marks       The person marks the state keeps ({@see PersonBlocks::carry()}).
 	 * @phpstan-param list<list<string>> $marks
+	 * @param array<mixed>|null              $donor       Keep's held map ({@see OwnershipProof::keep_donor()}); null for none.
+	 * @return int State row id, 0 when nothing was recorded, READ_FAILED when a read failed.
+	 */
+	public static function confirm( \WP_Post $translation, \WP_Post $source, int $language_id, array $marks = [], ?array $donor = null ): int {
+		return self::record_current( $translation, $source, $language_id, $marks, self::HOW_CONFIRMED, self::QUALITY_CONFIRM, $donor );
+	}
+
+	/**
+	 * What confirm() would write, computed now (its base captured), as the bytes record_state() stores: a Keep's
+	 * intent holds it as its after-image.
+	 *
+	 * @param \WP_Post                       $translation Translation (must have content).
+	 * @param \WP_Post                       $source      Source, as it is now.
+	 * @param int                            $language_id The translation's language.
+	 * @param array<int, array<int, string>> $marks       The person marks the state keeps.
+	 * @phpstan-param list<list<string>> $marks
+	 * @param array<mixed>|null              $donor       See confirm().
+	 * @return array<string, mixed>|int|null Every state column but the intent; null when nothing would be recorded, READ_FAILED when a read failed.
+	 */
+	public static function confirm_plan( \WP_Post $translation, \WP_Post $source, int $language_id, array $marks = [], ?array $donor = null ): array|int|null {
+		$plan = self::current_values( $translation, $source, $language_id, $marks, self::HOW_CONFIRMED, self::QUALITY_CONFIRM, $donor );
+
+		if ( ! is_array( $plan ) ) {
+			return $plan;
+		}
+
+		// state_values()'s defaults, seal and JSON here, so it writes these strings verbatim.
+		$row = array_merge(
+			[
+				'prev_base_id'            => 0,
+				'translation_hash'        => '',
+				'translation_fields_hash' => '',
+				'complete'                => 0,
+				'fields_owned'            => '',
+				'fields_unknown'          => '',
+				'block_map'               => '',
+			],
+			$plan,
+			[
+				'source_id'   => $source->ID,
+				'language_id' => $language_id,
+			]
+		);
+
+		if ( is_array( $row['block_map'] ) ) {
+			$row['block_map'] = OwnershipProof::seal( $row['block_map'], Scalar::str( $row['translation_hash'] ) );
+		}
+
+		foreach ( [ 'fields_owned', 'fields_unknown', 'block_map' ] as $json ) {
+			if ( is_array( $row[ $json ] ) ) {
+				$row[ $json ] = [] === $row[ $json ] ? '' : Scalar::str( wp_json_encode( $row[ $json ], JSON_UNESCAPED_SLASHES ) );
+			}
+		}
+
+		return $row;
+	}
+
+	/**
+	 * Write a confirm_plan() exactly as computed (its synced_at too), so the row can be compared with it later.
+	 *
+	 * @param int                  $translation_id Translation id.
+	 * @param int                  $source_id      Source id.
+	 * @param int                  $language_id    Language id.
+	 * @param array<string, mixed> $plan           confirm_plan()'s answer.
 	 * @return int State row id, 0 when nothing was recorded.
 	 */
-	public static function confirm( \WP_Post $translation, \WP_Post $source, int $language_id, array $marks = [] ): int {
+	public static function confirm_planned( int $translation_id, int $source_id, int $language_id, array $plan ): int {
+		$base_id = Scalar::int( $plan['base_id'] ?? 0 );
+		unset( $plan['base_id'] );
+
+		return $base_id > 0 ? self::record_state( $translation_id, $source_id, $language_id, $base_id, $plan ) : 0;
+	}
+
+	/**
+	 * "Start from now" on a pair with no base: the current source as its base, incomplete, so the Outdated flag stays
+	 * until a person saves the translation. No post write.
+	 *
+	 * @param \WP_Post                       $translation Translation (must have content).
+	 * @param \WP_Post                       $source      Source, as it is now.
+	 * @param int                            $language_id The translation's language.
+	 * @param array<int, array<int, string>> $marks       The person marks the state keeps.
+	 * @phpstan-param list<list<string>> $marks
+	 * @return int State row id, 0 when nothing was recorded, READ_FAILED when a read failed.
+	 */
+	public static function start_from_now( \WP_Post $translation, \WP_Post $source, int $language_id, array $marks = [] ): int {
+		return self::record_current( $translation, $source, $language_id, $marks, self::HOW_BOOTSTRAP, self::QUALITY_START );
+	}
+
+	/**
+	 * start_from_now() through RowCas over the observed row (PairRunner's guarded write): the same bytes.
+	 *
+	 * @param CasOwner                       $owner       The target lock, renewed right before the statement.
+	 * @param CasSeen|null                   $seen        The row as observed; null when observed absent.
+	 * @param \WP_Post                       $translation Translation (must have content).
+	 * @param \WP_Post                       $source      Source, as it is now.
+	 * @param int                            $language_id The translation's language.
+	 * @param array<int, array<int, string>> $marks       The person marks the state keeps.
+	 * @phpstan-param list<list<string>> $marks
+	 * @return CasResult `refused` when nothing was recorded (by `read` when a read failed).
+	 */
+	public static function start_from_now_cas( CasOwner $owner, ?CasSeen $seen, \WP_Post $translation, \WP_Post $source, int $language_id, array $marks = [] ): CasResult {
+		return self::planned_cas( $owner, $seen, $translation->ID, $source->ID, $language_id, self::current_values( $translation, $source, $language_id, $marks, self::HOW_BOOTSTRAP, self::QUALITY_START ) );
+	}
+
+	/**
+	 * confirm() of a record-only run through RowCas over the observed row: the same bytes (no donor).
+	 *
+	 * @param CasOwner                       $owner       The target lock.
+	 * @param CasSeen|null                   $seen        The row as observed; null when observed absent.
+	 * @param \WP_Post                       $translation Translation (must have content).
+	 * @param \WP_Post                       $source      Source, as it is now.
+	 * @param int                            $language_id The translation's language.
+	 * @param array<int, array<int, string>> $marks       The person marks the state keeps.
+	 * @phpstan-param list<list<string>> $marks
+	 * @return CasResult See start_from_now_cas().
+	 */
+	public static function confirm_cas( CasOwner $owner, ?CasSeen $seen, \WP_Post $translation, \WP_Post $source, int $language_id, array $marks = [] ): CasResult {
+		return self::planned_cas( $owner, $seen, $translation->ID, $source->ID, $language_id, self::current_values( $translation, $source, $language_id, $marks, self::HOW_CONFIRMED, self::QUALITY_CONFIRM ) );
+	}
+
+	/**
+	 * bootstrap() of a record-only or "Start from now" run through RowCas over the observed row: the same bytes.
+	 *
+	 * @param CasOwner                                                                               $owner       The target lock.
+	 * @param CasSeen|null                                                                           $seen        The row as observed; null when observed absent.
+	 * @param \WP_Post                                                                               $translation Translation.
+	 * @param \WP_Post                                                                               $source      Source.
+	 * @param int                                                                                    $language_id Language.
+	 * @param array{revision_id: int, hash: string, title: string, content: string, excerpt: string} $revision    As bootstrap().
+	 * @param array<int, array<int, string>>                                                         $marks       The person marks the state keeps.
+	 * @phpstan-param list<list<string>> $marks
+	 * @return CasResult See start_from_now_cas().
+	 */
+	public static function bootstrap_cas( CasOwner $owner, ?CasSeen $seen, \WP_Post $translation, \WP_Post $source, int $language_id, array $revision, array $marks = [] ): CasResult {
+		return self::planned_cas( $owner, $seen, $translation->ID, $source->ID, $language_id, self::bootstrap_plan( $translation, $source, $language_id, $revision, $marks ) );
+	}
+
+	/**
+	 * Write a plan through RowCas; over an observed row its intent is guarded too (written back unchanged).
+	 *
+	 * @param CasOwner                      $owner          The target lock.
+	 * @param CasSeen|null                  $seen           The row as observed; null when observed absent.
+	 * @param int                           $translation_id Translation id.
+	 * @param int                           $source_id      Source id.
+	 * @param int                           $language_id    Language id.
+	 * @param array<string, mixed>|int|null $plan           A plan with its base_id, null for nothing, READ_FAILED.
+	 * @return CasResult
+	 */
+	private static function planned_cas( CasOwner $owner, ?CasSeen $seen, int $translation_id, int $source_id, int $language_id, array|int|null $plan ): CasResult {
+		if ( ! is_array( $plan ) ) {
+			return new CasResult( CasResult::REFUSED, null === $plan ? 'nothing' : 'read' );
+		}
+
+		if ( null !== $seen ) {
+			$plan['intent']    = $seen->value( 'intent' );
+			$plan['intent_at'] = $seen->value( 'intent_at' );
+		}
+
+		return self::confirm_planned_cas( $owner, $seen, $translation_id, $source_id, $language_id, $plan );
+	}
+
+	/**
+	 * Record the current source as a pair's base, the translation as it is.
+	 *
+	 * @param \WP_Post                       $translation Translation (must have content).
+	 * @param \WP_Post                       $source      Source, as it is now.
+	 * @param int                            $language_id The translation's language.
+	 * @param array<int, array<int, string>> $marks       The person marks the state keeps.
+	 * @phpstan-param list<list<string>> $marks
+	 * @param string                         $how         The state's `how`.
+	 * @param string                         $quality     The state's base quality.
+	 * @param array<mixed>|null              $donor       See confirm().
+	 * @return int State row id, 0 when nothing was recorded, READ_FAILED when the state or history read failed.
+	 */
+	private static function record_current( \WP_Post $translation, \WP_Post $source, int $language_id, array $marks, string $how, string $quality, ?array $donor = null ): int {
+		$plan = self::current_values( $translation, $source, $language_id, $marks, $how, $quality, $donor );
+
+		if ( is_int( $plan ) ) {
+			return $plan;
+		}
+
+		return null === $plan ? 0 : self::confirm_planned( $translation->ID, $source->ID, $language_id, $plan );
+	}
+
+	/**
+	 * The state columns of the current source as a pair's base and the translation as it is (base captured now).
+	 *
+	 * @param \WP_Post                       $translation Translation (must have content).
+	 * @param \WP_Post                       $source      Source, as it is now.
+	 * @param int                            $language_id The translation's language.
+	 * @param array<int, array<int, string>> $marks       The person marks the state keeps.
+	 * @phpstan-param list<list<string>> $marks
+	 * @param string                         $how         The state's `how`.
+	 * @param string                         $quality     The state's base quality.
+	 * @param array<mixed>|null              $donor       See confirm().
+	 * @return array<string, mixed>|int|null Null when nothing can be recorded, READ_FAILED when the state or history read failed.
+	 */
+	private static function current_values( \WP_Post $translation, \WP_Post $source, int $language_id, array $marks, string $how, string $quality, ?array $donor = null ): array|int|null {
 		if ( ! Store::available() || '' === $translation->post_content ) {
-			return 0;
+			return null;
+		}
+
+		$marks = self::proven_map( $translation, $source, $language_id, $marks, $donor );
+
+		if ( null === $marks ) {
+			return self::READ_FAILED;
 		}
 
 		$keys          = self::field_keys( $source, $translation->ID );
@@ -975,25 +1269,49 @@ final class SyncRecorder {
 		$base_id       = self::capture_base( $source, $source_values );
 
 		if ( $base_id <= 0 ) {
-			return 0;
+			return null;
 		}
 
-		return self::record_state(
-			$translation->ID,
-			$source->ID,
-			$language_id,
-			$base_id,
-			[
-				'how'                     => self::HOW_CONFIRMED,
-				'base_quality'            => self::QUALITY_CONFIRM,
-				'source_hash'             => Store::content_hash( $source->post_title, $source->post_content, $source->post_excerpt ),
-				'fields_hash'             => Store::fields_digest( $source_values ),
-				'translation_hash'        => Store::content_hash( $translation->post_title, $translation->post_content, $translation->post_excerpt ),
-				'translation_fields_hash' => Store::digest_for_keys( $keys, $target_values ),
-				'fields_unknown'          => self::unknown_fields( $source_values, $target_values, $empty ),
-				'block_map'               => $marks,
-			]
-		);
+		return [
+			'base_id'                 => $base_id,
+			'how'                     => $how,
+			'base_quality'            => $quality,
+			'source_hash'             => Store::content_hash( $source->post_title, $source->post_content, $source->post_excerpt ),
+			'fields_hash'             => Store::fields_digest( $source_values ),
+			'translation_hash'        => Store::content_hash( $translation->post_title, $translation->post_content, $translation->post_excerpt ),
+			'translation_fields_hash' => Store::digest_for_keys( $keys, $target_values ),
+			'fields_unknown'          => self::unknown_fields( $source_values, $target_values, $empty ),
+			'block_map'               => $marks,
+			'synced_at'               => ResyncRepository::now(),
+		];
+	}
+
+	/**
+	 * The map a recording of the live translation writes: proven machine parts keep entries, person parts get marks
+	 * ({@see OwnershipProof::record_map()}). Null when the state or history read failed (nothing is recorded).
+	 *
+	 * @param \WP_Post     $translation The translation as read under the lock.
+	 * @param \WP_Post     $source      The source.
+	 * @param int          $language_id The pair's language.
+	 * @param array<mixed> $marks       Marks read before the lock: they only add.
+	 * @param array<mixed>|null $donor  A map proven for this source ({@see OwnershipProof::recorded_origins()}); null for none.
+	 * @return list<list<string>>|null
+	 */
+	private static function proven_map( \WP_Post $translation, \WP_Post $source, int $language_id, array $marks, ?array $donor = null ): ?array {
+		global $wpdb;
+
+		$prior = ( new ResyncRepository() )->state( $translation->ID );
+
+		if ( $wpdb instanceof \wpdb && '' !== $wpdb->last_error ) {
+			return null;
+		}
+
+		$live  = OwnershipProof::live( $translation, $source );
+		$proof = OwnershipProof::prove( $prior, $language_id, $live, OwnershipProof::history( $translation->ID ) );
+
+		$origins = OwnershipProof::recorded_origins( $proof, $prior, Store::content_hash( $source->post_title, $source->post_content, $source->post_excerpt ), $translation->post_content, $donor );
+
+		return Proof::FAILED === $proof->status ? null : OwnershipProof::record_map( $proof, $live, $language_id, [], $marks, $origins );
 	}
 
 	/**
@@ -1037,21 +1355,20 @@ final class SyncRecorder {
 				'translation_fields_hash' => Store::digest_for_keys( $keys, $target_values ),
 				'complete'                => $complete ? 1 : 0,
 				'fields_owned'            => Store::owned_hashes( $written ),
-				'block_map'               => $block_map,
+				'block_map'               => OwnershipProof::restamp( $block_map, $translation->post_title, $translation->post_content, $translation->post_excerpt ),
 			]
 		);
 	}
 
 	/**
-	 * Record a resync write or a proven no-op. A no-op is recorded outside the target lock, so it keeps any intent
-	 * another writer began. The caller has read the translation back.
+	 * Record a resync write's state (its intent stays unless $finish). The caller has read the translation back.
 	 *
 	 * @param int                  $translation_id Translation id.
 	 * @param int                  $source_id      Source id.
 	 * @param int                  $language_id    Language.
 	 * @param int                  $base_id        The base the write establishes.
 	 * @param array<string, mixed> $values         source_hash, fields_hash, translation_hash, translation_fields_hash, complete, fields_owned (hashes), fields_unknown, block_map, how (applied | unchanged), base_quality, prev_base_id.
-	 * @param bool                 $finish         Whether this write finishes the row's intent (a write: yes; a no-op: no).
+	 * @param bool                 $finish         Whether this write finishes the row's intent.
 	 * @return int State row id, 0 when nothing was recorded.
 	 */
 	public static function after_write( int $translation_id, int $source_id, int $language_id, int $base_id, array $values, bool $finish = true ): int {
@@ -1071,6 +1388,40 @@ final class SyncRecorder {
 	}
 
 	/**
+	 * The no-op form of after_write(): through RowCas over the observed row, its intent written back unchanged so it is
+	 * guarded too.
+	 *
+	 * @param CasOwner             $owner          The target lock.
+	 * @param CasSeen|null         $seen           The row as observed; null when observed absent.
+	 * @param int                  $translation_id Translation id.
+	 * @param int                  $source_id      Source id.
+	 * @param int                  $language_id    Language.
+	 * @param int                  $base_id        The base the no-op establishes.
+	 * @param array<string, mixed> $values         As after_write().
+	 * @return CasResult
+	 */
+	public static function after_write_cas( CasOwner $owner, ?CasSeen $seen, int $translation_id, int $source_id, int $language_id, int $base_id, array $values ): CasResult {
+		if ( ! Store::available() || $base_id <= 0 ) {
+			return new CasResult( CasResult::REFUSED, 'store' );
+		}
+
+		$values = array_merge(
+			[
+				'how'          => self::HOW_APPLIED,
+				'base_quality' => self::QUALITY_EXACT,
+			],
+			$values
+		);
+
+		if ( null !== $seen ) {
+			$values['intent']    = Scalar::str( $seen->value( 'intent' ) );
+			$values['intent_at'] = $seen->value( 'intent_at' );
+		}
+
+		return self::record_state_cas( $owner, $seen, $translation_id, $source_id, $language_id, $base_id, $values );
+	}
+
+	/**
 	 * Bootstrap: the source revision current at the translation's last text save; null when none is usable.
 	 * With a bound, a revision over it is not read: null with $too_large set.
 	 *
@@ -1078,16 +1429,32 @@ final class SyncRecorder {
 	 * @param \WP_Post $source      Source, as it is now.
 	 * @param int      $bound       Most text bytes the revision may hold; PHP_INT_MAX: no bound.
 	 * @param bool     $too_large   Receives whether the revision was not read for its size.
-	 * @param bool     $read_failed Receives whether its size could not be read: no base, and not a missing one.
+	 * @param bool     $read_failed Receives whether a revision read failed: no base, and not a missing one.
 	 * @param-out bool $too_large
 	 * @param-out bool $read_failed
 	 * @return array{revision_id: int, date_gmt: string, hash: string, equals_live: bool, title: string, content: string, excerpt: string}|null
 	 */
 	public static function bootstrap_base( \WP_Post $translation, \WP_Post $source, int $bound = PHP_INT_MAX, bool &$too_large = false, bool &$read_failed = false ): ?array {
+		global $wpdb;
+
 		$too_large   = false;
 		$read_failed = false;
 		$t_ref       = self::last_text_save( $translation );
-		$revision    = self::source_revision_at( $source->ID, $t_ref );
+
+		// Checked after each read: the next query clears last_error.
+		if ( $wpdb instanceof \wpdb && '' !== $wpdb->last_error ) {
+			$read_failed = true;
+
+			return null;
+		}
+
+		$revision = self::source_revision_at( $source->ID, $t_ref );
+
+		if ( $wpdb instanceof \wpdb && '' !== $wpdb->last_error ) {
+			$read_failed = true;
+
+			return null;
+		}
 
 		if ( null === $revision ) {
 			return null;
@@ -1112,6 +1479,8 @@ final class SyncRecorder {
 		$post = get_post( $revision['id'] );
 
 		if ( ! $post instanceof \WP_Post ) {
+			$read_failed = $wpdb instanceof \wpdb && '' !== $wpdb->last_error;
+
 			return null;
 		}
 
@@ -1171,50 +1540,79 @@ final class SyncRecorder {
 	 * @param array{revision_id: int, hash: string, title: string, content: string, excerpt: string} $revision    A bootstrap_base() result whose hash equals the live source.
 	 * @param array<int, array<int, string>>                                                         $marks       The person marks the state keeps ({@see PersonBlocks::carry()}).
 	 * @phpstan-param list<list<string>> $marks
-	 * @return int State row id, 0 when nothing was recorded.
+	 * @return int State row id, 0 when nothing was recorded, READ_FAILED when the state or history read failed.
 	 */
 	public static function bootstrap( \WP_Post $translation, \WP_Post $source, int $language_id, array $revision, array $marks = [] ): int {
+		$plan = self::bootstrap_plan( $translation, $source, $language_id, $revision, $marks );
+
+		if ( ! is_array( $plan ) ) {
+			return $plan ?? 0;
+		}
+
+		$base_id = Scalar::int( $plan['base_id'] );
+		unset( $plan['base_id'] );
+
+		return self::record_state( $translation->ID, $source->ID, $language_id, $base_id, $plan );
+	}
+
+	/**
+	 * What bootstrap() writes, its base captured now.
+	 *
+	 * @param \WP_Post                                                                               $translation Translation.
+	 * @param \WP_Post                                                                               $source      Source.
+	 * @param int                                                                                    $language_id Language.
+	 * @param array{revision_id: int, hash: string, title: string, content: string, excerpt: string} $revision    As bootstrap().
+	 * @param array<int, array<int, string>>                                                         $marks       The person marks the state keeps.
+	 * @phpstan-param list<list<string>> $marks
+	 * @return array<string, mixed>|int|null Null when nothing can be recorded, READ_FAILED when the state or history read failed.
+	 */
+	private static function bootstrap_plan( \WP_Post $translation, \WP_Post $source, int $language_id, array $revision, array $marks ): array|int|null {
 		if ( ! Store::available() || '' === $translation->post_content ) {
-			return 0;
+			return null;
+		}
+
+		$marks = self::proven_map( $translation, $source, $language_id, $marks );
+
+		if ( null === $marks ) {
+			return self::READ_FAILED;
 		}
 
 		$base_id = self::revision_base( $source->ID, $revision );
 
 		if ( $base_id <= 0 ) {
-			return 0;
+			return null;
 		}
 
-		return self::record_state(
-			$translation->ID,
-			$source->ID,
-			$language_id,
-			$base_id,
-			[
-				'how'              => self::HOW_BOOTSTRAP,
-				'base_quality'     => self::QUALITY_REVISION,
-				'source_hash'      => $revision['hash'],
-				'fields_hash'      => '',
-				'translation_hash' => Store::content_hash( $translation->post_title, $translation->post_content, $translation->post_excerpt ),
-				'block_map'        => $marks,
-			]
-		);
+		return [
+			'base_id'          => $base_id,
+			'how'              => self::HOW_BOOTSTRAP,
+			'base_quality'     => self::QUALITY_REVISION,
+			'source_hash'      => $revision['hash'],
+			'fields_hash'      => '',
+			'translation_hash' => Store::content_hash( $translation->post_title, $translation->post_content, $translation->post_excerpt ),
+			'block_map'        => $marks,
+		];
 	}
 
 	/**
 	 * Re-base a translation changed since its last sync: the state's base and the revision at its last text save
-	 * compete (rebase_choice()). A revision winner is heuristic; a dry run stores no base row (base id 0).
+	 * compete (rebase_choice()). A revision winner is heuristic; a dry run stores no base row (base id 0). A revision
+	 * over the bound, or whose compare would not fit the memory, does not compete.
 	 *
 	 * @param array<string, int|string> $state       The valid state row.
 	 * @param array<string, mixed>      $document    Its base document.
 	 * @param \WP_Post                  $translation Translation.
 	 * @param \WP_Post                  $source      Source.
 	 * @param bool                      $dry         Whether nothing may be written.
+	 * @param int                       $bound       Most text bytes the revision may hold; PHP_INT_MAX: no bound.
+	 * @param bool                      $read_failed Receives whether the revision read failed (the caller answers busy).
+	 * @param-out bool $read_failed
 	 * @phpstan-param StateRow $state
 	 * @phpstan-param Document $document
 	 * @return array{winner: string, base_id: int, quality: string, heuristic: bool, document: array<string, mixed>}
 	 * @phpstan-return array{winner: string, base_id: int, quality: string, heuristic: bool, document: Document}
 	 */
-	public static function rebase( array $state, array $document, \WP_Post $translation, \WP_Post $source, bool $dry = false ): array {
+	public static function rebase( array $state, array $document, \WP_Post $translation, \WP_Post $source, bool $dry = false, int $bound = PHP_INT_MAX, bool &$read_failed = false ): array {
 		$keep = [
 			'winner'    => 'state',
 			'base_id'   => $state['base_id'],
@@ -1223,14 +1621,20 @@ final class SyncRecorder {
 			'document'  => $document,
 		];
 
-		$revision = self::bootstrap_base( $translation, $source );
+		$too_large = false;
+		$revision  = self::bootstrap_base( $translation, $source, $bound, $too_large, $read_failed );
 
 		if ( null === $revision || $revision['hash'] === $state['source_hash'] ) {
 			return $keep;
 		}
 
-		$block_map       = PendingChangeRepository::decode( $state['block_map'] );
-		$state_aligns    = self::aligns( $document['content'], $translation->post_content, $block_map, $source->post_type );
+		if ( ! Engine::scan_fits( $document['content'], $translation->post_content, $revision['content'] ) ) {
+			return $keep;
+		}
+
+		// Anchors only from a map sealed for this pair (no proof here: no history walk per rebase).
+		$anchors         = OwnershipProof::anchors( $state, $state['language_id'] );
+		$state_aligns    = self::aligns( $document['content'], $translation->post_content, $anchors, $source->post_type );
 		$revision_aligns = self::aligns( $revision['content'], $translation->post_content, [], $source->post_type );
 		$published       = ! in_array( $translation->post_status, [ 'draft', 'pending', 'auto-draft' ], true );
 		$newer           = $revision['date_gmt'] > $state['synced_at'];
@@ -1359,6 +1763,40 @@ final class SyncRecorder {
 	}
 
 	/**
+	 * The map a capture records: slots the call wrote are the machine's, the kept ones are judged by the proof of the
+	 * state. Null when the state or history read failed (nothing recorded).
+	 *
+	 * @param \WP_Post           $translation The translation.
+	 * @param \WP_Post           $source      The source.
+	 * @param int                $language_id The translation's language.
+	 * @param array<int, string> $kept        The slots (title, content, excerpt) the call did not write.
+	 * @return list<list<string>>|null
+	 */
+	private static function capture_map( \WP_Post $translation, \WP_Post $source, int $language_id, array $kept ): ?array {
+		global $wpdb;
+
+		$live    = OwnershipProof::live( $translation, $source );
+		$written = array_values( array_diff( [ 'title', 'content', 'excerpt' ], $kept ) );
+
+		$parallel = in_array( 'content', $written, true ) ? OwnershipProof::parallel_origins( $source->post_content, $translation->post_content ) : [];
+
+		if ( [] === $kept ) {
+			return OwnershipProof::record_map( null, $live, $language_id, $written, [], $parallel );
+		}
+
+		$state = ( new ResyncRepository() )->state( $translation->ID );
+
+		if ( $wpdb instanceof \wpdb && '' !== $wpdb->last_error ) {
+			return null;
+		}
+
+		$proof   = OwnershipProof::prove( $state, $language_id, $live, OwnershipProof::history( $translation->ID ) );
+		$origins = in_array( 'content', $written, true ) ? $parallel : OwnershipProof::recorded_origins( $proof, $state, Store::content_hash( $source->post_title, $source->post_content, $source->post_excerpt ), $translation->post_content );
+
+		return Proof::FAILED === $proof->status ? null : OwnershipProof::record_map( $proof, $live, $language_id, $written, [], $origins );
+	}
+
+	/**
 	 * The reads of after_mt(): the capture to write, or null.
 	 *
 	 * @param int           $source_id   Source post id.
@@ -1411,15 +1849,20 @@ final class SyncRecorder {
 			return null;
 		}
 
-		$keys         = null !== $noted && $noted[0] === $translation_id ? $noted[1] : self::field_keys( $snapshot, $translation_id );
+		$keys          = null !== $noted && $noted[0] === $translation_id ? $noted[1] : self::field_keys( $snapshot, $translation_id );
 		$source_values = PostTarget::field_values( $source_id, $keys );
 		$target_values = PostTarget::field_values( $translation_id, $keys );
 		$created       = ! empty( $result['created'] );
 		$queued        = [];
 
-		// A call that kept the content wrote none: record a confirmation and keep the person marks.
-		$kept  = in_array( 'content', Scalar::strings( (array) ( $result['kept'] ?? [] ) ), true );
-		$marks = $kept ? PersonBlocks::carry( PendingChangeRepository::decode( Scalar::str( ( new ResyncRepository() )->state( $translation_id )['block_map'] ?? '' ) ) ) : [];
+		// `kept` lists the slots the call did not write; a kept content records a confirmation.
+		$slots = array_values( array_intersect( [ 'title', 'content', 'excerpt' ], Scalar::strings( (array) ( $result['kept'] ?? [] ) ) ) );
+		$kept  = in_array( 'content', $slots, true );
+		$marks = self::capture_map( $translation, $snapshot, $language_id, $slots );
+
+		if ( null === $marks ) {
+			return null;
+		}
 
 		foreach ( self::$batch as $held ) {
 			if ( $held['blog'] === $blog ) {
@@ -1462,8 +1905,14 @@ final class SyncRecorder {
 	private static function write_captures( array $captures ): array {
 		global $wpdb;
 
+		$ids = array_fill( 0, count( $captures ), 0 );
+
+		// Queued while on, written only while still on: read past every cache; unreadable writes nothing.
+		if ( true !== \PerfLocale\Util\ResyncSwitch::fresh() ) {
+			return $ids;
+		}
+
 		$repo   = new ResyncRepository();
-		$ids    = array_fill( 0, count( $captures ), 0 );
 		$begun  = $repo->begin_writes();
 		$own    = ResyncRepository::WRITES_STARTED === $begun;
 		$failed = static fn (): bool => $wpdb instanceof \wpdb && '' !== $wpdb->last_error;
@@ -1697,7 +2146,8 @@ final class SyncRecorder {
 
 	/**
 	 * The stored form of an intent. `post_written` and `post_writing` lead, unset, so the writer can set each hash
-	 * by its position (ResyncRepository::INTENT_OPEN_WRITING). ASCII-only JSON, so a utf8mb3 table stores it.
+	 * by its position (ResyncRepository::INTENT_OPEN_WRITING); `id` is the last key (the marks' top-level id test).
+	 * ASCII-only JSON, so a utf8mb3 table stores it.
 	 *
 	 * @param array<string, mixed> $intent Intent.
 	 * @return string|null Null when it cannot be encoded.
@@ -1710,9 +2160,13 @@ final class SyncRecorder {
 			] + $intent;
 		}
 
-		$json = wp_json_encode( $intent, JSON_UNESCAPED_SLASHES );
+		if ( array_key_exists( 'id', $intent ) ) {
+			$id = $intent['id'];
+			unset( $intent['id'] );
+			$intent['id'] = $id;
+		}
 
-		return is_string( $json ) ? $json : null;
+		return ResyncRepository::intent_json( $intent );
 	}
 
 	/**
@@ -1756,13 +2210,13 @@ final class SyncRecorder {
 	}
 
 	/**
-	 * Clear a translation's intent (recorded, or never happened); with `$intent_id` only that intent.
+	 * Clear a translation's intent (recorded, or never happened), only the one with `$intent_id`.
 	 *
 	 * @param int    $translation_id Translation id.
-	 * @param string $intent_id      The intent to clear, '' for any.
+	 * @param string $intent_id      The intent to clear.
 	 * @return void
 	 */
-	public static function clear_intent( int $translation_id, string $intent_id = '' ): void {
+	public static function clear_intent( int $translation_id, string $intent_id ): void {
 		( new ResyncRepository() )->clear_intent( $translation_id, $intent_id );
 	}
 
@@ -1903,12 +2357,17 @@ final class SyncRecorder {
 			return 'none';
 		}
 
-		$state = ( new ResyncRepository() )->state( $translation_id );
+		$read = ( new ResyncRepository() )->state_read( $translation_id );
 
-		if ( null === $state || '' === $state['intent'] ) {
+		if ( false === $read ) {
+			return 'failed';
+		}
+
+		if ( null === $read || '' === $read[0]['intent'] ) {
 			return 'none';
 		}
 
+		$state  = $read[0];
 		$ttl    = $ttl > 0 ? $ttl : ChangeService::target_lock_ttl();
 		$result = Lock::with(
 			ChangeService::lock_name( 'post', $translation_id, $state['language_id'] ),
@@ -1932,6 +2391,18 @@ final class SyncRecorder {
 	}
 
 	/**
+	 * The reconciler's target lock for a RowCas write (renewed right before it; 0: the target TTL).
+	 *
+	 * @param int $translation_id Translation id.
+	 * @param int $language_id    Language id.
+	 * @param int $ttl            The TTL the caller took the lock with.
+	 * @return CasOwner
+	 */
+	private static function reconcile_owner( int $translation_id, int $language_id, int $ttl ): CasOwner {
+		return CasOwner::target( ChangeService::lock_name( 'post', $translation_id, $language_id ), $ttl > 0 ? $ttl : ChangeService::target_lock_ttl() );
+	}
+
+	/**
 	 * One reconcile. A put-back refused because the row changed is planned once more (`$replan`); a second refusal
 	 * leaves the intent for the next reconcile.
 	 *
@@ -1941,23 +2412,54 @@ final class SyncRecorder {
 	 * @return string See reconcile_locked().
 	 */
 	private static function reconcile_pass( int $translation_id, int $ttl, bool $replan ): string {
-		$repo  = new ResyncRepository();
-		$state = $repo->state( $translation_id );
+		// A read inside a transaction may be its snapshot, not the latest row: never decided from.
+		if ( ResyncRepository::in_writes() ) {
+			ChangeService::log( sprintf( 'translation %d was not repaired inside a transaction; its intent stands.', $translation_id ) );
 
-		if ( null === $state || '' === $state['intent'] ) {
+			return 'failed';
+		}
+
+		$repo = new ResyncRepository();
+		$read = $repo->state_read( $translation_id );
+
+		if ( false === $read ) {
+			return 'failed';
+		}
+
+		if ( null === $read || '' === $read[0]['intent'] ) {
 			return 'none';
 		}
 
-		$intent = PendingChangeRepository::decode( $state['intent'] );
+		$state     = $read[0];
+		$intent    = PendingChangeRepository::decode( $state['intent'] );
+		$usable    = null !== ResyncRepository::usable( $state['intent'] );
+		$intent_id = Scalar::str( $intent['id'] ?? '' );
 
-		if ( ! self::intent_valid( $intent ) ) {
-			self::clear_intent( $translation_id );
-
-			return 'invalid';
+		// A Keep's intent concerns the state row only (KeepDecision loads on this path alone); cleared by its id.
+		if ( $usable && ResyncRepository::id_ok( $intent_id ) && 'keep' === Scalar::str( $intent['kind'] ?? '' ) ) {
+			return \PerfLocale\Automation\KeepDecision::reconcile_intent( $translation_id, $state['language_id'], $intent, $ttl );
 		}
 
-		$kind      = Scalar::str( $intent['kind'] );
-		$intent_id = Scalar::str( $intent['id'] );
+		// Not its writer's (a wrong shape, a duplicate key, a charset conversion, an id no mark names): cleared only while
+		// the row holds the bytes read here.
+		if ( ! self::intent_valid( $intent ) || ! $usable || ! ResyncRepository::id_ok( $intent_id ) ) {
+			if ( ! $usable ) {
+				ResyncRepository::unusable();
+			}
+
+			return match ( $repo->clear_read( $translation_id, $read[1], self::reconcile_owner( $translation_id, $state['language_id'], $ttl ) ) ) {
+				'cleared'              => 'invalid',
+				'changed', 'not_owner' => 'busy',
+				default                => 'failed',
+			};
+		}
+
+		$kind = Scalar::str( $intent['kind'] );
+
+		// An intent stored by an earlier build (id first) matches no mark: its id is moved last, proven, or busy.
+		if ( ! str_ends_with( $state['intent'], ResyncRepository::ID_HEAD . $intent_id . ResyncRepository::ID_END ) && null === $repo->id_last( $translation_id, $state['intent'], $intent_id, self::reconcile_owner( $translation_id, $state['language_id'], $ttl ) ) ) {
+			return 'busy';
+		}
 		$keys      = Scalar::strings( $intent['keys'] ?? [] );
 		$row       = PostTarget::row_read( $translation_id );
 		$digest    = null === $row ? '' : $row['digest'];
@@ -2409,7 +2911,8 @@ final class SyncRecorder {
 				$state['language_id'],
 				is_array( $restore ) ? $restore : null,
 				Scalar::str( $link['status'] ?? '' ),
-				Scalar::str( $link['expect'] ?? '' )
+				Scalar::str( $link['expect'] ?? '' ),
+				Scalar::str( $intent['id'] ?? '' )
 			);
 		}
 
@@ -2419,7 +2922,8 @@ final class SyncRecorder {
 			$base_id = Scalar::int( $values['base_id'] ?? $state['base_id'] );
 			unset( $values['base_id'], $values['source_id'], $values['language_id'], $values['intent'], $values['intent_at'], $values['synced_at'] );
 
-			$values = array_merge( [ 'prev_base_id' => $state['base_id'] ], $values );
+			// Named columns only: the state write reads columns by name, so a numeric key never reached it.
+			$values = array_merge( [ 'prev_base_id' => $state['base_id'] ], array_filter( $values, static fn ( int|string $column ): bool => is_string( $column ), ARRAY_FILTER_USE_KEY ) );
 
 			// As a write: the intent ends after the flag is settled.
 			if ( self::record_state( $translation_id, $state['source_id'], $state['language_id'], $base_id, $values, false ) <= 0 ) {
@@ -2455,7 +2959,17 @@ final class SyncRecorder {
 	 * @return bool
 	 */
 	public static function clears_flag( bool $complete, string $base_quality, string $source_digest, string $base_fields_hash ): bool {
-		return $complete && 'revision' !== $base_quality && $source_digest === $base_fields_hash;
+		return $complete && self::settles( $base_quality ) && $source_digest === $base_fields_hash;
+	}
+
+	/**
+	 * Whether a write on a base of this quality may clear the Outdated flag: not on a revision guess or a "Start from now".
+	 *
+	 * @param string $base_quality The base quality.
+	 * @return bool
+	 */
+	public static function settles( string $base_quality ): bool {
+		return self::QUALITY_REVISION !== $base_quality && self::QUALITY_START !== $base_quality;
 	}
 
 	/**
@@ -2473,7 +2987,7 @@ final class SyncRecorder {
 	 * @return bool Whether the flag was cleared.
 	 */
 	public static function settle_flag( int $translation_id, int $language_id, int $source_id, array $base, bool $complete, string $base_quality, string $status ): bool {
-		if ( ! $complete || 'revision' === $base_quality ) {
+		if ( ! $complete || ! self::settles( $base_quality ) ) {
 			return false;
 		}
 
@@ -2546,9 +3060,10 @@ final class SyncRecorder {
 	 * @param array<mixed>|null $previous_state The state row the change replaced (without its intent), null when it had none.
 	 * @param string            $link_status    The link status to write back ('' = leave).
 	 * @param string            $expect_status  The link status the change left ('' = unconditional).
+	 * @param string            $intent_id      The undo's own intent: a state row is deleted only while it holds it.
 	 * @return bool False when a write failed.
 	 */
-	public static function after_undo( int $translation_id, int $language_id, ?array $previous_state, string $link_status, string $expect_status ): bool {
+	public static function after_undo( int $translation_id, int $language_id, ?array $previous_state, string $link_status, string $expect_status, string $intent_id ): bool {
 		global $wpdb;
 
 		if ( ! Store::available() ) {
@@ -2578,7 +3093,7 @@ final class SyncRecorder {
 		}
 
 		if ( null === $previous_state ) {
-			if ( ! $repo->delete_state( $translation_id ) ) {
+			if ( ! $repo->delete_state( $translation_id, $intent_id ) ) {
 				return false;
 			}
 		} else {

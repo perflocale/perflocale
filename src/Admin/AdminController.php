@@ -101,6 +101,9 @@ final class AdminController {
 		// Why a translation the Create action meant to machine-translate is an untranslated copy.
 		add_action( 'admin_notices', [ $this, 'render_mt_create_notice' ] );
 
+		// The "Show the language switcher" notice, on PerfLocale's own screens.
+		add_action( 'admin_notices', [ self::class, 'render_switcher_notice' ] );
+
 
 		// admin-post.php actions.
 		add_action( 'admin_post_perflocale_create_translation', [ $this, 'handle_create_translation' ] );
@@ -110,6 +113,8 @@ final class AdminController {
 		add_action( 'admin_post_perflocale_toggle_addon', [ $this, 'handle_toggle_addon' ] );
 		add_action( 'admin_post_perflocale_kept_draft', [ Pages\KeptDraftsPanel::class, 'handle' ] );
 		add_action( 'admin_post_perflocale_dismiss_copy_errors', [ MetaBox::class, 'dismiss_copy_errors' ] );
+		add_action( 'admin_post_perflocale_switcher_after_title', [ SwitcherNotice::class, 'handle_on' ] );
+		add_action( 'admin_post_perflocale_switcher_notice_dismiss', [ SwitcherNotice::class, 'handle_dismiss' ] );
 
 		// Content ReSync: its forms, notices and admin-post actions, only on a request that can reach them and while it is on.
 		if ( self::resync_request() && \PerfLocale\Util\ResyncSwitch::on() ) {
@@ -118,13 +123,16 @@ final class AdminController {
 			add_action( 'admin_post_perflocale_review_apply', [ $this, 'handle_review_apply' ] );
 			add_action( 'admin_post_perflocale_review_reject', [ $this, 'handle_review_reject' ] );
 			add_action( 'admin_post_perflocale_review_undo', [ $this, 'handle_review_undo' ] );
+			add_action( 'admin_post_perflocale_review_keep', [ $this, 'handle_review_keep' ] );
 			add_action( 'admin_post_perflocale_resync', [ ResyncEntry::class, 'handle_resync' ] );
 			add_action( 'admin_post_perflocale_resync_start', [ ResyncEntry::class, 'handle_start' ] );
 			add_action( 'admin_post_perflocale_resync_cancel', [ ResyncEntry::class, 'handle_cancel' ] );
+			add_action( 'admin_post_perflocale_resync_from_now', [ ResyncEntry::class, 'handle_from_now' ] );
 		}
 
 		// A new WooCommerce base currency: the rate sync runs at the next tick, not at the old pair's slot.
 		add_action( 'update_option_woocommerce_currency', [ $this, 'reschedule_rate_sync' ] );
+		add_action( 'admin_notices', [ $this, 'render_currency_base_notice' ] );
 
 		// Page-specific inline CSS and JS go through the enqueue API on the `perflocale-admin` handle, never echoed from
 		// render() (WordPress.org review rule).
@@ -186,6 +194,42 @@ final class AdminController {
 		if ( 'perflocale_page_perflocale-jobs' === $hook ) {
 			Pages\JobsPage::enqueue_assets( $hook );
 		}
+	}
+
+	/**
+	 * `admin_notices`: exchange rates set for another store currency (CurrencyRebased::rebased_codes()), on the
+	 * WooCommerce and PerfLocale settings screens, where the store currency and the rates are changed.
+	 *
+	 * @return void
+	 */
+	public function render_currency_base_notice(): void {
+		// phpcs:ignore WordPress.Security.NonceVerification.Recommended -- Display gate: the value is compared, never printed.
+		$page = isset( $_GET['page'] ) && is_string( $_GET['page'] ) ? sanitize_key( wp_unslash( $_GET['page'] ) ) : '';
+
+		if ( ! in_array( $page, [ 'wc-settings', 'perflocale-settings' ], true ) || ! class_exists( 'WooCommerce', false ) || ! (bool) $this->settings->get( 'wc_currency_per_lang', false ) || ! current_user_can( 'manage_options' ) ) {
+			return;
+		}
+
+		$auto    = (bool) $this->settings->get( 'wc_exchange_rate_auto', false );
+		$base    = \PerfLocale\Util\Scalar::str( get_option( 'woocommerce_currency', '' ) );
+		$rebased = \PerfLocale\WooCommerce\CurrencyRebased::rebased_codes(
+			$this->settings->get( 'wc_currencies', [] ),
+			$auto ? get_option( 'perflocale_exchange_rates', [] ) : [],
+			$auto ? get_option( 'perflocale_exchange_rates_last_sync', [] ) : [],
+			$base
+		);
+
+		if ( [] === $rebased ) {
+			return;
+		}
+
+		printf(
+			'<div class="notice notice-warning"><p><strong>%1$s</strong> %2$s <a href="%3$s">%4$s</a></p></div>',
+			esc_html__( 'PerfLocale:', 'perflocale' ),
+			esc_html( \PerfLocale\WooCommerce\CurrencyRebased::rebased_text( $rebased, $base ) ),
+			esc_url( admin_url( 'admin.php?page=perflocale-settings&tab=integrations&subtab=woocommerce' ) ),
+			esc_html__( 'Open the currency settings', 'perflocale' )
+		);
 	}
 
 	/**
@@ -303,7 +347,7 @@ final class AdminController {
 
 	/**
 	 * Import an uploaded PO file at the uploading user's trust level: without `unfiltered_html` the Strings screen's
-	 * markup rules apply (Helper::sanitize_untrusted_string_translation()). Decided here, so WP-CLI is unaffected.
+	 * markup rules apply (Strings\UntrustedTranslation::clean()). Decided here, so WP-CLI is unaffected.
 	 *
 	 * @internal
 	 * @param string $path    Readable PO file.
@@ -620,7 +664,7 @@ final class AdminController {
 			$checked   = ! in_array( $lang->slug, $hidden, true ) ? ' checked="checked"' : '';
 			$settings .= '<label>';
 			$settings .= '<input class="perflocale-col-toggle" type="checkbox" value="' . esc_attr( $lang->slug ) . '"' . $checked . '>';
-			$settings .= esc_html( \PerfLocale\Helper::get_flag_emoji( $lang ) . ' ' . $lang->name );
+			$settings .= esc_html( LanguageLabel::flagged( $lang ) );
 			$settings .= '</label>';
 		}
 
@@ -676,7 +720,7 @@ final class AdminController {
 			$checked   = ! in_array( $lang->slug, $hidden, true ) ? ' checked="checked"' : '';
 			$settings .= '<label>';
 			$settings .= '<input class="perflocale-col-toggle" data-meta-key="' . esc_attr( $meta_key ) . '" type="checkbox" value="' . esc_attr( $lang->slug ) . '"' . $checked . '>';
-			$settings .= esc_html( \PerfLocale\Helper::get_flag_emoji( $lang ) . ' ' . $lang->name );
+			$settings .= esc_html( LanguageLabel::flagged( $lang ) );
 			$settings .= '</label>';
 		}
 
@@ -831,6 +875,15 @@ final class AdminController {
 	}
 
 	/**
+	 * Keep the translation of a held update as it is.
+	 *
+	 * @return void
+	 */
+	public function handle_review_keep(): void {
+		AdminForms::handle_review( 'keep' );
+	}
+
+	/**
 	 * The Strings screen's "Update strings" dialog (Content ReSync of strings).
 	 *
 	 * @return void
@@ -858,7 +911,25 @@ final class AdminController {
 		// phpcs:ignore WordPress.Security.NonceVerification, WordPress.Security.ValidatedSanitizedInput -- Strictly compared with literals, never printed.
 		$action = $_REQUEST['action'] ?? null;
 
-		return is_string( $action ) && in_array( $action, [ 'perflocale_review_apply', 'perflocale_review_reject', 'perflocale_review_undo', 'perflocale_resync', 'perflocale_resync_start', 'perflocale_resync_cancel' ], true );
+		if ( 'perflocale_resync_from_now' === $action ) {
+			return true;
+		}
+
+		return is_string( $action ) && in_array( $action, [ 'perflocale_review_apply', 'perflocale_review_reject', 'perflocale_review_undo', 'perflocale_review_keep', 'perflocale_resync', 'perflocale_resync_start', 'perflocale_resync_cancel' ], true );
+	}
+
+	/**
+	 * The switcher notice on a PerfLocale screen; other screens return before SwitcherNotice loads.
+	 *
+	 * @return void
+	 */
+	public static function render_switcher_notice(): void {
+		// phpcs:ignore WordPress.Security.NonceVerification.Recommended -- Route check only.
+		$page = isset( $_GET['page'] ) && is_string( $_GET['page'] ) ? sanitize_key( wp_unslash( $_GET['page'] ) ) : '';
+
+		if ( 'admin.php' === ( $GLOBALS['pagenow'] ?? '' ) && str_starts_with( $page, 'perflocale' ) ) {
+			SwitcherNotice::admin_notices( $page );
+		}
 	}
 
 	/**
@@ -983,13 +1054,13 @@ final class AdminController {
 			[ $this, 'render_translations' ]
 		);
 
-		// Addons: admins.
+		// Integrations (the add-on list): admins.
 		$this->page_hooks['addons'] = add_submenu_page(
 			'perflocale',
-			__( 'Addons', 'perflocale' ),
-			__( 'Addons', 'perflocale' ),
+			__( 'Integrations', 'perflocale' ),
+			__( 'Integrations', 'perflocale' ),
 			'perflocale_manage_addons',
-			'perflocale-addons',
+			'perflocale-integrations',
 			[ $this, 'render_addons' ]
 		);
 
@@ -1012,6 +1083,11 @@ final class AdminController {
 			'perflocale-settings',
 			[ $this, 'render_settings' ]
 		);
+
+		// phpcs:ignore WordPress.Security.NonceVerification.Recommended, WordPress.Security.ValidatedSanitizedInput.MissingUnslash, WordPress.Security.ValidatedSanitizedInput.InputNotSanitized -- Strictly compared with a literal.
+		if ( 'perflocale-addons' === ( $_GET['page'] ?? null ) ) {
+			self::redirect_old_integrations_address();
+		}
 
 		// Not in the menu: reached from a held update's links, registered on its own request only (the menu
 		// capability check costs reads on every admin page); none while Content ReSync is off.
@@ -1083,7 +1159,22 @@ final class AdminController {
 	}
 
 	/**
-	 * Render the Addons page.
+	 * Sends the Integrations page's old address (page=perflocale-addons) to the new one with its other arguments.
+	 *
+	 * 302, not 301: a browser keeps a 301, so after a downgrade the old page would no longer open.
+	 *
+	 * @return never
+	 */
+	private static function redirect_old_integrations_address(): never {
+		// phpcs:ignore WordPress.Security.NonceVerification.Recommended, WordPress.Security.ValidatedSanitizedInput.InputNotSanitized -- Only passed back, encoded, to the same admin page.
+		$args = [ 'page' => 'perflocale-integrations' ] + wp_unslash( $_GET );
+
+		wp_safe_redirect( admin_url( 'admin.php?' . http_build_query( $args ) ) );
+		exit;
+	}
+
+	/**
+	 * Render the Integrations (add-on list) page.
 	 *
 	 * @return void
 	 */

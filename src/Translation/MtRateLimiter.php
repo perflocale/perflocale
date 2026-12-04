@@ -81,10 +81,37 @@ final class MtRateLimiter {
 	}
 
 	/**
+	 * Whether the last database statement failed (a transient read that went to its option row).
+	 *
+	 * @return bool
+	 */
+	private static function db_failed(): bool {
+		global $wpdb;
+
+		return $wpdb instanceof \wpdb && '' !== (string) $wpdb->last_error;
+	}
+
+	/**
+	 * The refusal when the counters could not be read or written.
+	 *
+	 * @return \WP_Error
+	 */
+	private static function unavailable(): \WP_Error {
+		return new \WP_Error(
+			'rate_limit_unavailable',
+			__( 'The machine translation rate limit could not be checked, so nothing was sent. Retry shortly.', 'perflocale' ),
+			[
+				'status'      => 429,
+				'retry_after' => 2,
+			]
+		);
+	}
+
+	/**
 	 * Decide whether one MT request may proceed, and count it if so.
 	 *
 	 * @param int $user_id Acting user.
-	 * @return \WP_Error|null WP_Error when refused, null when admitted.
+	 * @return \WP_Error|null WP_Error when refused (429; `retry_after`: seconds), null when admitted.
 	 */
 	public static function admit( int $user_id ): ?\WP_Error {
 		if ( $user_id <= 0 ) {
@@ -94,19 +121,21 @@ final class MtRateLimiter {
 
 		/**
 		 * Filter the per-user hourly MT request ceiling.
+		 * A value that is not a whole number of 1 or more keeps the default.
 		 *
 		 * @hook perflocale/mt/rate_limit
 		 * @param int $limit Max requests per hour per user. Default 500.
 		 */
-		$limit = (int) apply_filters( 'perflocale/mt/rate_limit', 500 );
+		$limit = \PerfLocale\Util\FilterCount::clamp( apply_filters( 'perflocale/mt/rate_limit', 500 ), 500, false );
 
 		/**
 		 * Filter the site-wide hourly MT request ceiling, summed over all users; 0 disables it.
+		 * A value that is not a whole number of 0 or more keeps the default.
 		 *
 		 * @hook perflocale/mt/rate_limit_site
 		 * @param int $limit Max requests per hour, summed across all users. Default 5000.
 		 */
-		$site_limit = (int) apply_filters( 'perflocale/mt/rate_limit_site', 5000 );
+		$site_limit = \PerfLocale\Util\FilterCount::clamp( apply_filters( 'perflocale/mt/rate_limit_site', 5000 ), 5000, true );
 
 		if ( $limit <= 0 && $site_limit <= 0 ) {
 			return null; // Both caps disabled - no throttling.
@@ -122,9 +151,30 @@ final class MtRateLimiter {
 			static function () use ( $key, $site_key, $limit, $site_limit, $window ): \WP_Error|bool {
 				$now = time();
 
+				// A failed read is no fresh window: refused. $failed: the query reported an error (wpdb last_error);
+				// null: an absent-looking counter whose options row could not be read (CODING-RULES A).
+				$failed    = false;
+				$user_read = self::counter( $key, $failed );
+				$site_read = self::counter( $site_key, $failed );
+
+				if ( null === $user_read || null === $site_read ) {
+					return new \WP_Error(
+						'rate_limit_unreadable',
+						esc_html__( 'Machine translation rate-limit check could not read its counters. Retry shortly.', 'perflocale' ),
+						[
+							'status'      => 429,
+							'retry_after' => 2,
+						]
+					);
+				}
+
+				if ( $failed ) {
+					return self::unavailable();
+				}
+
 				// A corrupt window is reset and counted from zero, never compared or incremented as it is.
-				$state      = self::sane_window( get_transient( $key ), $now, $window );
-				$site_state = self::sane_window( get_transient( $site_key ), $now, $window );
+				$state      = self::sane_window( $user_read[0], $now, $window );
+				$site_state = self::sane_window( $site_read[0], $now, $window );
 
 				if ( $limit > 0 && (int) $state['count'] >= $limit ) {
 					$retry_after = max( 1, $window - ( $now - (int) $state['window_start'] ) );
@@ -137,7 +187,10 @@ final class MtRateLimiter {
 							$limit,
 							$retry_after
 						),
-						[ 'status' => 429 ]
+						[
+							'status'      => 429,
+							'retry_after' => $retry_after,
+						]
 					);
 				}
 
@@ -152,16 +205,26 @@ final class MtRateLimiter {
 							$site_limit,
 							$retry_after
 						),
-						[ 'status' => 429 ]
+						[
+							'status'      => 429,
+							'retry_after' => $retry_after,
+						]
 					);
 				}
 
 				++$state['count'];
 				++$site_state['count'];
 
-				// TTL past the window so the transient lasts until roll-over; sane_window() handles expiry.
-				set_transient( $key, $state, $window + 60 );
-				set_transient( $site_key, $site_state, $window + 60 );
+				// TTL past the window so the transient lasts until roll-over; sane_window() handles expiry. A window started
+				// on an external-cache miss is added, never set, so a counter the miss hid (or a cache that is down) refuses.
+				$ext  = wp_using_ext_object_cache();
+				$user = false === $user_read[0] && $ext ? self::add( $key, $state, $window ) : set_transient( $key, $state, $window + 60 );
+				$site = $user && ( false === $site_read[0] && $ext ? self::add( $site_key, $site_state, $window ) : set_transient( $site_key, $site_state, $window + 60 ) );
+
+				// An uncounted request is refused (a resent write that matched 0 rows also lands here: counted, refused).
+				if ( ! $site ) {
+					return self::unavailable();
+				}
 
 				// Not null: Lock::with() returns null for a lock miss, so null would turn every success into a 429.
 				return true;
@@ -181,5 +244,44 @@ final class MtRateLimiter {
 		}
 
 		return $result instanceof \WP_Error ? $result : null;
+	}
+
+	/**
+	 * A counter transient as [ value ]; null when its read failed. False from get_transient() is checked against the
+	 * options row (a failed query also answers false), whose bytes are the counter when found; with an external object
+	 * cache false stays a miss, which admit() never writes over.
+	 *
+	 * @param string $key    Transient name.
+	 * @param bool   $failed Set when the transient read itself reported a database error.
+	 * @return array{0: mixed}|null
+	 */
+	private static function counter( string $key, bool &$failed ): ?array {
+		$value  = get_transient( $key );
+		$failed = $failed || self::db_failed();
+
+		if ( false !== $value || wp_using_ext_object_cache() ) {
+			return [ $value ];
+		}
+
+		$row = \PerfLocale\Database\OptionRead::of( '_transient_' . $key );
+
+		if ( $row->failed ) {
+			return null;
+		}
+
+		return [ null === $row->bytes ? false : maybe_unserialize( $row->bytes ) ];
+	}
+
+	/**
+	 * Add a counter where the external object cache holds none (as set_transient() stores it there); false when one
+	 * exists or the cache is down.
+	 *
+	 * @param string                               $name   Transient name.
+	 * @param array{count: int, window_start: int} $value  The new window.
+	 * @param int                                  $window Window length in seconds.
+	 * @return bool
+	 */
+	private static function add( string $name, array $value, int $window ): bool {
+		return wp_cache_add( $name, $value, 'transient', $window + 60 );
 	}
 }

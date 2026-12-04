@@ -138,7 +138,7 @@ final class MediaTranslationAdmin {
 				'value' => get_post_meta( $post->ID, '_perflocale_alt_' . $slug, true ),
 				// Core prints `helps` as HTML, so it is escaped here.
 				/* translators: %s: Language name */
-				'helps' => esc_html( sprintf( __( 'Alternative text for %s', 'perflocale' ), $lang->name ) ),
+				'helps' => esc_html( sprintf( __( 'Alternative text for %s', 'perflocale' ), \PerfLocale\Admin\LanguageLabel::get( $lang ) ) ),
 			];
 
 			// Caption per language.
@@ -340,7 +340,7 @@ final class MediaTranslationAdmin {
 					<div class="perflocale-thumb-translations__preview" style="width:48px;height:48px;flex:0 0 48px;border:1px solid #dcdcde;background:#f6f7f7 center/cover no-repeat;<?php echo $preview_url ? "background-image:url('" . esc_url( $preview_url ) . "');" : ''; ?>"></div>
 
 					<div style="flex:1;min-width:0;">
-						<strong style="display:block;font-size:12px;"><?php echo esc_html( \PerfLocale\Helper::get_flag_emoji( $lang ) . ' ' . ( $lang->native_name ?: $lang->name ) ); ?></strong>
+						<strong style="display:block;font-size:12px;"><?php echo esc_html( \PerfLocale\Admin\LanguageLabel::flagged( $lang ) ); ?></strong>
 						<span class="perflocale-thumb-translations__state" style="font-size:11px;color:#50575e;">
 							<?php echo $has_override ? esc_html__( 'Using override', 'perflocale' ) : esc_html__( 'Using default', 'perflocale' ); ?>
 						</span>

@@ -296,7 +296,8 @@ final class Filler {
 		// Decided before anything is sent: a person's title is neither sent nor written.
 		$keep_title = $translation instanceof \WP_Post && self::ROUTE_POST === $route && self::keeps_title( $translation, $source, $slug );
 		$fields     = Scope::fields_included( $scope_args );
-		$chars      = self::chars( $source, $fields ) - ( $keep_title ? \PerfLocale\Util\Utf8::length( $source->post_title ) : 0 );
+		$owned      = '' !== TranslationService::content_owner( $source->ID, $translation_id );
+		$chars      = self::chars( $source, $fields, $owned ) - ( $keep_title ? \PerfLocale\Util\Utf8::length( $source->post_title ) : 0 );
 
 		if ( $o->dry_run ) {
 			return new Outcome( 'fill', '', $translation_id, 0, '', [ 'created' => $exists ? 0 : 1 ], [], $chars );
@@ -308,8 +309,8 @@ final class Filler {
 
 		$service = new TranslationService( $plugin->settings(), $plugin->cache() );
 
-		// translate_post() counts a kept title against the monthly limit too, so check that sum before any request.
-		$limit_chars = $keep_title ? max( $chars, \PerfLocale\Util\Utf8::length( $source->post_title ) + \PerfLocale\Util\Utf8::length( $source->post_content ) + \PerfLocale\Util\Utf8::length( $source->post_excerpt ) ) : $chars;
+		// translate_post() counts a kept title against the monthly limit too, so check its count before any request.
+		$limit_chars = $keep_title ? max( $chars, TranslationService::cap_chars( $source, $owned ) ) : $chars;
 
 		if ( $service->would_exceed_limit( $limit_chars ) ) {
 			return new Outcome( 'limit', '', $translation_id, 0, '', [], [], $chars );
@@ -436,6 +437,7 @@ final class Filler {
 		$reason  = 'provider';
 		$unsent  = null;
 		$restore = null;
+		$wait    = null;
 
 		// After the provider, before translate_post() creates or writes anything.
 		$guard = static function ( $translated ) use ( $translation_id, $title, $import_generation ) {
@@ -474,13 +476,15 @@ final class Filler {
 		}
 
 		try {
-			$result = $service->translate_post( $source->ID, $slug, '', true, $fields );
+			$result = \PerfLocale\MachineTranslation\SendGate::within( \PerfLocale\MachineTranslation\SendOrigin::post( $source->ID, 'resync_fill' ), fn() => $service->translate_post( $source->ID, $slug, '', true, $fields ) );
 			$status = Scalar::int( $result['post_id'] ?? 0 ) > 0 ? 'filled' : 'failed';
 		} catch ( \PerfLocale\Concurrency\BreakerOpenException $e ) {
 			$error  = $e->getMessage();
 			$reason = 'provider_unavailable';
+			$wait   = Outcome::provider_wait( $e, $translation_id );
 		} catch ( \Throwable $e ) {
 			$error = $e->getMessage();
+			$wait  = Outcome::provider_wait( $e, $translation_id );
 
 			if ( self::CHANGED === $error ) {
 				$status = 'stale';
@@ -513,6 +517,11 @@ final class Filler {
 				]
 			)
 		);
+
+		// A provider or pacing wait in a job: translate_post() sends every part before it writes anything.
+		if ( null !== $wait ) {
+			return $wait;
+		}
 
 		if ( 'stale' === $status || 'busy' === $status ) {
 			return new Outcome( $status, $reason, $translation_id, 0, '', [], [], $chars, 1 );
@@ -581,15 +590,9 @@ final class Filler {
 			return new Outcome( 'unsupported', $prepared->reason, $translation_id );
 		}
 
-		$requests = [];
-
-		foreach ( $prepared->units_needing_text() as $unit ) {
-			$requests[] = [
-				'index'  => $unit['index'],
-				'text'   => $unit['text'],
-				'format' => $unit['format'],
-			];
-		}
+		// Least trust: an untrusted source's units are sent as such a user may store them; a raw run stops once it is not.
+		$trusted  = $service->source_trusted( $source->ID );
+		$requests = UnitTranslator::unit_requests( $prepared, $trusted );
 
 		$texts       = [];
 		$mt_chars    = 0;
@@ -607,14 +610,26 @@ final class Filler {
 			$kept        = $reuse['kept'];
 
 			if ( [] !== $reuse['pending'] ) {
+				// Every request asks the password policy again: a source protected meanwhile sends no more.
+				$ungate = \PerfLocale\MachineTranslation\SendGate::open( \PerfLocale\MachineTranslation\SendOrigin::post( $source->ID, 'resync_fill' ) );
+
 				try {
 					$result = ( new UnitTranslator() )->translate( $service, $reuse['pending'], $source_lang, $slug, $o->before_request, UnitTranslator::checkpoint( $store_key, $version, $requests, $reuse, $kept ) );
 				} catch ( \PerfLocale\Concurrency\BreakerOpenException $e ) {
-					return new Outcome( 'failed', 'provider_unavailable', $translation_id );
+					return Outcome::provider_wait( $e, $translation_id ) ?? new Outcome( 'failed', 'provider_unavailable', $translation_id );
 				} catch ( \Throwable $e ) {
+					// A provider or pacing wait in a job: nothing created, the kept outputs wait for the retry.
+					$wait = Outcome::provider_wait( $e, $translation_id );
+
+					if ( null !== $wait ) {
+						return $wait;
+					}
+
 					ChangeService::log( sprintf( 'the fill of source %d into %s failed: %s', $source->ID, $slug, $e->getMessage() ) );
 
 					return new Outcome( 'failed', 'provider', $translation_id );
+				} finally {
+					$ungate();
 				}
 
 				$outputs     = $outputs + $result['texts'];
@@ -761,12 +776,13 @@ final class Filler {
 	/**
 	 * The characters a machine fill sends, as the cost estimator counts a missing pair.
 	 *
-	 * @param \WP_Post $source Source.
-	 * @param bool     $fields Whether custom fields are in scope.
+	 * @param \WP_Post $source        Source.
+	 * @param bool     $fields        Whether custom fields are in scope.
+	 * @param bool     $copy_not_sent Its content is a page builder's copy (TranslationService::content_owner()).
 	 * @return int
 	 */
-	public static function chars( \WP_Post $source, bool $fields ): int {
-		$by_post = ( new CostEstimator( \PerfLocale\Plugin::get_instance()->settings() ) )->chars_by_post( [ $source->ID ], $fields );
+	public static function chars( \WP_Post $source, bool $fields, bool $copy_not_sent = false ): int {
+		$by_post = ( new CostEstimator( \PerfLocale\Plugin::get_instance()->settings() ) )->chars_by_post( [ $source->ID ], $fields, $copy_not_sent ? [ $source->ID ] : [] );
 
 		return $by_post[ $source->ID ] ?? 0;
 	}

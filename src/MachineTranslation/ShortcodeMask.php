@@ -86,9 +86,12 @@ final class ShortcodeMask {
 	 * @param bool   $elements Placeholders as empty `<pfl-s>` elements ({@see AbstractProvider::placeholders_as_elements()}).
 	 * @param bool   $raw      Post content: also hold back each template token in its text (BRACE_TOKEN), as strings
 	 *                         and meta are masked.
+	 * @param array  $keep     Byte ranges left exactly as they are (block delimiters: a placeholder there would end
+	 *                         the delimiter's comment), sorted, not overlapping.
 	 * @return self|null Null when the text holds nothing to hold back.
+	 * @phpstan-param list<array{int, int}> $keep
 	 */
-	public static function mask( string $text, bool $elements = false, bool $raw = false ): ?self {
+	public static function mask( string $text, bool $elements = false, bool $raw = false, array $keep = [] ): ?self {
 		$braces = $raw && str_contains( $text, '{' ) && 1 === preg_match( self::BRACE_TOKEN, $text );
 		$held   = 1 === preg_match( '/<[a-zA-Z]/', $text );
 		$names  = [];
@@ -105,11 +108,36 @@ final class ShortcodeMask {
 
 		$mask           = new self( $text );
 		$mask->elements = $elements;
-		$mask->masked   = $held ? $mask->hold_units( $text ) : $text;
-		$mask->masked   = $braces ? $mask->hold_braces( $mask->masked ) : $mask->masked;
+		$shield         = [];
+		$work           = $text;
+
+		// Kept ranges become inert tokens (no '<', '[' or '{') while the holds run, then their bytes come back.
+		if ( [] !== $keep ) {
+			$work = '';
+			$at   = 0;
+
+			foreach ( $keep as $i => [ $from, $to ] ) {
+				$token            = "\x01" . $mask->nonce . '.' . $i . "\x02";
+				$shield[ $token ] = substr( $text, $from, $to - $from );
+				$work            .= substr( $text, $at, $from - $at ) . $token;
+				$at               = $to;
+			}
+
+			$work .= substr( $text, $at );
+		}
+
+		$mask->masked = $held ? $mask->hold_units( $work ) : $work;
+		$mask->masked = $braces ? $mask->hold_braces( $mask->masked ) : $mask->masked;
 
 		if ( [] !== $names ) {
 			$mask->masked = $mask->replace( $mask->masked, '/' . get_shortcode_regex( $names ) . '/s', 0 );
+		}
+
+		// A held unit around a kept range stores the range's own bytes.
+		if ( [] !== $shield ) {
+			$mask->masked = strtr( $mask->masked, $shield );
+			$mask->tags   = array_map( static fn( string $tag ): string => strtr( $tag, $shield ), $mask->tags );
+			$mask->units  = array_map( static fn( string $unit ): string => strtr( $unit, $shield ), $mask->units );
 		}
 
 		return [] === $mask->tags ? null : $mask;

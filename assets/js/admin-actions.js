@@ -286,3 +286,321 @@
 		} );
 	} );
 }() );
+
+/*
+ * Tab strips with a "More" menu: the Settings sections (nav.perflocale-settings-tabs) and the plugin menu row of the
+ * other screens (nav.perflocale-nav-tabs). One row; the tabs that do not fit go into "More".
+ *
+ * The active tab never moves into the menu. Widths are measured while every tab sits in the row, again only when the
+ * tab font or padding changes (a breakpoint), so a resize only moves tabs and the row does not jump. Without this
+ * script the tabs wrap (admin-core.css).
+ */
+( function () {
+	'use strict';
+
+	/**
+	 * Which tabs stay in the row.
+	 *
+	 * @param {number[]} widths Tab widths, in order.
+	 * @param {number}   avail  Room for the tabs.
+	 * @param {number}   moreW  Width of the "More" button.
+	 * @param {number}   active Index of the active tab, -1 for none.
+	 * @return {boolean[]} True for a tab that stays in the row.
+	 */
+	function split( widths, avail, moreW, active ) {
+		var total = 0;
+		var keep  = [];
+		var i;
+
+		for ( i = 0; i < widths.length; i++ ) {
+			total  += widths[ i ];
+			keep[ i ] = true;
+		}
+
+		if ( total <= avail ) {
+			return keep;
+		}
+
+		var budget = avail - moreW - ( active >= 0 ? widths[ active ] : 0 );
+		var full   = false;
+
+		for ( i = 0; i < widths.length; i++ ) {
+			if ( i === active ) {
+				continue;
+			}
+
+			// Once one tab does not fit, the later ones go too, so the menu keeps the tab order.
+			if ( ! full && widths[ i ] <= budget ) {
+				budget -= widths[ i ];
+			} else {
+				full      = true;
+				keep[ i ] = false;
+			}
+		}
+
+		return keep;
+	}
+
+	/**
+	 * The menu item a key moves to.
+	 *
+	 * @param {string} key   KeyboardEvent.key.
+	 * @param {number} index Current item, -1 for none.
+	 * @param {number} count Number of items.
+	 * @return {number} Index, or -1 for a key the menu does not handle.
+	 */
+	function step( key, index, count ) {
+		if ( count < 1 ) {
+			return -1;
+		}
+
+		switch ( key ) {
+			case 'ArrowDown':
+				return ( index + 1 ) % count;
+			case 'ArrowUp':
+				return index <= 0 ? count - 1 : index - 1;
+			case 'Home':
+				return 0;
+			case 'End':
+				return count - 1;
+		}
+
+		return -1;
+	}
+
+	window.perflocaleTabStrip = { split: split, step: step };
+
+	if ( typeof document === 'undefined' || ! document.querySelector ) {
+		return;
+	}
+
+	/**
+	 * Builds the "More" menu of one strip.
+	 *
+	 * @param {Element} nav   The strip; its data-more-label is the button text.
+	 * @param {string}  block Its class, the prefix of the row, button and menu classes.
+	 * @return {void}
+	 */
+	function strip( nav, block ) {
+		var row   = nav.querySelector( '.' + block + '__items' );
+		var label = nav.getAttribute( 'data-more-label' );
+
+		if ( ! row || ! label ) {
+			return;
+		}
+
+		var help   = nav.querySelector( '.perflocale-help-tab' );
+		var tabs   = Array.prototype.slice.call( row.querySelectorAll( 'a.nav-tab' ) );
+		var active = -1;
+
+		tabs.forEach( function ( tab, i ) {
+			if ( tab.classList.contains( 'nav-tab-active' ) ) {
+				active = i;
+			}
+		} );
+
+		var wrap   = document.createElement( 'div' );
+		var button = document.createElement( 'button' );
+		var arrow  = document.createElement( 'span' );
+		var menu   = document.createElement( 'div' );
+
+		wrap.className   = block + '__more';
+		button.type      = 'button';
+		button.className = 'nav-tab ' + block + '__more-button';
+		button.id        = block + '-more';
+		button.setAttribute( 'aria-haspopup', 'true' );
+		button.setAttribute( 'aria-expanded', 'false' );
+		button.setAttribute( 'aria-controls', block + '-menu' );
+		button.appendChild( document.createTextNode( label ) );
+		arrow.className = 'dashicons dashicons-arrow-down-alt2';
+		arrow.setAttribute( 'aria-hidden', 'true' );
+		button.appendChild( arrow );
+		menu.className = block + '__menu';
+		menu.id        = block + '-menu';
+		menu.setAttribute( 'role', 'menu' );
+		menu.setAttribute( 'aria-labelledby', button.id );
+		menu.hidden = true;
+		wrap.appendChild( button );
+		wrap.appendChild( menu );
+		row.appendChild( wrap );
+
+		// The one-row CSS keys on this class, not on .js: if this script never runs, the tabs wrap and stay reachable.
+		nav.classList.add( 'has-more-menu' );
+
+		var widths = null;
+		var moreW  = 0;
+		var shown  = null;
+		var font   = '';
+
+		// Tab font and padding: they change at a breakpoint, and the widths with them.
+		function metrics() {
+			if ( ! window.getComputedStyle ) {
+				return '';
+			}
+
+			var cs = window.getComputedStyle( button );
+
+			return cs.fontSize + ' ' + cs.paddingLeft + ' ' + cs.paddingRight;
+		}
+
+		function measure() {
+			tabs.forEach( function ( tab ) {
+				row.insertBefore( tab, wrap );
+			} );
+			wrap.hidden = false;
+			widths      = tabs.map( function ( tab ) {
+				return Math.ceil( tab.getBoundingClientRect().width );
+			} );
+			moreW       = Math.ceil( button.getBoundingClientRect().width );
+			font        = metrics();
+			shown       = null;
+		}
+
+		function close( focusButton ) {
+			menu.hidden = true;
+			button.setAttribute( 'aria-expanded', 'false' );
+
+			if ( focusButton ) {
+				button.focus();
+			}
+		}
+
+		function open( focusIndex ) {
+			var items = menu.querySelectorAll( 'a' );
+
+			menu.classList.remove( 'is-start' );
+			menu.hidden = false;
+			button.setAttribute( 'aria-expanded', 'true' );
+
+			// The menu hangs from the button's end edge; when that pushes it past the strip's start, it hangs from the start edge.
+			if ( window.getComputedStyle ) {
+				var m   = menu.getBoundingClientRect();
+				var n   = nav.getBoundingClientRect();
+				var rtl = window.getComputedStyle( nav ).direction === 'rtl';
+
+				if ( rtl ? m.right > n.right : m.left < n.left ) {
+					menu.classList.add( 'is-start' );
+				}
+			}
+
+			if ( focusIndex !== null && items.length ) {
+				items[ focusIndex < 0 ? items.length - 1 : focusIndex ].focus();
+			}
+		}
+
+		function layout() {
+			// Hidden (the Settings strip below 782px): nothing to fit.
+			if ( ! nav.offsetWidth ) {
+				return;
+			}
+
+			if ( ! widths || widths.indexOf( 0 ) !== -1 || metrics() !== font ) {
+				measure();
+			}
+
+			var avail = nav.clientWidth - ( help ? Math.ceil( help.getBoundingClientRect().width ) : 0 ) - 1;
+			var keep  = split( widths, avail, moreW, active );
+			var key   = keep.join( ',' );
+
+			if ( key === shown ) {
+				return;
+			}
+
+			shown = key;
+			close( false );
+
+			tabs.forEach( function ( tab, i ) {
+				if ( keep[ i ] ) {
+					tab.removeAttribute( 'role' );
+					tab.removeAttribute( 'tabindex' );
+					row.insertBefore( tab, wrap );
+				} else {
+					tab.setAttribute( 'role', 'menuitem' );
+					tab.setAttribute( 'tabindex', '-1' );
+					menu.appendChild( tab );
+				}
+			} );
+
+			wrap.hidden = keep.indexOf( false ) === -1;
+			nav.classList.add( 'is-ready' );
+		}
+
+		button.addEventListener( 'click', function ( e ) {
+			if ( menu.hidden ) {
+				// A keyboard press (Enter or Space) has no pointer detail: focus the first item.
+				open( e.detail === 0 ? 0 : null );
+			} else {
+				close( false );
+			}
+		} );
+
+		button.addEventListener( 'keydown', function ( e ) {
+			if ( e.key === 'ArrowDown' || e.key === 'ArrowUp' ) {
+				e.preventDefault();
+				open( e.key === 'ArrowDown' ? 0 : -1 );
+			} else if ( e.key === 'Escape' && ! menu.hidden ) {
+				close( true );
+			}
+		} );
+
+		menu.addEventListener( 'keydown', function ( e ) {
+			var items = Array.prototype.slice.call( menu.querySelectorAll( 'a' ) );
+
+			if ( e.key === 'Escape' ) {
+				e.preventDefault();
+				close( true );
+				return;
+			}
+
+			var next = step( e.key, items.indexOf( document.activeElement ), items.length );
+
+			if ( next !== -1 ) {
+				e.preventDefault();
+				items[ next ].focus();
+			}
+		} );
+
+		// Tab (or any focus move) out of the button and menu closes it.
+		wrap.addEventListener( 'focusout', function ( e ) {
+			if ( ! menu.hidden && ! ( e.relatedTarget && wrap.contains( e.relatedTarget ) ) ) {
+				close( false );
+			}
+		} );
+
+		document.addEventListener( 'click', function ( e ) {
+			if ( ! menu.hidden && ! wrap.contains( e.target ) ) {
+				close( false );
+			}
+		} );
+
+		var queued = false;
+
+		function queue() {
+			if ( queued ) {
+				return;
+			}
+
+			queued = true;
+			window.requestAnimationFrame( function () {
+				queued = false;
+				layout();
+			} );
+		}
+
+		if ( window.ResizeObserver ) {
+			new window.ResizeObserver( queue ).observe( nav );
+		} else {
+			window.addEventListener( 'resize', queue );
+		}
+
+		layout();
+	}
+
+	[ 'perflocale-settings-tabs', 'perflocale-nav-tabs' ].forEach( function ( block ) {
+		var nav = document.querySelector( 'nav.' + block );
+
+		if ( nav ) {
+			strip( nav, block );
+		}
+	} );
+}() );

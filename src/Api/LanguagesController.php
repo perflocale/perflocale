@@ -46,40 +46,44 @@ final class LanguagesController extends RestController {
 					'callback'            => [ $this, 'create_item' ],
 					'permission_callback' => [ $this, 'languages_permissions_check' ],
 					'args'                => [
+						// LanguageSlugInput, as the Languages screen (loaded only when a create request runs these).
 						'slug'           => [
 							'required'          => true,
 							'type'              => 'string',
-							'sanitize_callback' => 'sanitize_key',
-							'validate_callback' => static function ( $value ): bool {
-								return is_string( $value ) && preg_match( '/^[a-z]{2,3}(?:-[a-z]{2,3})?$/', (string) $value ) === 1;
-							},
+							'sanitize_callback' => static fn( $value ): string => \PerfLocale\Database\Repository\LanguageSlugInput::normalize( is_string( $value ) ? $value : '' )['slug'],
+							'validate_callback' => static fn( $value ): bool => is_string( $value ) && '' === \PerfLocale\Database\Repository\LanguageSlugInput::normalize( $value )['error'],
 						],
 						'locale'         => [
 							'required'          => true,
 							'type'              => 'string',
 							'sanitize_callback' => 'sanitize_text_field',
-							'validate_callback' => static function ( $value ): bool {
-								return is_string( $value ) && preg_match( '/^[a-z]{2,3}(_[A-Z]{2,3})?$/', (string) $value ) === 1;
-							},
+							// The form's rule on the value create_item() stores.
+							'validate_callback' => static fn( $value ): bool => is_string( $value ) && \PerfLocale\Database\Repository\LanguageWrites::locale_ok( sanitize_text_field( $value ) ),
 						],
+						// maxLength as LanguageWrites::FIELD_MAX (a literal: that class loads on writes only).
 						'name'           => [
 							'required'          => true,
 							'type'              => 'string',
+							'maxLength'         => 100,
 							'sanitize_callback' => 'sanitize_text_field',
-							'validate_callback' => static function ( $value ): bool {
-								return is_string( $value ) && strlen( trim( $value ) ) > 0;
+							'validate_callback' => static function ( $value, \WP_REST_Request $request, string $param ): bool|\WP_Error {
+								return is_string( $value ) && strlen( trim( $value ) ) > 0 ? rest_validate_request_arg( $value, $request, $param ) : false;
 							},
 						],
 						'native_name'    => [
 							'required'          => false,
 							'type'              => 'string',
+							'maxLength'         => 100,
 							'sanitize_callback' => 'sanitize_text_field',
+							'validate_callback' => 'rest_validate_request_arg',
 							'default'           => '',
 						],
 						'flag'           => [
 							'required'          => false,
 							'type'              => 'string',
+							'maxLength'         => 10,
 							'sanitize_callback' => 'sanitize_text_field',
+							'validate_callback' => 'rest_validate_request_arg',
 							'default'           => '',
 						],
 						'is_default'     => [
@@ -116,19 +120,26 @@ final class LanguagesController extends RestController {
 					'methods'             => \WP_REST_Server::EDITABLE,
 					'callback'            => [ $this, 'update_item' ],
 					'permission_callback' => [ $this, 'languages_permissions_check' ],
-					// Documentation only: update_item() sanitizes each field, and no strict numeric type keeps the accepted input shape.
+					// update_item() sanitizes each field; name, native name and flag are length-checked here, the rest is documentation
+					// (no strict numeric type keeps the accepted input shape).
 					'args'                => [
 						'name'           => [
-							'type'        => 'string',
-							'description' => __( 'Display name.', 'perflocale' ),
+							'type'              => 'string',
+							'maxLength'         => 100,
+							'validate_callback' => 'rest_validate_request_arg',
+							'description'       => __( 'Display name.', 'perflocale' ),
 						],
 						'native_name'    => [
-							'type'        => 'string',
-							'description' => __( 'Native display name.', 'perflocale' ),
+							'type'              => 'string',
+							'maxLength'         => 100,
+							'validate_callback' => 'rest_validate_request_arg',
+							'description'       => __( 'Native display name.', 'perflocale' ),
 						],
 						'flag'           => [
-							'type'        => 'string',
-							'description' => __( 'Flag code.', 'perflocale' ),
+							'type'              => 'string',
+							'maxLength'         => 10,
+							'validate_callback' => 'rest_validate_request_arg',
+							'description'       => __( 'Flag code.', 'perflocale' ),
 						],
 						'is_active'      => [
 							'description' => __( 'Whether the language is active.', 'perflocale' ),
@@ -242,10 +253,16 @@ final class LanguagesController extends RestController {
 		// The URL segment only: get_param() prefers a body or query `slug`, which could name another language.
 		$slug     = sanitize_key( $request->get_url_params()['slug'] ?? '' );
 		$repo     = $this->get_repo();
-		$language = $repo->find_by_slug( $slug );
+		$language = $repo->get_slug_map()[ $slug ] ?? null;
+		$language = is_object( $language ) ? $language : null;
 
-		// An inactive language is shown only to language managers, as the list route returns active ones only.
-		if ( ! $language || ( empty( $language->is_active ) && ! current_user_can( 'perflocale_manage_languages' ) ) ) {
+		// An inactive language is shown only to language managers, as the list route returns active ones only. Only they
+		// reach find_by_slug(), which caches a miss for a day: a visitor's made-up slug stores nothing.
+		if ( null === $language && current_user_can( 'perflocale_manage_languages' ) ) {
+			$language = $repo->find_by_slug( $slug );
+		}
+
+		if ( ! $language ) {
 			return $this->error( 'not_found', __( 'Language not found.', 'perflocale' ), 404 );
 		}
 
@@ -275,21 +292,39 @@ final class LanguagesController extends RestController {
 			);
 		}
 
-		$slug = sanitize_key( $request->get_param( 'slug' ) ?? '' );
+		$labels = [
+			'name'        => sanitize_text_field( $request->get_param( 'name' ) ?? '' ),
+			'native_name' => sanitize_text_field( $request->get_param( 'native_name' ) ?? '' ),
+			// Not sanitize_key(): it strips emoji flags. The arg and the repository already sanitize.
+			'flag'        => (string) ( $request->get_param( 'flag' ) ?? '' ),
+		];
+		$long   = \PerfLocale\Database\Repository\LanguageWrites::too_long( $labels );
 
-		// Both unique keys (slug, locale) are checked first, so a duplicate is a 409, not a failed INSERT's 500.
-		if ( $repo->find_by_slug( $slug ) ) {
-			return $this->error(
-				'slug_exists',
-				sprintf(
-					/* translators: %s: slug that already exists */
-					__( 'A language with the slug %s already exists. Each language must have a unique URL identifier.', 'perflocale' ),
-					$slug
-				),
-				409
-			);
+		if ( '' !== $long ) {
+			return $this->error( 'rest_invalid_param', \PerfLocale\Database\Repository\LanguageWrites::too_long_notice( $long ) );
 		}
 
+		// The slug through LanguageSlugInput (the args did too: a direct call gets the same rules); clashes are a 409.
+		$typed = $request->get_param( 'slug' );
+		$norm  = \PerfLocale\Database\Repository\LanguageSlugInput::normalize( is_string( $typed ) ? $typed : '' );
+
+		if ( '' !== $norm['error'] ) {
+			return $this->error( 'rest_invalid_param', \PerfLocale\Database\Repository\LanguageSlugInput::refusal( $locale ) );
+		}
+
+		$slug           = $norm['slug'];
+		[ $code, $why ] = \PerfLocale\Database\Repository\LanguageSlugInput::clash( $slug, 0, $repo );
+
+		// A failed page, post or term read is a retry (503), never a pass.
+		if ( 'lookup' === $code ) {
+			return $this->error( 'slug_unchecked', $why, 503 );
+		}
+
+		if ( '' !== $why ) {
+			return $this->error( 'duplicate' === $code ? 'slug_exists' : 'slug_reserved', $why, 409 );
+		}
+
+		// The other unique key: a duplicate is a 409, not a failed INSERT's 500.
 		if ( $repo->find_by_locale( $locale ) ) {
 			return $this->error(
 				'locale_exists',
@@ -314,13 +349,9 @@ final class LanguagesController extends RestController {
 		}
 
 		$id = $repo->insert(
-			[
+			$labels + [
 				'slug'           => $slug,
 				'locale'         => $locale,
-				'name'           => sanitize_text_field( $request->get_param( 'name' ) ?? '' ),
-				'native_name'    => sanitize_text_field( $request->get_param( 'native_name' ) ?? '' ),
-				// Not sanitize_key(): it strips emoji flags. The arg and the repository already sanitize.
-				'flag'           => (string) ( $request->get_param( 'flag' ) ?? '' ),
 				'is_active'      => $is_active,
 				// Explicit ltr/rtl wins; otherwise the locale decides, so an RTL language is not created left-to-right.
 				'text_direction' => in_array( $request->get_param( 'text_direction' ), [ 'ltr', 'rtl' ], true )
@@ -420,7 +451,22 @@ final class LanguagesController extends RestController {
 			}
 		}
 
+		if ( isset( $data['is_active'] ) && 0 === $data['is_active'] && ! empty( $language->is_default ) ) {
+			return $this->error( 'cannot_deactivate_default', __( 'Cannot deactivate the default language.', 'perflocale' ) );
+		}
+
+		$long = \PerfLocale\Database\Repository\LanguageWrites::too_long( $data );
+
+		if ( '' !== $long ) {
+			return $this->error( 'rest_invalid_param', \PerfLocale\Database\Repository\LanguageWrites::too_long_notice( $long ) );
+		}
+
 		$written = $repo->update( (int) $language->id, $data );
+
+		// Made the default between the read above and the write.
+		if ( ! $written && 'default_inactive' === \PerfLocale\Database\Repository\LanguageWrites::refused() ) {
+			return $this->error( 'cannot_deactivate_default', \PerfLocale\Database\Repository\LanguageWrites::refusal( 'default_inactive' ), 409 );
+		}
 
 		// update() is false on a failed write and on a PATCH with no recognised field (no SET clause): that no-op keeps its 200.
 		if ( $data !== [] && ! $written ) {

@@ -13,10 +13,14 @@ use PerfLocale\Automation\ChangeService;
 use PerfLocale\Automation\Policy;
 use PerfLocale\Automation\PostTarget;
 use PerfLocale\Concurrency\Lock;
+use PerfLocale\Database\CasOwner;
+use PerfLocale\Database\CasResult;
+use PerfLocale\Database\CasSeen;
 use PerfLocale\Database\Repository\PendingChangeRepository;
 use PerfLocale\Database\Repository\ResyncRepository;
 use PerfLocale\Enum\TranslationStatus;
 use PerfLocale\Helper;
+use PerfLocale\MachineTranslation\BuilderLayout;
 use PerfLocale\MachineTranslation\ContextSettings;
 use PerfLocale\MachineTranslation\KeywordList;
 use PerfLocale\MachineTranslation\TranslationService;
@@ -43,20 +47,8 @@ final class PairRunner {
 	/** The state kinds whose `complete` column says whether the sync left work for a person. */
 	private const HOW_WITH_COMPLETENESS = [ SyncRecorder::HOW_APPLIED, SyncRecorder::HOW_FILLED, SyncRecorder::HOW_UNCHANGED, SyncRecorder::HOW_BOOTSTRAP ];
 
-	/** Most revisions one pair reads in automatic_revision(). */
-	private const BASIS_REVISIONS = 500;
-
 	/** Joins a keyword-list field key and a keyword's position in a request index. */
 	private const LIST_PIECE = "\x1F";
-
-	/** Seconds one pair spends in automatic_revision(). */
-	private const BASIS_SECONDS = 2.0;
-
-	/** Revisions whose text sizes one statement of that walk reads. */
-	private const BASIS_PAGE = 20;
-
-	/** Bytes of revision text one read of that walk asks for (a larger revision is read on its own). */
-	private const BASIS_BATCH_BYTES = 1048576;
 
 	/**
 	 * Resync one pair; its kept machine outputs are settled once the outcome no longer needs them.
@@ -73,7 +65,7 @@ final class PairRunner {
 		];
 		$outcome = self::pair( $source_id, $language_id, $o, $kept );
 
-		UnitTranslator::settle( $kept, $outcome->status );
+		UnitTranslator::settle( $kept, $outcome->status, $outcome->reason );
 
 		return $outcome;
 	}
@@ -154,7 +146,7 @@ final class PairRunner {
 		}
 
 		// A per-post run that may clear a stale flag takes run()'s path.
-		if ( $o->per_post && ! $o->dry_run && 1 === $state['complete'] && SyncRecorder::QUALITY_REVISION !== $state['base_quality'] ) {
+		if ( $o->per_post && ! $o->dry_run && 1 === $state['complete'] && SyncRecorder::settles( $state['base_quality'] ) ) {
 			return null;
 		}
 
@@ -285,7 +277,7 @@ final class PairRunner {
 			$field_drift = ! $same && $fields_scoped && null !== $base_keys;
 
 			if ( $same ) {
-				if ( $o->per_post && ! $o->dry_run && 1 === $narrow['complete'] && SyncRecorder::QUALITY_REVISION !== $narrow['base_quality']
+				if ( $o->per_post && ! $o->dry_run && ! $o->record_only && ! $o->start_now && 1 === $narrow['complete'] && SyncRecorder::settles( $narrow['base_quality'] )
 					&& TranslationStatus::NeedsUpdate->value === ( $group_repo->get_link_state( $translation_id, $language_id )['status'] ?? '' )
 				) {
 					self::clear_stale_flag( $translation_id, $language_id, $source_id, $source_hash, StateHash::legacy_post( $source->post_title, $source->post_content, $source->post_excerpt ), $fields_scoped ? (array) $base_keys : [], $narrow, $import_generation );
@@ -297,6 +289,14 @@ final class PairRunner {
 
 				return new Outcome( $outdated ? 'outdated' : 'unchanged', 'recorded', $translation_id );
 			}
+		}
+
+		// A page builder's copy in post_content is not resynced: the layout is updated in the builder.
+		$builder = BuilderLayout::owner( $source_id );
+		$builder = '' === $builder ? BuilderLayout::owner( $translation_id ) : $builder;
+
+		if ( '' !== $builder ) {
+			return new Outcome( 'unsupported', BuilderLayout::RESYNC_REASON . $builder, $translation_id );
 		}
 
 		$keys = $fields_scoped ? self::pair_keys( $source, $translation_id ) : [];
@@ -317,7 +317,8 @@ final class PairRunner {
 		$link_status   = $group_repo->get_link_state( $translation_id, $language_id )['status'] ?? '';
 
 		// Step 5: an identical proposal already held.
-		$options_hash = $o->options_hash( self::hash_context( $o ) );
+		$thresholds   = ResyncSettings::pair_thresholds( $o->threshold, ResyncSettings::match_threshold( $plugin->settings() ), $source, $default_slug, $target_slug, $keys );
+		$options_hash = $o->options_hash( self::hash_context( $o ), $thresholds );
 		$pending_repo = new PendingChangeRepository();
 		$pending      = $pending_repo->pending_narrow_for_target( 'post', $translation_id, $language_id );
 
@@ -326,30 +327,42 @@ final class PairRunner {
 		}
 
 		// Step 6: the state and its base. An unusable state keeps its person marks; an oversized base is refused
-		// as the engine refuses a pair that would not fit.
-		$row       = null;
-		$too_large = false;
-		$valid     = SyncRecorder::valid_state( $translation_id, $source_id, $language_id, $translation, $row, $o->post_bound, $too_large );
+		// as the engine refuses a pair that would not fit; a failed read is busy, never "no state".
+		$row         = null;
+		$too_large   = false;
+		$read_failed = false;
+		$valid       = SyncRecorder::valid_state( $translation_id, $source_id, $language_id, $translation, $row, $o->post_bound, $too_large, $read_failed );
 
 		if ( $too_large ) {
 			return new Outcome( 'unsupported', 'base: ' . Engine::ERROR_MEMORY, $translation_id );
 		}
 
-		$heuristic = false;
-		$prev_base = 0;
-		$block_map = [];
-		$owned     = [];
-		$unknown   = [];
+		if ( $read_failed ) {
+			return new Outcome( 'busy', 'base_read', $translation_id );
+		}
+
+		$heuristic  = false;
+		$prev_base  = 0;
+		$other_base = true;
+		$owned      = [];
+		$unknown    = [];
 
 		// Open work a write left stays open until a person changes the translation or approves a change.
 		$newest      = false;
 		$open_before = self::open_before( $row, $narrow, $read, $keys, $translation_id, $language_id, $newest );
 
-		if ( null === $valid ) {
-			$block_map = null === $row ? [] : PersonBlocks::carry( PendingChangeRepository::decode( $row['block_map'] ) );
-			$carried   = $block_map;
+		$state_only = $o->record_only || $o->start_now;
 
+		// Marks read before the lock only add: each recording proves the live text again under the lock.
+		$carried = OwnershipProof::carried( $row );
+
+		if ( null === $valid ) {
 			if ( TranslationStatus::NeedsUpdate->value !== $link_status ) {
+				// A record-only run never replaces a state row, even an unusable one.
+				if ( $o->record_only && null !== $row ) {
+					return new Outcome( 'skipped', 'has_state', $translation_id );
+				}
+
 				if ( $o->dry_run ) {
 					return new Outcome( 'confirmed', '', $translation_id );
 				}
@@ -360,18 +373,16 @@ final class PairRunner {
 					$read,
 					$keys,
 					$import_generation,
-					static function ( \WP_Post $post ) use ( $source, $language_id, $translation_id, $carried ): Outcome {
-						if ( SyncRecorder::confirm( $post, $source, $language_id, $carried ) <= 0 ) {
-							return new Outcome( 'failed', 'state', $translation_id );
-						}
-
-						return new Outcome( 'confirmed', '', $translation_id );
-					}
+					self::state_guard( $translation_id, $row, self::state_write( 'confirm', $source, $language_id, $translation_id, $carried ), $language_id )
 				);
 			}
 
-			$read_failed = false;
-			$revision    = SyncRecorder::bootstrap_base( $translation, $source, $o->post_bound, $too_large, $read_failed );
+			// An Outdated pair gets no record from a record-only run: it would hide the change.
+			if ( $o->record_only && ! $o->start_now ) {
+				return new Outcome( 'outdated', 'record_only', $translation_id );
+			}
+
+			$revision = SyncRecorder::bootstrap_base( $translation, $source, $o->post_bound, $too_large, $read_failed );
 
 			if ( $too_large ) {
 				return new Outcome( 'unsupported', 'base: ' . Engine::ERROR_MEMORY, $translation_id );
@@ -379,6 +390,17 @@ final class PairRunner {
 
 			if ( $read_failed ) {
 				return new Outcome( 'busy', 'base_read', $translation_id );
+			}
+
+			if ( null === $revision && $o->start_now && ! $o->dry_run ) {
+				return self::recorded(
+					$translation_id,
+					$language_id,
+					$read,
+					$keys,
+					$import_generation,
+					self::state_guard( $translation_id, $row, self::state_write( 'start', $source, $language_id, $translation_id, $carried ), $language_id )
+				);
 			}
 
 			if ( null === $revision ) {
@@ -397,14 +419,13 @@ final class PairRunner {
 					$read,
 					$keys,
 					$import_generation,
-					static function ( \WP_Post $post ) use ( $source, $language_id, $revision, $translation_id, $carried ): Outcome {
-						if ( SyncRecorder::bootstrap( $post, $source, $language_id, $revision, $carried ) <= 0 ) {
-							return new Outcome( 'failed', 'state', $translation_id );
-						}
-
-						return new Outcome( 'outdated', 'bootstrap', $translation_id );
-					}
+					self::state_guard( $translation_id, $row, self::state_write( 'bootstrap', $source, $language_id, $translation_id, $carried, $revision ), $language_id )
 				);
+			}
+
+			// A revision to compare with exists: only a resync may use it.
+			if ( $state_only ) {
+				return new Outcome( 'has_base', 'revision', $translation_id );
 			}
 
 			$base_id = $o->dry_run ? 0 : SyncRecorder::revision_base( $source_id, $revision );
@@ -424,6 +445,10 @@ final class PairRunner {
 				'values'  => [],
 			];
 		} else {
+			if ( $state_only ) {
+				return new Outcome( 'has_base', 'state', $translation_id );
+			}
+
 			$state      = $valid['state'];
 			$document   = $valid['document'];
 			$base_id    = $state['base_id'];
@@ -431,12 +456,16 @@ final class PairRunner {
 			$quality    = $state['base_quality'];
 			$heuristic  = SyncRecorder::QUALITY_REVISION === $quality;
 			$base_known = '' !== $valid['base']['fields_hash'];
-			$block_map  = PendingChangeRepository::decode( $state['block_map'] );
+			$other_base = false;
 			$owned      = self::string_map( PendingChangeRepository::decode( $state['fields_owned'] ) );
 			$unknown    = Scalar::strings( PendingChangeRepository::decode( $state['fields_unknown'] ) );
 
 			if ( $read['hash'] !== $state['translation_hash'] ) {
-				$rebased = SyncRecorder::rebase( $state, $document, $translation, $source, $o->dry_run );
+				$rebased = SyncRecorder::rebase( $state, $document, $translation, $source, $o->dry_run, $o->post_bound, $read_failed );
+
+				if ( $read_failed ) {
+					return new Outcome( 'busy', 'base_read', $translation_id );
+				}
 
 				if ( 'revision' === $rebased['winner'] ) {
 					$document   = $rebased['document'];
@@ -444,7 +473,7 @@ final class PairRunner {
 					$quality    = $rebased['quality'];
 					$heuristic  = true;
 					$base_known = false;
-					$block_map  = PersonBlocks::carry( $block_map );
+					$other_base = true;
 					$owned      = [];
 					$unknown    = [];
 
@@ -459,13 +488,7 @@ final class PairRunner {
 							$read,
 							$keys,
 							$import_generation,
-							static function ( \WP_Post $post ) use ( $source, $language_id, $translation_id, $block_map ): Outcome {
-								if ( SyncRecorder::confirm( $post, $source, $language_id, $block_map ) <= 0 ) {
-									return new Outcome( 'failed', 'state', $translation_id );
-								}
-
-								return new Outcome( 'confirmed', 'rebase', $translation_id );
-							}
+							self::state_guard( $translation_id, $row, self::state_write( 'rebase', $source, $language_id, $translation_id, $carried ), $language_id )
 						);
 					}
 				}
@@ -485,48 +508,81 @@ final class PairRunner {
 		// A base key off the list whose value moved no proposal can show: a no-op must not settle it in a new base.
 		$left_moved = $fields_scoped && FieldDrift::left_moved( Scalar::strings( $document['keys'] ), $base_values, $keys, $source_id );
 
+		// A failed meta read would read no seed-cleared key and refill one a person cleared.
+		if ( ! PostTarget::meta_primed( [ $translation_id ] ) ) {
+			return new Outcome( 'busy', 'meta_read', $translation_id );
+		}
+
 		// Step 7: the engine.
 		$engine_options = [
-			'keep_exceptions' => $o->keep_exceptions,
-			'threshold'       => $o->threshold,
-			'block_map'       => $block_map,
-			'post_type'       => $source->post_type,
-			'segment'         => [
+			'keep_exceptions'   => $o->keep_exceptions,
+			'threshold'         => $thresholds['content'],
+			'role_thresholds'   => [
+				Keys::ROLE_TITLE   => $thresholds['title'],
+				Keys::ROLE_EXCERPT => $thresholds['excerpt'],
+			],
+			'fields_thresholds' => $thresholds['meta'],
+			'block_map'         => [],
+			'anchor_map'        => $other_base ? [] : OwnershipProof::anchors( $row, $language_id ),
+			'post_type'         => $source->post_type,
+			'segment'           => [
 				'post_type'                      => $source->post_type,
 				Segmenter::OPTION_PATTERN_MARKED => PatternMarks::resolver( $language_id ),
 			],
-			'fields_owned'    => $owned,
-			'fields_unknown'  => $unknown,
-			'fields_absent'   => $absent,
-			'seed_cleared'    => ContentSync::seed_cleared_keys( $translation_id ),
-			'base_known'      => $base_known,
+			'fields_owned'      => $owned,
+			'fields_unknown'    => $unknown,
+			'fields_absent'     => $absent,
+			'seed_cleared'      => ContentSync::seed_cleared_keys( $translation_id ),
+			'base_known'        => $base_known,
 		];
 
-		$prepared = Engine::prepare(
-			[
-				'content' => $document['content'],
-				'title'   => $document['title'],
-				'excerpt' => $document['excerpt'],
-				'fields'  => $base_values,
-			],
-			[
-				'content' => $translation->post_content,
-				'title'   => $translation->post_title,
-				'excerpt' => $translation->post_excerpt,
-				'fields'  => $read['fields'],
-			],
-			[
-				'content' => $source->post_content,
-				'title'   => $source->post_title,
-				'excerpt' => $source->post_excerpt,
-				'fields'  => $source_values,
-			],
-			$engine_options
-		);
+		$base_doc   = [
+			'content' => $document['content'],
+			'title'   => $document['title'],
+			'excerpt' => $document['excerpt'],
+			'fields'  => $base_values,
+		];
+		$live_doc   = [
+			'content' => $translation->post_content,
+			'title'   => $translation->post_title,
+			'excerpt' => $translation->post_excerpt,
+			'fields'  => $read['fields'],
+		];
+		$source_doc = [
+			'content' => $source->post_content,
+			'title'   => $source->post_title,
+			'excerpt' => $source->post_excerpt,
+			'fields'  => $source_values,
+		];
+		$prepared   = Engine::prepare( $base_doc, $live_doc, $source_doc, $engine_options );
 
 		if ( $prepared instanceof Proposal ) {
 			return new Outcome( 'unsupported', $prepared->reason, $translation_id );
 		}
+
+		// The one ownership decision, for every pair whatever HumanEdit says; a failed history read is busy.
+		$proof = OwnershipProof::prove(
+			$row,
+			$language_id,
+			[ 'seg' => $prepared->seg_t, 'hash' => $read['hash'] ] + OwnershipProof::live( $translation, $source ),
+			OwnershipProof::history( $translation_id )
+		);
+
+		if ( Proof::FAILED === $proof->status ) {
+			return new Outcome( 'busy', 'revision_read', $translation_id );
+		}
+
+		// Anchors only under a PROVEN proof: align again without them (the first Prepared released first, for memory).
+		if ( Proof::PROVEN !== $proof->status && [] !== $engine_options['anchor_map'] ) {
+			$prepared = null;
+			$prepared = Engine::prepare( $base_doc, $live_doc, $source_doc, [ 'anchor_map' => [] ] + $engine_options );
+
+			if ( $prepared instanceof Proposal ) {
+				return new Outcome( 'unsupported', $prepared->reason, $translation_id );
+			}
+		}
+
+		$prepared = $prepared->with_block_map( $proof->engine_map( $other_base ) );
 
 		// Step 8: a proposal a person rejected or undone (query mode).
 		if ( $o->query_mode ) {
@@ -553,20 +609,11 @@ final class PairRunner {
 				return new Outcome( 'mt_unavailable', 'password_protected', $translation_id, 0, '', [], [], 0, 0, 'password_protected' );
 			}
 
-			$requests = [];
-
-			foreach ( $prepared->units_needing_text() as $unit ) {
-				$requests[] = [
-					'index'  => $unit['index'],
-					'text'   => $unit['text'],
-					'format' => $unit['format'],
-				];
-			}
-
-			// Least trust: a field of a post an author or last editor without unfiltered_html wrote is sent as such a
-			// user may store it, so no machine output keeps its markup.
+			// Least trust: a unit or field of a post an author or last editor without unfiltered_html wrote is sent as
+			// such a user may store it, so no machine output keeps its markup.
 			require_once __DIR__ . '/../Translation/SourceTrust.php';
-			$least = ! \PerfLocale\Translation\SourceTrust::trusted( (int) $source->ID );
+			$least    = ! \PerfLocale\Translation\SourceTrust::trusted( (int) $source->ID );
+			$requests = UnitTranslator::unit_requests( $prepared, ! $least );
 
 			foreach ( $prepared->fields_needing_text() as $field ) {
 				$format        = self::field_format( $field['key'], $source );
@@ -632,16 +679,35 @@ final class PairRunner {
 					$refused = $reuse['rejected'];
 
 					if ( [] !== $reuse['pending'] ) {
+						// Every request asks the password policy again: a source protected meanwhile sends no more.
+						$ungate = \PerfLocale\MachineTranslation\SendGate::open( \PerfLocale\MachineTranslation\SendOrigin::post( (int) $source->ID, 'resync' ) );
+
 						try {
 							$result = ( new UnitTranslator() )->translate( $service, $reuse['pending'], $default_slug, $target_slug, $o->before_request, UnitTranslator::checkpoint( $store_key, $version, $requests, $reuse, $kept ) );
 						} catch ( \PerfLocale\Concurrency\BreakerOpenException $e ) {
 							ChangeService::log( sprintf( 'machine translation of translation %d stopped: the provider is unavailable (%s)', $translation_id, $e->getMessage() ) );
 
-							return new Outcome( 'failed', 'provider_unavailable', $translation_id );
+							return Outcome::provider_wait( $e, $translation_id ) ?? new Outcome( 'failed', 'provider_unavailable', $translation_id );
 						} catch ( \Throwable $e ) {
+							// A provider or pacing wait in a job: nothing written, the kept outputs wait for the retry.
+							$wait = Outcome::provider_wait( $e, $translation_id );
+
+							if ( null !== $wait ) {
+								ChangeService::log( sprintf( 'machine translation of translation %d waits: %s', $translation_id, $e->getMessage() ) );
+
+								return $wait;
+							}
+
+							// Protected since the check above: as that check, nothing written.
+							if ( TranslationService::WITHHELD === $e->getCode() && TranslationService::password_protected_skip_message() === $e->getMessage() ) {
+								return new Outcome( 'mt_unavailable', 'password_protected', $translation_id, 0, '', [], [], 0, 0, 'password_protected' );
+							}
+
 							ChangeService::log( sprintf( 'machine translation of translation %d failed: %s', $translation_id, $e->getMessage() ) );
 
 							return new Outcome( 'failed', 'provider', $translation_id, 0, '', [], [], $chars );
+						} finally {
+							$ungate();
 						}
 
 						$outputs     = $outputs + $result['texts'];
@@ -678,10 +744,12 @@ final class PairRunner {
 			}
 		}
 
-		// Step 10: compose and verify. The person-edit check is read once here; a dry run reads nothing.
-		$person_edited                          = ! $o->dry_run && ( false === $newest ? HumanEdit::since_last_automatic_write( $translation_id, $language_id, $read ) : HumanEdit::since( $newest, $read ) );
-		[ $blocks_edited, $automatic, $unread ] = $person_edited ? self::person_basis( $translation_id, $block_map, $row, Scalar::str( $read['hash'] ) ) : [ false, null, false ];
-		$proposal                               = Engine::complete( $prepared, $texts, $field_texts, $blocks_edited, $automatic, $verbatim );
+		// Step 10: compose and verify. HumanEdit feeds only edited_since; a dry run reads nothing.
+		$person_edited = ! $o->dry_run && ( false === $newest ? HumanEdit::since_last_automatic_write( $translation_id, $language_id, $read ) : HumanEdit::since( $newest, $read ) );
+		$unread        = $proof->unread;
+
+		[ $blocks_edited, $automatic, $sticky, $part_marks ] = $proof->for_engine( $other_base );
+		$proposal = Engine::complete( $prepared, $texts, $field_texts, $blocks_edited, $automatic, $verbatim, $sticky, $part_marks );
 
 		if ( Proposal::STATUS_PROPOSAL !== $proposal->status ) {
 			return new Outcome( $proposal->status, $proposal->reason, $translation_id );
@@ -705,10 +773,12 @@ final class PairRunner {
 			$flags[] = 'protected_source';
 		}
 
+		// An unplaced change is no no-op: the held row is the person's way out (Keep).
 		$noop = $proposal->content === $translation->post_content
 			&& $proposal->title === $translation->post_title
 			&& $proposal->excerpt === $translation->post_excerpt
-			&& [] === $proposal->fields;
+			&& [] === $proposal->fields
+			&& 0 === Scalar::int( $proposal->counts['unplaced'] ?? 0 );
 
 		if ( $o->dry_run ) {
 			return self::dry_outcome( $translation_id, $proposal, $noop, $dry_units, $mt_chars, self::flag_list( $flags ), $field_drift || TranslationStatus::NeedsUpdate->value === $link_status, $open_before );
@@ -724,14 +794,19 @@ final class PairRunner {
 				$keys,
 				$import_generation,
 				/**
-				 * The no-op's state write on the read under the lock.
+				 * The no-op's state write on the read under the lock, only over the state row the proposal came from.
 				 *
 				 * @param \WP_Post             $post  The translation as read under the lock.
 				 * @param array<string, mixed> $again The read under the lock.
 				 * @phpstan-param LiveRead $again
 				 */
-				static function ( \WP_Post $post, array $again ) use ( $source, $language_id, $keys, $source_values, $source_hash, $proposal, $quality, $prev_base, $owned, $noop_flags, $link_status, $open_before, $field_drift, $left_moved ): Outcome {
-					return self::record_noop( $post, $source, $language_id, $again, $keys, $source_values, $source_hash, $proposal, $quality, $prev_base, $owned, $noop_flags, TranslationStatus::NeedsUpdate->value === $link_status, $open_before, $field_drift || $left_moved ? $link_status : null, $left_moved );
+				static function ( \WP_Post $post, array $again ) use ( $source, $language_id, $translation_id, $row, $keys, $source_values, $source_hash, $proposal, $quality, $prev_base, $owned, $noop_flags, $link_status, $open_before, $field_drift, $left_moved ): Outcome {
+					return self::state_guard(
+						$translation_id,
+						$row,
+						static fn ( \WP_Post $translation, array $cas ): Outcome => self::record_noop( $translation, $source, $language_id, $again, $keys, $source_values, $source_hash, $proposal, $quality, $prev_base, $owned, $noop_flags, TranslationStatus::NeedsUpdate->value === $link_status, $open_before, $field_drift || $left_moved ? $link_status : null, $left_moved, $cas ),
+						$language_id
+					)( $post );
 				}
 			);
 		}
@@ -795,7 +870,7 @@ final class PairRunner {
 				'user_id'        => get_current_user_id(),
 				'actor'          => Policy::current_actor(),
 				'flags'          => $flags,
-				'parts'          => $prepared->parts( $texts, $field_texts, $proposal->person_units ),
+				'parts'          => $prepared->parts( $texts, $field_texts, $proposal->person_units, $proposal->person_removed ),
 				'mt_chars'       => $mt_chars,
 				'open_before'    => $open_before,
 			]
@@ -805,8 +880,9 @@ final class PairRunner {
 		$payload = $built['payload'];
 		$facts   = Policy::facts_of( $built['summary'], $flags );
 
-		$facts['edited_since'] = $edited;
-		$facts['person_block'] = $proposal->person_changed > 0 && self::protects_person_blocks( $plugin->settings(), $translation_id, $source_id, $language_id );
+		$wins                  = ( $edited || $proposal->person_changed > 0 ) && self::source_wins( $plugin->settings(), $translation_id, $source_id, $language_id );
+		$facts['edited_since'] = $edited && ! $wins;
+		$facts['person_block'] = ! $wins && $proposal->person_changed > 0 && self::protects_person_blocks( $plugin->settings(), $translation_id, $source_id, $language_id );
 
 		$decided            = Policy::decide( $change, [ 'trigger' => $o->trigger ], $facts );
 		$change['decision'] = $decided['decision'];
@@ -815,7 +891,7 @@ final class PairRunner {
 		$counts             = self::int_map( $built['summary'] );
 
 		if ( Policy::REVIEW === $decided['decision'] ) {
-			return self::hold( $change, $translation_id, $decided['reason'], $counts, $flags, $mt_chars, $mt_requests, $import_generation );
+			return self::hold( $change, $translation_id, $decided['reason'], $counts, $flags, $mt_chars, $mt_requests, $import_generation, $row );
 		}
 
 		$applied = ChangeService::apply(
@@ -824,6 +900,8 @@ final class PairRunner {
 			[
 				'ignore_own_lock'   => $o->ignore_own_lock,
 				'import_generation' => $import_generation,
+				'source_wins'       => $wins,
+				'state'             => $row,
 			]
 		);
 
@@ -839,7 +917,7 @@ final class PairRunner {
 				$change['decision'] = Policy::REVIEW;
 				$change['reason']   = $applied['reason'];
 
-				return self::hold( $change, $translation_id, $applied['reason'], $counts, $flags, $mt_chars, $mt_requests, $import_generation );
+				return self::hold( $change, $translation_id, $applied['reason'], $counts, $flags, $mt_chars, $mt_requests, $import_generation, $row );
 
 			case 'forbidden':
 				return new Outcome( 'forbidden', '', $translation_id );
@@ -850,129 +928,6 @@ final class PairRunner {
 			default:
 				return new Outcome( $applied['status'], $applied['reason'], $translation_id, 0, $decided['decision'], $counts, $flags, $mt_chars, $mt_requests );
 		}
-	}
-
-	/**
-	 * How a person-edited translation's blocks are judged: whether a differing block is a person's, the parts the
-	 * last automatic write left (from its revision; null: every block is a person's), and whether the walk's
-	 * budget stopped early (so null may hide an unread revision).
-	 *
-	 * @param int                            $translation_id The translation.
-	 * @param array<mixed>                   $block_map      The block map the run uses.
-	 * @param array<string, int|string>|null $row            The state row as stored; null when there is none.
-	 * @param string                         $live_hash      The live translation's hash.
-	 * @return array{bool, array<string, true>|null, bool}
-	 */
-	private static function person_basis( int $translation_id, array $block_map, ?array $row, string $live_hash ): array {
-		$recorded = Scalar::str( $row['translation_hash'] ?? '' );
-		$basis    = PersonBlocks::basis( $block_map, Scalar::str( $row['how'] ?? '' ), $recorded, $live_hash );
-
-		if ( PersonBlocks::BASIS_LIVE === $basis ) {
-			return [ false, null, false ];
-		}
-
-		if ( PersonBlocks::BASIS_REVISION !== $basis ) {
-			return [ true, null, false ];
-		}
-
-		[ $content, $unread ] = self::automatic_revision( $translation_id, $recorded, microtime( true ) + self::BASIS_SECONDS, self::BASIS_REVISIONS );
-
-		return [ true, null === $content ? null : PersonBlocks::owns( $content ), $unread ];
-	}
-
-	/**
-	 * The content of the translation's revision with the recorded hash, walked newest first in size-bounded reads.
-	 * No index gives that order, so ids are sorted without reading text; no revision enters the object cache.
-	 *
-	 * @param int    $translation_id The translation.
-	 * @param string $recorded       The hash the last automatic write recorded.
-	 * @param float  $deadline       Unix time with microseconds after which no further read starts.
-	 * @param int    $max            The most revisions read.
-	 * @return array{0: string|null, 1: bool} The matching content (null: none read), and whether the budget stopped the walk early.
-	 */
-	private static function automatic_revision( int $translation_id, string $recorded, float $deadline, int $max ): array {
-		global $wpdb;
-
-		if ( ! $wpdb instanceof \wpdb || $max < 1 ) {
-			return [ null, false ];
-		}
-
-		// phpcs:disable WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, PluginCheck.Security.DirectDB.UnescapedDBParameter -- The posts table is bound with %i and each id list is built of %d placeholders; a revision read here must not enter the object cache.
-		$ids   = array_map(
-			[ Scalar::class, 'int' ],
-			(array) $wpdb->get_col(
-				$wpdb->prepare(
-					'SELECT ID FROM %i USE INDEX FOR ORDER BY () WHERE post_parent = %d AND post_type = %s AND post_status = %s ORDER BY ID DESC LIMIT %d',
-					$wpdb->posts,
-					$translation_id,
-					'revision',
-					'inherit',
-					$max + 1
-				)
-			)
-		);
-		$older = count( $ids ) > $max;
-		$read  = 0;
-
-		foreach ( array_chunk( array_slice( $ids, 0, $max ), self::BASIS_PAGE ) as $chunk ) {
-			if ( $read > 0 && microtime( true ) >= $deadline ) {
-				return [ null, true ];
-			}
-
-			$sizes = [];
-
-			// phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared -- bytes_sql() is one of two fixed strings.
-			foreach ( (array) $wpdb->get_results( $wpdb->prepare( 'SELECT p.ID, ' . PostReads::bytes_sql() . ' AS bytes FROM %i p WHERE p.ID IN (' . implode( ', ', array_fill( 0, count( $chunk ), '%d' ) ) . ')', array_merge( [ $wpdb->posts ], $chunk ) ), ARRAY_A ) as $row ) {
-				$sizes[ Scalar::int( $row['ID'] ?? 0 ) ] = Scalar::int( $row['bytes'] ?? 0 );
-			}
-
-			$batches = [];
-			$batch   = [];
-			$bytes   = 0;
-
-			foreach ( $chunk as $id ) {
-				$size = $sizes[ $id ] ?? 0;
-
-				if ( [] !== $batch && $bytes + $size > self::BASIS_BATCH_BYTES ) {
-					$batches[] = $batch;
-					$batch     = [];
-					$bytes     = 0;
-				}
-
-				$batch[] = $id;
-				$bytes  += $size;
-			}
-
-			$batches[] = $batch;
-
-			foreach ( $batches as $batch ) {
-				if ( $read > 0 && microtime( true ) >= $deadline ) {
-					return [ null, true ];
-				}
-
-				$read     += count( $batch );
-				$revisions = $wpdb->get_results(
-					$wpdb->prepare(
-						'SELECT ID, post_title, post_content, post_excerpt FROM %i WHERE ID IN (' . implode( ', ', array_fill( 0, count( $batch ), '%d' ) ) . ') ORDER BY ID DESC',
-						array_merge( [ $wpdb->posts ], $batch )
-					),
-					ARRAY_A
-				);
-
-				foreach ( is_array( $revisions ) ? $revisions : [] as $revision ) {
-					$content = Scalar::str( $revision['post_content'] ?? '' );
-
-					if ( Store::content_hash( Scalar::str( $revision['post_title'] ?? '' ), $content, Scalar::str( $revision['post_excerpt'] ?? '' ) ) === $recorded ) {
-						return [ $content, false ];
-					}
-				}
-
-				unset( $revisions, $revision, $content );
-			}
-		}
-		// phpcs:enable WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, PluginCheck.Security.DirectDB.UnescapedDBParameter
-
-		return [ null, $older ];
 	}
 
 	/**
@@ -1003,6 +958,28 @@ final class PairRunner {
 		$filtered = apply_filters( 'perflocale/resync/protect_person_blocks', $protect, $translation_id, $source_id, $language_id );
 
 		return $protect || true === $filtered;
+	}
+
+	/**
+	 * Whether "Never hold" lets the source replace a person's edits: the setting, a run a signed-in user started (no
+	 * user, WP-Cron or WP-CLI keep the default's holds), and no `protect_person_blocks` filter asking to hold.
+	 *
+	 * @param Settings $settings       The settings.
+	 * @param int      $translation_id The translation.
+	 * @param int      $source_id      The source.
+	 * @param int      $language_id    The translation's language.
+	 * @return bool
+	 */
+	public static function source_wins( Settings $settings, int $translation_id, int $source_id, int $language_id ): bool {
+		if ( ResyncSettings::PERSON_BLOCKS_NEVER !== ResyncSettings::person_blocks( $settings ) ) {
+			return false;
+		}
+
+		if ( get_current_user_id() <= 0 || Policy::ACTOR_USER !== Policy::current_actor() ) {
+			return false;
+		}
+
+		return ! self::protects_person_blocks( $settings, $translation_id, $source_id, $language_id );
 	}
 
 	/**
@@ -1150,6 +1127,109 @@ final class PairRunner {
 	}
 
 	/**
+	 * A state write that runs only over the state row the pair read: the row observed under the lock must equal it in
+	 * every column (id and the second-resolution synced_at alone miss a same-second write), then RowCas guards each byte.
+	 *
+	 * @param int                            $translation_id Translation id.
+	 * @param array<string, int|string>|null $row            The state row the pair read, null when none.
+	 * @phpstan-param StateRow|null $row
+	 * @param callable                       $record         The write, given the translation as read again, the owner and the observed row.
+	 * @phpstan-param callable(\WP_Post, array{0: CasOwner, 1: CasSeen|null}): Outcome $record
+	 * @param int                            $language_id    Language id (the target lock recorded() holds).
+	 * @return callable
+	 * @phpstan-return callable(\WP_Post): Outcome
+	 */
+	private static function state_guard( int $translation_id, ?array $row, callable $record, int $language_id ): callable {
+		return static function ( \WP_Post $post ) use ( $translation_id, $row, $record, $language_id ): Outcome {
+			$seen = ( new ResyncRepository() )->observe_state( $translation_id );
+
+			// A failed read never grants the write; a row recorded since the pair's read is never replaced.
+			if ( false === $seen ) {
+				return new Outcome( 'busy', 'state_read', $translation_id );
+			}
+
+			// An open intent is a writer at work or its crash record: the reconciler settles it first.
+			if ( null !== $seen && '' !== Scalar::str( $seen->value( 'intent' ) ) ) {
+				return new Outcome( 'busy', 'intent', $translation_id );
+			}
+
+			if ( ( null === $seen ? null : ResyncRepository::seen_state( $seen ) ) !== $row ) {
+				return new Outcome( 'stale', 'state', $translation_id );
+			}
+
+			return $record( $post, [ CasOwner::target( ChangeService::lock_name( 'post', $translation_id, $language_id ), ChangeService::target_lock_ttl() ), $seen ] );
+		};
+	}
+
+	/**
+	 * The state-only write of a confirm (also after a rebase), a "Start from now" or a bootstrap, through RowCas over
+	 * the row state_guard() observed.
+	 *
+	 * @param string                         $kind           confirm | rebase | start | bootstrap.
+	 * @param \WP_Post                       $source         Source.
+	 * @param int                            $language_id    Language id.
+	 * @param int                            $translation_id Translation id.
+	 * @param array<int, array<int, string>> $carried        Marks read before the lock.
+	 * @phpstan-param list<list<string>> $carried
+	 * @param array<string, int|string>|null $revision       The bootstrap revision (bootstrap only).
+	 * @phpstan-param array{revision_id: int, hash: string, title: string, content: string, excerpt: string}|null $revision
+	 * @return callable
+	 * @phpstan-return callable(\WP_Post, array{0: CasOwner, 1: CasSeen|null}): Outcome
+	 */
+	private static function state_write( string $kind, \WP_Post $source, int $language_id, int $translation_id, array $carried, ?array $revision = null ): callable {
+		/**
+		 * The state write over the observed row.
+		 *
+		 * @param \WP_Post           $post The translation as read under the lock.
+		 * @param array<int, object> $cas  Owner and observed row.
+		 * @phpstan-param array{0: CasOwner, 1: CasSeen|null} $cas
+		 */
+		return static function ( \WP_Post $post, array $cas ) use ( $kind, $source, $language_id, $translation_id, $carried, $revision ): Outcome {
+			$done = match ( $kind ) {
+				'confirm' => new Outcome( 'confirmed', '', $translation_id ),
+				'rebase'  => new Outcome( 'confirmed', 'rebase', $translation_id ),
+				'start'   => new Outcome( 'started', '', $translation_id ),
+				default   => new Outcome( 'outdated', 'bootstrap', $translation_id ),
+			};
+
+			/**
+			 * The renewed target lock and the row state_guard() observed.
+			 *
+			 * @var CasOwner     $owner
+			 * @var CasSeen|null $seen
+			 */
+			[ $owner, $seen ] = $cas;
+
+			$res = match ( true ) {
+				'confirm' === $kind, 'rebase' === $kind => SyncRecorder::confirm_cas( $owner, $seen, $post, $source, $language_id, $carried ),
+				'start' === $kind                       => SyncRecorder::start_from_now_cas( $owner, $seen, $post, $source, $language_id, $carried ),
+				null !== $revision                      => SyncRecorder::bootstrap_cas( $owner, $seen, $post, $source, $language_id, $revision, $carried ),
+				default                                 => new CasResult( CasResult::REFUSED, 'revision' ),
+			};
+
+			return self::cas_outcome( $res, $done, $translation_id );
+		};
+	}
+
+	/**
+	 * The outcome of a guarded state write: a lost lock or an unproven answer is busy, a row changed since is stale, a
+	 * rejected statement (or a refused call) failed.
+	 *
+	 * @param CasResult $res            The write's answer.
+	 * @param Outcome   $done           The outcome when it landed.
+	 * @param int       $translation_id Translation id.
+	 * @return Outcome
+	 */
+	private static function cas_outcome( CasResult $res, Outcome $done, int $translation_id ): Outcome {
+		return match ( $res->status ) {
+			CasResult::DONE                                             => $done,
+			CasResult::NOT_OWNER, CasResult::UNKNOWN, CasResult::MISSED => new Outcome( 'busy', 'state', $translation_id ),
+			CasResult::CHANGED                                          => new Outcome( 'stale', 'state', $translation_id ),
+			default                                                     => new Outcome( 'failed', 'state', $translation_id ),
+		};
+	}
+
+	/**
 	 * Keys at stake that both posts have no row for, from meta loads checked for errors (null alone may be
 	 * several rows or a failed read). Reads only when such a key exists.
 	 *
@@ -1235,10 +1315,18 @@ final class PairRunner {
 	 * @param int                  $mt_requests    Requests made.
 	 * @phpstan-param list<string> $flags
 	 * @param int                  $import_generation The pair's import_fence().
+	 * @param array|null           $state          The state row the pair read (null: none).
+	 * @phpstan-param StateRow|null $state
 	 * @return Outcome
 	 */
-	private static function hold( array $change, int $translation_id, string $reason, array $counts, array $flags, int $mt_chars, int $mt_requests, int $import_generation ): Outcome {
-		$held = ChangeService::hold( $change, [ 'import_generation' => $import_generation ] );
+	private static function hold( array $change, int $translation_id, string $reason, array $counts, array $flags, int $mt_chars, int $mt_requests, int $import_generation, ?array $state ): Outcome {
+		$held = ChangeService::hold(
+			$change,
+			[
+				'import_generation' => $import_generation,
+				'state'             => $state,
+			]
+		);
 
 		if ( 'held' === $held['status'] ) {
 			return new Outcome( 'held', $reason, $translation_id, $held['id'], Policy::REVIEW, $counts, $flags, $mt_chars, $mt_requests );
@@ -1248,8 +1336,8 @@ final class PairRunner {
 	}
 
 	/**
-	 * Record a proven no-op: the new source becomes the base and nothing is written to the post. It finishes no
-	 * intent: one another writer began after step 0 stays its crash record.
+	 * Record a proven no-op: the new source becomes the base and nothing is written to the post. Through RowCas over the
+	 * row state_guard() observed (it refuses an open intent).
 	 *
 	 * @param \WP_Post                   $translation   Translation, as read under the lock.
 	 * @param \WP_Post                   $source        Source.
@@ -1268,10 +1356,12 @@ final class PairRunner {
 	 * @param bool                       $open_before   Whether the state records open work the translation still holds.
 	 * @param string|null                $drift_status  The link status the run read, when only the source's fields moved; else null.
 	 * @param bool                       $left_moved    A base key off the list has another value now (FieldDrift::left_moved()).
+	 * @param array<int, object>         $cas           The renewed target lock and the observed row (state_guard()).
 	 * @phpstan-param list<string> $flags
+	 * @phpstan-param array{0: CasOwner, 1: CasSeen|null} $cas
 	 * @return Outcome `unchanged`, or `outdated` when the translation was Outdated and the flag is not settled.
 	 */
-	private static function record_noop( \WP_Post $translation, \WP_Post $source, int $language_id, array $read, array $keys, array $source_values, string $source_hash, Proposal $proposal, string $quality, int $prev_base, array $owned, array $flags, bool $flagged, bool $open_before, ?string $drift_status = null, bool $left_moved = false): Outcome {
+	private static function record_noop( \WP_Post $translation, \WP_Post $source, int $language_id, array $read, array $keys, array $source_values, string $source_hash, Proposal $proposal, string $quality, int $prev_base, array $owned, array $flags, bool $flagged, bool $open_before, ?string $drift_status, bool $left_moved, array $cas ): Outcome {
 		$translation_id = $translation->ID;
 
 		// An incomplete no-op keeps the previous state and base, so other options can still send the delta.
@@ -1304,7 +1394,9 @@ final class PairRunner {
 
 		$complete = $proposal->complete && [] === Policy::counted_flags( $flags ) && ! $open_before;
 
-		$recorded = SyncRecorder::after_write(
+		$recorded = SyncRecorder::after_write_cas(
+			$cas[0],
+			$cas[1],
 			$translation_id,
 			$source->ID,
 			$language_id,
@@ -1321,16 +1413,15 @@ final class PairRunner {
 				'fields_owned'            => $kept,
 				'fields_unknown'          => ChangeBuilder::unknown_keys( $proposal ),
 				'block_map'               => $proposal->block_map,
-			],
-			false
+			]
 		);
 
-		// No flag is settled on a state that was never recorded.
-		if ( $recorded <= 0 ) {
-			return new Outcome( 'failed', 'state', $translation_id );
+		// No flag is settled on a state that was never recorded; a row changed since the observe is stale.
+		if ( ! $recorded->done() ) {
+			return self::cas_outcome( $recorded, new Outcome( 'failed', 'state', $translation_id ), $translation_id );
 		}
 
-		$settled = $complete && SyncRecorder::QUALITY_REVISION !== $quality;
+		$settled = $complete && SyncRecorder::settles( $quality );
 
 		if ( $settled ) {
 			$base = ( new ResyncRepository() )->base( $base_id );
@@ -1392,8 +1483,13 @@ final class PairRunner {
 		$base_id = Scalar::int( $summary['base_id'] ?? 0 );
 		$repo    = new ResyncRepository();
 
-		if ( PHP_INT_MAX !== $bound && $base_id > 0 && PostReads::too_large( [ $base_id => $repo->base_bytes( $base_id ) ], $base_id, $bound ) ) {
-			return false;
+		if ( PHP_INT_MAX !== $bound && $base_id > 0 ) {
+			$bytes = $repo->base_bytes( $base_id );
+
+			// An unknown size is never read.
+			if ( false === $bytes || PostReads::too_large( [ $base_id => $bytes ], $base_id, $bound ) ) {
+				return false;
+			}
 		}
 
 		$base     = $base_id > 0 ? $repo->base( $base_id ) : null;

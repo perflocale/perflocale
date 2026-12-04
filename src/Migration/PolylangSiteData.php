@@ -522,7 +522,7 @@ final class PolylangSiteData {
 		if ( MigrationState::has_flag( 'polylang', self::PRICE_SYNC_FLAG ) || ! $settings->update( [ 'wc_sync_prices' => false ] ) ) {
 			$notices[] = sprintf(
 				/* translators: %d: number of products */
-				_n( 'The language versions of %d product have different prices, as Polylang kept them. Switch off Price Sync under PerfLocale → Settings → Addons → WooCommerce before editing it, or the first edit copies one language\'s prices to the others.', 'The language versions of %d products have different prices, as Polylang kept them. Switch off Price Sync under PerfLocale → Settings → Addons → WooCommerce before editing them, or the first edit copies one language\'s prices to the others.', $differing, 'perflocale' ),
+				_n( 'The language versions of %d product have different prices, as Polylang kept them. Switch off Price Sync under PerfLocale → Settings → Integrations → WooCommerce before editing it, or the first edit copies one language\'s prices to the others.', 'The language versions of %d products have different prices, as Polylang kept them. Switch off Price Sync under PerfLocale → Settings → Integrations → WooCommerce before editing them, or the first edit copies one language\'s prices to the others.', $differing, 'perflocale' ),
 				$differing
 			);
 			return $differing;
@@ -532,7 +532,7 @@ final class PolylangSiteData {
 
 		$notices[] = sprintf(
 			/* translators: %d: number of products */
-			_n( 'The language versions of %d product have different prices, as Polylang kept them, so Price Sync (PerfLocale → Settings → Addons → WooCommerce) was switched off: editing one language\'s price no longer changes the others. Switch it on again if every language should share one price.', 'The language versions of %d products have different prices, as Polylang kept them, so Price Sync (PerfLocale → Settings → Addons → WooCommerce) was switched off: editing one language\'s price no longer changes the others. Switch it on again if every language should share one price.', $differing, 'perflocale' ),
+			_n( 'The language versions of %d product have different prices, as Polylang kept them, so Price Sync (PerfLocale → Settings → Integrations → WooCommerce) was switched off: editing one language\'s price no longer changes the others. Switch it on again if every language should share one price.', 'The language versions of %d products have different prices, as Polylang kept them, so Price Sync (PerfLocale → Settings → Integrations → WooCommerce) was switched off: editing one language\'s price no longer changes the others. Switch it on again if every language should share one price.', $differing, 'perflocale' ),
 			$differing
 		);
 

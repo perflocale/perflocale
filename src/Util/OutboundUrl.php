@@ -262,7 +262,8 @@ final class OutboundUrl {
 	 * Settings::update()'s provider address rules, judged against the row read inside its lock.
 	 *
 	 * A new agency URL must be https, else it and the key typed with it are dropped. A changed address clears a stored
-	 * key unless the update carries one; on multisite only a super admin or WP-CLI may re-point an externally supplied key.
+	 * key unless the update carries one; on multisite only a super admin or WP-CLI may re-point an externally supplied key,
+	 * and only their saves mark an address for a network-supplied key (MtAddressMark).
 	 *
 	 * @since 1.0.7.5
 	 *
@@ -273,6 +274,9 @@ final class OutboundUrl {
 	 */
 	public static function provider_address_rules( \PerfLocale\Settings $settings, array $current, array $sanitized ): array {
 		$refused = [];
+
+		// Only on_save() below writes the address marks.
+		unset( $sanitized[ \PerfLocale\MachineTranslation\MtAddressMark::SETTING ] );
 
 		self::$refused_plain_http = array_key_exists( 'mt_agency_url', $sanitized ) && self::refuses_new_plain_http( $sanitized['mt_agency_url'], $current['mt_agency_url'] ?? '' );
 
@@ -297,6 +301,10 @@ final class OutboundUrl {
 			if ( '' === ( $sanitized[ $secret_key ] ?? '' ) ) {
 				$sanitized[ $secret_key ] = '';
 			}
+		}
+
+		if ( is_multisite() ) {
+			$sanitized = \PerfLocale\MachineTranslation\MtAddressMark::on_save( $current, $sanitized );
 		}
 
 		return [ $sanitized, $refused ];
@@ -429,15 +437,22 @@ final class OutboundUrl {
 	 *
 	 * cURL gets CURLOPT_RESOLVE; fsockopen https re-checks the lookup, since a rewritten socket breaks SNI.
 	 * Nothing is pinned without a valid `$ip` or behind a proxy; see docs-ai/11-code-rationale.md.
+	 * Never follows a redirect: only `$url` was judged and pinned.
 	 *
 	 * @param string       $url  Request URL.
-	 * @param array<mixed> $args wp_remote_request() arguments.
+	 * @param array<mixed> $args wp_remote_request() arguments; `redirection` is always 0.
 	 * @param string       $ip   Address to connect to; '' for none.
 	 * @param array<mixed> $more Further judged addresses of the same host, listed after `$ip`.
 	 * @return array<string, mixed>|\WP_Error wp_remote_request()'s result.
 	 */
 	public static function remote_request_pinned( string $url, array $args, string $ip, array $more = [] ): array|\WP_Error {
+		$args = self::without_redirects( $args );
 		$pins = self::connection_pins( $url, $ip, $more );
+
+		// Refuses a redirect that http_request_args turned back on, as core's WP_Http::validate_redirects() does.
+		$pins['requests-requests.before_redirect'] = static function (): void {
+			throw new \WpOrg\Requests\Exception( 'The server answered with a redirect, which this request does not follow.', 'perflocale_redirect' );
+		};
 
 		foreach ( $pins as $hook => $pin ) {
 			add_action( $hook, $pin, 10, 1 );
@@ -450,6 +465,19 @@ final class OutboundUrl {
 				remove_action( $hook, $pin, 10 );
 			}
 		}
+	}
+
+
+	/**
+	 * The arguments with redirects off.
+	 *
+	 * @param array<mixed> $args wp_remote_request() arguments.
+	 * @return array<mixed>
+	 */
+	private static function without_redirects( array $args ): array {
+		$args['redirection'] = 0;
+
+		return $args;
 	}
 
 

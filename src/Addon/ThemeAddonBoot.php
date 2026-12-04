@@ -102,23 +102,14 @@ final class ThemeAddonBoot {
 
 			$theme_addon->boot( $plugin );
 		} catch ( \Throwable $e ) {
-			$failures[ $addon_id ] = (int) ( $failures[ $addon_id ] ?? 0 ) + 1;
-			update_option( 'perflocale_addon_failures', $failures, true );
-			AddonMigrationErrors::record(
-				$addon_id,
-				'boot',
-				(int) $failures[ $addon_id ],
-				\PerfLocale\Database\UpgradeRunner::describe( $e )
-			);
+			AddonFailures::after_boot( [ $addon_id => $e ], [], $failures, $threshold );
 			return;
 		}
 
 		// Booted cleanly: clear the boot failure counter and its admin record (boot stage only,
 		// like AddonRegistry::boot_addons()).
 		if ( isset( $failures[ $addon_id ] ) ) {
-			unset( $failures[ $addon_id ] );
-			update_option( 'perflocale_addon_failures', $failures, true );
-			AddonMigrationErrors::clear_stage( $addon_id, 'boot' );
+			AddonFailures::after_boot( [], [ $addon_id ], $failures, $threshold );
 		}
 
 		// Mark as already booted so AddonRegistry doesn't double-boot it.

@@ -1254,6 +1254,12 @@ final class TranslationGroupWrites extends TranslationGroupRepository {
 		$safe_source = $source->value;
 
 		$link_id = $this->write_string_link( $group_id, $object_id, $language_id, $safe_status, $safe_source );
+
+		// The string is gone: nothing to link and nothing to reap (design R9b).
+		if ( -2 === $link_id ) {
+			return false;
+		}
+
 		$link_id = $link_id < 0 && ! ( $in_transaction || self::$in_transaction ) ? 0 : $link_id;
 
 		// In a transaction nothing may follow a failed write (SQLite ends it): report it for the caller's rollback. Outside
@@ -1285,7 +1291,7 @@ final class TranslationGroupWrites extends TranslationGroupRepository {
 			if ( is_int( $reaped ) && $reaped > 0 ) {
 				$link_id = $this->write_string_link( $group_id, $object_id, $language_id, $safe_status, $safe_source );
 
-				if ( $link_id < 0 && ( $in_transaction || self::$in_transaction ) ) {
+				if ( -2 === $link_id || ( $link_id < 0 && ( $in_transaction || self::$in_transaction ) ) ) {
 					return false;
 				}
 			}
@@ -1303,46 +1309,95 @@ final class TranslationGroupWrites extends TranslationGroupRepository {
 		return false;
 	}
 	/**
-	 * One string-link upsert, answering with the id of the row that links this group to this language after it, re-read on
-	 * group_lang: insert_id after an update names whatever row MySQL touched, possibly another group's.
+	 * One string-link upsert, written only while the string row exists, read in the statement (design R9: the string row
+	 * first, as set()). Answers the id of the row linking this group to this language, re-read on group_lang: insert_id
+	 * after an update names whatever row MySQL touched, possibly another group's.
 	 *
 	 * @param int    $group_id    Group ID.
 	 * @param int    $object_id   String ID.
 	 * @param int    $language_id Language ID.
 	 * @param string $status      Sanitised status.
 	 * @param string $source      Source value.
-	 * @return int Link ID, 0 when this group + language ended up with no row, or -1 when the
-	 *             statement failed.
+	 * @return int Link ID, 0 when this group + language ended up with no row, -1 when a statement failed, -2 when the
+	 *             string is gone.
 	 */
 	private function write_string_link( int $group_id, int $object_id, int $language_id, string $status, string $source ): int {
+		$strings = \PerfLocale\Database\Schema::table( 'strings' );
+		$run     = function ( ?string $sql ): int|false {
+			$done = is_string( $sql ) && '' !== $sql ? $this->wpdb->query( $sql ) : false; // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.NotPrepared, PluginCheck.Security.DirectDB.UnescapedDBParameter -- prepare() output.
+
+			return is_int( $done ) ? $done : ( true === $done ? 0 : false );
+		};
+
 		// phpcs:disable WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.NotPrepared, WordPress.DB.PreparedSQLPlaceholders, PluginCheck.Security.DirectDB.UnescapedDBParameter -- Table bound with %i; the NotPrepared sniff misses $this->wpdb->prepare().
 		// Only string groups come here (link_object()'s Guard 2): type is 'string', no lookup.
-		$touch  = \PerfLocale\Database\Schema::touch_write_time(
-			[
-				[ 'object_id', 'VALUES(object_id)', 'int' ],
-				[ 'status', 'VALUES(status)', 'text' ],
-				[ 'source', 'VALUES(source)', 'text' ],
-			]
-		);
-		$result = $this->wpdb->query(
-			$this->wpdb->prepare(
-				'INSERT INTO %i (group_id, object_id, language_id, type, status, source)
-				VALUES (%d, %d, %d, \'string\', %s, %s)
-				ON DUPLICATE KEY UPDATE
-					object_id = VALUES(object_id),
-					status = VALUES(status),
-					source = VALUES(source)' . $touch,
-				$this->links_table(),
-				$group_id,
-				$object_id,
-				$language_id,
-				$status,
-				$source
-			)
-		);
+		if ( \PerfLocale\Database\ConnectionGuard::applies() ) {
+			// FOR UPDATE: under READ COMMITTED the SELECT of an INSERT ... SELECT is otherwise a non-locking read.
+			$result = $run(
+				$this->wpdb->prepare(
+					'INSERT INTO %i (group_id, object_id, language_id, type, status, source)
+					SELECT %d, id, %d, \'string\', %s, %s FROM %i WHERE id = %d FOR UPDATE
+					ON DUPLICATE KEY UPDATE
+						object_id = VALUES(object_id),
+						status = VALUES(status),
+						source = VALUES(source)' . \PerfLocale\Database\Schema::touch_write_time(
+						[
+							[ 'object_id', 'VALUES(object_id)', 'int' ],
+							[ 'status', 'VALUES(status)', 'text' ],
+							[ 'source', 'VALUES(source)', 'text' ],
+						]
+					),
+					$this->links_table(),
+					$group_id,
+					$language_id,
+					$status,
+					$source,
+					$strings,
+					$object_id
+				)
+			);
+		} else {
+			// SQLite: one writer at a time; the group_lang row updated, else inserted, each gated on the string; once more
+			// the update when another writer inserted that row meanwhile. INSERT IGNORE: an object_lang collision is 0 rows.
+			$set    = [ $object_id, $status, $source ];
+			$touch  = \PerfLocale\Database\Schema::touch_write_time( [ [ 'object_id', '%d', 'int' ], [ 'status', '%s', 'text' ], [ 'source', '%s', 'text' ] ] );
+			$update = fn(): int|false => $run(
+				$this->wpdb->prepare(
+					'UPDATE %i SET object_id = %d, status = %s, source = %s' . $touch . ' WHERE group_id = %d AND language_id = %d AND EXISTS ( SELECT 1 FROM %i WHERE id = %d )',
+					array_merge( [ $this->links_table() ], $set, '' === $touch ? [] : $set, [ $group_id, $language_id, $strings, $object_id ] )
+				)
+			);
+			$result = $update();
+			$result = 0 === $result ? $run(
+				$this->wpdb->prepare(
+					'INSERT IGNORE INTO %i (group_id, object_id, language_id, type, status, source) SELECT %d, id, %d, \'string\', %s, %s FROM %i WHERE id = %d',
+					$this->links_table(),
+					$group_id,
+					$language_id,
+					$status,
+					$source,
+					$strings,
+					$object_id
+				)
+			) : $result;
+			$result = 0 === $result ? $update() : $result;
+		}
 
-		if ( $result === false ) {
+		if ( false === $result ) {
 			return -1;
+		}
+
+		// Nothing written: the same values stored already, an object_lang collision, or the string is gone (a failed read is no proof).
+		if ( 0 === $result ) {
+			$alive = $this->wpdb->get_var( $this->wpdb->prepare( 'SELECT id FROM %i WHERE id = %d', $strings, $object_id ) );
+
+			if ( '' !== $this->wpdb->last_error ) {
+				return -1;
+			}
+
+			if ( null === $alive ) {
+				return -2;
+			}
 		}
 
 		return (int) $this->wpdb->get_var(
@@ -1953,6 +2008,11 @@ final class TranslationGroupWrites extends TranslationGroupRepository {
 		// counts. Every post link write passes here.
 		if ( $type === null || $type === ObjectType::Post ) {
 			CacheManager::bump_group_generation( 'perflocale_found_rows' );
+		}
+
+		// Post links forget it in CacheInvalidator::note_link_change(); the stored count also holds term groups.
+		if ( $type === null || $type === ObjectType::Term ) {
+			\PerfLocale\Cache\CacheInvalidator::forget_fallback_counts();
 		}
 	}
 

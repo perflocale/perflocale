@@ -229,6 +229,10 @@ final class EditorSidebar {
 					'resyncAll'      => __( 'Resync all translations', 'perflocale' ),
 					'resyncSource'   => __( 'Resync from source', 'perflocale' ),
 					'saveFirst'      => __( 'Save first: Resync uses the saved version.', 'perflocale' ),
+					'estimating'     => __( 'Estimating...', 'perflocale' ),
+					'estimateError'  => __( 'The estimate could not be loaded. Try again.', 'perflocale' ),
+					'start'          => __( 'Start', 'perflocale' ),
+					'cancel'         => __( 'Cancel', 'perflocale' ),
 					'unassignedNote' => $this->safe_sprintf_singular(
 						/* translators: %s: singular post-type label, already lowercased (e.g. "post", "page", "movie", "product"). MUST contain exactly one %s placeholder. */
 						__( 'This %s has no language yet. Pick the language it is written in:', 'perflocale' ),
@@ -267,7 +271,7 @@ final class EditorSidebar {
 					'slug'  => (string) $l->slug,
 					// Display only; `slug` is for comparisons.
 					'bcp47' => \PerfLocale\Helper::format_locale_as_bcp47( (string) $l->slug ),
-					'name'  => (string) ( $l->name ?? $l->native_name ?? $l->slug ),
+					'name'  => LanguageLabel::get( $l ),
 				];
 			}
 		}
@@ -350,13 +354,19 @@ final class EditorSidebar {
 	 * @param string               $post_type The edited type.
 	 * @param int                  $post_id   The edited post.
 	 * @param array<string, mixed> $map       Its translations by language slug.
-	 * @return array{url: string, nonce: string, types: list<string>}|null
+	 * @return array{url: string, nonce: string, types: list<string>, estimate?: string}|null
 	 */
 	private static function resync_config( string $post_type, int $post_id, array $map ): ?array {
 		// An empty map: editor_config() would refuse (no source), so ResyncLinks need not load.
-		$post = [] !== $map && $post_id > 0 && \PerfLocale\Util\ResyncSwitch::on() ? get_post( $post_id ) : null;
+		$post   = [] !== $map && $post_id > 0 && \PerfLocale\Util\ResyncSwitch::on() ? get_post( $post_id ) : null;
+		$config = $post instanceof \WP_Post ? ResyncLinks::editor_config( $post_type, [], $post, $map ) : null;
 
-		return $post instanceof \WP_Post ? ResyncLinks::editor_config( $post_type, [], $post, $map ) : null;
+		// Machine mode: the panel shows the estimate beside Start; without it a press sends no characters.
+		if ( null !== $config && 'machine' === \PerfLocale\Resync\ResyncSettings::changed_parts( \PerfLocale\Plugin::get_instance()->settings() ) ) {
+			$config['estimate'] = admin_url( 'admin-ajax.php' );
+		}
+
+		return $config;
 	}
 
 	/**

@@ -1000,8 +1000,8 @@ final class Segmenter {
 	}
 
 	/**
-	 * The marked override names of a pattern, asked once per ref. A null answer (the pattern nests too deep) makes the
-	 * document unsegmentable ({@see BlockScanner::UNSUPPORTED_DEPTH}), since a marked value would otherwise become a unit.
+	 * The marked override names of a pattern, asked once per ref. A null answer (marks unknown, {@see PatternMarks::names()})
+	 * makes the document unsegmentable ({@see BlockScanner::UNSUPPORTED_DEPTH}), since a marked value would otherwise become a unit.
 	 *
 	 * @param int $ref Pattern post id.
 	 * @return list<string>

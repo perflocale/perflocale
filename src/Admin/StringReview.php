@@ -160,8 +160,7 @@ final class StringReview {
 		foreach ( $rows as $row ) {
 			$state    = $states[ $row['language_id'] ][ $row['object_id'] ] ?? null;
 			$language = $langs->find( $row['language_id'] );
-			$label    = null === $language ? (string) $row['language_id'] : Scalar::str( Scalar::prop( $language, 'native_name' ) );
-			$label    = '' !== $label ? $label : Scalar::str( Scalar::prop( $language, 'slug' ) );
+			$label    = null === $language ? (string) $row['language_id'] : LanguageLabel::get( $language );
 			$current  = null === $state ? [] : array_merge( [ $state['translation'] ], $state['extra_forms'] );
 			$extra    = $row['payload']['extra_forms'] ?? null;
 			$proposed = array_merge( [ Scalar::str( $row['payload']['translation'] ?? '' ) ], is_array( $extra ) ? Scalar::strings( $extra ) : ( null === $state ? [] : $state['extra_forms'] ) );

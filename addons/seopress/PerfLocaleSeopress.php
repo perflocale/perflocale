@@ -331,11 +331,17 @@ final class PerfLocaleSeopress implements \PerfLocale\Addon\AddonInterface {
 	/**
 	 * Add xhtml:link alternates to a SEOPress sitemap entry's rendered XML.
 	 *
-	 * @param string              $output Sitemap URL entry XML.
-	 * @param array<string,mixed> $url URL data array with 'loc', 'mod', 'images' keys.
-	 * @return string
+	 * Untyped: SEOPress passes ( '', null ) for a post its own noindex rule dropped.
+	 *
+	 * @param string|mixed              $output Sitemap URL entry XML.
+	 * @param array<string,mixed>|mixed $url    URL data array with 'loc', 'mod', 'images' keys.
+	 * @return string|mixed
 	 */
-	public function add_sitemap_alternates( string $output, array $url ): string {
+	public function add_sitemap_alternates( $output, $url ) {
+		if ( ! is_string( $output ) || ! is_array( $url ) ) {
+			return $output;
+		}
+
 		return $this->sitemap()->add_sitemap_alternates( $output, $url );
 	}
 

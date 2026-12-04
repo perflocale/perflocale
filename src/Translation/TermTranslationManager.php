@@ -1093,6 +1093,55 @@ final class TermTranslationManager {
 	}
 
 	/**
+	 * The term's own link in its term group, read past every cache.
+	 *
+	 * @param int $term_id Term ID.
+	 * @return array{0: int, 1: int}|false|null [ group id, language id ]; null when the term has no group; false when
+	 *                                           there is no answer (the query failed or returned a malformed row).
+	 */
+	private function own_link( int $term_id ): array|false|null {
+		global $wpdb;
+
+		if ( ! $wpdb instanceof \wpdb ) {
+			return false;
+		}
+
+		// phpcs:disable WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.NotPrepared, PluginCheck.Security.DirectDB.UnescapedDBParameter -- A read that must bypass every cache.
+		$sql = $wpdb->prepare(
+			'SELECT l.group_id, l.language_id FROM %i l
+			INNER JOIN %i g ON g.id = l.group_id AND g.type = %s
+			WHERE l.object_id = %d
+			LIMIT 1',
+			\PerfLocale\Database\Schema::table( 'translation_links' ),
+			\PerfLocale\Database\Schema::table( 'translation_groups' ),
+			ObjectType::Term->value,
+			$term_id
+		);
+
+		// query(), not get_row(): only query() tells no row from no answer (find_translation_link_uncached()).
+		$rows = is_string( $sql ) && '' !== $sql ? $wpdb->query( $sql ) : false;
+		// phpcs:enable WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.NotPrepared, PluginCheck.Security.DirectDB.UnescapedDBParameter
+
+		if ( ! is_int( $rows ) || '' !== $wpdb->last_error ) {
+			return false;
+		}
+
+		if ( 0 === $rows ) {
+			return null;
+		}
+
+		$row   = is_array( $wpdb->last_result ) ? ( $wpdb->last_result[0] ?? null ) : null;
+		$group = is_object( $row ) ? ( $row->group_id ?? null ) : null;
+		$lang  = is_object( $row ) ? ( $row->language_id ?? null ) : null;
+
+		if ( ! is_numeric( $group ) || ! is_numeric( $lang ) || (int) $group <= 0 || (int) $lang <= 0 ) {
+			return false;
+		}
+
+		return [ (int) $group, (int) $lang ];
+	}
+
+	/**
 	 * Set the language for a term (creating a group if needed).
 	 *
 	 * @param int    $term_id Term ID.
@@ -1106,11 +1155,18 @@ final class TermTranslationManager {
 			return false;
 		}
 
-		$group = $this->groups->find_for_object( $term_id, ObjectType::Term );
+		// Uncached and three-state (rule A): a failed read is no "no group" (which would relink the term into a new
+		// group) and no "no language" (which would skip the URL slug move).
+		$own = $this->own_link( $term_id );
 
-		if ( $group ) {
+		if ( false === $own ) {
+			return false;
+		}
+
+		if ( null !== $own ) {
 			global $wpdb;
 
+			$group_id    = $own[0];
 			$links_table = \PerfLocale\Database\Schema::table( 'translation_links' );
 
 			// Check if another term in this group already uses the target language.
@@ -1121,7 +1177,7 @@ final class TermTranslationManager {
 					WHERE group_id = %d AND language_id = %d AND object_id != %d
 					LIMIT 1',
 					$links_table,
-					(int) $group->id,
+					$group_id,
 					(int) $lang->id,
 					$term_id
 				)
@@ -1137,12 +1193,10 @@ final class TermTranslationManager {
 			}
 
 			$new_lang = (int) $lang->id;
-			$group_id = (int) $group->id;
 			$touch    = \PerfLocale\Database\Schema::touch_write_time( [ [ 'language_id', '%d', 'int' ] ] );
-			$old      = $this->detect_term_language( $term_id );
-			$old_lang = is_object( $old ) && is_numeric( $old->id ?? null ) ? (int) $old->id : 0;
+			$old_lang = $own[1];
 
-			$link = function () use ( $wpdb, $touch, $links_table, $new_lang, $group_id, $term_id, $group, $lang ): bool {
+			$link = function () use ( $wpdb, $touch, $links_table, $new_lang, $group_id, $term_id, $lang ): bool {
 				if ( '' === $touch || ! $wpdb instanceof \wpdb ) {
 					// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
 					$updated = $wpdb->update(
@@ -1183,7 +1237,7 @@ final class TermTranslationManager {
 						$wpdb->prepare(
 							'SELECT language_id FROM %i WHERE group_id = %d AND object_id = %d LIMIT 1',
 							$links_table,
-							(int) $group->id,
+							$group_id,
 							$term_id
 						)
 					);
@@ -1200,7 +1254,7 @@ final class TermTranslationManager {
 				return true;
 			};
 
-			if ( 0 === $old_lang || $old_lang === $new_lang ) {
+			if ( $old_lang === $new_lang ) {
 				return $link();
 			}
 

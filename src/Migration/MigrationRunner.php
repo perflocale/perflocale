@@ -236,6 +236,8 @@ final class MigrationRunner {
 			'confirm'      => __( 'Recording up-to-date translations', 'perflocale' ),
 			/* translators: Stage of a Content ReSync run: counting what a run would change and cost. */
 			'estimate'     => __( 'Estimating', 'perflocale' ),
+			/* translators: Stage of a Content ReSync run that waits for the machine translation provider (rate limit or not reachable); it continues on its own. */
+			'mt_wait'      => __( 'Waiting for the translation provider', 'perflocale' ),
 		];
 	}
 
@@ -273,6 +275,16 @@ final class MigrationRunner {
 			'polylang' => PolylangImporter::skipped_lines( $result ),
 			default    => [],
 		};
+	}
+
+	/**
+	 * The line of an import whose string domains could not be kept from the unused-string cleanup; [] otherwise.
+	 *
+	 * @param array<int|string, mixed> $result Import result.
+	 * @return list<string>
+	 */
+	public static function protection_lines( array $result ): array {
+		return true === ( $result['protection_refused'] ?? null ) ? [ WpmlImporter::protection_line() ] : [];
 	}
 
 	/**

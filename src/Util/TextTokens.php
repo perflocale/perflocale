@@ -44,6 +44,7 @@ final class TextTokens {
 	 * @return list<string>
 	 */
 	public static function tokens( string $text ): array {
+		$text  = self::unclosable_openers( $text );
 		$plain = self::decode( preg_replace( self::TAG_PATTERN, '', $text ) ?? $text );
 		$found = [];
 
@@ -119,6 +120,24 @@ final class TextTokens {
 		}
 
 		return 200.0 * $common / ( $length_a + $length_b );
+	}
+
+	/**
+	 * The text with the `<` of every `<!--` that has no `-->` after it made a space: such an opener never matches
+	 * TAG_PATTERN, yet without the JIT each one scans to the end (quadratic). Both are non-token bytes.
+	 *
+	 * @param string $text Text.
+	 * @return string
+	 */
+	private static function unclosable_openers( string $text ): string {
+		$last = strrpos( $text, '-->' );
+		$cut  = false === $last ? 0 : max( 0, $last - 3 );
+
+		if ( false === strpos( $text, '<!--', $cut ) ) {
+			return $text;
+		}
+
+		return substr( $text, 0, $cut ) . str_replace( '<!--', ' !--', substr( $text, $cut ) );
 	}
 
 	/**

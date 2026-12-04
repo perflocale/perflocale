@@ -89,9 +89,7 @@ final class TermQueryFilter {
 	 * @return void
 	 */
 	public function register_rest_term_filters(): void {
-		$taxonomies = get_taxonomies( [ 'show_in_rest' => true ] );
-
-		foreach ( $taxonomies as $taxonomy ) {
+		foreach ( get_taxonomies( [ 'show_in_rest' => true ] ) as $taxonomy ) {
 			add_filter( "rest_{$taxonomy}_query", [ $this, 'filter_rest_term_query' ], 10, 2 );
 		}
 	}
@@ -105,19 +103,13 @@ final class TermQueryFilter {
 	 * @return array<string, mixed>
 	 */
 	public function filter_rest_term_query( array $args, \WP_REST_Request $request ): array {
-		$post_id = $request->get_param( 'perflocale_post' );
+		// A whole number or null: an array is no post id (absint() reads a non-empty one as post 1).
+		$post_id = \PerfLocale\Util\Scalar::parse_int( $request->get_param( 'perflocale_post' ) );
 
-		if ( ! $post_id ) {
-			return $args;
-		}
+		// Only for a user who may edit the post: a public caller could read a draft's language.
+		$language_id = $post_id && current_user_can( 'edit_post', $post_id ) ? $this->detect_post_language_id( $post_id ) : 0;
 
-		$language_id = $this->detect_post_language_id( absint( $post_id ) );
-
-		if ( $language_id > 0 ) {
-			$args['perflocale_language_id'] = $language_id;
-		}
-
-		return $args;
+		return $language_id > 0 ? [ 'perflocale_language_id' => $language_id ] + $args : $args;
 	}
 
 	/**

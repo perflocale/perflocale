@@ -47,6 +47,9 @@ final class SchemaWrites {
 
 		// Clear the cached tables_exist() verdict (activation and upgrade both end here).
 		Schema::flush_tables_exist_cache();
+
+		// Post queries cached while a table was missing (fields=ids never reaches QueryFailsafe) are stale now.
+		wp_cache_set_posts_last_changed();
 	}
 
 	/**
@@ -354,7 +357,7 @@ final class SchemaWrites {
 		foreach ( $tables as $short ) {
 			$safe = Schema::sanitize_table( $prefix . $short );
 
-			if ( $safe !== $prefix . $short || in_array( $safe, $keep, true ) || SiteCleanup::is_foreign_table( $safe ) ) {
+			if ( $safe !== $prefix . $short || in_array( $safe, $keep, true ) ) {
 				continue;
 			}
 			// phpcs:disable WordPress.DB.DirectDatabaseQuery.SchemaChange, WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- Teardown DDL: table name is an identifier (sanitized above) and is bound with %i; DROP has no cache to invalidate.
@@ -482,9 +485,9 @@ final class SchemaWrites {
 	}
 
 	/**
-	 * Schema::tables_exist()'s SHOW TABLES probe, past every cache.
+	 * Whether a table exists (LIKE-escaped SHOW TABLES), past every cache: Schema::tables_exist() and every other check.
 	 *
-	 * @param string $table Full languages table name.
+	 * @param string $table Full table name.
 	 * @return bool|null Whether the table exists; null when the probe failed (no answer).
 	 */
 	public static function probe_tables( string $table ): ?bool {
@@ -494,8 +497,9 @@ final class SchemaWrites {
 			return null;
 		}
 
+		// esc_like(): an unescaped `_` would match another table (wpXperflocale_languages).
 		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- Schema::tables_exist() caches the answer (autoloaded option, object cache, per-request static).
-		$verdict = (bool) $wpdb->get_var( $wpdb->prepare( 'SHOW TABLES LIKE %s', $table ) );
+		$verdict = (bool) $wpdb->get_var( $wpdb->prepare( 'SHOW TABLES LIKE %s', $wpdb->esc_like( $table ) ) );
 
 		return '' !== $wpdb->last_error ? null : $verdict;
 	}

@@ -69,7 +69,7 @@ final class StockAlignScreen {
 					<p class="description"><?php echo esc_html__( 'Turn on Inventory Sync above to check stock across languages.', 'perflocale' ); ?></p>
 				<?php else : ?>
 					<?php self::enqueue(); ?>
-					<div class="perflocale-wc-stock" data-perflocale-wc-stock="<?php echo esc_attr( (string) wp_json_encode( self::client_data() ) ); ?>">
+					<div class="perflocale-wc-stock" data-perflocale-wc-stock="<?php echo esc_attr( \PerfLocale\Admin\Assets::attr_json( self::client_data() ) ); ?>">
 						<p class="description"><?php echo esc_html__( 'Lists products whose language copies hold different stock, and sets them to the stock of the default-language copy. Copies set to "Independent across languages" or that do not manage stock are left out.', 'perflocale' ); ?></p>
 						<p class="perflocale-wc-stock__actions">
 							<button type="button" class="button perflocale-wc-stock__check"><?php echo esc_html__( 'Check stock', 'perflocale' ); ?></button>
@@ -512,13 +512,16 @@ final class StockAlignScreen {
 			];
 		}
 
-		$name = html_entity_decode( get_the_title( $anchor ), ENT_QUOTES, 'UTF-8' );
-		$link = get_edit_post_link( $parent > 0 ? $parent : $anchor, 'raw' );
+		$name   = html_entity_decode( get_the_title( $anchor ), ENT_QUOTES, 'UTF-8' );
+		$target = $parent > 0 ? $parent : $anchor;
+
+		// Core gives no link to a user who may not edit the product; the edit-link filter only shapes one core gave.
+		$link = \PerfLocale\Admin\ObjectLinks::edit_url( $target, null, true );
 
 		return [
 			'group'      => $anchor,
 			'name'       => '' !== $name ? $name : '#' . $anchor,
-			'link'       => is_string( $link ) ? $link : '',
+			'link'       => $link,
 			'cells'      => $cells,
 			'expected'   => [ (string) $anchor => $expected ],
 			'alignLabel' => sprintf(
@@ -595,7 +598,7 @@ final class StockAlignScreen {
 		try {
 			foreach ( StockDriftScan::language_table() as $language ) {
 				if ( $language['active'] ) {
-					$names[ $language['slug'] ] = $language['name'];
+					$names[ $language['slug'] ] = \PerfLocale\Admin\LanguageLabel::get( (object) [ 'slug' => $language['slug'], 'name' => $language['name'] ] );
 				}
 
 				if ( $language['default'] ) {

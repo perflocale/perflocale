@@ -27,6 +27,13 @@ if ( ! defined( 'ABSPATH' ) ) {
 abstract class AbstractJob {
 
 	/**
+	 * The args_size() of a dispatch a failed read could not count: refused on a web request, never counted as 0.
+	 *
+	 * @since 1.0.8.1
+	 */
+	public const SIZE_UNKNOWN = PHP_INT_MAX;
+
+	/**
 	 * Type slug, `[a-z0-9_]{1,40}`: part of the worker hook `perflocale_job_run_<type>` and of option names.
 	 *
 	 * @return string

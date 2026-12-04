@@ -243,7 +243,7 @@ final class DataExporter {
 		'perflocale_resync_units_*'          => 'Transient. A kept machine-translation output of a run, keyed by this site\'s post ids and versions; it expires, and the next machine run rebuilds it.',
 		'perflocale_resync_request_*'        => 'Transient (30 minutes). A run request between its estimate and its start.',
 		'perflocale_resync_result_*'         => 'Transient (5 minutes). A run\'s result for the next screen of its user.',
-		'perflocale_string_tables_engine'    => 'Option. This database\'s storage engine check of the string tables, read again per plugin version.',
+		'perflocale_string_tables_engine'    => 'Option. Legacy storage engine record of the string tables; not read or written.',
 	];
 
 	/**
@@ -602,6 +602,129 @@ final class DataExporter {
 		}
 
 		return false;
+	}
+
+	/**
+	 * The settings without their server paths (server_specific) when this user may not see them (multisite site admin).
+	 *
+	 * @param array<array-key, mixed> $settings Settings.
+	 * @return array<array-key, mixed>
+	 */
+	public static function without_hidden_paths( array $settings ): array {
+		require_once __DIR__ . '/SiteHealth/GeoDatabase.php';
+
+		return \PerfLocale\Admin\SiteHealth\GeoDatabase::may_set_path() ? $settings : array_diff_key( $settings, array_flip( DataRegistry::settings_of_class( 'server_specific' ) ) );
+	}
+
+	/**
+	 * Screen names of the settings an import may leave as this site has them (site_specific and server_specific keys).
+	 *
+	 * @return array<string, string>
+	 */
+	public static function setting_labels(): array {
+		return [
+			'language_domains'         => __( 'Per-language domain', 'perflocale' ),
+			'mt_libre_url'             => __( 'LibreTranslate URL', 'perflocale' ),
+			'mt_agency_url'            => __( 'Agency Endpoint URL', 'perflocale' ),
+			'mt_agency_batch'          => __( 'My endpoint accepts batches', 'perflocale' ),
+			'mt_agency_max_chars'      => __( 'Maximum characters per request', 'perflocale' ),
+			'delete_data_on_uninstall' => __( 'Delete all plugin data when uninstalling', 'perflocale' ),
+			'background_paused'        => __( 'Pause queue', 'perflocale' ),
+			'geo_database_path'        => __( 'Database File', 'perflocale' ),
+		];
+	}
+
+	/**
+	 * The Export & Import screen's line on what an export leaves out and what an import keeps, from the registry.
+	 *
+	 * @return string
+	 */
+	public static function scope_note(): string {
+		$reasons = [];
+
+		foreach ( DataRegistry::entries() as $entry ) {
+			if ( is_string( $entry['not_exported'] ?? null ) ) {
+				$reasons[] = $entry['not_exported'];
+			}
+		}
+
+		return self::scope_note_from( DataRegistry::SETTINGS, $reasons, self::setting_labels() );
+	}
+
+	/**
+	 * The scope line for a classification: a part only for a class or reason that has items; null = not named on screen.
+	 *
+	 * @param array<string, string> $setting_classes Setting key => class (DataRegistry::SETTINGS).
+	 * @param array<int, string>    $reasons         not_exported reason of each registry entry that has one.
+	 * @param array<string, string> $labels          Setting key => screen name.
+	 * @return string
+	 */
+	public static function scope_note_from( array $setting_classes, array $reasons, array $labels ): string {
+		$named = static function ( string $setting_class ) use ( $setting_classes, $labels ): string {
+			$names = [];
+
+			foreach ( array_keys( $setting_classes, $setting_class, true ) as $key ) {
+				$names[] = $labels[ $key ] ?? $key;
+			}
+
+			return implode( ', ', $names );
+		};
+		$data  = [];
+
+		foreach ( self::scope_reason_parts() as $reason => $part ) {
+			if ( null !== $part && in_array( $reason, $reasons, true ) && ! in_array( $part, $data, true ) ) {
+				$data[] = $part;
+			}
+		}
+
+		$left_out = [];
+
+		if ( in_array( 'secret', $setting_classes, true ) || in_array( 'secret', $reasons, true ) ) {
+			$left_out[] = __( 'API keys and passwords, for safety', 'perflocale' );
+		}
+
+		if ( [] !== $data ) {
+			/* translators: %s: comma-separated kinds of data, for example "caches, background jobs". */
+			$left_out[] = sprintf( __( '%s, which each site makes for itself', 'perflocale' ), implode( ', ', $data ) );
+		}
+
+		$lines = [];
+
+		if ( [] !== $left_out ) {
+			/* translators: %s: what an export leaves out, separated by semicolons. */
+			$lines[] = sprintf( __( 'Not exported: %s.', 'perflocale' ), implode( '; ', $left_out ) );
+		}
+
+		if ( '' !== $named( 'server_specific' ) ) {
+			/* translators: %s: comma-separated setting names, for example "Database File". */
+			$lines[] = sprintf( __( 'Server file paths (%s) are applied only by a Replace import, never by Merge. They are applied only if you may set them and the file passes the checks on this server.', 'perflocale' ), $named( 'server_specific' ) );
+			$lines[] = __( 'On multisite, an export by someone who is not a network administrator leaves them out.', 'perflocale' );
+		}
+
+		if ( '' !== $named( 'site_specific' ) ) {
+			/* translators: %s: comma-separated setting names, for example "Per-language domain, Pause queue". */
+			$lines[] = sprintf( __( 'A Replace import keeps this site\'s own %s.', 'perflocale' ), $named( 'site_specific' ) );
+		}
+
+		return implode( ' ', $lines );
+	}
+
+	/**
+	 * What the scope line calls each registry not_exported reason; null: not named (other systems' data, legacy, sweeps).
+	 *
+	 * @return array<string, string|null>
+	 */
+	public static function scope_reason_parts(): array {
+		return [
+			'derived'         => __( 'caches', 'perflocale' ),
+			'transient_state' => __( 'background jobs', 'perflocale' ),
+			'site_specific'   => __( 'version and upgrade records', 'perflocale' ),
+			'per_user'        => __( 'each user\'s screen choices', 'perflocale' ),
+			'secret'          => null,
+			'foreign'         => null,
+			'legacy'          => null,
+			'namespace'       => null,
+		];
 	}
 
 	/**
@@ -1014,7 +1137,7 @@ final class DataExporter {
 			$settings = get_option( 'perflocale_settings', [] );
 
 			if ( is_array( $settings ) ) {
-				$settings = self::redact_credentials( $settings );
+				$settings = self::without_hidden_paths( self::redact_credentials( $settings ) );
 			}
 
 			self::write_chunk( $out, '"settings": ' . self::encode_or_fail( $settings, 'settings' ) . ',' . "\n" );
@@ -1165,9 +1288,9 @@ final class DataExporter {
 	 *
 	 * @param array<int, string>      $sections Section keys. Empty, with no group either, = all.
 	 * @param array<int, string>|null $groups   Group parts, or null.
-	 * @return int
+	 * @return int|null Null when a count is not a whole non-negative number (a failed read never counts as 0).
 	 */
-	public function row_count( array $sections = [], ?array $groups = null ): int {
+	public function row_count( array $sections = [], ?array $groups = null ): ?int {
 		$wpdb = Typed::wpdb();
 
 		[ $tables, $scopes ] = self::tables_for( $this->normalize_sections( $sections, $groups )[0] );
@@ -1183,7 +1306,14 @@ final class DataExporter {
 				: $wpdb->get_var( $wpdb->prepare( 'SELECT COUNT(*) FROM %i WHERE type = %s', Schema::table( $table_name ), $scope ) );
 			// phpcs:enable WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
 
-			$total += is_numeric( $count ) ? max( 0, (int) $count ) : 0;
+			// Scalar::str(): a driver or drop-in may answer an int instead of a string.
+			$rows = \PerfLocale\Util\Scalar::parse_int( \PerfLocale\Util\Scalar::str( $count ) );
+
+			if ( null === $rows || $rows < 0 ) {
+				return null;
+			}
+
+			$total += $rows;
 		}
 
 		return $total;
@@ -1383,6 +1513,24 @@ final class DataExporter {
 	}
 
 	/**
+	 * A strings row as exported: a full server path in file_path becomes the scanner's relative form.
+	 *
+	 * @param array<mixed> $row Table row.
+	 * @return array<mixed>
+	 */
+	private static function strings_export_row( array $row ): array {
+		require_once __DIR__ . '/../Util/FilePath.php';
+
+		$path = $row['file_path'] ?? null;
+
+		if ( is_string( $path ) && \PerfLocale\Util\FilePath::is_absolute( $path ) ) {
+			$row['file_path'] = \PerfLocale\Strings\StringScanner::stored_path( $path );
+		}
+
+		return $row;
+	}
+
+	/**
 	 * The exported form of one automation change: never `previous`, `payload` only for a pending change, no intent.
 	 * A pending payload or summary over the importer's per-value limit travels as superseded (`export_too_large`),
 	 * so the rest of the file is never refused.
@@ -1531,6 +1679,10 @@ final class DataExporter {
 			foreach ( $rows as $row ) {
 				if ( 'pending_changes' === $table_name && is_array( $row ) ) {
 					$row = self::automation_export_row( self::with_large_values( $row, $inline, $full_table ) );
+				}
+
+				if ( 'strings' === $table_name && is_array( $row ) ) {
+					$row = self::strings_export_row( $row );
 				}
 
 				if ( ! $first_row ) {

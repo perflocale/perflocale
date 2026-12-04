@@ -133,12 +133,12 @@ final class ActionSchedulerFailureBridge {
 			return;
 		}
 
-		JobState::fail_queued(
-			$job_id,
-			/* translators: %s is an optional AS-supplied error message starting with ": ". */
-			sprintf( __( '[AS marked failed] Worker terminated before completion%s', 'perflocale' ), $detail ),
-			$state['version']
-		);
+		/* translators: %s is an optional AS-supplied error message starting with ": ". */
+		$error = sprintf( __( '[AS marked failed] Worker terminated before completion%s', 'perflocale' ), $detail );
+
+		if ( JobState::fail_queued( $job_id, $error, $state['version'] ) ) {
+			JobState::fire_failed( $job_id, $error );
+		}
 	}
 
 	/**

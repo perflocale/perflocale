@@ -9,6 +9,7 @@ declare( strict_types=1 );
 
 namespace PerfLocale\Resync;
 
+use PerfLocale\Util\Scalar;
 use PerfLocale\Util\StateHash;
 
 if ( ! defined( 'ABSPATH' ) ) {
@@ -18,30 +19,20 @@ if ( ! defined( 'ABSPATH' ) ) {
 /**
  * Which translation blocks of a pair are a person's (not ReSync's own last output), judged by hash on the last write's
  * block map since two languages cannot be compared: marked entries, carried marks by own part, and after a person edit
- * any own part that differs from its record. Without a person edit or mark nothing runs; classic content has no map.
+ * any own part that differs from its record. Without a person edit or mark nothing runs. Text outside blocks has no
+ * marks: a sticky pair ({@see self::FLAG}) counts every freeform unit the output drops (interim, holds more).
  */
 final class PersonBlocks {
 
 	/** The block map mark of an output block that keeps a person's text. */
 	public const MARK = 'p';
 
-	/** {@see self::basis()}: the block map judges the blocks. */
-	public const BASIS_MAP = 'map';
+	/** {@see self::part_own()} kinds: the title, the excerpt. */
+	public const PART_TITLE   = 't';
+	public const PART_EXCERPT = 'x';
 
-	/** {@see self::basis()}: the live translation is the last automatic write's output; no block is a person's. */
-	public const BASIS_LIVE = 'live';
-
-	/** {@see self::basis()}: the last automatic write's own output judges the blocks ({@see self::owns()}). */
-	public const BASIS_REVISION = 'revision';
-
-	/** {@see self::basis()}: nothing records what automation wrote; every block is a person's. */
-	public const BASIS_UNKNOWN = 'unknown';
-
-	/**
-	 * The state's `how` values that record the translation an automatic write left: SyncRecorder::HOW_CAPTURED and
-	 * HOW_FILLED written out, so composing never loads the recorder (PersonBlocksHowTest holds them equal).
-	 */
-	public const AUTOMATIC_HOW = [ 'captured', 'filled' ];
+	/** The sticky entry `[FLAG, '1'|'0']`: text outside blocks may hold a person's text ('1') or holds none ('0'). */
+	public const FLAG = 'f';
 
 	/**
 	 * The person's translation blocks, by node id.
@@ -62,8 +53,10 @@ final class PersonBlocks {
 	 *
 	 * @param Prepared         $prepared The pair.
 	 * @param array<int, true> $person   The person's translation blocks, by node id.
+	 * @param bool                $sticky   Whether the pair is sticky and its translation has text outside blocks.
+	 * @param array<string, true> $carried  The carried marks' own hashes.
 	 */
-	private function __construct( private readonly Prepared $prepared, array $person ) {
+	private function __construct( private readonly Prepared $prepared, array $person, private readonly bool $sticky = false, private readonly array $carried = [] ) {
 		$this->person = $person;
 	}
 
@@ -72,15 +65,19 @@ final class PersonBlocks {
 	 *
 	 * @param Prepared                 $prepared  The pair, with the block map of the last write in its options.
 	 * @param bool                     $edited    Whether a person edited the translation since the last automatic write (rule 1).
-	 * @param array<string, true>|null $automatic For a translation without a block map, the own parts of the last automatic write's blocks ({@see self::owns()}); null when unknown.
+	 * @param array<string, int>|null  $automatic For a translation without a block map, the own parts of the last automatic write's blocks with their counts ({@see self::owns()}); null when unknown.
+	 * @param bool                     $sticky    Whether the run is sticky ({@see Proof::for_engine()}).
+	 * @param array<mixed>             $marks     Carried marks this run found (a title or excerpt), read as the map's.
 	 * @return self
+	 * @phpstan-param list<list<string>> $marks
 	 */
-	public static function of( Prepared $prepared, bool $edited, ?array $automatic = null ): self {
+	public static function of( Prepared $prepared, bool $edited, ?array $automatic = null, bool $sticky = false, array $marks = [] ): self {
+		$sticky  = $sticky && [] !== self::freeform_texts( $prepared->seg_t );
 		$entries = [];
 		$marked  = false;
 		$carried = [];
 
-		foreach ( (array) ( $prepared->options['block_map'] ?? [] ) as $entry ) {
+		foreach ( array_merge( (array) ( $prepared->options['block_map'] ?? [] ), $marks ) as $entry ) {
 			if ( self::is_carried( $entry ) ) {
 				// A mark on a legacy-format anchor names no block this code can find: the blocks are judged as edited by a person
 				// since the last automatic write.
@@ -97,24 +94,26 @@ final class PersonBlocks {
 				continue;
 			}
 
-			$entries[ $entry[2] ] ??= $entry;
-			$marked                 = $marked || self::marked( $entry );
+			// An entry without an origin (a recording's) is keyed by its translation path.
+			$entries[ '' === $entry[2] ? "\0" . Scalar::str( $entry[0] ?? '' ) : $entry[2] ] ??= $entry;
+			$marked = $marked || self::marked( $entry );
 		}
 
 		if ( ! $edited && ! $marked && [] === $carried ) {
-			return new self( $prepared, [] );
+			return new self( $prepared, [], $sticky );
 		}
 
 		$person = [];
 		$tree   = $prepared->seg_t->tree;
 		$known  = [] === $entries ? $automatic : null;
+		$now    = null === $known ? [] : self::tally( $tree );
 
 		foreach ( $prepared->alignment->pairs as [ $b, $t ] ) {
 			if ( null === $t->name ) {
 				continue;
 			}
 
-			$entry = $entries[ Segmentation::path_key( $b ) ] ?? null;
+			$entry = $entries[ Segmentation::path_key( $b ) ] ?? $entries[ "\0" . Segmentation::path_key( $t ) ] ?? null;
 
 			if ( null !== $entry && self::marked( $entry ) ) {
 				$person[ spl_object_id( $t ) ] = true;
@@ -136,52 +135,250 @@ final class PersonBlocks {
 				continue;
 			}
 
-			if ( null !== $entry ? $own !== self::recorded_own( $entry ) : ( null === $known || ! isset( $known[ $own ] ) ) ) {
+			// A block whose own part appears more often than the write left it is a person's (equal hashes: all of them).
+			if ( null !== $entry ? $own !== self::recorded_own( $entry ) : ( null === $known || ( $now[ $own ] ?? 0 ) > ( $known[ $own ] ?? 0 ) ) ) {
 				$person[ spl_object_id( $t ) ] = true;
 			}
 		}
 
-		return new self( $prepared, $person );
+		return new self( $prepared, $person, $sticky, $carried );
 	}
 
 	/**
-	 * Which record judges the blocks of a person-edited translation: its block map (BASIS_MAP); without one, after a
-	 * capture or engine fill, the live translation if it still has that write's hash (BASIS_LIVE), else that write's output
-	 * (BASIS_REVISION); otherwise BASIS_UNKNOWN (a confirmation, a bootstrap, an older translation). Carried marks are no map.
+	 * The own hash of a title or excerpt as a carried mark's second item: framed with its kind and "v2"-prefixed, so it
+	 * never equals a block's own part and never reads as a legacy anchor.
 	 *
-	 * @param array<mixed> $block_map     The block map the run uses.
-	 * @param string       $how           The state row's `how`; '' without a row.
-	 * @param string       $recorded_hash The state row's translation hash; '' without a row.
-	 * @param string       $live_hash     The live translation's hash.
-	 * @return string One of the BASIS_* constants.
+	 * @param string $kind PART_TITLE or PART_EXCERPT.
+	 * @param string $text The text as stored.
+	 * @return string
 	 */
-	public static function basis( array $block_map, string $how, string $recorded_hash, string $live_hash ): string {
-		foreach ( $block_map as $entry ) {
-			if ( is_array( $entry ) && count( $entry ) >= 3 ) {
-				return self::BASIS_MAP;
+	public static function part_own( string $kind, string $text ): string {
+		return substr( StateHash::stored( $kind, $text ), 0, 16 );
+	}
+
+	/**
+	 * How many marked titles or excerpts the proposal replaces.
+	 *
+	 * @param string $title   The proposal's title.
+	 * @param string $excerpt The proposal's excerpt.
+	 * @return int
+	 */
+	public function parts_changed( string $title, string $excerpt ): int {
+		$count = 0;
+
+		foreach ( [ self::PART_TITLE => [ 'title', $title ], self::PART_EXCERPT => [ 'excerpt', $excerpt ] ] as $kind => [ $key, $now ] ) {
+			$text = Scalar::str( $this->prepared->translation[ $key ] ?? '' );
+
+			if ( $now !== $text && isset( $this->carried[ self::part_own( $kind, $text ) ] ) ) {
+				++$count;
 			}
 		}
 
-		if ( '' === $recorded_hash || ! in_array( $how, self::AUTOMATIC_HOW, true ) ) {
-			return self::BASIS_UNKNOWN;
-		}
-
-		return $recorded_hash === $live_hash ? self::BASIS_LIVE : self::BASIS_REVISION;
+		return $count;
 	}
 
 	/**
-	 * The own parts of a document's named blocks, each once: what an automatic write without a block map wrote.
+	 * The title and excerpt entries of an output's block map: a carried mark for one the output still holds, else a part
+	 * entry `[PART_TITLE|PART_EXCERPT, own]` for a non-empty one (the machine's).
+	 *
+	 * @param string $title   The output's title.
+	 * @param string $excerpt The output's excerpt.
+	 * @return list<list<string>>
+	 */
+	public function part_entries( string $title, string $excerpt ): array {
+		$out = [];
+
+		foreach ( [ self::PART_TITLE => $title, self::PART_EXCERPT => $excerpt ] as $kind => $text ) {
+			$own = self::part_own( $kind, $text );
+
+			if ( isset( $this->carried[ $own ] ) ) {
+				$out[] = [ self::MARK, $own ];
+			} elseif ( '' !== $text ) {
+				$out[] = [ $kind, $own ];
+			}
+		}
+
+		return $out;
+	}
+
+	/**
+	 * Whether a translation unit is a marked title or excerpt.
+	 *
+	 * @param Unit $unit Translation unit.
+	 * @return bool
+	 */
+	private function marks_part( Unit $unit ): bool {
+		if ( Unit::KIND_FIELD !== $unit->kind ) {
+			return false;
+		}
+
+		$kind = match ( $unit->role ) {
+			Keys::ROLE_TITLE   => self::PART_TITLE,
+			Keys::ROLE_EXCERPT => self::PART_EXCERPT,
+			default            => null,
+		};
+
+		return null !== $kind && isset( $this->carried[ self::part_own( $kind, $unit->text ) ] );
+	}
+
+	/**
+	 * The own parts a block map's unmarked entries recorded (what that write left), with how often each; null for a map
+	 * without entries.
+	 *
+	 * @param array<mixed> $block_map A block map.
+	 * @return array<string, int>|null
+	 */
+	public static function recorded_owns( array $block_map ): ?array {
+		$out   = [];
+		$found = false;
+
+		foreach ( $block_map as $entry ) {
+			if ( ! is_array( $entry ) || count( $entry ) < 3 || ! is_string( $entry[1] ?? null ) ) {
+				continue;
+			}
+
+			$found = true;
+
+			if ( ! self::marked( $entry ) && '' !== self::recorded_own( $entry ) ) {
+				$out[ self::recorded_own( $entry ) ] = ( $out[ self::recorded_own( $entry ) ] ?? 0 ) + 1;
+			}
+		}
+
+		return $found ? $out : null;
+	}
+
+	/**
+	 * The FLAG value of a block map ('1' when both appear); null when it has none.
+	 *
+	 * @param array<mixed> $block_map A block map.
+	 * @return string|null
+	 */
+	public static function flag( array $block_map ): ?string {
+		$out = null;
+
+		foreach ( $block_map as $entry ) {
+			if ( is_array( $entry ) && 2 === count( $entry ) && self::FLAG === ( $entry[0] ?? null ) && in_array( $entry[1] ?? null, [ '0', '1' ], true ) ) {
+				$out = '1' === $entry[1] ? '1' : ( $out ?? '0' );
+			}
+		}
+
+		return $out;
+	}
+
+	/**
+	 * How many freeform units of a sticky pair's translation the output no longer holds, counted per text (changed,
+	 * removed, or a dropped translation-only unit).
+	 *
+	 * @param Segmentation $output The output's segmentation.
+	 * @return int
+	 */
+	public function sticky_changed( Segmentation $output ): int {
+		return $this->sticky ? count( $this->dropped( $output ) ) : 0;
+	}
+
+	/**
+	 * The FLAG entry an output's block map gets: none without text outside blocks; '1' when a sticky run's output keeps
+	 * any of the translation's freeform units ({@see self::dropped()}), else '0'.
+	 *
+	 * @param Segmentation $output The output's segmentation.
+	 * @return list<string>|null
+	 */
+	public function flag_entry( Segmentation $output ): ?array {
+		if ( [] === self::freeform_texts( $output ) ) {
+			return null;
+		}
+
+		$reused = $this->sticky && count( $this->dropped( $output ) ) < count( self::freeform_units( $this->prepared->seg_t ) );
+
+		return [ self::FLAG, $reused ? '1' : '0' ];
+	}
+
+	/**
+	 * The translation's freeform units the output no longer holds, each copy once; same text is Keys::same() on both
+	 * sides (the composer may re-quote an attribute; escaped text is no tag).
+	 *
+	 * @param Segmentation $output The output's segmentation.
+	 * @return list<Unit>
+	 */
+	private function dropped( Segmentation $output ): array {
+		$left = [];
+
+		foreach ( self::freeform_units( $output ) as $unit ) {
+			$key          = Keys::same( $unit );
+			$left[ $key ] = ( $left[ $key ] ?? 0 ) + 1;
+		}
+
+		$out = [];
+
+		foreach ( self::freeform_units( $this->prepared->seg_t ) as $unit ) {
+			$key = Keys::same( $unit );
+
+			if ( ( $left[ $key ] ?? 0 ) > 0 ) {
+				--$left[ $key ];
+				continue;
+			}
+
+			$out[] = $unit;
+		}
+
+		return $out;
+	}
+
+	/**
+	 * The text identities (Keys::same()) of a segmentation's units outside blocks, with how often each appears.
+	 *
+	 * @param Segmentation $seg A segmentation.
+	 * @return array<string, int>
+	 */
+	public static function freeform_texts( Segmentation $seg ): array {
+		$out = [];
+
+		foreach ( self::freeform_units( $seg ) as $unit ) {
+			$key         = Keys::same( $unit );
+			$out[ $key ] = ( $out[ $key ] ?? 0 ) + 1;
+		}
+
+		return $out;
+	}
+
+	/**
+	 * A segmentation's units outside blocks that hold text, in order.
+	 *
+	 * @param Segmentation $seg A segmentation.
+	 * @return list<Unit>
+	 */
+	private static function freeform_units( Segmentation $seg ): array {
+		$out = [];
+
+		foreach ( $seg->units as $unit ) {
+			if ( null !== $unit->node && null === $unit->node->name && '' !== trim( $unit->text ) ) {
+				$out[] = $unit;
+			}
+		}
+
+		return $out;
+	}
+
+	/**
+	 * The own parts of a document's named blocks with how often each appears: what an automatic write without a block
+	 * map wrote.
 	 *
 	 * @param string $content A post content.
-	 * @return array<string, true>|null Null for a document the scanner does not support.
+	 * @return array<string, int>|null Null for a document the scanner does not support.
 	 */
 	public static function owns( string $content ): ?array {
 		$tree = BlockScanner::scan( $content );
 
-		if ( ! $tree->supported ) {
-			return null;
-		}
+		return $tree->supported ? self::tally( $tree ) : null;
+	}
 
+	/**
+	 * A tree's named blocks' own parts with how often each appears.
+	 *
+	 * @param BlockTree $tree A scanned tree.
+	 * @return array<string, int>
+	 */
+	public static function tally( BlockTree $tree ): array {
 		$out   = [];
 		$stack = $tree->nodes;
 
@@ -189,7 +386,8 @@ final class PersonBlocks {
 			$node = array_pop( $stack );
 
 			if ( null !== $node->name ) {
-				$out[ self::own( $node, $tree ) ] = true;
+				$own         = self::own( $node, $tree );
+				$out[ $own ] = ( $out[ $own ] ?? 0 ) + 1;
 			}
 
 			foreach ( $node->children as $child ) {
@@ -202,7 +400,7 @@ final class PersonBlocks {
 
 	/**
 	 * The marks of a block map as carried marks (`[MARK, own]`, each own part once) for a state whose map is dropped or
-	 * unusable: a marked entry carries its recorded own part, a carried mark itself, anything else nothing.
+	 * unusable: a marked entry carries its recorded own part, a carried mark itself, the FLAG entry itself ('1' wins).
 	 *
 	 * @param array<mixed> $block_map A block map.
 	 * @return list<list<string>>
@@ -226,6 +424,12 @@ final class PersonBlocks {
 
 		foreach ( array_keys( $out ) as $own ) {
 			$list[] = [ self::MARK, (string) $own ];
+		}
+
+		$flag = self::flag( $block_map );
+
+		if ( null !== $flag ) {
+			$list[] = [ self::FLAG, $flag ];
 		}
 
 		return $list;
@@ -262,12 +466,122 @@ final class PersonBlocks {
 	}
 
 	/**
-	 * Whether the pair has no person's block.
+	 * Source block path keys whose base partner the Aligner paired by a guess (`ambiguous` on the base block or on its
+	 * translation partner).
+	 *
+	 * @return array<string, true>
+	 */
+	public function guessed(): array {
+		$out = [];
+
+		foreach ( $this->prepared->alignment->pairs as [ $b, $t ] ) {
+			$n = $this->flagged( $b, $t ) ? $this->prepared->matching->source_of( $b ) : null;
+
+			if ( null !== $n ) {
+				$out[ Segmentation::path_key( $n ) ] = true;
+			}
+		}
+
+		return $out;
+	}
+
+	/**
+	 * Whether the Aligner paired two blocks by a guess (`ambiguous` on either side).
+	 *
+	 * @param BlockNode|null $b Base block; null when unknown.
+	 * @param BlockNode      $t Translation block.
+	 * @return bool
+	 */
+	private function flagged( ?BlockNode $b, BlockNode $t ): bool {
+		$alignment = $this->prepared->alignment;
+
+		return in_array( Aligner::FLAG_AMBIGUOUS, array_merge( null === $b ? [] : $alignment->base_flags[ Segmentation::path_key( $b ) ] ?? [], $alignment->translation_flags[ Segmentation::path_key( $t ) ] ?? [] ), true );
+	}
+
+	/**
+	 * Whether an output block's text comes from a translation block paired by a guess or by position: a unit of its
+	 * source block reused or near-matched from one; for a block without units, a container on such a pair (an anchor on
+	 * it would prove its children's placement) or that partner's own part unchanged.
+	 *
+	 * @param string $origin The output block's source block path key.
+	 * @param string $own    The output block's own part's hash (its map hash for a childless block).
+	 * @return bool
+	 */
+	public function from_guess( string $origin, string $own ): bool {
+		$n = $this->source_block( $origin );
+
+		if ( null === $n ) {
+			return false;
+		}
+
+		$units = $this->prepared->seg_n->units_of( $n );
+
+		if ( [] === $units ) {
+			$b = $this->prepared->matching->base_of( $n );
+			$t = null === $b ? null : $this->prepared->alignment->translation_of( $b );
+
+			return null !== $t && $this->guess( $b, $t ) && ( [] !== $n->children || self::own( $t, $this->prepared->seg_t->tree ) === $own );
+		}
+
+		foreach ( $units as $unit ) {
+			$match = $this->prepared->matching->match_of( $unit );
+			$t     = null !== $match && ( Matcher::STATUS_REUSED === $match->status || Matcher::STATUS_FUZZY === $match->status ) ? $match->translation?->node : null;
+
+			if ( null !== $t && null !== $t->name && $this->guess( $this->prepared->alignment->base_of( $t ), $t ) ) {
+				return true;
+			}
+		}
+
+		return false;
+	}
+
+	/**
+	 * Whether a person's translation block sits on a pair made by a guess or by position.
+	 *
+	 * @return bool
+	 */
+	public function positional_person(): bool {
+		foreach ( $this->prepared->alignment->pairs as [ $b, $t ] ) {
+			if ( $this->has( $t ) && $this->guess( $b, $t ) ) {
+				return true;
+			}
+		}
+
+		return false;
+	}
+
+	/**
+	 * Whether a source block's base partner is paired by a guess or by position.
+	 *
+	 * @param string $origin Source block path key.
+	 * @return bool
+	 */
+	public function on_guess( string $origin ): bool {
+		$n = $this->source_block( $origin );
+		$b = null === $n ? null : $this->prepared->matching->base_of( $n );
+		$t = null === $b ? null : $this->prepared->alignment->translation_of( $b );
+
+		return null !== $t && $this->guess( $b, $t );
+	}
+
+	/**
+	 * Whether the Aligner paired a translation block by a guess or by position.
+	 *
+	 * @param BlockNode|null $b Its base partner; null when unknown.
+	 * @param BlockNode      $t Translation block.
+	 * @return bool
+	 */
+	private function guess( ?BlockNode $b, BlockNode $t ): bool {
+		return isset( $this->prepared->alignment->positional[ Segmentation::path_key( $t ) ] ) || $this->flagged( $b, $t );
+	}
+
+	/**
+	 * Whether the pair has no person's block and is not sticky.
 	 *
 	 * @return bool
 	 */
 	public function none(): bool {
-		return [] === $this->person;
+		return [] === $this->person && ! $this->sticky;
 	}
 
 	/**
@@ -329,9 +643,10 @@ final class PersonBlocks {
 	 * and no output block keeps it byte for byte (a moved block matches as removed and new, its text reused elsewhere).
 	 *
 	 * @param array<string, string> $own_by_origin The own part's hash of each output block, by its source block path key.
+	 * @param bool                  $guessed       Count only blocks the Aligner paired by a guess or by position (guarded: nothing may land on them).
 	 * @return int
 	 */
-	public function changed( array $own_by_origin ): int {
+	public function changed( array $own_by_origin, bool $guessed = false ): int {
 		if ( $this->none() ) {
 			return 0;
 		}
@@ -340,7 +655,7 @@ final class PersonBlocks {
 		$tree  = $this->prepared->seg_t->tree;
 
 		foreach ( $this->prepared->alignment->pairs as [ $b, $t ] ) {
-			if ( ! $this->has( $t ) ) {
+			if ( ! $this->has( $t ) || ( $guessed && ! $this->flagged( $b, $t ) && ! isset( $this->prepared->alignment->positional[ Segmentation::path_key( $t ) ] ) ) ) {
 				continue;
 			}
 
@@ -364,23 +679,79 @@ final class PersonBlocks {
 	}
 
 	/**
-	 * The parts that replace a person's text: changed units whose translation stands in a person's block, by their
-	 * {@see Matching::$units} index; a unit of a protected block is no part.
+	 * The parts that replace a person's text: changed units whose translation stands in a person's block, on a sticky
+	 * pair outside blocks, or is a marked title or excerpt, by their {@see Matching::$units} index; a unit of a
+	 * protected block is no part.
 	 *
 	 * @return list<int>
 	 */
 	public function units(): array {
-		if ( $this->none() ) {
+		if ( $this->none() && [] === $this->carried ) {
 			return [];
 		}
 
 		$out = [];
 
 		foreach ( $this->prepared->matching->units as $index => $match ) {
-			$node = $match->translation?->node;
+			$t = $match->translation;
 
-			if ( Matcher::STATUS_CHANGED === $match->status && null !== $node && $this->has( $node ) && ! $this->prepared->protected_elsewhere( $match->unit ) ) {
+			if ( Matcher::STATUS_CHANGED !== $match->status || null === $t || $this->prepared->protected_elsewhere( $match->unit ) ) {
+				continue;
+			}
+
+			$node = $t->node;
+
+			if ( ( null !== $node && ( $this->has( $node ) || ( $this->sticky && null === $node->name ) ) ) || $this->marks_part( $t ) ) {
 				$out[] = $index;
+			}
+		}
+
+		return $out;
+	}
+
+	/**
+	 * The units outside blocks of a sticky pair the output removes, for the Parts table: per text identity, the dropped
+	 * copies less the changed parts listed for it (dropped() may pick any copy of a duplicate), taken from unlisted units.
+	 *
+	 * @param Segmentation $output The output's segmentation.
+	 * @return list<Unit>
+	 */
+	public function removed( Segmentation $output ): array {
+		if ( ! $this->sticky ) {
+			return [];
+		}
+
+		$freeform = [];
+
+		foreach ( self::freeform_units( $this->prepared->seg_t ) as $unit ) {
+			$freeform[ spl_object_id( $unit ) ] = $unit;
+		}
+
+		$listed = [];
+		$need   = [];
+
+		foreach ( $this->units() as $index ) {
+			$t = $this->prepared->matching->units[ $index ]->translation ?? null;
+
+			// A block's unit with the same text is no copy of a freeform one.
+			if ( null !== $t && isset( $freeform[ spl_object_id( $t ) ] ) ) {
+				$listed[ spl_object_id( $t ) ] = true;
+				$need[ Keys::same( $t ) ]      = ( $need[ Keys::same( $t ) ] ?? 0 ) - 1;
+			}
+		}
+
+		foreach ( $this->dropped( $output ) as $unit ) {
+			$need[ Keys::same( $unit ) ] = ( $need[ Keys::same( $unit ) ] ?? 0 ) + 1;
+		}
+
+		$out = [];
+
+		foreach ( $freeform as $id => $unit ) {
+			$key = Keys::same( $unit );
+
+			if ( ! isset( $listed[ $id ] ) && ( $need[ $key ] ?? 0 ) > 0 ) {
+				--$need[ $key ];
+				$out[] = $unit;
 			}
 		}
 

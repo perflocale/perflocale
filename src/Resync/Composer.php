@@ -23,6 +23,7 @@ if ( ! defined( 'ABSPATH' ) ) {
  * @phpstan-type Level array{elements: list<BlockNode>, gaps: list<array{int, int}>}
  * @phpstan-type Edit array{int, int, string}
  * @phpstan-type Prev array{n: BlockNode|null, b: BlockNode|null, t: BlockNode|null}
+ * @phpstan-type RangeIndex array{starts: list<int>, units: list<array{int, Unit, int}>, loose: list<array{int, Unit, int, int}>}
  */
 final class Composer {
 
@@ -92,6 +93,13 @@ final class Composer {
 	 * @var array<string, array<int, array{int, int}>>
 	 */
 	private array $spans = [];
+
+	/**
+	 * A node's own range units sorted by start, by segmentation and node id; built on first use ({@see self::units_in()}).
+	 *
+	 * @var array<int, array<int, RangeIndex>>
+	 */
+	private array $range_index = [];
 
 	/**
 	 * Flags per source block path key.
@@ -490,6 +498,7 @@ final class Composer {
 
 		$prev     = null;
 		$suppress = false;
+		$emits    = null;
 		$count    = count( $nl['elements'] );
 
 		foreach ( $nl['elements'] as $i => $n ) {
@@ -516,7 +525,8 @@ final class Composer {
 				}
 
 				if ( $freeform ) {
-					$out .= $this->region_beside_removal( $np, $nl, $i, $prev !== null && $this->emits_after( $nl, $i, $anchored ) );
+					$emits ??= $this->emits_after( $nl, $anchored );
+					$out    .= $this->region_beside_removal( $np, $nl, $i, $prev !== null && $emits[ $i ] );
 				}
 
 				if ( $i === 0 ) {
@@ -974,33 +984,29 @@ final class Composer {
 	}
 
 	/**
-	 * Whether a level outputs anything after the element at an index: a later kept element or a block anchored after it.
+	 * Per element index, whether a level outputs anything after it: a later kept element or a block anchored after it.
+	 * One backward pass over a suffix flag.
 	 *
 	 * @param array<string, mixed> $nl       Source level.
-	 * @param int                  $i        Element index.
 	 * @param array<string, mixed> $anchored The level's anchored blocks ({@see self::anchors()}).
-	 * @return bool
+	 * @return array<int, bool>
 	 * @phpstan-param Level $nl
 	 * @phpstan-param array{before: array<int, list<BlockNode>>, after: array<int, list<BlockNode>>, end: list<BlockNode>} $anchored
 	 */
-	private function emits_after( array $nl, int $i, array $anchored ): bool {
-		if ( $anchored['end'] !== [] ) {
-			return true;
+	private function emits_after( array $nl, array $anchored ): array {
+		$end   = $anchored['end'] !== [];
+		$out   = [];
+		$later = false;
+
+		for ( $j = count( $nl['elements'] ) - 1; $j >= 0; $j-- ) {
+			$element   = $nl['elements'][ $j ];
+			$id        = spl_object_id( $element );
+			$after     = isset( $anchored['after'][ $id ] );
+			$out[ $j ] = $end || $after || $later;
+			$later     = $later || $after || isset( $anchored['before'][ $id ] ) || ! $this->stays_removed( $element );
 		}
 
-		foreach ( $nl['elements'] as $j => $element ) {
-			if ( $j < $i ) {
-				continue;
-			}
-
-			$id = spl_object_id( $element );
-
-			if ( isset( $anchored['after'][ $id ] ) || ( $j > $i && ( isset( $anchored['before'][ $id ] ) || ! $this->stays_removed( $element ) ) ) ) {
-				return true;
-			}
-		}
-
-		return false;
+		return $out;
 	}
 
 	/**
@@ -1027,6 +1033,7 @@ final class Composer {
 		}
 
 		$n_parent = $np === null ? 0 : spl_object_id( $np );
+		$near     = null;
 
 		foreach ( $tl['elements'] as $j => $t ) {
 			$b = $this->alignment->base_of( $t );
@@ -1050,36 +1057,21 @@ final class Composer {
 				$this->flag( $np, self::FLAG_EXCEPTIONS );
 			}
 
+			$near ??= $this->neighbours( $tl['elements'], $n_parent );
 			$place = null;
+			$k     = $near['prev'][ $j ];
 
-			for ( $jj = $j - 1; $jj >= 0; $jj-- ) {
-				$bs = $this->alignment->base_of( $tl['elements'][ $jj ] );
-
-				if ( $bs === null ) {
-					continue;
-				}
-
-				$ns = $this->matching->source_of( $bs );
+			if ( $k >= 0 ) {
+				$bs = $this->alignment->base_of( $tl['elements'][ $k ] );
+				$ns = $bs === null ? null : $this->matching->source_of( $bs );
 
 				if ( $ns !== null && $this->in_level( $ns, self::SIDE_N, $n_parent ) ) {
 					$place = [ 'after', $ns ];
 				}
-
-				break;
 			}
 
-			if ( $place === null ) {
-				$total = count( $tl['elements'] );
-
-				for ( $jj = $j + 1; $jj < $total; $jj++ ) {
-					$bs = $this->alignment->base_of( $tl['elements'][ $jj ] );
-					$ns = $bs === null ? null : $this->matching->source_of( $bs );
-
-					if ( $ns !== null && $this->in_level( $ns, self::SIDE_N, $n_parent ) ) {
-						$place = [ 'before', $ns ];
-						break;
-					}
-				}
+			if ( $place === null && $near['next'][ $j ] !== null ) {
+				$place = [ 'before', $near['next'][ $j ] ];
 			}
 
 			if ( $place === null ) {
@@ -1092,6 +1084,46 @@ final class Composer {
 		}
 
 		return $out;
+	}
+
+	/**
+	 * Per translation element: the index of the last earlier element with a base partner (-1 if none), and the source
+	 * block in the level of the first later element whose base partner has one (null if none). One pass each way.
+	 *
+	 * @param array<int, BlockNode> $elements The translation level's elements.
+	 * @param int                   $n_parent The source parent's id (0 for the document).
+	 * @return array{prev: array<int, int>, next: array<int, BlockNode|null>}
+	 * @phpstan-param list<BlockNode> $elements
+	 */
+	private function neighbours( array $elements, int $n_parent ): array {
+		$prev = [];
+		$next = [];
+		$last = -1;
+
+		foreach ( $elements as $j => $element ) {
+			$prev[ $j ] = $last;
+
+			if ( $this->alignment->base_of( $element ) !== null ) {
+				$last = $j;
+			}
+		}
+
+		$up = null;
+
+		for ( $j = count( $elements ) - 1; $j >= 0; $j-- ) {
+			$next[ $j ] = $up;
+			$bs         = $this->alignment->base_of( $elements[ $j ] );
+			$ns         = $bs === null ? null : $this->matching->source_of( $bs );
+
+			if ( $ns !== null && $this->in_level( $ns, self::SIDE_N, $n_parent ) ) {
+				$up = $ns;
+			}
+		}
+
+		return [
+			'prev' => $prev,
+			'next' => $next,
+		];
 	}
 
 	// ---- blocks ----
@@ -2407,15 +2439,76 @@ final class Composer {
 	 * @return list<Unit>
 	 */
 	private function units_in( Segmentation $segmentation, BlockNode $node, array $range ): array {
-		$out = [];
+		$index  = $this->range_index[ spl_object_id( $segmentation ) ][ spl_object_id( $node ) ] ??= self::index_ranges( $segmentation, $node );
+		$starts = $index['starts'];
+		$low    = 0;
+		$high   = count( $starts );
 
-		foreach ( $segmentation->units_of( $node ) as $unit ) {
-			if ( $unit->range !== null && $unit->range[0] >= $range[0] && $unit->range[1] <= $range[1] ) {
-				$out[] = $unit;
+		while ( $low < $high ) {
+			$mid = ( $low + $high ) >> 1;
+
+			if ( $starts[ $mid ] < $range[0] ) {
+				$low = $mid + 1;
+			} else {
+				$high = $mid;
 			}
 		}
 
-		return $out;
+		$found = [];
+
+		for ( $k = $low, $count = count( $starts ); $k < $count && $starts[ $k ] <= $range[1]; $k++ ) {
+			[ $at, $unit, $end ] = $index['units'][ $k ];
+
+			if ( $end <= $range[1] ) {
+				$found[ $at ] = $unit;
+			}
+		}
+
+		foreach ( $index['loose'] as [ $at, $unit, $start, $end ] ) {
+			if ( $start >= $range[0] && $end <= $range[1] ) {
+				$found[ $at ] = $unit;
+			}
+		}
+
+		ksort( $found );
+
+		return array_values( $found );
+	}
+
+	/**
+	 * A node's own range units sorted by start, each with its place in {@see Segmentation::units_of()}; a reversed
+	 * range is kept apart (loose), as no start bound applies to it.
+	 *
+	 * @param Segmentation $segmentation Segmentation.
+	 * @param BlockNode    $node         Node.
+	 * @return array<string, mixed>
+	 * @phpstan-return RangeIndex
+	 */
+	private static function index_ranges( Segmentation $segmentation, BlockNode $node ): array {
+		$sorted = [];
+		$loose  = [];
+
+		foreach ( $segmentation->units_of( $node ) as $at => $unit ) {
+			$range = $unit->range;
+
+			if ( $range === null ) {
+				continue;
+			}
+
+			if ( $range[1] < $range[0] ) {
+				$loose[] = [ $at, $unit, $range[0], $range[1] ];
+			} else {
+				$sorted[] = [ $range[0], $at, $unit, $range[1] ];
+			}
+		}
+
+		usort( $sorted, static fn ( array $a, array $b ): int => [ $a[0], $a[1] ] <=> [ $b[0], $b[1] ] );
+
+		return [
+			'starts' => array_column( $sorted, 0 ),
+			'units'  => array_map( static fn ( array $entry ): array => [ $entry[1], $entry[2], $entry[3] ], $sorted ),
+			'loose'  => $loose,
+		];
 	}
 
 	/**

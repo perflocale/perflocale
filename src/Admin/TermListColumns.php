@@ -146,7 +146,7 @@ final class TermListColumns {
 		foreach ( $languages as $lang ) {
 			$options[] = [
 				'value'    => $lang->slug,
-				'label'    => \PerfLocale\Helper::get_flag_emoji( $lang ) . ' ' . $lang->name,
+				'label'    => LanguageLabel::flagged( $lang ),
 				'selected' => $current === $lang->slug,
 			];
 		}
@@ -183,14 +183,17 @@ final class TermListColumns {
 	 * @return array<string, mixed>
 	 */
 	public function apply_term_language_filter( array $args, array $taxonomies ): array {
-		if ( ! is_admin() ) {
+		// Only the list of the term list screen's own taxonomy: an edit form that reads a narrowed list saves it back.
+		if ( ! is_admin() || 'edit-tags.php' !== ( $GLOBALS['pagenow'] ?? '' ) ) {
 			return $args;
 		}
 
-		// phpcs:ignore WordPress.Security.NonceVerification.Recommended
+		// phpcs:disable WordPress.Security.NonceVerification.Recommended
 		$lang_filter = isset( $_GET['perflocale_lang'] ) ? sanitize_key( $_GET['perflocale_lang'] ) : '';
+		$taxonomy    = isset( $_GET['taxonomy'] ) && is_string( $_GET['taxonomy'] ) ? sanitize_key( $_GET['taxonomy'] ) : '';
+		// phpcs:enable WordPress.Security.NonceVerification.Recommended
 
-		if ( $lang_filter !== '' ) {
+		if ( $lang_filter !== '' && [ $taxonomy ] === array_values( $taxonomies ) && in_array( $taxonomy, $this->settings->get_translatable_taxonomies(), true ) ) {
 			$args['perflocale_admin_lang_filter'] = $lang_filter;
 		}
 
@@ -217,6 +220,14 @@ final class TermListColumns {
 		// core refuse a live parent and drop assigned terms.
 		// TermQueryFilter skips the same queries.
 		if ( ! empty( $args['include'] ) || ! empty( $args['slug'] ) ) {
+			return $clauses;
+		}
+
+		// Terms of posts, untranslatable taxonomies and core's _get_term_hierarchy() build (stored for every language).
+		if ( ! empty( $args['object_ids'] )
+			|| [] === array_intersect( $taxonomies, $this->settings->get_translatable_taxonomies() )
+			|| ( 'all' === ( $args['get'] ?? '' ) && 'id=>parent' === ( $args['fields'] ?? '' ) )
+		) {
 			return $clauses;
 		}
 
@@ -317,9 +328,7 @@ final class TermListColumns {
 				$found = false;
 				foreach ( $this->get_languages() as $lang ) {
 					if ( $lang->slug === $lang_slug ) {
-						$flag         = \PerfLocale\Helper::get_flag_emoji( $lang );
-						$flag         = $flag !== '' ? $flag . ' ' : '';
-						$badge_html   = '<span class="perflocale-badge perflocale-badge--green">' . esc_html( $flag . \PerfLocale\Helper::format_locale_as_bcp47( $lang->slug ) ) . '</span>';
+						$badge_html   = LanguageLabel::badge_html( $lang );
 						$current_slug = (string) $lang->slug;
 						$found        = true;
 						break;
@@ -336,9 +345,7 @@ final class TermListColumns {
 			if ( ! $term_lang ) {
 				$badge_html = '<span class="perflocale-badge perflocale-badge--none" title="' . esc_attr__( 'No language set', 'perflocale' ) . '">-</span>';
 			} else {
-				$flag         = \PerfLocale\Helper::get_flag_emoji( $term_lang );
-				$flag         = $flag !== '' ? $flag . ' ' : '';
-				$badge_html   = '<span class="perflocale-badge perflocale-badge--green">' . esc_html( $flag . \PerfLocale\Helper::format_locale_as_bcp47( $term_lang->slug ) ) . '</span>';
+				$badge_html   = LanguageLabel::badge_html( $term_lang );
 				$current_slug = (string) $term_lang->slug;
 			}
 		}
@@ -350,7 +357,7 @@ final class TermListColumns {
 
 		return '<div class="perflocale-lang-cell"'
 			. ' data-perflocale-lang="' . esc_attr( $current_slug ) . '"'
-			. ' data-perflocale-taken="' . esc_attr( wp_json_encode( array_values( $taken ) ) ) . '">'
+			. ' data-perflocale-taken="' . esc_attr( Assets::attr_json( array_values( $taken ) ) ) . '">'
 			. $badge_html
 			. '</div>';
 	}
@@ -417,7 +424,6 @@ final class TermListColumns {
 		foreach ( $languages as $lang ) {
 			$has_translation = isset( $translations[ $lang->slug ] );
 			$translated_id   = $translations[ $lang->slug ] ?? null;
-			$slug_upper      = \PerfLocale\Helper::format_locale_as_bcp47( $lang->slug );
 
 			// Skip deleted terms.
 			if ( $has_translation && $translated_id && ! get_term( $translated_id ) ) {
@@ -429,20 +435,11 @@ final class TermListColumns {
 				$is_current = ( (int) $translated_id === $term_id );
 				$edit_url   = get_edit_term_link( $translated_id, $taxonomy );
 
-				if ( ! $is_current && $edit_url ) {
-					$html .= '<a href="' . esc_url( $edit_url ) . '" class="perflocale-badge perflocale-badge--green" title="' . esc_attr( $lang->name ) . '">';
-					$html .= esc_html( $slug_upper );
-					$html .= '</a>';
-				} else {
-					$html .= '<span class="perflocale-badge perflocale-badge--green perflocale-badge--current" title="' . esc_attr( $lang->name ) . '">';
-					$html .= esc_html( $slug_upper );
-					$html .= '</span>';
-				}
+				$html      .= ! $is_current && $edit_url
+					? LanguageLabel::chip_html( $lang, true, (string) $edit_url )
+					: LanguageLabel::chip_html( $lang, true, '', 'perflocale-badge--current' );
 			} else {
-				/* translators: %s: Language name */
-				$html .= '<span class="perflocale-badge perflocale-badge--none" title="' . esc_attr( sprintf( __( '%s: Not translated', 'perflocale' ), $lang->name ) ) . '">';
-				$html .= esc_html( $slug_upper );
-				$html .= '</span>';
+				$html .= LanguageLabel::chip_html( $lang, false );
 			}
 		}
 
@@ -624,7 +621,7 @@ final class TermListColumns {
 						<option value=""><?php echo esc_html__( '- No Change -', 'perflocale' ); ?></option>
 						<?php foreach ( $languages as $lang ) : ?>
 							<option value="<?php echo esc_attr( $lang->slug ); ?>">
-								<?php echo esc_html( \PerfLocale\Helper::get_flag_emoji( $lang ) . ' ' . $lang->name ); ?>
+								<?php echo esc_html( LanguageLabel::flagged( $lang ) ); ?>
 							</option>
 						<?php endforeach; ?>
 					</select>

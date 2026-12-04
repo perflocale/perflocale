@@ -11,6 +11,7 @@ namespace PerfLocale\Router\UrlBases\Providers;
 
 use PerfLocale\Admin\Typed;
 use PerfLocale\Contract\UrlBasesProvider;
+use PerfLocale\Contract\UrlBasesSuggestions;
 use PerfLocale\Router\UrlBases\Registry;
 
 if ( ! defined( 'ABSPATH' ) ) {
@@ -24,7 +25,14 @@ if ( ! defined( 'ABSPATH' ) ) {
  *
  * @internal
  */
-final class WooCommerce implements UrlBasesProvider {
+final class WooCommerce implements UrlBasesProvider, UrlBasesSuggestions {
+
+	/**
+	 * The keys, read once per instance (sources() names only these).
+	 *
+	 * @var array<string, string>|null
+	 */
+	private ?array $keys = null;
 
 	/**
 	 * The `perflocale/url_bases/providers` callback of the WooCommerce add-on (compile contexts only).
@@ -56,6 +64,10 @@ final class WooCommerce implements UrlBasesProvider {
 	 * @return array<string, string>
 	 */
 	public function keys(): array {
+		if ( null !== $this->keys ) {
+			return $this->keys;
+		}
+
 		/** @var \PerfLocale\Settings $settings */
 		$settings = \PerfLocale\Plugin::get_instance()->get( 'settings' );
 
@@ -74,11 +86,13 @@ final class WooCommerce implements UrlBasesProvider {
 		$types = array_values( array_intersect( [ 'product' ], Typed::strs( $settings->get_translatable_post_types() ) ) );
 
 		// A non-ASCII attribute slug cannot be a map key; such an attribute keeps its base in every language.
-		return array_filter(
+		$this->keys = array_filter(
 			( new Core( $types, $taxes ) )->keys(),
 			static fn( string $key ): bool => 1 === preg_match( Registry::KEY_PATTERN, $key ),
 			ARRAY_FILTER_USE_KEY
 		);
+
+		return $this->keys;
 	}
 
 	/**
@@ -88,6 +102,39 @@ final class WooCommerce implements UrlBasesProvider {
 	 */
 	public function inputs(): array {
 		return [];
+	}
+
+	/**
+	 * The strings WooCommerce registers its bases with (wc_get_permalink_structure(), WC_Brands::init_taxonomy()), for
+	 * the keys offered (a source of another key is a contract error).
+	 *
+	 * @return array<string, array{domain: string, text: string, context?: string}>
+	 */
+	public function sources(): array {
+		$all = [
+			'pt:product'       => [
+				'domain'  => 'woocommerce',
+				'text'    => 'product',
+				'context' => 'slug',
+			],
+			'tx:product_cat'   => [
+				'domain'  => 'woocommerce',
+				'text'    => 'product-category',
+				'context' => 'slug',
+			],
+			'tx:product_tag'   => [
+				'domain'  => 'woocommerce',
+				'text'    => 'product-tag',
+				'context' => 'slug',
+			],
+			// The rewrite uses the context-less word, not the admin placeholder's _x( 'brand', 'slug' ).
+			'tx:product_brand' => [
+				'domain' => 'woocommerce',
+				'text'   => 'brand',
+			],
+		];
+
+		return array_intersect_key( $all, $this->keys() );
 	}
 
 	/**

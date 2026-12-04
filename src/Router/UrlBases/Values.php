@@ -679,7 +679,7 @@ final class Values {
 	}
 
 	/**
-	 * A row id of "Stop redirecting old addresses": one redirect, a key (the single key of a single/archive pair) and an
+	 * A row id of "Old addresses that still redirect": one redirect, a key (the single key of a single/archive pair) and an
 	 * address. `+` is no language slug and not `*`, so a row id is never a forget entry.
 	 *
 	 * @param string $key  Key.

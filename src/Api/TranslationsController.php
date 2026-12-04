@@ -571,6 +571,8 @@ final class TranslationsController extends RestController {
 				'locale'          => is_object( $lang ) && is_string( $lang->locale ?? null ) ? $lang->locale : '',
 				'name'            => $lang->name,
 				'native_name'     => $lang->native_name ?? $lang->name,
+				// The name in the admin's language, for the panels' text.
+				'label'           => \PerfLocale\Admin\LanguageLabel::get( $lang ),
 				'is_current'      => $is_current,
 				'is_default'      => $is_default,
 				'has_translation' => $has_translation,
@@ -647,6 +649,11 @@ final class TranslationsController extends RestController {
 			return $this->error( 'cannot_create_type', __( 'You do not have permission to create translations of this content.', 'perflocale' ), 403 );
 		}
 
+		// Before any provider call: a trashed original is never copied.
+		if ( $copy_from > 0 && 'trash' === get_post( $copy_from )?->post_status ) {
+			return self::trashed_source( $copy_from );
+		}
+
 		$created = false;
 		$new_id  = false;
 		$mt      = null;
@@ -703,6 +710,10 @@ final class TranslationsController extends RestController {
 				return $this->error( 'translation_unreadable', __( 'The translation was not created: its existing translation could not be checked. Try again in a moment.', 'perflocale' ), 503 );
 			}
 
+			if ( \PerfLocale\Translation\PostTranslationWrites::create_refused_trashed() > 0 ) {
+				return self::trashed_source( \PerfLocale\Translation\PostTranslationWrites::create_refused_trashed() );
+			}
+
 			return $this->error( 'create_failed', __( 'Failed to create translation.', 'perflocale' ), 500 );
 		}
 
@@ -744,6 +755,24 @@ final class TranslationsController extends RestController {
 		return \PerfLocale\Helper::user_can_view_object( $copy_from )
 			? new \WP_Error( 'source_forbidden', __( 'You need read and edit rights on the original this translation is copied from.', 'perflocale' ), [ 'status' => 403 ] )
 			: self::source_unavailable( $lang );
+	}
+
+	/**
+	 * The refusal of a create whose original is in the trash (the user may read it: checked before).
+	 *
+	 * @param int $source_id Trashed original.
+	 * @return \WP_Error 409.
+	 */
+	public static function trashed_source( int $source_id ): \WP_Error {
+		$post  = get_post( $source_id );
+		$title = $post instanceof \WP_Post ? trim( $post->post_title ) : '';
+
+		return new \WP_Error(
+			'source_in_trash',
+			/* translators: %s: title of the original post */
+			sprintf( __( 'The original "%s" is in the Trash. Restore it first, then create the translation.', 'perflocale' ), '' === $title ? __( '(no title)', 'perflocale' ) : $title ),
+			[ 'status' => 409 ]
+		);
 	}
 
 	/**
@@ -996,17 +1025,7 @@ final class TranslationsController extends RestController {
 				$lang,
 				(int) $translated_id,
 				$rights,
-				static function () use ( $translated_id, $update_data ) {
-					// Core would rename a published translation whose slug a same-language draft holds; a publish keeps core's check.
-					$unpin = \PerfLocale\MachineTranslation\SlugPin::keep( (int) $translated_id );
-
-					try {
-						// wp_update_post() unslashes and REST params arrive unslashed: without wp_slash every backslash is lost.
-						return wp_update_post( wp_slash( $update_data ), true );
-					} finally {
-						$unpin();
-					}
-				}
+				static fn() => self::write_translation( (int) $translated_id, $update_data )
 			);
 
 			[ $refused, $result ] = $result;
@@ -1147,6 +1166,61 @@ final class TranslationsController extends RestController {
 	}
 
 	/**
+	 * Write a translation's fields; trash and restore go through wp_trash_post() and wp_untrash_post(), whose meta and
+	 * hooks other code needs (Empty Trash, WooCommerce variations, menu references).
+	 *
+	 * @param int                  $translated_id Translation post.
+	 * @param array<string, mixed> $update_data   wp_update_post() fields, with ID.
+	 * @phpstan-param array{ID: int, page_template: string, post_title?: string, post_content?: string, post_excerpt?: string, post_status?: string} $update_data
+	 * @return int|\WP_Error The post id, or why WordPress refused.
+	 */
+	private static function write_translation( int $translated_id, array $update_data ): int|\WP_Error {
+		$status  = $update_data['post_status'] ?? null;
+		$current = null === $status ? false : get_post_status( $translated_id );
+
+		unset( $update_data['post_status'] );
+
+		if ( 'trash' === $current && 'trash' !== $status ) {
+			if ( ! wp_untrash_post( $translated_id ) instanceof \WP_Post ) {
+				return new \WP_Error( 'untrash_failed', __( 'WordPress or another plugin stopped the restore from the trash.', 'perflocale' ) );
+			}
+
+			// wp_untrash_post() restores to draft (or a filtered status); the requested one is set below.
+			$current = get_post_status( $translated_id );
+		}
+
+		// The requested status in the same save, unless it is the trash (below) or the post already has it.
+		if ( null !== $status && 'trash' !== $status && $status !== $current ) {
+			$update_data['post_status'] = $status;
+		}
+
+		$result = $translated_id;
+
+		if ( [] !== array_diff_key( $update_data, [ 'ID' => true, 'page_template' => true ] ) ) {
+			// Core would rename a published translation whose slug a same-language draft holds; a publish keeps core's check.
+			$unpin = \PerfLocale\MachineTranslation\SlugPin::keep( $translated_id );
+
+			try {
+				// wp_update_post() unslashes and REST params arrive unslashed: without wp_slash every backslash is lost.
+				$result = wp_update_post( wp_slash( $update_data ), true );
+			} finally {
+				$unpin();
+			}
+
+			if ( is_wp_error( $result ) ) {
+				return $result;
+			}
+		}
+
+		// Already in the trash: a repeated request changes nothing.
+		if ( 'trash' === $status && 'trash' !== $current && ! wp_trash_post( $translated_id ) instanceof \WP_Post ) {
+			return new \WP_Error( 'trash_failed', __( 'WordPress or another plugin stopped moving it to the trash.', 'perflocale' ) );
+		}
+
+		return (int) $result;
+	}
+
+	/**
 	 * The refusal of a status change on a translation, or null: its own capabilities, as on wp/v2/posts.
 	 *
 	 * @param int    $translated_id    Translation post.
@@ -1174,6 +1248,15 @@ final class TranslationsController extends RestController {
 				'rest_forbidden',
 				__( 'You cannot trash this translation.', 'perflocale' ),
 				403
+			);
+		}
+
+		// With the trash off, wp_trash_post() deletes for good: refused as wp/v2/posts does.
+		if ( 'trash' === $requested_status && defined( 'EMPTY_TRASH_DAYS' ) && ! EMPTY_TRASH_DAYS ) {
+			return $this->error(
+				'trash_disabled',
+				__( 'The trash is turned off on this site. Delete the translation instead.', 'perflocale' ),
+				400
 			);
 		}
 

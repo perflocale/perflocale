@@ -279,7 +279,7 @@ final class Api {
 		$sync = InventorySyncHooks::instance();
 
 		if ( null === $sync || ! $sync->sync_enabled() ) {
-			return new \WP_Error( 'perflocale_wc_sync_off', __( 'Stock alignment needs Inventory Sync. Turn on "Sync stock, SKU, and pricing across all language variants" in PerfLocale > Settings > Addons > WooCommerce.', 'perflocale' ), [ 'status' => 409 ] );
+			return new \WP_Error( 'perflocale_wc_sync_off', __( 'Stock alignment needs Inventory Sync. Turn on "Sync stock, SKU, and pricing across all language variants" in PerfLocale > Settings > Integrations > WooCommerce.', 'perflocale' ), [ 'status' => 409 ] );
 		}
 
 		return $sync;

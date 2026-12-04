@@ -213,18 +213,9 @@ final class MenuAdmin {
 			return;
 		}
 
-		// Without ?menu=N core edits the first menu by name, so mirror that.
-		// phpcs:ignore WordPress.Security.NonceVerification.Recommended -- Display filter on an already cap-gated nav-menus admin screen; matches WP core's own use of $_REQUEST['menu'] in nav-menus.php.
-		$menu_id = isset( $_REQUEST['menu'] ) ? absint( $_REQUEST['menu'] ) : 0;
+		$menu_id = (int) self::edited_menu_id();
 
-		if ( $menu_id === 0 ) {
-			$nav_menus = wp_get_nav_menus( [ 'orderby' => 'name' ] );
-			if ( ! empty( $nav_menus ) ) {
-				$menu_id = (int) $nav_menus[0]->term_id;
-			}
-		}
-
-		if ( $menu_id === 0 ) {
+		if ( $menu_id < 1 ) {
 			return;
 		}
 
@@ -398,27 +389,70 @@ final class MenuAdmin {
 	}
 
 	/**
-	 * Inject the language selector into the Menu Settings section via JS.
+	 * Menu Language field data (JSON) for the Menus screen's footer, or null.
 	 *
-	 * @return string|null The field data (JSON) for print_menu_language_data(), or null.
+	 * @var string|null
 	 */
-	public static function inject_menu_language_field(): ?string {
+	private static ?string $menu_lang_json = null;
+
+	/**
+	 * Print the Menu Language field's JSON in a hidden data attribute for menu-lang-field.js, once (admin_footer).
+	 *
+	 * @return void
+	 */
+	public static function print_menu_language_data(): void {
+		if ( null === self::$menu_lang_json ) {
+			return;
+		}
+
+		printf(
+			'<div id="perflocale-menu-lang-data" hidden data-perflocale-menu-lang="%s"></div>' . "\n",
+			esc_attr( self::$menu_lang_json )
+		);
+
+		self::$menu_lang_json = null;
+	}
+
+	/**
+	 * Inject the language selector into the Menu Settings section via JS; its data prints at admin_footer.
+	 *
+	 * @return void
+	 */
+	public static function inject_menu_language_field(): void {
+		self::$menu_lang_json = self::menu_language_field_json();
+
+		// admin_footer runs before the footer scripts print.
+		add_action( 'admin_footer', [ self::class, 'print_menu_language_data' ] );
+	}
+
+	/**
+	 * The menu core's Menus screen edits, as wp-admin/nav-menus.php resolved it before admin-header.php fired our hooks:
+	 * ?menu, else the user's recently edited menu, else the first; 0 on the create screen.
+	 *
+	 * @return int|null Menu term id, 0 for none; null off that screen.
+	 */
+	private static function edited_menu_id(): ?int {
+		$id = $GLOBALS['nav_menu_selected_id'] ?? null;
+
+		return is_numeric( $id ) ? (int) $id : null;
+	}
+
+	/**
+	 * The Menu Language field data (JSON), or null.
+	 *
+	 * @return string|null
+	 */
+	private static function menu_language_field_json(): ?string {
+		$menu_id = self::edited_menu_id();
+
+		// Off core's Menus screen nothing says which menu the form saves: no field, so nothing is posted.
+		if ( null === $menu_id ) {
+			return null;
+		}
+
 		$lang_repo = \PerfLocale\Plugin::get_instance()->get( 'lang_repo' );
 		$languages = $lang_repo->get_active();
 		$nav_menus = wp_get_nav_menus();
-
-		// Detect the current menu ID; core loads a menu even without ?menu=X.
-		// phpcs:ignore WordPress.Security.NonceVerification.Recommended
-		$menu_id = isset( $_REQUEST['menu'] ) ? absint( $_REQUEST['menu'] ) : 0;
-
-		if ( $menu_id === 0 ) {
-			// WordPress picks the first menu from wp_get_nav_menus() when no ID is in the URL.
-			$all_menus = wp_get_nav_menus( [ 'orderby' => 'name' ] );
-
-			if ( ! empty( $all_menus ) ) {
-				$menu_id = (int) $all_menus[0]->term_id;
-			}
-		}
 
 		$menu_lang = $menu_id > 0 ? (string) get_term_meta( $menu_id, '_perflocale_language', true ) : '';
 
@@ -429,7 +463,7 @@ final class MenuAdmin {
 			$flag          = Helper::get_flag_emoji( $lang );
 			$selected      = selected( $menu_lang, $lang->slug, false );
 			$lang_options .= '<option value="' . esc_attr( $lang->slug ) . '"' . $selected . '>'
-				. esc_html( $flag . ' ' . ( $lang->native_name ?: $lang->name ) . ' (' . Helper::format_locale_as_bcp47( $lang->slug ) . ')' )
+				. esc_html( $flag . ' ' . \PerfLocale\Admin\LanguageLabel::get( $lang ) . ' (' . Helper::format_locale_as_bcp47( $lang->slug ) . ')' )
 				. '</option>';
 		}
 
@@ -446,7 +480,7 @@ final class MenuAdmin {
 				$flag   = Helper::get_flag_emoji( $lang );
 
 				// Same label format as the Menu Language dropdown.
-				$lang_label = $flag . ' ' . ( $lang->native_name ?: $lang->name ) . ' (' . Helper::format_locale_as_bcp47( $lang->slug ) . ')';
+				$lang_label = $flag . ' ' . \PerfLocale\Admin\LanguageLabel::get( $lang ) . ' (' . Helper::format_locale_as_bcp47( $lang->slug ) . ')';
 
 				$linked_html .= '<p class="menu-settings-input-container" style="margin:6px 0;"><label style="display:inline-block;min-width:170px;">';
 				$linked_html .= esc_html( $lang_label ) . ':</label> ';

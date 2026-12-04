@@ -162,6 +162,55 @@ final class SitemapRequest {
 	}
 
 	/**
+	 * Mark core's post sitemap query (every language, this page) and hook its page capture and language filter.
+	 *
+	 * @param array<string, mixed> $args Query arguments.
+	 * @return array<string, mixed>
+	 */
+	public function include_all_languages( array $args ): array {
+		$args['perflocale_all_languages'] = true;
+		$args[ self::PAGE_QUERY_VAR ]     = true;
+
+		// Only sitemap requests gain these callbacks; re-adding one is a no-op.
+		add_filter( 'the_posts', [ $this, 'capture_page_posts' ], 10, 2 );
+		add_filter( 'posts_where', [ $this, 'exclude_inactive_language_posts' ], 10, 2 );
+
+		return $args;
+	}
+
+	/**
+	 * Leave out of the sitemap query a post linked to a language that is not active: no URL serves it as that language.
+	 *
+	 * @param mixed $where WHERE clause.
+	 * @param mixed $query The query.
+	 * @return mixed
+	 */
+	public function exclude_inactive_language_posts( mixed $where, mixed $query ): mixed {
+		if ( ! is_string( $where ) || ! $query instanceof \WP_Query || ! $query->get( self::PAGE_QUERY_VAR ) ) {
+			return $where;
+		}
+
+		$this->prime_static_caches();
+		$active = array_map( static fn( object $lang ): int => isset( $lang->id ) && is_numeric( $lang->id ) ? (int) $lang->id : 0, self::$languages_cache ?? [] );
+
+		global $wpdb;
+
+		if ( ! $wpdb instanceof \wpdb ) {
+			return $where;
+		}
+
+		// Through the post group, as PostQueryFilter: a term link with the same object id is not this post's. With no active
+		// language read (failed, or none active) a linked post has no proof of a served language: only unlinked posts stay.
+		// phpcs:disable WordPress.DB.PreparedSQL.NotPrepared -- The IN list holds only %d placeholders, one per active language.
+		return $where . $wpdb->prepare(
+			" AND NOT EXISTS ( SELECT 1 FROM %i AS pl_sm INNER JOIN %i AS pl_sm_g ON pl_sm_g.id = pl_sm.group_id AND pl_sm_g.type = 'post'"
+				. ' WHERE pl_sm.object_id = %i.ID' . ( [] === $active ? '' : ' AND pl_sm.language_id NOT IN ( ' . implode( ', ', array_fill( 0, count( $active ), '%d' ) ) . ' )' ) . ' )',
+			array_merge( [ \PerfLocale\Database\Schema::table( 'translation_links' ), \PerfLocale\Database\Schema::table( 'translation_groups' ), $wpdb->posts ], $active )
+		);
+		// phpcs:enable WordPress.DB.PreparedSQL.NotPrepared
+	}
+
+	/**
 	 * Record the IDs of the posts a core post sitemap page lists.
 	 *
 	 * Only the page query (PAGE_QUERY_VAR); each page, an empty one included, replaces the set.
@@ -329,6 +378,11 @@ final class SitemapRequest {
 			return $this->pin_entry_loc_to_default( $entry );
 		}
 
+		// Core lists protected posts too; like the page's own tags, a protected entry names no alternates.
+		if ( IndexableSibling::is_protected( $post instanceof \WP_Post ? $post->ID : \PerfLocale\Util\Scalar::int( \PerfLocale\Util\Scalar::prop( $post, 'ID' ) ) ) ) {
+			return $entry;
+		}
+
 		// Detect front page translations - use language root URL instead of permalink.
 		$front_page_id = (int) get_option( 'page_on_front' );
 		$is_front_page = false;
@@ -364,7 +418,7 @@ final class SitemapRequest {
 				continue;
 			}
 
-			if ( \PerfLocale\Helper::is_seo_excluded( $object_id ) ) {
+			if ( \PerfLocale\Helper::is_seo_excluded( $object_id ) || IndexableSibling::is_protected( $object_id ) ) {
 				continue;
 			}
 
@@ -448,7 +502,7 @@ final class SitemapRequest {
 		$cache                    = $plugin->get( 'cache' );
 		self::$repo_cache         = \PerfLocale\Plugin::get_instance()->get( 'group_repo' );
 		self::$lang_repo_cache    = \PerfLocale\Plugin::get_instance()->get( 'lang_repo' );
-		self::$languages_cache    = self::$lang_repo_cache->get_active();
+		self::$languages_cache    = $plugin->router()->routable( self::$lang_repo_cache->get_active() );
 		self::$default_lang_cache = self::$lang_repo_cache->get_default();
 
 		$slug_map = [];

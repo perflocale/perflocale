@@ -22,7 +22,7 @@ if ( ! defined( 'ABSPATH' ) ) {
  * marked `parts_complete` only when its parts account for everything it adds, so it holds no source text beyond
  * what its parts show (PostPayload::holds_source_text()). Rules: docs-ai (ChangeBuilder parts_complete).
  *
- * @phpstan-type Part array{role: string, block: string, status: string, source: string, current: string, proposed: string}
+ * @phpstan-type Part array{role: string, block: string, status: string, source: string, current: string, proposed: string, person?: true, machine?: true}
  * @phpstan-type Structure array{prefixes: list<string>, attributes: array<string, array<string, array<string, true>>>}
  */
 final class ChangeBuilder {
@@ -128,7 +128,8 @@ final class ChangeBuilder {
 	}
 
 	/**
-	 * The parts cut to PART_CHARS per text and PARTS_BYTES for the encoded list.
+	 * The parts cut to PART_CHARS per text and PARTS_BYTES for the encoded list. Parts that replace a person's text get
+	 * the budget first (they are why an update is held), every row is tried; the list keeps its order.
 	 *
 	 * @param array<int, array<string, string|true>> $parts Parts.
 	 * @phpstan-param list<Part> $parts
@@ -138,22 +139,31 @@ final class ChangeBuilder {
 		$out   = [];
 		$bytes = 2;
 
-		foreach ( $parts as $part ) {
-			foreach ( [ 'source', 'current', 'proposed' ] as $field ) {
-				$part[ $field ] = mb_substr( $part[ $field ], 0, self::PART_CHARS );
+		foreach ( [ true, false ] as $person ) {
+			foreach ( $parts as $i => $part ) {
+				if ( ( true === ( $part['person'] ?? null ) ) !== $person ) {
+					continue;
+				}
+
+				foreach ( [ 'source', 'current', 'proposed' ] as $field ) {
+					$part[ $field ] = mb_substr( $part[ $field ], 0, self::PART_CHARS );
+				}
+
+				$size = strlen( (string) wp_json_encode( $part ) ) + ( [] === $out ? 0 : 1 );
+
+				// A row that does not fit is skipped, not the end: a smaller one after it may fit.
+				if ( $bytes + $size > self::PARTS_BYTES ) {
+					continue;
+				}
+
+				$bytes    += $size;
+				$out[ $i ] = $part;
 			}
-
-			$size = strlen( (string) wp_json_encode( $part ) ) + ( [] === $out ? 0 : 1 );
-
-			if ( $bytes + $size > self::PARTS_BYTES ) {
-				break;
-			}
-
-			$bytes += $size;
-			$out[]  = $part;
 		}
 
-		return $out;
+		ksort( $out );
+
+		return array_values( $out );
 	}
 
 	/**
@@ -215,19 +225,31 @@ final class ChangeBuilder {
 			'edited_fields'         => $proposal->edited_fields,
 			'mt_chars'              => Scalar::int( $facts['mt_chars'] ?? 0 ),
 			'source_echo'           => count( array_filter( $all, [ PostPayload::class, 'echoes_source' ] ) ),
+			'unplaced'              => max( 0, $count( 'unplaced' ) ),
 		];
 
-		$payload = [ 'post_content' => $proposal->content ];
+		// A row that could place nothing carries no applicable content: Apply cannot write it whatever a read leaves out.
+		$guarded = $summary['unplaced'] > 0;
 
-		if ( $proposal->title !== Scalar::str( $facts['live_title'] ?? '' ) ) {
-			$payload['post_title'] = $proposal->title;
+		if ( $guarded ) {
+			$summary['withheld'] = $proposal->withheld;
+		}
+		$payload = [];
+
+		if ( ! $guarded ) {
+			$payload['post_content'] = $proposal->content;
+
+			if ( $proposal->title !== Scalar::str( $facts['live_title'] ?? '' ) ) {
+				$payload['post_title'] = $proposal->title;
+			}
+
+			if ( $proposal->excerpt !== Scalar::str( $facts['live_excerpt'] ?? '' ) ) {
+				$payload['post_excerpt'] = $proposal->excerpt;
+			}
+
+			$payload['meta'] = $proposal->fields;
 		}
 
-		if ( $proposal->excerpt !== Scalar::str( $facts['live_excerpt'] ?? '' ) ) {
-			$payload['post_excerpt'] = $proposal->excerpt;
-		}
-
-		$payload['meta']             = $proposal->fields;
 		$payload['base_id']          = $summary['base_id'];
 		$payload['source_hash']      = $summary['source_hash'];
 		$payload['fields_hash']      = $summary['fields_hash'];
@@ -236,11 +258,16 @@ final class ChangeBuilder {
 
 		$live = $facts['live_content'] ?? null;
 
-		if ( is_string( $live ) && self::accounted( $all, $payload, $proposal->fields, $live ) ) {
+		if ( ! $guarded && is_string( $live ) && self::accounted( $all, $payload, $proposal->fields, $live ) ) {
 			$payload['parts_complete'] = true;
 		}
 
 		$payload['block_map'] = $proposal->block_map;
+		// Origins follow B' (text a guessed or positional pair carried has none): Keep takes a donor only from a marked payload.
+		$payload['proven_origins'] = true;
+
+		// In payload and summary, 0 included: Apply refuses a row whose two counts are missing or differ ({@see OwnershipProof::guard()}).
+		$payload['unplaced'] = $summary['unplaced'];
 
 		$change = [
 			'area'         => self::area( Scalar::str( $facts['post_status'] ?? '' ) ),
@@ -706,7 +733,8 @@ final class ChangeBuilder {
 	}
 
 	/**
-	 * Parts as the typed list; `person` only when true (the part replaces a person's text).
+	 * Parts as the typed list; `person` only when true (the part replaces a person's text), `machine` only when
+	 * machine translation wrote its proposed text.
 	 *
 	 * @param array<mixed> $parts Parts.
 	 * @return list<Part>
@@ -730,6 +758,10 @@ final class ChangeBuilder {
 
 			if ( true === ( $part['person'] ?? null ) ) {
 				$clean['person'] = true;
+			}
+
+			if ( true === ( $part['machine'] ?? null ) ) {
+				$clean['machine'] = true;
 			}
 
 			$out[] = $clean;

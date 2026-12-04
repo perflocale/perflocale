@@ -50,7 +50,7 @@ interface JobRunnerInterface {
 	public function cancel( string $job_id ): bool;
 
 	/**
-	 * Whether the job has a pending scheduled action.
+	 * Whether the job has a pending scheduled action; false only when the store proved none.
 	 *
 	 * @param string $job_id Job identifier.
 	 * @return bool

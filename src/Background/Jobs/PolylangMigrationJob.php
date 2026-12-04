@@ -52,20 +52,29 @@ final class PolylangMigrationJob extends AbstractJob {
 	/**
 	 * {@inheritDoc}
 	 *
-	 * Polylang's translation terms in `wp_term_taxonomy` as the migration's cost.
+	 * Polylang's translation terms in `wp_term_taxonomy` as the migration's cost; SIZE_UNKNOWN on a failed read.
 	 */
 	protected function args_size( array $args ): int {
 		global $wpdb;
+
+		if ( ! $wpdb instanceof \wpdb ) {
+			return self::SIZE_UNKNOWN;
+		}
+
 		// Both taxonomies: import() walks post and term groups; counting one would send a term-heavy site to an
 		// inline run (a PHP-FPM timeout risk).
 		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
-		return (int) $wpdb->get_var(
+		$rows = $wpdb->get_var(
 			$wpdb->prepare(
-				"SELECT COUNT(*) FROM {$wpdb->term_taxonomy} WHERE taxonomy IN ( %s, %s )",
+				'SELECT COUNT(*) FROM %i WHERE taxonomy IN ( %s, %s )',
+				$wpdb->term_taxonomy,
 				'post_translations',
 				'term_translations'
 			)
 		);
+
+		// A drop-in may answer null with no error: only a numeric answer is a count (a failed read never grants).
+		return '' === $wpdb->last_error && is_numeric( $rows ) && (int) $rows >= 0 ? (int) $rows : self::SIZE_UNKNOWN;
 	}
 
 	/**

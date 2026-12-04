@@ -282,8 +282,10 @@ final class PostQueryFilter {
 
 	/**
 	 * Alias of the language LEFT JOIN added by modify_query_clauses().
+	 *
+	 * @internal
 	 */
-	private const LANGUAGE_ALIAS = 'pl_lang_filter';
+	public const LANGUAGE_ALIAS = 'pl_lang_filter';
 
 	/**
 	 * Smallest look-ahead, in rows, of the bounded row check in listing_page_exists().
@@ -334,9 +336,10 @@ final class PostQueryFilter {
 	/**
 	 * Get the translation group repository (lazy).
 	 *
+	 * @internal Also TermFallback.
 	 * @return \PerfLocale\Database\Repository\TranslationGroupRepository
 	 */
-	private function get_groups_repo(): \PerfLocale\Database\Repository\TranslationGroupRepository {
+	public function get_groups_repo(): \PerfLocale\Database\Repository\TranslationGroupRepository {
 		if ( $this->groups_repo === null ) {
 			$this->groups_repo = new \PerfLocale\Database\Repository\TranslationGroupRepository(
 				\PerfLocale\Plugin::get_instance()->get( 'cache' )
@@ -575,7 +578,8 @@ final class PostQueryFilter {
 			return;
 		}
 
-		$front_page_id = (int) get_option( 'page_on_front' );
+		// Core's guard (redirect_canonical()): a static front page only; page_on_front outlives a switch to latest posts.
+		$front_page_id = 'page' === get_option( 'show_on_front' ) ? (int) get_option( 'page_on_front' ) : 0;
 
 		if ( $front_page_id === 0 ) {
 			return;
@@ -590,12 +594,9 @@ final class PostQueryFilter {
 			$front_page_ids[] = (int) $link->object_id;
 		}
 
+		// Page identity, never the slug: a child page may share the front page's slug.
 		if ( ! in_array( $post->ID, $front_page_ids, true ) ) {
-			// Also match by slug: the page may share the slug without being linked.
-			$front_page = get_post( $front_page_id );
-			if ( ! $front_page || $post->post_name !== $front_page->post_name ) {
-				return;
-			}
+			return;
 		}
 
 		// Act only when a front-page slug is a path segment of the URL.
@@ -1406,8 +1407,9 @@ final class PostQueryFilter {
 			return;
 		}
 
-		// Editor REST reads run on the unprefixed REST base (default language): show all languages, as in admin lists.
-		if ( defined( 'REST_REQUEST' ) && REST_REQUEST && current_user_can( 'edit_posts' ) ) {
+		// Editor REST reads on the default language's base show all languages, as in admin lists. A base that names
+		// another language (/de/wp-json/, its host, ?lang=de) is scoped to it, for editors too.
+		if ( defined( 'REST_REQUEST' ) && REST_REQUEST && ( 'url' !== LanguageRouter::detection() || $this->router->is_default_language() ) && current_user_can( 'edit_posts' ) ) {
 			return;
 		}
 
@@ -1568,9 +1570,10 @@ final class PostQueryFilter {
 		$this->rest_search_target_slug = '';
 
 		$post_id_param = $request->get_param( 'perflocale_post' );
-		$post_id       = is_scalar( $post_id_param ) ? absint( (string) $post_id_param ) : 0;
+		$post_id       = is_scalar( $post_id_param ) ? absint( $post_id_param ) : 0;
 
-		if ( $post_id <= 0 ) {
+		// Only for a user who may edit the post: a public caller could read a draft's language.
+		if ( ! $post_id || ! current_user_can( 'edit_post', $post_id ) ) {
 			return $query_args;
 		}
 
@@ -1708,7 +1711,8 @@ final class PostQueryFilter {
 	public function modify_query_clauses( array $clauses, \WP_Query $query ): array {
 		$language_id = (int) $query->get( 'perflocale_language_id' );
 
-		if ( $language_id === 0 ) {
+		// perflocale_failsafe: QueryFailsafe's rerun of this one query.
+		if ( $language_id === 0 || ( $query->query_vars['perflocale_failsafe'] ?? null ) instanceof QueryFailsafe ) {
 			return $clauses;
 		}
 
@@ -2234,15 +2238,16 @@ final class PostQueryFilter {
 		$wpdb->query( $wpdb->prepare( 'INSERT INTO %i (option_name, option_value, autoload) VALUES ' . implode( ', ', array_fill( 0, $row_count, "(%s, %s, 'no')" ) ) . ' ON DUPLICATE KEY UPDATE option_value = VALUES(option_value), autoload = VALUES(autoload)', ...$args ) );
 
 		// Written without update_option(): sync the options cache and its negative cache.
-		$notoptions = wp_cache_get( 'notoptions', 'options' );
-		$notoptions = is_array( $notoptions ) ? $notoptions : [];
-
 		foreach ( $written as $option => $option_value ) {
 			wp_cache_set( $option, $option_value, 'options' );
-			unset( $notoptions[ $option ] );
 		}
 
-		wp_cache_set( 'notoptions', $notoptions, 'options' );
+		// Read-only gate: NotOptions loads only when a written row is listed.
+		$listed = wp_cache_get( 'notoptions', 'options' );
+
+		if ( is_array( $listed ) && [] !== array_intersect_key( $listed, $written ) ) {
+			\PerfLocale\Database\NotOptions::unlist( array_keys( $written ) );
+		}
 	}
 
 	/**
@@ -2419,9 +2424,14 @@ final class PostQueryFilter {
 	 *
 	 * @param mixed     $posts Posts returned by the query (array in normal flow).
 	 * @param \WP_Query $query The query.
-	 * @return mixed Unmodified posts.
+	 * @return mixed Unmodified posts, or QueryFailsafe::retry()'s.
 	 */
 	public function set_found_posts( $posts, \WP_Query $query ) {
+		// Empty posts after a logged database error: QueryFailsafe checks whether the language filter failed.
+		if ( [] === $posts && ! empty( $GLOBALS['EZSQL_ERROR'] ) ) {
+			return QueryFailsafe::retry( $query, $posts );
+		}
+
 		if ( ! $query->get( 'perflocale_optimize_found_rows' ) ) {
 			return $posts;
 		}
@@ -2815,7 +2825,9 @@ final class PostQueryFilter {
 			return;
 		}
 
-		if ( is_admin() || ! is_singular() ) {
+		$singular = is_singular();
+
+		if ( is_admin() || ! ( $singular || is_category() || is_tag() || is_tax() ) ) {
 			return;
 		}
 
@@ -2823,6 +2835,16 @@ final class PostQueryFilter {
 		$method = strtoupper( isset( $_SERVER['REQUEST_METHOD'] ) ? sanitize_text_field( wp_unslash( (string) $_SERVER['REQUEST_METHOD'] ) ) : 'GET' );
 
 		if ( $method !== 'GET' && $method !== 'HEAD' ) {
+			return;
+		}
+
+		// A term archive: show_default without a filter changes nothing, so TermFallback stays unloaded.
+		if ( ! $singular ) {
+			if ( $this->settings->get_missing_translation_action() !== 'show_default' || has_filter( 'perflocale/fallback/action' ) ) {
+				require_once __DIR__ . '/TermFallback.php';
+				TermFallback::handle( $this->router, $this->settings, $this );
+			}
+
 			return;
 		}
 
@@ -3048,10 +3070,11 @@ final class PostQueryFilter {
 	 * Whether an absolute URL is the current request: path, p/page_id, and the language part of the URL mode.
 	 * Never the scheme (TLS proxies), the host only in host modes, and no other query args (sentinel, tracking).
 	 *
+	 * @internal Also TermFallback.
 	 * @param string $url Absolute URL to compare against the current request.
 	 * @return bool
 	 */
-	private function is_current_url( string $url ): bool {
+	public function is_current_url( string $url ): bool {
 		// esc_url_raw, not sanitize_text_field: keep %XX octets.
 		$request_uri  = ( isset( $_SERVER['REQUEST_URI'] ) ? esc_url_raw( wp_unslash( (string) $_SERVER['REQUEST_URI'] ) ) : '/' );
 		$request_path = strtok( $request_uri, '?' ) ?: '/';
@@ -3133,10 +3156,11 @@ final class PostQueryFilter {
 	/**
 	 * Carry the request's query string over to a redirect target, minus its routing parameters.
 	 *
+	 * @internal Also TermFallback.
 	 * @param string $url Redirect target.
 	 * @return string Target with the request's other query arguments.
 	 */
-	private function with_passthrough_query( string $url ): string {
+	public function with_passthrough_query( string $url ): string {
 		// esc_url_raw, not sanitize_text_field, which deletes every %XX escape.
 		// The '/?' prefix is required: esc_url() prepends a scheme to a bare query string.
 		// phpcs:ignore WordPress.Security.ValidatedSanitizedInput.InputNotSanitized -- Sanitised on the next line by esc_url_raw() after the '/?' prefix.

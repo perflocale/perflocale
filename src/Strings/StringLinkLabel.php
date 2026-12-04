@@ -43,7 +43,8 @@ final class StringLinkLabel {
 	 * @param string                                                     $text        Form 1 the caller wrote.
 	 * @param array{source: string, status: string, object_id: int}|null $read        The link as the caller read it.
 	 * @param bool                                                       $announce    False: the caller runs announce() itself.
-	 * @return bool|null Whether the link was relabelled; null when the relabel could not run (lock, database, connection).
+	 * @return bool|null Whether the link was relabelled (false also for a string that is gone); null when the relabel could
+	 *                   not run (lock, database, connection).
 	 */
 	public static function claim( TranslationGroupRepository $group_repo, int $group_id, int $string_id, int $language_id, SourceType $source, string $text, ?array $read = null, bool $announce = true ): ?bool {
 		$wpdb = $GLOBALS['wpdb'] ?? null;
@@ -54,8 +55,10 @@ final class StringLinkLabel {
 
 		$guard = ConnectionGuard::applies() ? new ConnectionGuard( 'string_label' ) : null;
 
-		if ( null !== $guard && false === self::lock( $wpdb, $guard, $group_id, $language_id ) ) {
-			return null;
+		$gone = false;
+
+		if ( null !== $guard && false === self::lock( $wpdb, $guard, $string_id, $group_id, $language_id, $gone ) ) {
+			return $gone ? false : null;
 		}
 
 		$updated = self::relabel( $wpdb, $guard, $group_id, $string_id, $language_id, $source, $text, $read );
@@ -98,7 +101,8 @@ final class StringLinkLabel {
 	 * @param array{source: string, status: string, object_id: int}|null $read        The link as the caller read it; null: fill only.
 	 * @param callable                                                   $fill        fn( string $marker ): ?bool, the value statement with the marker appended.
 	 * @param string|null                                                $forms       extra_forms the fill writes; null: not compared.
-	 * @return array{0: bool|null, 1: bool|null} [ filled (null: nothing written), relabelled (null: SQLite kept the value
+	 * @return array{0: bool|null, 1: bool|null} [ filled (null: nothing written; false: refused or the string is gone),
+	 *                                       relabelled (null: SQLite kept the value
 	 *                                       but could not label it) ].
 	 */
 	public static function fill_and_claim( TranslationGroupRepository $group_repo, int $group_id, int $string_id, int $language_id, SourceType $source, string $text, ?array $read, callable $fill, ?string $forms = null ): array {
@@ -132,9 +136,10 @@ final class StringLinkLabel {
 		}
 
 		$guard = new ConnectionGuard( 'string_fill' );
+		$gone  = false;
 
-		if ( false === self::lock( $wpdb, $guard, $group_id, $language_id ) ) {
-			return [ null, false ];
+		if ( false === self::lock( $wpdb, $guard, $string_id, $group_id, $language_id, $gone ) ) {
+			return [ $gone ? false : null, false ];
 		}
 
 		$filled  = self::bool_or_null( $fill( ' AND ' . $guard->condition() ) );
@@ -353,15 +358,18 @@ final class StringLinkLabel {
 	}
 
 	/**
-	 * Mark the connection, then open a transaction holding the link row; false (nothing open) when a step fails.
+	 * Mark the connection, then open a transaction holding the string row, then the link row (design R9: the GC locks the
+	 * string first too, so neither waits on the other's next lock); false (nothing open) when a step fails or the string is gone.
 	 *
 	 * @param \wpdb           $wpdb        Database.
 	 * @param ConnectionGuard $guard       The unit's connection marker.
+	 * @param int             $string_id   String.
 	 * @param int             $group_id    String group.
 	 * @param int             $language_id Language.
+	 * @param bool            $gone        Set to true when false came from a string row that is gone.
 	 * @return string|false|null The link's source, null without a link, false when nothing is held.
 	 */
-	public static function lock( \wpdb $wpdb, ConnectionGuard $guard, int $group_id, int $language_id ): string|false|null {
+	public static function lock( \wpdb $wpdb, ConnectionGuard $guard, int $string_id, int $group_id, int $language_id, bool &$gone = false ): string|false|null {
 		// HyperDB and LudicrousDB route a SELECT to a replica otherwise.
 		if ( method_exists( $wpdb, 'send_reads_to_masters' ) ) {
 			$wpdb->send_reads_to_masters();
@@ -374,9 +382,11 @@ final class StringLinkLabel {
 			return false;
 		}
 
-		$source = $wpdb->get_var( $wpdb->prepare( 'SELECT source FROM %i WHERE group_id = %d AND language_id = %d' . ConnectionGuard::lock_suffix(), Schema::table( 'translation_links' ), $group_id, $language_id ) );
+		$string = $wpdb->get_var( $wpdb->prepare( 'SELECT id FROM %i WHERE id = %d' . ConnectionGuard::lock_suffix(), Schema::table( 'strings' ), $string_id ) );
+		$gone   = '' === $wpdb->last_error && null === $string;
+		$source = '' === $wpdb->last_error && ! $gone ? $wpdb->get_var( $wpdb->prepare( 'SELECT source FROM %i WHERE group_id = %d AND language_id = %d' . ConnectionGuard::lock_suffix(), Schema::table( 'translation_links' ), $group_id, $language_id ) ) : null;
 
-		if ( '' !== $wpdb->last_error || ! $guard->kept() ) {
+		if ( $gone || '' !== $wpdb->last_error || ! $guard->kept() ) {
 			$wpdb->query( 'ROLLBACK' );
 			$guard->end();
 

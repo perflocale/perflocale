@@ -29,6 +29,18 @@ final class TextSimilarity {
 	 */
 	public const EDIT_THRESHOLD = 50;
 
+	/** Texts prepared so far in this process. */
+	private static int $prepared = 0;
+
+	/**
+	 * Texts prepared so far (engine-independent budget tests take the difference around a call).
+	 *
+	 * @return int
+	 */
+	public static function prepared(): int {
+		return self::$prepared;
+	}
+
 	/**
 	 * Similarity of two texts, in percent.
 	 *
@@ -48,6 +60,7 @@ final class TextSimilarity {
 	 * @phpstan-return Prepared
 	 */
 	public static function prepare( string $text ): array {
+		++self::$prepared;
 		$tokens = TextTokens::tokens( $text );
 
 		return [

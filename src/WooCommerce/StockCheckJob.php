@@ -105,7 +105,7 @@ final class StockCheckJob extends AbstractJob {
 		$from   = $site->reference( 'default' );
 		$result = self::resume( $args );
 		$began  = microtime( true );
-		$sliced = is_array( $args['__perflocale_slice'] ?? null ) && 'cli' !== PHP_SAPI;
+		$sliced = is_array( $args['__perflocale_slice'] ?? null ) && empty( $args['__perflocale_slice']['foreground'] );
 		$pages  = $site->pages();
 
 		if ( 0 === $result['total'] ) {

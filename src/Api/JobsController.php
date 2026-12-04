@@ -437,7 +437,12 @@ final class JobsController extends RestController {
 				__( 'Failed to enqueue background job: %s', 'perflocale' ),
 				\PerfLocale\Util\PathRedactor::redact( $e->getMessage() )
 			);
-			JobState::fail_queued( $id, $message );
+			if ( ! JobState::fail_queued_unless_stored( $id, $message, $state ) ) {
+				// Its event may be stored: the job stays queued (the watchdog schedules it if not).
+				return rest_ensure_response( $this->sanitize_state_for_response( JobState::get( $id ) ?? $state ) );
+			}
+
+			JobState::fire_failed( $id, $message );
 
 			return new \WP_Error( 'perflocale_job_enqueue_failed', $message, [ 'status' => 500 ] );
 		}

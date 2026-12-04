@@ -12,7 +12,6 @@ namespace PerfLocale\Frontend;
 use PerfLocale\Cache\CacheManager;
 use PerfLocale\Database\Repository\TranslationGroupRepository;
 use PerfLocale\Enum\ObjectType;
-use PerfLocale\Helper;
 use PerfLocale\Router\LanguageRouter;
 use PerfLocale\Router\UrlConverter;
 use PerfLocale\Settings;
@@ -43,11 +42,30 @@ final class HreflangTags {
 	private readonly Settings $settings;
 
 	/**
+	 * The only markup the tags may hold: wp_kses_post() does not allow `<link>`.
+	 */
+	private const LINK_TAG = [
+		'link' => [
+			'rel'      => true,
+			'hreflang' => true,
+			'href'     => true,
+		],
+	];
+
+	/**
 	 * Whether the head tags were printed: wp_head and perflocale_hreflang_tags() print them once per request.
 	 *
 	 * @var bool
 	 */
 	private bool $printed = false;
+
+	/**
+	 * Blogs on which a query failed while this request built the alternates (a damaged table): nothing is cached. Kept
+	 * for the request: UrlConverter's per-blog memo may hold the failed read.
+	 *
+	 * @var array<int, true>
+	 */
+	private array $read_failed = [];
 
 	/**
 	 * Constructor.
@@ -345,7 +363,7 @@ final class HreflangTags {
 			return;
 		}
 
-		$languages = $this->router->get_active_languages();
+		$languages = $this->router->get_routable_languages();
 
 		if ( count( $languages ) < 2 ) {
 			return;
@@ -368,16 +386,7 @@ final class HreflangTags {
 			if ( $html === '' ) {
 				return '';
 			}
-			return wp_kses(
-				$html,
-				[
-					'link' => [
-						'rel'      => true,
-						'hreflang' => true,
-						'href'     => true,
-					],
-				]
-			);
+			return wp_kses( $html, self::LINK_TAG );
 		};
 
 		if ( $cache_key !== null && $cache_manager instanceof CacheManager ) {
@@ -387,30 +396,26 @@ final class HreflangTags {
 				12 * HOUR_IN_SECONDS
 			);
 
-			$html = (string) $cache_manager->get(
+			$fresh = null;
+			$html  = $cache_manager->get(
 				$cache_key,
-				$build_html,
+				function () use ( $build_html, &$fresh ) {
+					$fresh = $this->built( $build_html );
+					return $this->storable( $fresh );
+				},
 				min( DAY_IN_SECONDS, max( 1, $ttl ) ),
 				'perflocale_hreflang'
 			);
+			$html  = (string) ( $fresh ?? $html );
 		} else {
-			$html = $build_html();
+			$html = (string) $this->built( $build_html );
 		}
 
 		if ( $html !== '' ) {
 			$this->printed = true;
 
 			// Escape late: whatever the cache returns, only hreflang `<link>` tags reach the head.
-			echo wp_kses(
-				$html,
-				[
-					'link' => [
-						'rel'      => true,
-						'hreflang' => true,
-						'href'     => true,
-					],
-				]
-			);
+			echo wp_kses( $html, self::LINK_TAG );
 		}
 	}
 
@@ -554,10 +559,14 @@ final class HreflangTags {
 	 * @return array<int, array{hreflang: string, href: string}>
 	 */
 	private function get_hreflang_data(): array {
-		// Keyed by blog: no reset reaches a function static, and switch_to_blog() changes the set.
+		/**
+		 * Keyed by blog: no reset reaches a function static, and switch_to_blog() changes the set.
+		 *
+		 * @var array<int, array<int, array{hreflang: string, href: string}>> $cached_by_blog
+		 */
 		static $cached_by_blog = [];
 
-		$blog_key = function_exists( 'get_current_blog_id' ) ? (int) get_current_blog_id() : 0;
+		$blog_key = get_current_blog_id();
 
 		if ( isset( $cached_by_blog[ $blog_key ] ) ) {
 			return $cached_by_blog[ $blog_key ];
@@ -574,23 +583,74 @@ final class HreflangTags {
 				12 * HOUR_IN_SECONDS
 			);
 
-			$tags = $cache_manager->get(
+			$fresh = null;
+			$tags  = $cache_manager->get(
 				'tags_' . $cache_key,
-				fn(): array => $this->compute_hreflang_data(),
+				function () use ( &$fresh ) {
+					$fresh = $this->built( $this->compute_hreflang_data( ... ) );
+					return $this->storable( $fresh );
+				},
 				min( DAY_IN_SECONDS, max( 1, $ttl ) ),
 				'perflocale_hreflang'
 			);
-
-			$tags                        = is_array( $tags ) ? $tags : [];
-			$cached_by_blog[ $blog_key ] = $tags;
-
-			return $tags;
+			$tags  = self::tags_of( $fresh ?? $tags );
+		} else {
+			$tags = self::tags_of( $this->built( $this->compute_hreflang_data( ... ) ) );
 		}
 
-		$tags                        = $this->compute_hreflang_data();
-		$cached_by_blog[ $blog_key ] = $tags;
+		// Null: the build failed and stored nothing, so the next call this request builds again.
+		return null === $tags ? [] : $cached_by_blog[ $blog_key ] = $tags;
+	}
+
+	/**
+	 * A build's value, or null once a query of this blog's build failed this request ($EZSQL_ERROR changed, as wpdb appends).
+	 *
+	 * @param callable $build Builder.
+	 * @return mixed
+	 */
+	private function built( callable $build ): mixed {
+		$errors = $GLOBALS['EZSQL_ERROR'] ?? null;
+		$value  = $build();
+
+		if ( ( $GLOBALS['EZSQL_ERROR'] ?? null ) !== $errors ) {
+			$this->read_failed[ get_current_blog_id() ] = true;
+		}
+
+		return isset( $this->read_failed[ get_current_blog_id() ] ) ? null : $value;
+	}
+
+	/**
+	 * A stored or built alternate set, or null for anything else (a failed build, a foreign value).
+	 *
+	 * @param mixed $value Cache or build value.
+	 * @return array<int, array{hreflang: string, href: string}>|null
+	 */
+	private static function tags_of( mixed $value ): ?array {
+		if ( ! is_array( $value ) ) {
+			return null;
+		}
+
+		$tags = [];
+
+		foreach ( $value as $tag ) {
+			if ( is_array( $tag ) && is_string( $tag['hreflang'] ?? null ) && is_string( $tag['href'] ?? null ) ) {
+				$tags[] = $tag;
+			}
+		}
 
 		return $tags;
+	}
+
+	/**
+	 * The value to cache, or SKIP_STORE unless a logged-out request at the queried context's own URL built it cleanly.
+	 *
+	 * @param mixed $value Freshly built value; null after a failed query.
+	 * @return mixed
+	 */
+	private function storable( mixed $value ): mixed {
+		require_once __DIR__ . '/HreflangStoreProof.php';
+
+		return null !== $value && HreflangStoreProof::may_store( $this->url_converter, $this->router->get_current_slug(), $this->current_request_url() ) ? $value : CacheManager::SKIP_STORE;
 	}
 
 	/**
@@ -601,7 +661,7 @@ final class HreflangTags {
 	private function compute_hreflang_data(): array {
 		$cached = [];
 
-		$languages = $this->router->get_active_languages();
+		$languages = $this->router->get_routable_languages();
 
 		if ( count( $languages ) < 2 ) {
 			return $cached;
@@ -621,27 +681,14 @@ final class HreflangTags {
 			return $cached;
 		}
 
-		// Per-post opt-out: drop flagged siblings, and emit nothing from a flagged post (reciprocity).
+		// Opted-out and password-protected siblings are dropped; such a page itself emits nothing (reciprocity).
 		$excluded_slugs = [];
 
-		if ( is_singular() && Helper::seo_excluded_post_ids() !== [] ) {
-			$post_id = (int) get_queried_object_id();
+		if ( is_singular() ) {
+			$urls = \PerfLocale\Seo\IndexableSibling::page_alternates( $urls, (int) get_queried_object_id(), $this->cache(), $excluded_slugs );
 
-			if ( Helper::is_seo_excluded( $post_id ) ) {
+			if ( $urls === null ) {
 				return $cached;
-			}
-
-			$cache_manager = $this->cache();
-
-			if ( $post_id > 0 && $cache_manager instanceof CacheManager ) {
-				$repo = new TranslationGroupRepository( $cache_manager );
-
-				foreach ( $repo->get_translations( $post_id, ObjectType::Post ) as $link ) {
-					if ( ! empty( $link->language_slug ) && Helper::is_seo_excluded( (int) $link->object_id ) ) {
-						$excluded_slugs[ (string) $link->language_slug ] = true;
-						unset( $urls[ (string) $link->language_slug ] );
-					}
-				}
 			}
 		}
 
@@ -877,14 +924,15 @@ final class HreflangTags {
 			return false;
 		}
 
-		$allowed = [ 'paged', 'post_type', UrlConverter::query_var() ];
+		$allowed = [ 'paged', UrlConverter::query_var() ];
 
-		if ( ! is_post_type_archive() && ! is_home() ) {
-			if ( is_date() ) {
-				array_push( $allowed, 'year', 'monthnum', 'day' );
-			} elseif ( is_author() ) {
-				$allowed[] = 'author';
-			}
+		// Only an archive's key holds the post type; core sets no date or author flag with is_home().
+		if ( is_post_type_archive() ) {
+			$allowed[] = 'post_type';
+		} elseif ( is_date() ) {
+			array_push( $allowed, 'year', 'monthnum', 'day' );
+		} elseif ( is_author() ) {
+			$allowed[] = 'author';
 		}
 
 		// phpcs:ignore WordPress.Security.NonceVerification.Recommended, WordPress.Security.NonceVerification.Missing -- Only the keys are read, to decide whether the alternate set may be cached.

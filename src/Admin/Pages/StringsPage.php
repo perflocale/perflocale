@@ -29,6 +29,17 @@ if ( ! defined( 'ABSPATH' ) ) {
 final class StringsPage {
 
 	/**
+	 * The string row fields this screen reads, with the value shown when a damaged table lacks one.
+	 */
+	private const ROW_DEFAULTS = [
+		'domain'      => '',
+		'context'     => '',
+		'original'    => '',
+		'file_path'   => '',
+		'line_number' => 0,
+	];
+
+	/**
 	 * Nonce action of the save form; a page that sends perflocale_str_shown.
 	 *
 	 * @var string
@@ -150,6 +161,9 @@ final class StringsPage {
 			)
 		);
 
+		// SELECT s.* omits a column the table lost: show it blank, never a PHP error.
+		$strings = array_map( static fn( object $s ): object => (object) ( get_object_vars( $s ) + self::ROW_DEFAULTS ), $strings );
+
 		$link_repo       = new TranslationLinkRepository( $cache );
 		$translation_map = $this->preload_translations( $strings, $languages, $link_repo );
 		$text_map        = $this->preload_translation_texts( $strings, $languages );
@@ -209,7 +223,7 @@ final class StringsPage {
 								<span style="display:block;font-size:12px;color:#646970;margin-bottom:2px;"><?php echo esc_html__( 'Language', 'perflocale' ); ?></span>
 								<select name="lang" required style="width:100%;">
 									<?php foreach ( $non_default_langs as $lang ) : ?>
-										<option value="<?php echo esc_attr( $lang->slug ); ?>"><?php echo esc_html( ( $lang->native_name ?: $lang->name ) . ' (' . Helper::format_locale_as_bcp47( $lang->slug ) . ')' ); ?></option>
+										<option value="<?php echo esc_attr( $lang->slug ); ?>"><?php echo esc_html( \PerfLocale\Admin\LanguageLabel::get( $lang ) . ' (' . Helper::format_locale_as_bcp47( $lang->slug ) . ')' ); ?></option>
 									<?php endforeach; ?>
 								</select>
 							</label>
@@ -230,7 +244,7 @@ final class StringsPage {
 								<span style="display:block;font-size:12px;color:#646970;margin-bottom:2px;"><?php echo esc_html__( 'Language', 'perflocale' ); ?></span>
 								<select name="lang" required style="width:100%;">
 									<?php foreach ( $non_default_langs as $lang ) : ?>
-										<option value="<?php echo esc_attr( $lang->slug ); ?>"><?php echo esc_html( ( $lang->native_name ?: $lang->name ) . ' (' . Helper::format_locale_as_bcp47( $lang->slug ) . ')' ); ?></option>
+										<option value="<?php echo esc_attr( $lang->slug ); ?>"><?php echo esc_html( \PerfLocale\Admin\LanguageLabel::get( $lang ) . ' (' . Helper::format_locale_as_bcp47( $lang->slug ) . ')' ); ?></option>
 									<?php endforeach; ?>
 								</select>
 							</label>
@@ -603,7 +617,7 @@ final class StringsPage {
 							<option value=""><?php echo esc_html__( 'All Languages', 'perflocale' ); ?></option>
 							<?php foreach ( $languages as $lang ) : ?>
 								<option value="<?php echo esc_attr( $lang->slug ); ?>" <?php selected( $lang_slug_filter, $lang->slug ); ?>>
-									<?php echo esc_html( Helper::get_flag_emoji( $lang ) . ' ' . ( $lang->native_name ?: $lang->name ) ); ?>
+									<?php echo esc_html( \PerfLocale\Admin\LanguageLabel::flagged( $lang ) ); ?>
 								</option>
 							<?php endforeach; ?>
 						</select>
@@ -646,7 +660,7 @@ final class StringsPage {
 					data-perflocale-filter="
 					<?php
 					echo esc_attr(
-						(string) wp_json_encode(
+						\PerfLocale\Admin\Assets::attr_json(
 							[
 								'domain'      => $domain,
 								'context'     => $context,
@@ -665,7 +679,7 @@ final class StringsPage {
 							<div class="perflocale-str-mt-toolbar__chips" role="group" aria-label="<?php echo esc_attr__( 'Target languages for MT', 'perflocale' ); ?>">
 								<?php
 								foreach ( $mt_non_default as $lang ) :
-									$label = Helper::get_flag_emoji( $lang ) . ' ' . ( $lang->native_name ?: ( $lang->name ?: $lang->slug ) );
+									$label = \PerfLocale\Admin\LanguageLabel::flagged( $lang );
 									?>
 									<label class="perflocale-str-mt-toolbar__chip">
 										<input type="checkbox"
@@ -745,12 +759,13 @@ final class StringsPage {
 								<?php
 								foreach ( $languages as $lang ) :
 									$is_hidden  = in_array( $lang->slug, $hidden_langs, true );
-									$lang_label = $lang->native_name ?: ( $lang->name ?: $lang->slug );
+									$lang_title = is_object( $lang ) ? \PerfLocale\Admin\LanguageLabel::described( $lang ) : '';
+									$lang_html  = is_object( $lang ) ? \PerfLocale\Admin\LanguageLabel::name_html( $lang ) : '';
 									?>
 									<th scope="col" class="perflocale-str-edit-table__th-lang" data-perflocale-lang-col="<?php echo esc_attr( $lang->slug ); ?>"<?php echo $is_hidden ? ' style="display:none;"' : ''; ?>>
 										<span class="perflocale-th-lang">
 											<span class="perflocale-th-lang__flag" aria-hidden="true"><?php echo esc_html( Helper::get_flag_emoji( $lang ) ); ?></span>
-											<span class="perflocale-th-lang__name"><?php echo esc_html( $lang_label ); ?></span>
+											<span class="perflocale-th-lang__name" title="<?php echo esc_attr( $lang_title ); ?>"><?php echo $lang_html; // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped -- escaped inside. ?></span>
 										</span>
 									</th>
 								<?php endforeach; ?>
@@ -794,9 +809,13 @@ final class StringsPage {
 										</th>
 									<?php endif; ?>
 									<td class="column-primary perflocale-str-col-original">
+										<?php if ( '' === trim( Scalar::str( Scalar::prop( $string, 'original' ) ) ) ) : ?>
+										<span class="perflocale-str-original perflocale-str-original--empty"><?php echo esc_html__( '(empty)', 'perflocale' ); ?></span>
+										<?php else : ?>
 										<span class="perflocale-str-original<?php echo $has_placeholders ? ' perflocale-str-original--has-ph' : ''; ?>">
 											<?php echo esc_html( self::truncate( (string) $string->original, 100 ) ); ?>
 										</span>
+										<?php endif; ?>
 										<?php if ( ! empty( $string->context ) ) : ?>
 											<?php
 											/**
@@ -836,7 +855,7 @@ final class StringsPage {
 										$has_trans    = $trans_status !== '';
 										$needs_update = $trans_status === 'needs_update';
 										$field_name   = 'perflocale_str_trans[' . absint( $string->id ) . '][' . absint( $lang->id ) . ']';
-										$ph_json      = esc_attr( wp_json_encode( $placeholders ) );
+										$ph_json      = esc_attr( \PerfLocale\Admin\Assets::attr_json( $placeholders ) );
 										$mo_hint      = $mo_hints[ $text_key ] ?? '';
 										$ph_text      = $mo_hint !== '' ? $mo_hint : __( 'Translation...', 'perflocale' );
 										$col_hidden   = in_array( $lang->slug, $hidden_langs, true );
@@ -859,7 +878,7 @@ final class StringsPage {
 													data-context="<?php echo esc_attr( $string->context ); ?>"
 													data-field="<?php echo esc_attr( $field_name ); ?>"
 													data-placeholders="<?php echo esc_attr( $ph_json ); ?>"
-													data-lang="<?php echo esc_attr( $lang->name ); ?>"
+													data-lang="<?php echo esc_attr( \PerfLocale\Admin\LanguageLabel::get( $lang ) ); ?>"
 													data-mo-hint="<?php echo esc_attr( $mo_hint ); ?>">
 													<span class="dashicons dashicons-editor-expand"></span>
 												</button>
@@ -986,13 +1005,10 @@ final class StringsPage {
 							continue;
 						}
 
-						$lang_label = Scalar::str( Scalar::prop( $lang, 'native_name' ) );
-						$lang_label = '' !== $lang_label ? $lang_label : Scalar::str( Scalar::prop( $lang, 'name' ) );
-						$lang_label = '' !== $lang_label ? $lang_label : Scalar::str( Scalar::prop( $lang, 'slug' ) );
 						?>
 						<label>
 							<input type="checkbox" name="strings_lang_ids[]" value="<?php echo esc_attr( (string) Scalar::int( Scalar::prop( $lang, 'id' ) ) ); ?>" checked>
-							<?php echo esc_html( Helper::get_flag_emoji( $lang ) . ' ' . $lang_label ); ?>
+							<?php echo esc_html( \PerfLocale\Admin\LanguageLabel::flagged( $lang ) ); ?>
 						</label>
 					<?php endforeach; ?>
 				</fieldset>
@@ -1145,7 +1161,7 @@ final class StringsPage {
 			}
 		}
 
-		echo '<input type="hidden" name="perflocale_str_shown" value="' . esc_attr( (string) wp_json_encode( (object) $shown ) ) . '">';
+		echo '<input type="hidden" name="perflocale_str_shown" value="' . esc_attr( \PerfLocale\Admin\Assets::attr_json( (object) $shown ) ) . '">';
 	}
 
 	/**
@@ -1498,12 +1514,10 @@ final class StringsPage {
 				continue;
 			}
 
-			$name = Scalar::str( Scalar::prop( $language, 'native_name' ) );
-
 			$notices[] = sprintf(
 				/* translators: 1: language name, 2: size in KB */
 				__( 'The string translations for %1$s are %2$s KB; files mode serves them with no size limit.', 'perflocale' ),
-				'' !== $name ? $name : Scalar::str( Scalar::prop( $language, 'name' ) ),
+				\PerfLocale\Admin\LanguageLabel::get( $language ),
 				number_format_i18n( $bytes / 1024 )
 			);
 		}
@@ -1560,12 +1574,25 @@ final class StringsPage {
 	}
 
 	/**
+	 * A stored file path as shown: a full server path in a stored row is mapped as the scanner stores paths now.
+	 *
+	 * @param string $path Stored file_path.
+	 * @return string
+	 */
+	private static function shown_file_path( string $path ): string {
+		require_once __DIR__ . '/../../Util/FilePath.php';
+
+		return \PerfLocale\Util\FilePath::is_absolute( $path ) ? \PerfLocale\Strings\StringScanner::stored_path( $path ) : $path;
+	}
+
+	/**
 	 * Truncate path.
 	 *
 	 * @param string $path Path.
 	 * @return string
 	 */
 	private function truncate_path( string $path ): string {
+		$path  = self::shown_file_path( $path );
 		$parts = explode( '/', $path );
 
 		return count( $parts ) <= 2 ? $path : '.../' . implode( '/', array_slice( $parts, -2 ) );
@@ -1578,6 +1605,8 @@ final class StringsPage {
 	 * @return string Path from wp-content/.
 	 */
 	private function full_path( string $path ): string {
+		$path = self::shown_file_path( $path );
+
 		// Marker from WP_CONTENT_DIR: the directory can be renamed, and with WordPress in its own
 		// directory the stored path is not ABSPATH-relative.
 		$marker = basename( rtrim( (string) WP_CONTENT_DIR, '/\\' ) ) . '/';

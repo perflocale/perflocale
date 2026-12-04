@@ -223,11 +223,9 @@ final class TermUrlSlugField {
 			return null;
 		}
 
-		$name = $lang->native_name ?? $lang->name ?? '';
-
 		return [
 			'id'   => (int) $lang->id,
-			'name' => is_string( $name ) && '' !== $name ? $name : ( is_string( $lang->slug ?? null ) ? $lang->slug : '' ),
+			'name' => LanguageLabel::get( $lang ),
 		];
 	}
 }

@@ -99,9 +99,28 @@ final class ContentChangeDetector {
 		// Term content change detection.
 		add_action( 'edited_term', [ $this, 'check_term_change' ], 30, 3 );
 
+		// A person's edit of a translation, announced only while the public action has a listener.
+		add_action( 'post_updated', [ self::class, 'translation_updated' ], 10, 3 );
+
 		// Clean up orphaned hashes on permanent deletion.
 		add_action( 'delete_post', [ $this, 'delete_post_hash' ] );
 		add_action( 'delete_term', [ $this, 'delete_term_hash' ], 10, 3 );
+	}
+
+	/**
+	 * `post_updated`: hand a save of a post to the `perflocale/resync/translation_edited` check when it has a listener.
+	 *
+	 * @param mixed $post_id     Post id.
+	 * @param mixed $post_after  The post after the save.
+	 * @param mixed $post_before The post before it.
+	 * @return void
+	 */
+	public static function translation_updated( mixed $post_id = 0, mixed $post_after = null, mixed $post_before = null ): void {
+		unset( $post_id );
+
+		if ( $post_after instanceof \WP_Post && $post_before instanceof \WP_Post && has_action( 'perflocale/resync/translation_edited' ) ) {
+			\PerfLocale\Resync\TranslationEdit::fire( $post_after, $post_before );
+		}
 	}
 
 	/**
@@ -518,7 +537,7 @@ final class ContentChangeDetector {
 		// restores its status only while that time is unchanged. DATE_ADD(), not `+ INTERVAL`: the SQLite Database
 		// Integration translates only DATE_ADD().
 		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
-		$wpdb->query(
+		$flagged = $wpdb->query(
 			$wpdb->prepare(
 				"UPDATE %i SET status = 'needs_update',
 				updated_at = GREATEST( NOW(), COALESCE( DATE_ADD( updated_at, INTERVAL 1 SECOND ), NOW() ) )
@@ -533,6 +552,11 @@ final class ContentChangeDetector {
 
 		/** @hook perflocale/content/changed Fires when source content changes and translations are flagged. */
 		do_action( 'perflocale/content/changed', $object_id, $type->value, (int) $group->id );
+
+		// Only a write that ran marked the pairs Outdated.
+		if ( false !== $flagged && ObjectType::Post === $type && has_action( 'perflocale/resync/source_changed' ) ) {
+			\PerfLocale\Resync\SourceChange::fire( $object_id, 'content' );
+		}
 		// phpcs:enable PluginCheck.Security.DirectDB.UnescapedDBParameter
 	}
 }

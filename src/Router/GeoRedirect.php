@@ -18,7 +18,8 @@ if ( ! defined( 'ABSPATH' ) ) {
 }
 
 /**
- * Redirects first-time visitors to their country's language, from a CDN or server header (GeoHeaderSource) or a registered provider.
+ * Redirects first-time visitors to their country's language, from a CDN or server header (GeoHeaderSource), a database
+ * file (GeoDatabaseSource) or a registered provider.
  */
 final class GeoRedirect {
 
@@ -47,17 +48,17 @@ final class GeoRedirect {
 	/**
 	 * Failures within CB_WINDOW before the provider is skipped.
 	 */
-	private const CB_THRESHOLD = 3;
+	public const CB_THRESHOLD = 3;
 
 	/**
 	 * Rolling window (seconds) over which failures trip the breaker.
 	 */
-	private const CB_WINDOW = 300; // 5 minutes.
+	public const CB_WINDOW = 300; // 5 minutes.
 
 	/**
 	 * Skip-TTL applied once the breaker trips.
 	 */
-	private const CB_COOLDOWN = 900; // 15 minutes.
+	public const CB_COOLDOWN = 900; // 15 minutes.
 
 	/**
 	 * Cloudflare's published edge IP ranges (https://www.cloudflare.com/ips/).
@@ -362,15 +363,19 @@ final class GeoRedirect {
 			return strtoupper( sanitize_key( $country ) );
 		}
 
-		// Privacy: key on a salted HMAC of the anonymized /24 (or v6 prefix), never the IP; a hashed IP is reversible.
-		$anon      = function_exists( 'wp_privacy_anonymize_ip' ) ? wp_privacy_anonymize_ip( $ip ) : $ip;
-		$cache_key = 'ip_' . hash_hmac( 'sha256', (string) $anon, wp_salt( 'auth' ) );
-		$cache     = $this->cache();
+		// The database file is no registered provider and is not cached: its lookup costs about what a cache read does.
+		$database = $this->provider_id() === 'local_mmdb' && ! isset( self::get_providers()['local_mmdb'] );
+		$cache    = $database ? null : $this->cache();
 
 		// 0 hours: no read and no write, so a country stored under an earlier cache time is not used.
 		$cache_hours = (int) $this->settings->get( 'geo_cache_hours', 24 );
+		$cache_key   = '';
 
 		if ( $cache_hours > 0 && $cache instanceof CacheManager ) {
+			// Privacy: key on a salted HMAC of the anonymized /24 (or v6 prefix), never the IP; a hashed IP is reversible.
+			$anon      = function_exists( 'wp_privacy_anonymize_ip' ) ? wp_privacy_anonymize_ip( $ip ) : $ip;
+			$cache_key = 'ip_' . hash_hmac( 'sha256', (string) $anon, wp_salt( 'auth' ) );
+
 			// get_cached(), not get(): a miss writes nothing, so unseen IPs add no rows.
 			$cached = $cache->get_cached( $cache_key, 'perflocale_geo_lookup' );
 
@@ -389,13 +394,14 @@ final class GeoRedirect {
 		$country_code = (string) apply_filters( 'perflocale/geo/lookup_country', '', $ip );
 
 		if ( $country_code === '' ) {
-			$country_code = $this->call_provider( $ip );
+			// A country the file does not list is no failure (GeoDatabaseSource), unlike a provider's empty answer.
+			$country_code = $database ? $this->database_country( $ip ) : $this->call_provider( $ip );
 		}
 
 		$country_code = strtoupper( sanitize_key( $country_code ) );
 
 		if ( $cache_hours > 0 && $country_code !== '' && $cache instanceof CacheManager ) {
-			// Positive results only: negative rows per client network would fill wp_options; the breaker keeps retries cheap.
+			// Positive results only: negative rows per client network would fill wp_options; the breaker keeps failed retries cheap.
 			$ttl = $cache_hours * HOUR_IN_SECONDS;
 			$cache->set( $cache_key, $country_code, $ttl, 'perflocale_geo_lookup' );
 		}
@@ -444,13 +450,27 @@ final class GeoRedirect {
 
 		$result = $this->fetch_custom_provider( $provider_id, $provider, $ip );
 
-		if ( $result !== '' ) {
-			$this->record_breaker_success( $provider_id );
-		} else {
+		if ( null === $result ) {
 			$this->record_breaker_failure( $provider_id );
+			return '';
 		}
 
+		// An answer without a country is still an answer: only failures count toward the breaker.
+		$this->record_breaker_success( $provider_id );
+
 		return $result;
+	}
+
+	/**
+	 * Country from the database file on this server; its class loads only here.
+	 *
+	 * @param string $ip IP address.
+	 * @return string
+	 */
+	private function database_country( string $ip ): string {
+		require_once __DIR__ . '/GeoDatabaseSource.php';
+
+		return GeoDatabaseSource::lookup( $this->settings, $ip );
 	}
 
 	/**
@@ -486,26 +506,39 @@ final class GeoRedirect {
 	/**
 	 * Fetch from a custom provider registered via filter.
 	 *
-	 * The definition's `fetch_callback` receives the IP and the settings.
+	 * The definition's `fetch_callback` receives the IP and the settings. A throw, a non-string, or '' after a failed
+	 * WordPress HTTP request in the call is a failure: documented callbacks return '' on a timeout or HTTP error.
 	 *
 	 * @param string               $provider_id Provider ID.
 	 * @param array<string, mixed> $provider Provider definition.
 	 * @param string               $ip IP address.
-	 * @return string Country code.
+	 * @return string|null Country code ('' when the provider has none for the IP), null when the call failed.
 	 */
-	private function fetch_custom_provider( string $provider_id, array $provider, string $ip ): string {
-		if ( ! empty( $provider['fetch_callback'] ) && is_callable( $provider['fetch_callback'] ) ) {
-			try {
-				return (string) call_user_func( $provider['fetch_callback'], $ip, $this->settings );
-			} catch ( \Throwable $e ) {
-				if ( defined( 'WP_DEBUG' ) && WP_DEBUG ) {
-					error_log( sprintf( 'PerfLocale GeoIP provider "%s" error: %s', $provider_id, $e->getMessage() ) ); // phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log
-				}
-				return '';
-			}
+	private function fetch_custom_provider( string $provider_id, array $provider, string $ip ): ?string {
+		if ( empty( $provider['fetch_callback'] ) || ! is_callable( $provider['fetch_callback'] ) ) {
+			return null;
 		}
 
-		return '';
+		$http_failed = false;
+		$listen      = static function ( $response ) use ( &$http_failed ): void {
+			$code        = is_array( $response ) ? (int) wp_remote_retrieve_response_code( $response ) : 0;
+			$http_failed = $http_failed || $code < 200 || $code >= 400;
+		};
+
+		add_action( 'http_api_debug', $listen, 10, 1 );
+
+		try {
+			$result = call_user_func( $provider['fetch_callback'], $ip, $this->settings );
+		} catch ( \Throwable $e ) {
+			if ( defined( 'WP_DEBUG' ) && WP_DEBUG ) {
+				error_log( sprintf( 'PerfLocale GeoIP provider "%s" error: %s', $provider_id, $e->getMessage() ) ); // phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log
+			}
+			return null;
+		} finally {
+			remove_action( 'http_api_debug', $listen, 10 );
+		}
+
+		return is_string( $result ) && ( '' !== $result || ! $http_failed ) ? $result : null;
 	}
 
 	/**
@@ -657,11 +690,12 @@ final class GeoRedirect {
 	/**
 	 * Get the visitor's real IP address.
 	 *
-	 * REMOTE_ADDR unless proxy headers are trusted and the peer is a trusted proxy.
+	 * REMOTE_ADDR unless proxy headers are trusted and the peer is a trusted proxy. Public for the Site Health hint
+	 * (SiteHealth\GeoDatabase), which costs this always-loaded class no code.
 	 *
 	 * @return string IP address or empty string.
 	 */
-	private function get_visitor_ip(): string {
+	public function get_visitor_ip(): string {
 		// Proxy headers are client-controlled: used only with geo_trust_proxy_headers and a peer in geo_trusted_proxies.
 		// Both settings stay out of the defaults and the UI on purpose (secure by default, opt in from code).
 		$remote_addr = sanitize_text_field( wp_unslash( (string) ( $_SERVER['REMOTE_ADDR'] ?? '' ) ) );
@@ -778,7 +812,7 @@ final class GeoRedirect {
 	 * @param string $ip Candidate address (REMOTE_ADDR).
 	 * @return bool
 	 */
-	private function is_cloudflare_ip( string $ip ): bool {
+	public function is_cloudflare_ip( string $ip ): bool {
 		$packed = @inet_pton( $ip ); // phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged -- inet_pton returns false on invalid input; we check that explicitly.
 
 		if ( $packed === false ) {
@@ -824,7 +858,8 @@ final class GeoRedirect {
 			return true;
 		}
 
-		$mask = chr( 0xFF << ( 8 - $remainder ) );
+		// Masked to one byte: chr() of a value above 255 is deprecated from PHP 8.5.
+		$mask = chr( ( 0xFF << ( 8 - $remainder ) ) & 0xFF );
 		return ( $a[ $bytes ] & $mask ) === ( $b[ $bytes ] & $mask );
 	}
 

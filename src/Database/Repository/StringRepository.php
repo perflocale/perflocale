@@ -15,9 +15,11 @@ use PerfLocale\Concurrency\Lock;
 use PerfLocale\Contract\RepositoryInterface;
 use PerfLocale\Database\ConnectionGuard;
 use PerfLocale\Database\Schema;
-use PerfLocale\Enum\ObjectType;
 use PerfLocale\Enum\SourceType;
 use PerfLocale\Strings\Domains;
+use PerfLocale\Strings\StringDeleteRequest;
+use PerfLocale\Strings\StringDeleteResult;
+use PerfLocale\Strings\StringDeletion;
 use PerfLocale\Strings\StringScopeResult;
 use PerfLocale\Strings\StringSetDiff;
 use PerfLocale\Strings\StrIdentMigration;
@@ -45,13 +47,16 @@ final class StringRepository implements RepositoryInterface {
 	public const PENDING_REMOVALS_PREFIX = 'perflocale_scope_removals_';
 
 	/**
-	 * Option recording, per plugin version, that the four string tables are InnoDB: a deleting sync relies on
-	 * ROLLBACK and refuses otherwise. Only a positive answer is stored; never autoloaded.
+	 * Legacy engine-check record: not read or written (StringDeletion reads the engines in each deleting transaction);
+	 * registered so uninstall removes a stored row.
 	 */
 	public const ENGINE_OPTION = 'perflocale_string_tables_engine';
 
 	/** Base lock TTL: the scope SELECT, batched position rewrites and one removal chunk; each job chunk takes it. */
 	public const SCOPE_LOCK_TTL = 10;
+
+	/** Lease of the strings GC under Domains::GC_LOCK, in seconds; renewed before its delete. */
+	private const GC_LOCK_TTL = 60;
 
 	/** Longest lock TTL of a synchronous sync. */
 	public const SCOPE_LOCK_TTL_MAX = 300;
@@ -85,7 +90,7 @@ final class StringRepository implements RepositoryInterface {
 	private readonly CacheManager $cache;
 
 	/**
-	 * The connection marker of this repository's own transaction (scope edits, delete_cascade(), copy_held()), MySQL only.
+	 * The connection marker of this repository's own transaction (scope edits, copy_held()), MySQL only.
 	 *
 	 * @var ConnectionGuard|null
 	 */
@@ -455,8 +460,8 @@ final class StringRepository implements RepositoryInterface {
 	/**
 	 * {@inheritDoc}
 	 *
-	 * Filters: domain, context, search + search_mode, status, language_id, and `missing_translation_language_ids`
-	 * (int[]: rows still missing a translation in one of these languages).
+	 * Filters: domain, context, search + search_mode, status, language_id, `missing_translation_language_ids`
+	 * (int[]: rows still missing a translation in one of these languages), and `after` / `until` ([ domain, id ] keys).
 	 */
 	public function find_all( array $args = [] ): array {
 		// phpcs:disable WordPress.DB.PreparedSQL.NotPrepared, WordPress.DB.PreparedSQL.InterpolatedNotPrepared, WordPress.DB.PreparedSQLPlaceholders, PluginCheck.Security.DirectDB.UnescapedDBParameter
@@ -635,6 +640,21 @@ final class StringRepository implements RepositoryInterface {
 		[ $missing_sql, $missing_args ] = $this->missing_translation_clause( $args );
 		$where                         .= $missing_sql;
 		$query_args                     = array_merge( $query_args, $missing_args );
+
+		// `after` / `until` ([ domain, id ]): a keyset range in the ORDER BY below, compared by the database's collation.
+		$ranges = [
+			'after' => '>',
+			'until' => '<=',
+		];
+
+		foreach ( $ranges as $key => $op ) {
+			if ( is_array( $args[ $key ] ?? null ) && is_string( $args[ $key ][0] ?? null ) && is_int( $args[ $key ][1] ?? null ) ) {
+				$where       .= " AND ( s.domain {$op[0]} %s OR ( s.domain = %s AND s.id {$op} %d ) )";
+				$query_args[] = $args[ $key ][0];
+				$query_args[] = $args[ $key ][0];
+				$query_args[] = $args[ $key ][1];
+			}
+		}
 
 		$query_args[] = $limit;
 		$query_args[] = $offset;
@@ -905,7 +925,7 @@ final class StringRepository implements RepositoryInterface {
 	 * With $in_transaction the group of a string whose insert failed is left to the caller's rollback: nothing follows a
 	 * failed statement inside a transaction (SQLite ends it there).
 	 *
-	 * @param array<string, mixed> $data           domain, context, original, file_path, line_number.
+	 * @param array<string, mixed> $data           domain, context, original, file_path, line_number; last_seen_at (database time) when the caller may undo the insert.
 	 * @param bool                 $in_transaction Whether the caller holds an open transaction it rolls back on a failure.
 	 * @param int                  $group_id       Set to the new row's group id.
 	 */
@@ -949,6 +969,12 @@ final class StringRepository implements RepositoryInterface {
 			'line_number'   => absint( $data['line_number'] ?? 0 ),
 		];
 		$format = [ '%s', '%s', '%s', '%s', '%d', '%s', '%d' ];
+
+		if ( is_string( $data['last_seen_at'] ?? null ) ) {
+			$row['last_seen_at'] = $data['last_seen_at'];
+			$format[]            = '%s';
+		}
+
 		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery
 		$result = null === $guard ? $this->wpdb->insert( $this->table(), $row, $format ) : $guard->insert( $this->table(), $row, $format );
 
@@ -1002,56 +1028,30 @@ final class StringRepository implements RepositoryInterface {
 	 * {@inheritDoc}
 	 */
 	public function delete( int $id ): bool {
-		// The owning group, read first: a string group holds one string, and nothing else sweeps it.
-		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.NotPrepared, PluginCheck.Security.DirectDB.UnescapedDBParameter
-		$group_id = (int) $this->wpdb->get_var( $this->wpdb->prepare( 'SELECT group_id FROM %i WHERE id = %d', $this->table(), $id ) );
+		// The row as read pins the delete (id and hash); a failed read deletes nothing.
+		$sql  = $this->wpdb->prepare( 'SELECT id, group_id, original_hash FROM %i WHERE id = %d', $this->table(), $id );
+		$read = $this->run( $sql );
 
-		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
-		$result = $this->wpdb->delete(
-			$this->table(),
-			[ 'id' => $id ],
-			[ '%d' ]
-		);
-
-		if ( $result === false ) {
+		if ( false === $read ) {
 			return false;
 		}
 
-		// Cascade: translations, links, then the empty group.
-		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
-		$this->wpdb->delete( Schema::table( 'string_translations' ), [ 'string_id' => $id ], [ '%d' ] );
-
-		// The links too, as gc_stale_strings() does, scoped by type and object_id (the table is polymorphic).
-		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
-		$this->wpdb->delete(
-			Schema::table( 'translation_links' ),
-			[
-				'object_id' => $id,
-				'type'      => ObjectType::String->value,
-			],
-			[ '%d', '%s' ]
-		);
-
-		if ( $group_id > 0 ) {
-			$groups_table = Schema::table( 'translation_groups' );
-			// NOT EXISTS keeps a shared group. One table per DELETE: the SQLite integration's 2.2.x legacy driver rejects
-			// `DELETE g FROM`.
-			// phpcs:disable WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.NotPrepared, PluginCheck.Security.DirectDB.UnescapedDBParameter
-			$this->wpdb->query(
-				$this->wpdb->prepare(
-					"DELETE FROM %i
-					WHERE id = %d AND type = 'string'
-					AND NOT EXISTS ( SELECT 1 FROM %i WHERE group_id = %d )",
-					$groups_table,
-					$group_id,
-					$this->table(),
-					$group_id
-				)
-			);
-			// phpcs:enable WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.NotPrepared, PluginCheck.Security.DirectDB.UnescapedDBParameter
+		if ( $read < 1 ) {
+			return true;
 		}
 
-		return true;
+		// phpcs:disable WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.NotPrepared -- The rows of the checked read above; no query runs here.
+		$group = $this->wpdb->get_col( null, 1 );
+		$hash  = $this->wpdb->get_col( null, 2 );
+		// phpcs:enable WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.NotPrepared
+
+		$row = [
+			'id'            => $id,
+			'group_id'      => $group[0] ?? 0,
+			'original_hash' => $hash[0] ?? '',
+		];
+
+		return $this->delete_strings( [ $row ] )->deleted();
 	}
 
 	/**
@@ -1155,8 +1155,8 @@ final class StringRepository implements RepositoryInterface {
 	 * @param string $text Original text.
 	 * @param string $domain Text domain.
 	 * @param string $context Translation context.
-	 * @return bool True when registered or unchanged; false when the lock was busy, the insert failed or the
-	 *              migration removed the new string.
+	 * @return bool True when registered, or unchanged and its touch proven; false when the lock was busy, a read or the
+	 *              touch failed, the insert failed or the migration removed the new string.
 	 */
 	public function register_setting_string( string $text, string $domain, string $context ): bool {
 		if ( $text === '' ) {
@@ -1177,38 +1177,52 @@ final class StringRepository implements RepositoryInterface {
 
 				// phpcs:disable WordPress.DB.PreparedSQL.NotPrepared, WordPress.DB.PreparedSQLPlaceholders, WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, PluginCheck.Security.DirectDB.UnescapedDBParameter
 
-				// Unchanged: only mark it seen, so the GC keeps it while its code path runs.
-				$held = $this->wpdb->get_row(
-					$this->wpdb->prepare(
-						'SELECT id, domain, context, original, original_hash FROM %i WHERE original_hash = %s LIMIT 1',
-						$this->table(),
-						$hash
-					)
-				);
-
-				// Another tuple's row under its own form (a kept twin pair) holds the hash: not this string's row.
-				if ( is_object( $held ) && self::foreign( $held, $hash ) ) {
-					return false;
-				}
-
-				$exists = is_object( $held ) ? Scalar::int( Scalar::prop( $held, 'id' ) ) : 0;
-
-				if ( $exists ) {
-					$this->wpdb->query(
+				// Unchanged: only mark it seen, so the GC keeps it while its code path runs. A row the GC deleted meanwhile is
+				// read again once, then registered anew below.
+				for ( $try = 0; ; $try++ ) {
+					$held = $this->wpdb->get_row(
 						$this->wpdb->prepare(
-							'UPDATE %i SET last_seen_at = CURRENT_TIMESTAMP WHERE id = %d',
+							'SELECT id, domain, context, original, original_hash FROM %i WHERE original_hash = %s LIMIT 1',
 							$this->table(),
-							(int) $exists
+							$hash
 						)
 					);
-					return true;
+
+					// Another tuple's row under its own form (a kept twin pair) holds the hash: not this string's row.
+					if ( '' !== $this->wpdb->last_error || ( is_object( $held ) && self::foreign( $held, $hash ) ) ) {
+						return false;
+					}
+
+					$exists = is_object( $held ) ? Scalar::int( Scalar::prop( $held, 'id' ) ) : 0;
+
+					if ( 0 === $exists ) {
+						break;
+					}
+
+					$touched = $this->touch_registered( $exists, $hash );
+
+					if ( true === $touched ) {
+						return true;
+					}
+
+					if ( null === $touched || $try > 0 ) {
+						return false;
+					}
+				}
+
+				// The bound of the old rows' delete, before they are read: one seen later (a scan) stays.
+				$seen_by = $this->db_now();
+				$born    = null === $seen_by ? null : self::born_before( $seen_by );
+
+				if ( null === $seen_by || null === $born ) {
+					return false;
 				}
 
 				// Old strings with the same domain and context: the source text changed; migrate their translations. Both are
 				// also compared byte for byte: under a case-insensitive collation another spelling is another setting's row.
 				$rows = $this->wpdb->get_results(
 					$this->wpdb->prepare(
-						'SELECT id, group_id, domain, context, original FROM %i WHERE domain = %s AND context = %s AND CAST( domain AS BINARY ) = CAST( %s AS BINARY ) AND CAST( context AS BINARY ) = CAST( %s AS BINARY ) AND original_hash NOT IN (%s, %s)',
+						'SELECT id, group_id, domain, context, original, original_hash FROM %i WHERE domain = %s AND context = %s AND CAST( domain AS BINARY ) = CAST( %s AS BINARY ) AND CAST( context AS BINARY ) = CAST( %s AS BINARY ) AND original_hash NOT IN (%s, %s)',
 						$this->table(),
 						$domain,
 						$context,
@@ -1231,21 +1245,22 @@ final class StringRepository implements RepositoryInterface {
 
 				$new_string_id = $this->insert(
 					[
-						'domain'   => $domain,
-						'context'  => $context,
-						'original' => $text,
+						'domain'       => $domain,
+						'context'      => $context,
+						'original'     => $text,
+						'last_seen_at' => $born,
 					]
 				);
 
 				$migrated = true;
 
 				if ( ! empty( $old_strings ) && $new_string_id ) {
-					$migrated = $this->migrate_stale_translations( $old_strings, $new_string_id );
+					$migrated = $this->migrate_stale_translations( $old_strings, $new_string_id, false, 0, $seen_by );
 
 					// Moved nothing: kept, the new row would answer every later registration and nothing would retry; removed, the
 					// next save or scan inserts it again and retries.
 					if ( ! $migrated ) {
-						$this->remove_unmigrated_string( $new_string_id, $hash );
+						$this->remove_unmigrated_string( $new_string_id, $hash, $born );
 					}
 
 					// The translation moved to a new hash: bust the strings cache or the string reads untranslated until the 6 h TTL.
@@ -1388,16 +1403,17 @@ final class StringRepository implements RepositoryInterface {
 					}
 				}
 
-				$chunk = array_slice( $pending, 0, self::REMOVAL_CHUNK );
-				$rest  = array_slice( $pending, self::REMOVAL_CHUNK );
-				$rows  = $this->scope_rows_by_id( $domain, $context_prefix, $chunk );
+				$chunk   = array_slice( $pending, 0, self::REMOVAL_CHUNK );
+				$rest    = array_slice( $pending, self::REMOVAL_CHUNK );
+				$seen_by = $this->db_now();
+				$rows    = null === $seen_by ? null : $this->scope_rows_by_id( $domain, $context_prefix, $chunk );
 
-				if ( null === $rows ) {
+				if ( null === $rows || null === $seen_by ) {
 					return StringScopeResult::failed( StringScopeResult::DB_ERROR );
 				}
 
 				// A Replace import that committed since the record read took the record with it: its rows are the file's.
-				$deleted = $rows === [] ? 0 : $this->delete_scope_rows( $rows, fn (): bool => $this->record_holds( $domain, $context_prefix, $chunk ) );
+				$deleted = $this->delete_scope_rows( $rows, $seen_by, [ fn (): bool => $this->record_holds( $domain, $context_prefix, $chunk ) ] );
 
 				if ( null === $deleted ) {
 					return new StringScopeResult( StringScopeResult::OK );
@@ -1454,15 +1470,17 @@ final class StringRepository implements RepositoryInterface {
 	 * Remove every scope of a domain whose id is not live (a removed widget, an unregistered options page).
 	 *
 	 * Only after a complete live-id enumeration, never from a save hook; only for {@see Domains::SWEEPABLE} (elsewhere
-	 * it would remove every row). A scope with a row created after $enumerated_at is `skipped`.
+	 * it would remove every row). A scope is removed only while $gone proves its backing storage absent, read under
+	 * the scope lock and again in the delete's transaction; without that proof it is `skipped`.
 	 *
-	 * @param string                  $domain        Text domain.
-	 * @param array<int, string>      $live_ids      The storage ids or option names that exist.
-	 * @param int                     $enumerated_at Unix time the live list was enumerated; 0 skips nothing.
-	 * @param array<int, string>|null $scope_ids     The domain's scope ids as the caller read them; null reads them here.
+	 * @param string                         $domain        Text domain.
+	 * @param array<int, string>             $live_ids      The storage ids or option names that exist.
+	 * @param int                            $enumerated_at Unix time the live list was enumerated (the job refuses an old list).
+	 * @param array<int, string>|null        $scope_ids     The domain's scope ids as the caller read them; null reads them here.
+	 * @param (\Closure(string, ?string=): ?bool)|null $gone Scope id (and, in the delete's transaction, its ' AND <marker>' condition) => true when its backing storage is proven absent, false when present, null when unreadable.
 	 * @return array<string, StringScopeResult>|null Per orphan prefix, the result of its removal; null when the domain cannot be swept or its scope ids could not be read.
 	 */
-	public function sweep_orphan_scopes( string $domain, array $live_ids, int $enumerated_at = 0, ?array $scope_ids = null ): ?array {
+	public function sweep_orphan_scopes( string $domain, array $live_ids, int $enumerated_at = 0, ?array $scope_ids = null, ?\Closure $gone = null ): ?array {
 		if ( ! in_array( $domain, Domains::SWEEPABLE, true ) ) {
 			return null;
 		}
@@ -1481,24 +1499,26 @@ final class StringRepository implements RepositoryInterface {
 				continue;
 			}
 
-			if ( $enumerated_at <= 0 ) {
-				$results[ $id . '|' ] = $this->sync_string_scope( $domain, $id . '|', [], true );
+			$prefix = $id . '|';
+
+			if ( null === $gone ) {
+				$results[ $prefix ] = StringScopeResult::failed( StringScopeResult::SKIPPED );
 				continue;
 			}
 
-			// The freshness check and the removal under one scope lock: a save that lands between them is seen.
-			$prefix = $id . '|';
+			// The proof and the removal under one scope lock; StringDeletion reads the proof again in its transaction.
+			$check  = static fn( ?string $guarded = null ): ?bool => $gone( $id, $guarded );
 			$result = Lock::with(
 				self::scope_lock_name( $domain, $prefix ),
 				self::scope_lock_ttl( 0 ),
-				function () use ( $domain, $prefix, $enumerated_at ): StringScopeResult {
-					$since = $this->scope_created_since( $domain, $prefix, $enumerated_at );
+				function () use ( $domain, $prefix, $check ): StringScopeResult {
+					$proof = $check();
 
-					if ( null === $since ) {
+					if ( null === $proof ) {
 						return StringScopeResult::failed( StringScopeResult::DB_ERROR );
 					}
 
-					return $since ? StringScopeResult::failed( StringScopeResult::SKIPPED ) : $this->sync_scope_locked( $domain, $prefix, [], true, [] );
+					return $proof ? $this->sync_scope_locked( $domain, $prefix, [], true, [], [ $check ] ) : StringScopeResult::failed( StringScopeResult::SKIPPED );
 				}
 			);
 
@@ -1506,36 +1526,6 @@ final class StringRepository implements RepositoryInterface {
 		}
 
 		return $results;
-	}
-
-	/**
-	 * Whether a scope holds a row created after $since, compared on the DB server's clock (the column default's).
-	 *
-	 * @param string $domain         Text domain.
-	 * @param string $context_prefix The scope.
-	 * @param int    $since          Unix time.
-	 * @return bool|null Null when the read failed.
-	 */
-	private function scope_created_since( string $domain, string $context_prefix, int $since ): ?bool {
-		// phpcs:disable WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.NotPrepared, PluginCheck.Security.DirectDB.UnescapedDBParameter
-		$row = $this->wpdb->get_var(
-			$this->wpdb->prepare(
-				'SELECT id FROM %i WHERE domain = %s AND CAST( domain AS BINARY ) = CAST( %s AS BINARY ) AND context LIKE %s AND created_at >= DATE_SUB( NOW(), INTERVAL %d SECOND ) LIMIT 1',
-				$this->table(),
-				$domain,
-				$domain,
-				$this->wpdb->esc_like( $context_prefix ) . '%',
-				// The enumeration's own second counts, plus one for clock skew: a doubt only waits for the next sweep.
-				max( 0, time() - $since + 1 )
-			)
-		);
-		// phpcs:enable WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.NotPrepared, PluginCheck.Security.DirectDB.UnescapedDBParameter
-
-		if ( '' !== $this->wpdb->last_error ) {
-			return null;
-		}
-
-		return null !== $row;
 	}
 
 	/**
@@ -1767,9 +1757,10 @@ final class StringRepository implements RepositoryInterface {
 	 * @param array<string, array<int, array<string, mixed>>> $sets           Members per context.
 	 * @param bool                                            $complete       Whether the whole scope was enumerated.
 	 * @param array<string, array<string, string>>            $renames        Proven edits per context.
+	 * @param array<int, \Closure(?string=): ?bool>          $checks         Proof the removals need (the sweep's backing check), re-read in their transaction.
 	 * @return StringScopeResult
 	 */
-	private function sync_scope_locked( string $domain, string $context_prefix, array $sets, bool $complete, array $renames ): StringScopeResult {
+	private function sync_scope_locked( string $domain, string $context_prefix, array $sets, bool $complete, array $renames, array $checks = [] ): StringScopeResult {
 		$refused = [];
 		$members = [];
 
@@ -1826,6 +1817,14 @@ final class StringRepository implements RepositoryInterface {
 
 		if ( ImportLock::counting( $import ) ) {
 			return StringScopeResult::failed( StringScopeResult::LOCK_BUSY );
+		}
+
+		// The bound of this sync's deletes, before its reads: a row seen after it (another writer's touch) stays.
+		$seen_by = $this->db_now();
+		$born    = null === $seen_by ? null : self::born_before( $seen_by );
+
+		if ( null === $seen_by || null === $born ) {
+			return new StringScopeResult( StringScopeResult::DB_ERROR, refused: $refused );
 		}
 
 		$old = $this->scope_rows( $domain, $context_prefix );
@@ -1910,16 +1909,16 @@ final class StringRepository implements RepositoryInterface {
 			}
 		}
 
-		// Kept rows are live: one touch keeps the GC from aging them out (a protected domain needs none).
+		// Kept rows are live: one touch keeps the GC from aging them out (a protected domain needs none; an unread list touches).
 		$kept_ids = array_column( $diff['kept'], 'id' );
 
-		if ( $kept_ids !== [] && ! in_array( $domain, $this->protected_domains(), true ) && ! $this->touch_seen( $kept_ids ) ) {
+		if ( $kept_ids !== [] && ! in_array( $domain, $this->protected_domains() ?? [], true ) && ! $this->touch_seen( $kept_ids ) ) {
 			$failed = true;
 		}
 
 		// Edits: one transaction each (a death mid-edit commits no new row), nested in another owner's open one.
 		// The edit's own transaction is not registered, so nothing inside may call TranslationGroupRepository's
-		// create_group(), link_object() or delete_cascade(): each would commit the edit halfway.
+		// create_group() or link_object(), or open StringDeletion's own transaction: each would commit the edit halfway.
 		foreach ( $diff['edits'] as $edit ) {
 			$own = ! TranslationGroupWrites::in_transaction();
 
@@ -1941,11 +1940,12 @@ final class StringRepository implements RepositoryInterface {
 			$group  = 0;
 			$new_id = $this->insert(
 				[
-					'domain'      => $domain,
-					'context'     => $edit['context'],
-					'original'    => $edit['text'],
-					'file_path'   => $edit['position'],
-					'line_number' => $edit['row'],
+					'domain'       => $domain,
+					'context'      => $edit['context'],
+					'original'     => $edit['text'],
+					'file_path'    => $edit['position'],
+					'line_number'  => $edit['row'],
+					'last_seen_at' => $born,
 				],
 				true,
 				$group
@@ -2022,9 +2022,9 @@ final class StringRepository implements RepositoryInterface {
 
 			// A stopped migration or failed move rolls back; the undo statements cover what a rollback cannot
 			// (another owner's transaction, a table that ignored it).
-			if ( ! $this->migrate_stale_translations( [ $old_row ], $new_id, $own, $group ) ) {
+			if ( ! $this->migrate_stale_translations( [ $old_row ], $new_id, $own, $group, $seen_by ) ) {
 				$this->end_edit( $own, false );
-				$this->remove_unmigrated_string( $new_id, self::compute_hash( $domain, $edit['context'], $edit['text'] ) );
+				$this->remove_unmigrated_string( $new_id, self::compute_hash( $domain, $edit['context'], $edit['text'] ), $born );
 				--$inserted;
 				$failed = true;
 				continue;
@@ -2034,7 +2034,7 @@ final class StringRepository implements RepositoryInterface {
 			// complete sync would remove that row: undo the edit instead. A failed read counts as "still there".
 			if ( false !== $this->string_exists( Scalar::int( $old_row->id ) ) ) {
 				$this->end_edit( $own, false );
-				$this->remove_unmoved_edit( $new_id, self::compute_hash( $domain, $edit['context'], $edit['text'] ) );
+				$this->remove_unmoved_edit( $new_id, self::compute_hash( $domain, $edit['context'], $edit['text'] ), $born );
 				--$inserted;
 				$failed = true;
 				/* translators: %s: the edited text */
@@ -2104,10 +2104,12 @@ final class StringRepository implements RepositoryInterface {
 		$deferred = [];
 
 		if ( $complete && $diff['removed'] !== [] ) {
-			$sources  = array_flip( array_values( $copies ) );
-			$removed  = array_values( array_filter( $diff['removed'], static fn( int $id ): bool => ! isset( $sources[ $id ] ) ) );
-			$chunk    = array_slice( $removed, 0, self::REMOVAL_CHUNK );
-			$deferred = array_slice( $removed, self::REMOVAL_CHUNK );
+			$sources = array_flip( array_values( $copies ) );
+			$removed = array_values( array_filter( $diff['removed'], static fn( int $id ): bool => ! isset( $sources[ $id ] ) ) );
+			$chunk   = array_slice( $removed, 0, self::REMOVAL_CHUNK );
+
+			// A sweep's proof is not in the record: one chunk per sweep, the next sweep takes the rest.
+			$deferred = [] === $checks ? array_slice( $removed, self::REMOVAL_CHUNK ) : [];
 			$rows     = [];
 
 			foreach ( $chunk as $id ) {
@@ -2116,9 +2118,15 @@ final class StringRepository implements RepositoryInterface {
 				}
 			}
 
-			$removed = $this->delete_scope_rows( $rows, fn(): bool => ! $this->import_moved( $import, true ) );
+			$removed = $this->delete_scope_rows( $rows, $seen_by, array_merge( [ fn(): bool => ! $this->import_moved( $import, true ) ], $checks ) );
 
 			if ( null === $removed ) {
+				foreach ( $checks as $check ) {
+					if ( true !== $check() ) {
+						return StringScopeResult::failed( StringScopeResult::SKIPPED );
+					}
+				}
+
 				return self::import_stopped( $refused );
 			}
 
@@ -2171,7 +2179,7 @@ final class StringRepository implements RepositoryInterface {
 			}
 
 			// Unrecorded, the copy would never be made: take the new row back; the next sync derives the edit again.
-			$this->remove_unmoved_edit( $new_id, self::compute_hash( $domain, $copy['context'], $copy['text'] ) );
+			$this->remove_unmoved_edit( $new_id, self::compute_hash( $domain, $copy['context'], $copy['text'] ), $born );
 			--$inserted;
 			/* translators: %s: the edited text */
 			$refused[] = sprintf( __( '%s: the translations could not be copied and the retry could not be recorded; the edit is retried by the next sync', 'perflocale' ), self::preview( $copy['text'] ) );
@@ -2272,7 +2280,7 @@ final class StringRepository implements RepositoryInterface {
 		// phpcs:disable WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.NotPrepared, PluginCheck.Security.DirectDB.UnescapedDBParameter
 		$rows = $this->wpdb->get_results(
 			$this->wpdb->prepare(
-				'SELECT id, group_id, domain, context, original, file_path, line_number FROM %i WHERE domain = %s AND CAST( domain AS BINARY ) = CAST( %s AS BINARY ) AND context LIKE %s',
+				'SELECT id, group_id, domain, context, original, file_path, line_number, original_hash FROM %i WHERE domain = %s AND CAST( domain AS BINARY ) = CAST( %s AS BINARY ) AND context LIKE %s',
 				$this->table(),
 				$domain,
 				$domain,
@@ -2319,6 +2327,8 @@ final class StringRepository implements RepositoryInterface {
 			$typed->original    = Scalar::str( $row['original'] ?? '' );
 			$typed->file_path   = Scalar::str( $row['file_path'] ?? '' );
 			$typed->line_number = Scalar::int( $row['line_number'] ?? 0 );
+			// phpcs:ignore Generic.Formatting.MultipleStatementAlignment.NotSameWarning -- Kept apart: read for StringDeletion only.
+			$typed->original_hash = Scalar::str( $row['original_hash'] ?? '' );
 
 			$out[] = $typed;
 		}
@@ -2332,7 +2342,7 @@ final class StringRepository implements RepositoryInterface {
 	 * @param string          $domain         Text domain.
 	 * @param string          $context_prefix The scope.
 	 * @param array<int, int> $ids            String ids.
-	 * @return array<int, \stdClass>|null Rows (id, group_id), or null when the read failed.
+	 * @return array<int, \stdClass>|null Rows (id, group_id, original_hash), or null when the read failed.
 	 */
 	private function scope_rows_by_id( string $domain, string $context_prefix, array $ids ): ?array {
 		$ids = array_values( array_filter( $ids, static fn( int $id ): bool => $id > 0 ) );
@@ -2346,7 +2356,7 @@ final class StringRepository implements RepositoryInterface {
 		// phpcs:disable WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.NotPrepared, WordPress.DB.PreparedSQL.InterpolatedNotPrepared, WordPress.DB.PreparedSQLPlaceholders, PluginCheck.Security.DirectDB.UnescapedDBParameter -- The id list is placeholders only.
 		$rows = $this->wpdb->get_results(
 			$this->wpdb->prepare(
-				"SELECT id, group_id, domain, context, original, file_path, line_number FROM %i WHERE domain = %s AND CAST( domain AS BINARY ) = CAST( %s AS BINARY ) AND context LIKE %s AND id IN ({$ph})",
+				"SELECT id, group_id, domain, context, original, file_path, line_number, original_hash FROM %i WHERE domain = %s AND CAST( domain AS BINARY ) = CAST( %s AS BINARY ) AND context LIKE %s AND id IN ({$ph})",
 				array_merge( [ $this->table(), $domain, $domain, $this->wpdb->esc_like( $context_prefix ) . '%' ], $ids )
 			),
 			ARRAY_A
@@ -2420,24 +2430,31 @@ final class StringRepository implements RepositoryInterface {
 	}
 
 	/**
-	 * The domains the GC never considers: the persistent option, under the filter.
+	 * The domains the GC never considers: the stored row plus what the filter adds; null when the row is unreadable,
+	 * corrupt or lacks a reserved domain (Domains::GC_PROTECTED).
 	 *
-	 * @return array<int, string>
+	 * @param string|null $bytes Set to the row's bytes as read, for the GC's re-check.
+	 * @return array<int, string>|null
 	 */
-	private function protected_domains(): array {
+	private function protected_domains( ?string &$bytes = null ): ?array {
+		$read   = \PerfLocale\Database\OptionRead::of( Domains::PROTECTED_OPTION );
+		$stored = Domains::decode_protected( $read );
+		$bytes  = $read->bytes;
+
+		if ( null === $stored || [] !== array_diff( Domains::GC_PROTECTED, $stored ) ) {
+			return null;
+		}
+
 		/**
 		 * Filter the domains whose strings are never deleted by the GC; backed by an option so an add-on's protection
-		 * outlives its deactivation (its own touch cron stops with it).
+		 * outlives its deactivation (its own touch cron stops with it). Additions only: a stored domain stays protected.
 		 *
 		 * @hook perflocale/strings/protected_domains
 		 * @param string[] $domains Option-backed registrations (perflocale_gc_protected_domains).
 		 */
-		$domains = (array) apply_filters(
-			'perflocale/strings/protected_domains',
-			array_values( array_filter( array_map( 'strval', (array) get_option( 'perflocale_gc_protected_domains', [] ) ) ) )
-		);
+		$filtered = apply_filters( 'perflocale/strings/protected_domains', $stored );
 
-		return array_values( array_filter( array_map( 'strval', $domains ) ) );
+		return array_values( array_unique( array_filter( array_merge( $stored, Scalar::strings( $filtered ) ), static fn( string $d ): bool => '' !== $d ) ) );
 	}
 
 	/**
@@ -2481,40 +2498,25 @@ final class StringRepository implements RepositoryInterface {
 	}
 
 	/**
-	 * Delete string rows with delete()'s cascade, batched as gc_stale_strings() does (one transaction).
+	 * Delete a scope's rows through StringDeletion: by id and hash, unseen since $seen_by, while every check holds.
 	 *
-	 * @param array<int, \stdClass> $rows  Rows carrying id and group_id.
-	 * @param callable|null         $check Run inside the cascade's transaction before its first DELETE and before COMMIT; false refuses.
-	 * @return int|false|null Rows deleted, false when a statement of the cascade failed (nothing is deleted then), null when $check refused.
+	 * @param array<int, \stdClass>         $rows    Rows carrying id, group_id and original_hash.
+	 * @param string                        $seen_by Database time the caller read before its reads (rows seen later stay).
+	 * @param array<int, \Closure(?string=): ?bool> $checks Run in the transaction before the first DELETE and before COMMIT; false or null refuses.
+	 * @return int|false|null Rows deleted, false when a statement failed (nothing is deleted then), null when a check refused.
 	 */
-	private function delete_scope_rows( array $rows, ?callable $check = null ): int|false|null {
-		$ids    = [];
-		$groups = [];
-
-		foreach ( $rows as $row ) {
-			$id    = Scalar::int( $row->id ?? 0 );
-			$group = Scalar::int( $row->group_id ?? 0 );
-			$ids[] = $id;
-
-			if ( $group > 0 ) {
-				$groups[ $group ] = $group;
-			}
-		}
-
-		$ids = array_values( array_unique( array_filter( $ids ) ) );
-
-		if ( $ids === [] ) {
+	private function delete_scope_rows( array $rows, string $seen_by, array $checks = [] ): int|false|null {
+		if ( [] === $rows ) {
 			return 0;
 		}
 
-		$refused = false;
-		$deleted = $this->delete_cascade( $ids, array_values( $groups ), $check, $refused );
+		$result = $this->delete_strings( $rows, seen_by: $seen_by, checks: $checks );
 
-		if ( $refused ) {
-			return null;
+		if ( $result->deleted() ) {
+			return $result->strings;
 		}
 
-		return false === $deleted ? false : $deleted['strings'];
+		return in_array( $result->refusal, [ 'check_failed', 'check_unreadable' ], true ) ? null : false;
 	}
 
 	/**
@@ -2581,120 +2583,105 @@ final class StringRepository implements RepositoryInterface {
 	}
 
 	/**
-	 * Delete string rows, their values, and the links and groups they leave empty, as one transaction.
+	 * Delete string rows through StringDeletion: their own transaction, or the open one of another owner (whose to roll back).
 	 *
-	 * Scope paths reach it only after {@see self::engine_refusal()} found InnoDB. Inside another owner's transaction
-	 * the statements nest in it and a failure is that owner's to roll back.
-	 *
-	 * @param array<int>    $ids     String ids.
-	 * @param array<int>    $groups  The string-type groups those rows own.
-	 * @param callable|null $check   Run after the transaction began, before the first DELETE and again before COMMIT; false deletes nothing.
-	 * @param bool          $refused Set when $check refused.
-	 * @return array{strings: int, translations: int, groups: int}|false Rows deleted per table, or false when a statement failed.
+	 * @param array<int, object|array<string, mixed>>                $rows            Rows as read: id, group_id, original_hash.
+	 * @param int|null                                               $unseen_days     As StringDeleteRequest.
+	 * @param string|null                                            $seen_by         As StringDeleteRequest.
+	 * @param array{bytes: string, domains: array<int, string>}|null $protection      As StringDeleteRequest.
+	 * @param array<int, string>                                     $manual_contexts As StringDeleteRequest.
+	 * @param array{0: string, 1: string}|null                       $lock            As StringDeleteRequest.
+	 * @param array<int, \Closure(?string=): ?bool>                 $checks          As StringDeleteRequest.
+	 * @param string|null                                            $nested_guard    The caller's open transaction marker; null: another owner's open one, else own.
+	 * @param bool                                                   $untranslated    As StringDeleteRequest.
+	 * @param bool                                                   $unlinked        As StringDeleteRequest.
+	 * @return StringDeleteResult
 	 */
-	private function delete_cascade( array $ids, array $groups, ?callable $check = null, bool &$refused = false ): array|false {
-		$ids    = array_values( array_unique( array_filter( array_map( [ Scalar::class, 'int' ], $ids ), static fn( int $id ): bool => $id > 0 ) ) );
-		$groups = array_values( array_unique( array_filter( array_map( [ Scalar::class, 'int' ], $groups ), static fn( int $id ): bool => $id > 0 ) ) );
+	private function delete_strings( array $rows, ?int $unseen_days = null, ?string $seen_by = null, ?array $protection = null, array $manual_contexts = [], ?array $lock = null, array $checks = [], ?string $nested_guard = null, bool $untranslated = false, bool $unlinked = false ): StringDeleteResult {
+		$list = [];
 
-		if ( $ids === [] ) {
-			return [
-				'strings'      => 0,
-				'translations' => 0,
-				'groups'       => 0,
+		foreach ( $rows as $row ) {
+			$row    = (array) $row;
+			$list[] = [
+				'id'            => Scalar::int( $row['id'] ?? 0 ),
+				'group_id'      => Scalar::int( $row['group_id'] ?? 0 ),
+				'original_hash' => Scalar::str( $row['original_hash'] ?? '' ),
 			];
 		}
 
-		$strings_table = $this->table();
-		$trans_table   = Schema::table( 'string_translations' );
-		$groups_table  = Schema::table( 'translation_groups' );
-		$links_table   = Schema::table( 'translation_links' );
-		$id_ph         = implode( ',', array_fill( 0, count( $ids ), '%d' ) );
-		$own           = ! TranslationGroupWrites::in_transaction();
+		$nested_guard ??= TranslationGroupWrites::in_transaction() ? '' : null;
 
-		// phpcs:disable WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.NotPrepared, WordPress.DB.PreparedSQL.InterpolatedNotPrepared, WordPress.DB.PreparedSQLPlaceholders, PluginCheck.Security.DirectDB.UnescapedDBParameter -- The id lists are placeholders only; the transaction statements and the marker are constant.
-		if ( $own && ! $this->begin_own() ) {
+		return StringDeletion::delete( $this->wpdb, new StringDeleteRequest( $list, $unseen_days, $seen_by, $protection, $manual_contexts, $lock, $checks, $nested_guard, $untranslated, $unlinked ) );
+	}
+
+	/**
+	 * The database clock as last_seen_at is written (CURRENT_TIMESTAMP): the bound a sync's deletes carry; null when the read failed.
+	 *
+	 * @return string|null
+	 */
+	private function db_now(): ?string {
+		$read = $this->run( 'SELECT CURRENT_TIMESTAMP' );
+
+		if ( false === $read || $read < 1 ) {
+			return null;
+		}
+
+		$now = Scalar::str( $this->wpdb->get_var() );
+
+		return '' === $now ? null : $now;
+	}
+
+	/**
+	 * Mark a registered row seen, proven (design R9c): true touched, false the row (id and hash) is gone, null failed or unproven.
+	 *
+	 * @param int    $id   String id.
+	 * @param string $hash Its original_hash as read.
+	 * @return bool|null
+	 */
+	private function touch_registered( int $id, string $hash ): ?bool {
+		$before = $this->db_now();
+
+		if ( null === $before ) {
+			return null;
+		}
+
+		$touched = $this->run( $this->wpdb->prepare( 'UPDATE %i SET last_seen_at = CURRENT_TIMESTAMP WHERE id = %d AND original_hash = %s', $this->table(), $id, $hash ) );
+
+		if ( false === $touched ) {
+			return null;
+		}
+
+		if ( $touched > 0 ) {
+			return true;
+		}
+
+		// 0 rows: gone, or already touched this second (MySQL counts changed rows); the read-back tells which.
+		$wpdb = $this->wpdb;
+		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- Must see the committed row.
+		$seen = $wpdb->get_var( $wpdb->prepare( 'SELECT last_seen_at FROM %i WHERE id = %d AND original_hash = %s', $this->table(), $id, $hash ) );
+
+		if ( '' !== $wpdb->last_error ) {
+			return null;
+		}
+
+		if ( null === $seen ) {
 			return false;
 		}
 
-		$guarded = $this->guarded();
-		$refused = null !== $check && true !== $check();
+		return Scalar::str( $seen ) >= $before ? true : null;
+	}
 
-		if ( $refused ) {
-			if ( $own ) {
-				$this->end_own( false );
-			}
+	/**
+	 * The last_seen_at a row inserted after $now carries while it may be undone: one second earlier, so any touch since
+	 * (CURRENT_TIMESTAMP, at least $now) is later, including one in the same second.
+	 *
+	 * @param string $now Database time (`Y-m-d H:i:s`).
+	 * @return string|null Null when $now does not parse.
+	 */
+	private static function born_before( string $now ): ?string {
+		$at = \DateTimeImmutable::createFromFormat( '!Y-m-d H:i:s', $now, new \DateTimeZone( 'UTC' ) );
 
-			return [
-				'strings'      => 0,
-				'translations' => 0,
-				'groups'       => 0,
-			];
-		}
-
-		$strings      = $this->run( $this->wpdb->prepare( "DELETE FROM %i WHERE id IN ({$id_ph})", array_merge( [ $strings_table ], $ids ) ) . $guarded );
-		$translations = false === $strings ? false : $this->run( $this->wpdb->prepare( "DELETE FROM %i WHERE string_id IN ({$id_ph})", array_merge( [ $trans_table ], $ids ) ) . $guarded );
-		$links        = false === $translations ? false : 0;
-		$emptied      = false === $translations ? false : 0;
-
-		if ( false !== $translations && $groups !== [] ) {
-			$g_ph = implode( ',', array_fill( 0, count( $groups ), '%d' ) );
-
-			// One table per DELETE: the SQLite integration's 2.2.x legacy driver rejects `DELETE g FROM` and a JOIN.
-			$links = $this->run(
-				$this->wpdb->prepare(
-					"DELETE FROM %i
-					 WHERE group_id IN ({$g_ph})
-					   AND group_id IN ( SELECT id FROM %i WHERE type = 'string' )
-					   AND group_id NOT IN ( SELECT group_id FROM %i )",
-					array_merge( [ $links_table ], $groups, [ $groups_table, $strings_table ] )
-				) . $guarded
-			);
-
-			$emptied = false === $links ? false : $this->run(
-				$this->wpdb->prepare(
-					"DELETE FROM %i
-					 WHERE type = 'string' AND id IN ({$g_ph})
-					   AND id NOT IN ( SELECT group_id FROM %i )
-					   AND id NOT IN ( SELECT group_id FROM %i )",
-					array_merge( [ $groups_table ], $groups, [ $strings_table, $links_table ] )
-				) . $guarded
-			);
-		}
-
-		if ( false === $strings || false === $translations || false === $links || false === $emptied ) {
-			if ( $own ) {
-				$this->end_own( false );
-			}
-
-			return false;
-		}
-
-		// Again before COMMIT: a writer the DELETEs waited for may have committed meanwhile.
-		if ( null !== $check && true !== $check() ) {
-			if ( ! $own ) {
-				return false;
-			}
-
-			$this->end_own( false );
-			$refused = true;
-
-			return [
-				'strings'      => 0,
-				'translations' => 0,
-				'groups'       => 0,
-			];
-		}
-
-		if ( $own && ! $this->end_own( true ) ) {
-			return false;
-		}
-		// phpcs:enable WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.NotPrepared, WordPress.DB.PreparedSQL.InterpolatedNotPrepared, WordPress.DB.PreparedSQLPlaceholders, PluginCheck.Security.DirectDB.UnescapedDBParameter
-
-		return [
-			'strings'      => $strings,
-			'translations' => $translations,
-			'groups'       => $emptied,
-		];
+		return false === $at ? null : $at->modify( '-1 second' )->format( 'Y-m-d H:i:s' );
 	}
 
 	/**
@@ -2709,60 +2696,12 @@ final class StringRepository implements RepositoryInterface {
 	}
 
 	/**
-	 * Why a scope sync may not delete on these tables (ROLLBACK needs InnoDB), or null when it may.
-	 *
-	 * Only the positive answer is stored (per plugin version, ENGINE_OPTION); anything else is read again next time.
+	 * Why a scope sync may not delete on these tables, or null when it may ({@see StringDeletion::engine_refusal()}).
 	 *
 	 * @return string|null The reason, or null.
 	 */
 	private function engine_refusal(): ?string {
-		$version = defined( 'PERFLOCALE_VERSION' ) ? Scalar::str( PERFLOCALE_VERSION ) : '';
-		$stored  = get_option( self::ENGINE_OPTION );
-
-		if ( is_array( $stored ) && ( $stored['version'] ?? null ) === $version && true === ( $stored['innodb'] ?? null ) ) {
-			return null;
-		}
-
-		$tables = [
-			$this->table(),
-			Schema::table( 'string_translations' ),
-			Schema::table( 'translation_groups' ),
-			Schema::table( 'translation_links' ),
-		];
-
-		// The InnoDB tables among the four, read through query() so a failed read is not "none".
-		$sql  = $this->wpdb->prepare(
-			"SELECT TABLE_NAME FROM information_schema.TABLES WHERE TABLE_SCHEMA = DATABASE() AND ENGINE = 'InnoDB' AND TABLE_NAME IN (%s, %s, %s, %s)",
-			$tables[0],
-			$tables[1],
-			$tables[2],
-			$tables[3]
-		);
-		$read = is_string( $sql ) && '' !== $sql ? $this->wpdb->query( $sql ) : false; // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.NotPrepared -- $sql is the prepare() result.
-
-		if ( ! is_int( $read ) ) {
-			return __( 'Nothing was changed: the storage engine of the string tables could not be read. The next sync tries again.', 'perflocale' );
-		}
-
-		// Compared without case: with lower_case_table_names the server answers a capitalised prefix in lower case.
-		$innodb = array_flip( array_map( 'strtolower', Scalar::strings( $this->wpdb->get_col() ) ) );
-
-		foreach ( $tables as $table ) {
-			if ( ! isset( $innodb[ strtolower( $table ) ] ) ) {
-				return __( 'Nothing was changed: the string tables do not all use the InnoDB storage engine, so a removal could not be undone after a failure. Convert them to InnoDB.', 'perflocale' );
-			}
-		}
-
-		update_option(
-			self::ENGINE_OPTION,
-			[
-				'version' => $version,
-				'innodb'  => true,
-			],
-			false
-		);
-
-		return null;
+		return StringDeletion::engine_refusal( $this->wpdb );
 	}
 
 	/**
@@ -3191,7 +3130,8 @@ final class StringRepository implements RepositoryInterface {
 	 * Delete strings unseen longer than the retention window (mark-and-sweep with the touches in bulk_insert() and
 	 * register_setting_string()), cascading to translations; manual contexts and protected domains are kept. Daily.
 	 *
-	 * @return array{strings: int, translations: int} Row counts deleted.
+	 * @return array{strings: int, translations: int, groups: int}|array{refused: string, reason: string} Row counts
+	 *         deleted, or the refusal (code and text, also logged): a refused run is never reported as zero counts.
 	 */
 	public function gc_stale_strings(): array {
 		/**
@@ -3234,39 +3174,102 @@ final class StringRepository implements RepositoryInterface {
 			[]
 		);
 
+		$unlisted = false;
+
+		// Under the lock the protection writers take: read, select and delete see one list (busy: no sweep).
+		$deleted = Lock::with(
+			Domains::GC_LOCK,
+			self::GC_LOCK_TTL,
+			function () use ( $days, $manual_contexts, &$unlisted ): array {
+				return $this->gc_locked( $days, $manual_contexts, $unlisted );
+			}
+		);
+
+		// The reserved domains are not proven stored: add them again (add-only) for the next run.
+		if ( $unlisted ) {
+			Domains::ensure_site_options();
+		}
+
+		if ( ! is_array( $deleted ) ) {
+			$deleted = self::gc_refused( 'lock_busy', __( 'Another strings GC or a protection write holds the lock.', 'perflocale' ) );
+		}
+
+		if ( isset( $deleted['refused'] ) ) {
+			$refused = self::gc_refused( Scalar::str( $deleted['refused'] ), Scalar::str( $deleted['reason'] ?? '' ) );
+			// phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log -- A refused daily sweep has no screen; the log carries the reason.
+			error_log( sprintf( 'PerfLocale strings GC refused (%1$s): %2$s', $refused['refused'], $refused['reason'] ) );
+
+			return $refused;
+		}
+
+		$deleted = [
+			'strings'      => Scalar::int( $deleted['strings'] ?? 0 ),
+			'translations' => Scalar::int( $deleted['translations'] ?? 0 ),
+			'groups'       => Scalar::int( $deleted['groups'] ?? 0 ),
+		];
+
+		if ( $deleted['strings'] > 0 ) {
+			// A generation bump of the strings and translations groups (wp_cache_flush_group() is a no-op on some caches).
+			$this->cache->invalidate_group( 'perflocale_strings' );
+			$this->cache->invalidate_group( 'perflocale_trans' );
+			/** @hook perflocale/strings/gc_complete Fires after the daily strings GC. */
+			do_action( 'perflocale/strings/gc_complete', $deleted['strings'], $deleted['translations'] );
+		}
+
+		return $deleted;
+	}
+
+	/**
+	 * The part of gc_stale_strings() under GC_LOCK: the protected list, the stale rows, then StringDeletion (rows, list
+	 * bytes and lock row re-read in its transaction).
+	 *
+	 * @param int          $days            Retention window.
+	 * @param array<mixed> $manual_contexts Contexts never deleted.
+	 * @param bool         $unlisted        Set when the list is unreadable or lacks a reserved domain.
+	 * @return array{strings: int, translations: int, groups: int}|array{refused: string, reason: string}
+	 */
+	private function gc_locked( int $days, array $manual_contexts, bool &$unlisted ): array {
 		// Identifier sanitized to a bare token as well as bound with %i.
 		$strings_table = Schema::sanitize_table( $this->table() );
 
 		// phpcs:disable WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.NotPrepared, WordPress.DB.PreparedSQL.InterpolatedNotPrepared, WordPress.DB.PreparedSQLPlaceholders, PluginCheck.Security.DirectDB.UnescapedDBParameter
 
-		$protected_domains = $this->protected_domains();
+		$bytes             = null;
+		$protected_domains = $this->protected_domains( $bytes );
 
-		// The stale ids first, for the cascade and the count; at most 5,000 per run.
-		$context_filter = '';
-		$bind           = [ $days ];
+		// An unread or incomplete protection list sweeps nothing (CODING-RULES A).
+		if ( null === $protected_domains ) {
+			$unlisted = true;
 
-		if ( $manual_contexts !== [] ) {
-			$ph             = implode( ',', array_fill( 0, count( $manual_contexts ), '%s' ) );
-			$context_filter = " AND context NOT IN ({$ph})";
-			$bind           = array_merge( $bind, $manual_contexts );
+			return self::gc_refused( 'list_unreadable', __( 'The list of protected domains could not be read or lacks a reserved domain.', 'perflocale' ) );
 		}
 
-		if ( $protected_domains !== [] ) {
-			$ph              = implode( ',', array_fill( 0, count( $protected_domains ), '%s' ) );
-			$context_filter .= " AND domain NOT IN ({$ph})";
-			$bind            = array_merge( $bind, $protected_domains );
+		// The stale rows, at most 5,000 per run; StringDeletion re-reads each with the same predicates before deleting it.
+		$manual = array_values( array_filter( Scalar::strings( $manual_contexts ), static fn( string $c ): bool => '' !== $c ) );
+		$bind   = [ $days ];
+		$filter = '';
+
+		if ( [] !== $manual ) {
+			$filter .= ' AND context NOT IN (' . implode( ',', array_fill( 0, count( $manual ), '%s' ) ) . ')';
+			$bind    = array_merge( $bind, $manual );
 		}
 
-		$stale_ids = (array) $this->wpdb->get_col(
-			$this->wpdb->prepare(
-				"SELECT id FROM %i
-				 WHERE last_seen_at < DATE_SUB( NOW(), INTERVAL %d DAY ){$context_filter}
-				 LIMIT 5000",
-				array_merge( [ $strings_table ], $bind )
-			)
+		if ( [] !== $protected_domains ) {
+			$filter .= ' AND domain NOT IN (' . implode( ',', array_fill( 0, count( $protected_domains ), '%s' ) ) . ')';
+			$bind    = array_merge( $bind, $protected_domains );
+		}
+
+		$sql  = $this->wpdb->prepare(
+			"SELECT id, group_id, original_hash FROM %i WHERE last_seen_at < DATE_SUB( NOW(), INTERVAL %d DAY ){$filter} LIMIT 5000",
+			array_merge( [ $strings_table ], $bind )
 		);
+		$read = $this->run( $sql );
 
-		if ( $stale_ids === [] ) {
+		if ( false === $read ) {
+			return self::gc_refused( 'rows_unreadable', __( 'The stale strings could not be read.', 'perflocale' ) );
+		}
+
+		if ( $read < 1 ) {
 			return [
 				'strings'      => 0,
 				'translations' => 0,
@@ -3274,51 +3277,53 @@ final class StringRepository implements RepositoryInterface {
 			];
 		}
 
-		$stale_ids = array_map( 'intval', $stale_ids );
-		$id_ph     = implode( ',', array_fill( 0, count( $stale_ids ), '%d' ) );
-
-		// Their string groups, read before the delete: gc_empty_groups() skips string groups, so the cascade drops them.
-		$stale_group_ids = array_map(
-			'intval',
-			(array) $this->wpdb->get_col(
-				$this->wpdb->prepare(
-					"SELECT DISTINCT group_id FROM %i WHERE id IN ({$id_ph}) AND group_id > 0",
-					$strings_table,
-					...$stale_ids
-				)
-			)
-		);
+		$rows   = [];
+		$ids    = $this->wpdb->get_col( null, 0 );
+		$groups = $this->wpdb->get_col( null, 1 );
+		$hashes = $this->wpdb->get_col( null, 2 );
 
 		// phpcs:enable WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.NotPrepared, WordPress.DB.PreparedSQL.InterpolatedNotPrepared, WordPress.DB.PreparedSQLPlaceholders, PluginCheck.Security.DirectDB.UnescapedDBParameter
 
-		// Strings, values and widowed string groups with their links, in one transaction (a refused statement deletes
-		// nothing); the cascade's NOT EXISTS guards spare a group a surviving string owns.
-		$deleted = $this->delete_cascade( $stale_ids, $stale_group_ids );
-
-		if ( false === $deleted ) {
-			return [
-				'strings'      => 0,
-				'translations' => 0,
-				'groups'       => 0,
+		foreach ( $ids as $i => $id ) {
+			$rows[] = [
+				'id'            => $id,
+				'group_id'      => $groups[ $i ] ?? 0,
+				'original_hash' => $hashes[ $i ] ?? '',
 			];
 		}
 
-		$strings_deleted      = $deleted['strings'];
-		$translations_deleted = $deleted['translations'];
-		$groups_deleted       = $deleted['groups'];
+		// A fresh lease for the delete; StringDeletion re-reads its row in the transaction, so an expired one deletes nothing.
+		$lock = Lock::renew( Domains::GC_LOCK, self::GC_LOCK_TTL ) ? Lock::row( Domains::GC_LOCK ) : null;
 
-		if ( $strings_deleted > 0 ) {
-			// A generation bump of the strings and translations groups (wp_cache_flush_group() is a no-op on some caches).
-			$this->cache->invalidate_group( 'perflocale_strings' );
-			$this->cache->invalidate_group( 'perflocale_trans' );
-			/** @hook perflocale/strings/gc_complete Fires after the daily strings GC. */
-			do_action( 'perflocale/strings/gc_complete', $strings_deleted, $translations_deleted );
+		if ( null === $lock || null === $bytes ) {
+			return self::gc_refused( 'lock_lost', __( 'The GC lock could not be renewed.', 'perflocale' ) );
 		}
 
+		$result = $this->delete_strings(
+			$rows,
+			unseen_days: $days,
+			protection: [
+				'bytes'   => $bytes,
+				'domains' => array_values( $protected_domains ),
+			],
+			manual_contexts: $manual,
+			lock: $lock
+		);
+
+		return $result->deleted() ? $result->counts() : self::gc_refused( $result->refusal, '' !== $result->message ? $result->message : __( 'A proof re-read before the delete did not hold; nothing was deleted.', 'perflocale' ) );
+	}
+
+	/**
+	 * A refused GC run: its code and text.
+	 *
+	 * @param string $code   Refusal code.
+	 * @param string $reason Text.
+	 * @return array{refused: string, reason: string}
+	 */
+	private static function gc_refused( string $code, string $reason ): array {
 		return [
-			'strings'      => $strings_deleted,
-			'translations' => $translations_deleted,
-			'groups'       => $groups_deleted,
+			'refused' => $code,
+			'reason'  => $reason,
 		];
 	}
 
@@ -3326,17 +3331,18 @@ final class StringRepository implements RepositoryInterface {
 	 * Move the old strings' translations to the new string: link its group in every language first, then move the rows
 	 * as needs_update; old data is cleaned up only after every move succeeded.
 	 *
-	 * With `$stop_on_failure` (caller in its own transaction) a failed cleanup statement stops it and the old strings
-	 * stay: after a deadlock rollback a later statement would run outside the transaction.
+	 * The old rows go through StringDeletion (by id and hash, unseen since $seen_by): in the caller's transaction with
+	 * `$stop_on_failure`, else in their own. A row seen or re-hashed since the read stays, without its moved values.
 	 *
-	 * @param array<int, object> $old_strings     Old string rows (id, group_id, original).
+	 * @param array<int, object> $old_strings     Old string rows (id, group_id, original, original_hash).
 	 * @param int                $new_string_id   New string's ID.
-	 * @param bool               $stop_on_failure Whether a failed cleanup statement stops the migration.
+	 * @param bool               $stop_on_failure Whether the caller's own transaction holds the migration (a refused delete fails it).
 	 * @param int                $new_group_id    The new string's group when the caller knows it, else 0 (read here).
+	 * @param string             $seen_by         Database time read before the old rows were.
 	 * @return bool False when it stopped before moving or linking anything (every translation is still on its old
-	 *              string); true otherwise, even after a failed move.
+	 *              string), or when the caller's transaction must roll back; true otherwise, even after a failed move.
 	 */
-	private function migrate_stale_translations( array $old_strings, int $new_string_id, bool $stop_on_failure = false, int $new_group_id = 0 ): bool {
+	private function migrate_stale_translations( array $old_strings, int $new_string_id, bool $stop_on_failure, int $new_group_id, string $seen_by ): bool {
 		$links_table  = Schema::table( 'translation_links' );
 		$groups_table = Schema::table( 'translation_groups' );
 		$trans_table  = Schema::table( 'string_translations' );
@@ -3361,7 +3367,6 @@ final class StringRepository implements RepositoryInterface {
 		// Strings whose group survives vs orphans.
 		$grouped_ids = [];
 		$group_ids   = [];
-		$orphan_ids  = [];
 		$all_old_ids = [];
 
 		foreach ( $old_strings as $old ) {
@@ -3372,8 +3377,6 @@ final class StringRepository implements RepositoryInterface {
 			if ( $old_group_id > 0 ) {
 				$grouped_ids[] = $old_id;
 				$group_ids[]   = $old_group_id;
-			} else {
-				$orphan_ids[] = $old_id;
 			}
 		}
 
@@ -3436,21 +3439,6 @@ final class StringRepository implements RepositoryInterface {
 					break;
 				}
 			}
-
-			// Batched cleanup, skipped after a failed move: it would delete links and groups still serving those translations.
-			if ( ! $move_failed ) {
-				$unlinked = $this->wpdb->query( $this->wpdb->prepare( "DELETE FROM %i WHERE group_id IN ({$gid_ph})", array_merge( [ $links_table ], $gid_list ) ) . $guarded );
-
-				if ( $stop_on_failure && false === $unlinked ) {
-					return true;
-				}
-
-				$ungrouped = $this->wpdb->query( $this->wpdb->prepare( "DELETE FROM %i WHERE id IN ({$gid_ph})", array_merge( [ $groups_table ], $gid_list ) ) . $guarded );
-
-				if ( $stop_on_failure && false === $ungrouped ) {
-					return true;
-				}
-			}
 		}
 
 		if ( $move_failed ) {
@@ -3458,24 +3446,13 @@ final class StringRepository implements RepositoryInterface {
 			return true;
 		}
 
-		// Orphaned strings: drop their translations.
-		foreach ( $orphan_ids as $old_id ) {
-			$translations_repo->delete_for_string( $old_id, $guarded );
-
-			if ( $stop_on_failure && '' !== $this->wpdb->last_error ) {
-				return true;
-			}
-		}
-
-		if ( $all_old_ids !== [] ) {
-			$id_list = array_map( 'intval', $all_old_ids );
-			$id_ph   = implode( ',', array_fill( 0, count( $id_list ), '%d' ) );
-			$this->wpdb->query( $this->wpdb->prepare( "DELETE FROM %i WHERE id IN ({$id_ph})", array_merge( [ $this->table() ], $id_list ) ) . $guarded );
-		}
-
 		// phpcs:enable WordPress.DB.PreparedSQL.NotPrepared, WordPress.DB.PreparedSQL.InterpolatedNotPrepared, WordPress.DB.PreparedSQLPlaceholders, WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, PluginCheck.Security.DirectDB.UnescapedDBParameter
 
-		return true;
+		// The old rows with their remaining values and the links and groups they leave empty.
+		$nested  = $stop_on_failure ? ( null === $this->tx_guard ? '' : $this->tx_guard->condition() ) : null;
+		$deleted = $this->delete_strings( $old_strings, seen_by: $seen_by, nested_guard: $nested );
+
+		return $deleted->deleted() || ! $stop_on_failure;
 	}
 
 	/**
@@ -3517,85 +3494,74 @@ final class StringRepository implements RepositoryInterface {
 	}
 
 	/**
-	 * Undo a scope edit whose translation move failed: remove the new group's links, then the string and its group
-	 * ({@see self::remove_unmigrated_string()}); the old row keeps its translations.
+	 * Undo a scope edit whose translation move failed: the new string, its group and that group's links, in one
+	 * StringDeletion unit ({@see self::remove_unmigrated_string()}); the old row keeps its translations.
 	 *
 	 * @param int    $string_id The new string.
 	 * @param string $hash      Its original_hash.
+	 * @param string $born      The last_seen_at it was inserted with.
 	 * @return void
 	 */
-	private function remove_unmoved_edit( int $string_id, string $hash ): void {
-		// phpcs:disable WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.NotPrepared, PluginCheck.Security.DirectDB.UnescapedDBParameter -- Prepared; the table names bind with %i.
-		$sql = $this->wpdb->prepare(
-			"DELETE FROM %i
-			WHERE type = 'string' AND object_id = %d
-			AND group_id IN ( SELECT group_id FROM %i WHERE id = %d AND original_hash = %s )",
-			Schema::table( 'translation_links' ),
-			$string_id,
-			$this->table(),
-			$string_id,
-			$hash
-		);
-
-		if ( is_string( $sql ) && '' !== $sql ) {
-			$this->wpdb->query( $sql );
-		}
-		// phpcs:enable WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.NotPrepared, PluginCheck.Security.DirectDB.UnescapedDBParameter
-
-		$this->remove_unmigrated_string( $string_id, $hash );
+	private function remove_unmoved_edit( int $string_id, string $hash, string $born ): void {
+		$this->remove_own_insert( $string_id, $hash, $born, false );
 	}
 
 	/**
-	 * Remove the string register_setting_string() inserted after its migration moved nothing, only while it still has
-	 * this text and group and holds no translation or link; then its group unless a link reached it. A failed removal is
-	 * logged and leaves the row.
+	 * Remove the string register_setting_string() or a scope edit inserted after its migration moved nothing.
 	 *
-	 * @param int    $string_id String inserted by this registration.
+	 * @param int    $string_id String inserted by this request.
 	 * @param string $hash      Its original_hash.
+	 * @param string $born      The last_seen_at it was inserted with.
 	 * @return void
 	 */
-	private function remove_unmigrated_string( int $string_id, string $hash ): void {
-		// One table per DELETE: the SQLite integration's 2.2.x legacy driver mishandles a DELETE holding JOIN.
-		// phpcs:disable WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.NotPrepared, PluginCheck.Security.DirectDB.UnescapedDBParameter
-		$group_id = $this->wpdb->get_var( $this->wpdb->prepare( 'SELECT group_id FROM %i WHERE id = %d', $this->table(), $string_id ) );
-		$removed  = false;
+	private function remove_unmigrated_string( int $string_id, string $hash, string $born ): void {
+		$this->remove_own_insert( $string_id, $hash, $born, true );
+	}
 
-		if ( '' === $this->wpdb->last_error ) {
-			$group_id = (int) $group_id;
-			$sql      = $this->wpdb->prepare(
-				'DELETE FROM %i
-				WHERE id = %d AND original_hash = %s AND group_id = %d
-				  AND NOT EXISTS ( SELECT 1 FROM %i WHERE group_id = %d )
-				  AND NOT EXISTS ( SELECT 1 FROM %i WHERE string_id = %d )',
-				$this->table(),
-				$string_id,
-				$hash,
-				$group_id,
-				Schema::table( 'translation_links' ),
-				$group_id,
-				Schema::table( 'string_translations' ),
-				$string_id
-			);
-			$removed  = is_string( $sql ) && '' !== $sql ? $this->wpdb->query( $sql ) : false;
-		}
+	/**
+	 * Delete this request's own insert through StringDeletion while it is still that insert: same hash, unseen since
+	 * $born (a scan's touch keeps it), no translation, and with $unlinked no link in its group. A refused or failed
+	 * removal is logged and leaves the row.
+	 *
+	 * @param int    $string_id String id.
+	 * @param string $hash      Its original_hash.
+	 * @param string $born      The last_seen_at it was inserted with.
+	 * @param bool   $unlinked  Keep it when its group holds a link.
+	 * @return void
+	 */
+	private function remove_own_insert( int $string_id, string $hash, string $born, bool $unlinked ): void {
+		$sql  = $this->wpdb->prepare( 'SELECT group_id FROM %i WHERE id = %d', $this->table(), $string_id );
+		$read = $this->run( $sql );
 
-		if ( false !== $removed ) {
-			$sql = 1 === (int) $removed && $group_id > 0 ? $this->wpdb->prepare(
-				"DELETE FROM %i WHERE id = %d AND type = 'string' AND NOT EXISTS ( SELECT 1 FROM %i WHERE group_id = %d )",
-				Schema::table( 'translation_groups' ),
-				$group_id,
-				Schema::table( 'translation_links' ),
-				$group_id
-			) : null;
-
-			if ( is_string( $sql ) && '' !== $sql ) {
-				$this->wpdb->query( $sql );
-			}
+		if ( false === $read ) {
+			$this->log_unremoved( $string_id );
 
 			return;
 		}
-		// phpcs:enable WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.NotPrepared, PluginCheck.Security.DirectDB.UnescapedDBParameter
 
+		if ( $read < 1 ) {
+			return;
+		}
+
+		$row    = [
+			'id'            => $string_id,
+			'group_id'      => Scalar::int( $this->wpdb->get_var() ),
+			'original_hash' => $hash,
+		];
+		$result = $this->delete_strings( [ $row ], seen_by: $born, untranslated: true, unlinked: $unlinked );
+
+		if ( ! $result->deleted() ) {
+			$this->log_unremoved( $string_id );
+		}
+	}
+
+	/**
+	 * Log a string an undo could not remove.
+	 *
+	 * @param int $string_id String id.
+	 * @return void
+	 */
+	private function log_unremoved( int $string_id ): void {
 		// phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log -- Diagnostic at a silent data-loss point.
 		error_log(
 			sprintf(

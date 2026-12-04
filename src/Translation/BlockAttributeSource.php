@@ -101,6 +101,21 @@ final class BlockAttributeSource {
 	private const MAX_NAMES = 32;
 
 	/**
+	 * JS `\s` (trim()'s whitespace), as a character-class body. Not PCRE `\s`: with /u it takes U+0085.
+	 */
+	private const JS_SPACE = '\x{0009}-\x{000D}\x{0020}\x{00A0}\x{1680}\x{2000}-\x{200A}\x{2028}\x{2029}\x{202F}\x{205F}\x{3000}\x{FEFF}';
+
+	/**
+	 * Blank to JS trim().
+	 */
+	private const JS_BLANK = '/^[' . self::JS_SPACE . ']*$/uD';
+
+	/**
+	 * A `<br>` pair, which core's autop() turns into a paragraph break (wp-includes/js/dist/autop.js:99 in 7.2-RC3).
+	 */
+	private const BR_PAIR = '/<br[' . self::JS_SPACE . ']*\/?>[' . self::JS_SPACE . ']*<br[' . self::JS_SPACE . ']*\/?>/u';
+
+	/**
 	 * Elements that never have content or a closing tag, as keys.
 	 *
 	 * @var array<string, true>
@@ -785,22 +800,17 @@ final class BlockAttributeSource {
 	 * translate" marker.
 	 *
 	 * @param array<mixed> $blocks Parsed blocks (parse_blocks() shape).
-	 * @param array<mixed> $path   Index path over real blocks (placeholders skipped).
+	 * @param array<mixed> $path   Editor index path (editor_blocks()).
 	 * @return bool
 	 */
 	public static function path_is_skip_marked( array $blocks, array $path ): bool {
 		$current = $blocks;
+		$top     = true;
 
 		foreach ( $path as $idx ) {
-			$real = [];
-
-			foreach ( $current as $b ) {
-				if ( is_array( $b ) && is_string( $b['blockName'] ?? null ) && $b['blockName'] !== '' ) {
-					$real[] = $b;
-				}
-			}
-
-			$idx = is_numeric( $idx ) ? (int) $idx : -1;
+			$real = self::editor_blocks( $current, $top );
+			$top  = false;
+			$idx  = is_numeric( $idx ) ? (int) $idx : -1;
 
 			if ( $idx < 0 || ! isset( $real[ $idx ] ) ) {
 				return false;
@@ -817,6 +827,54 @@ final class BlockAttributeSource {
 		}
 
 		return false;
+	}
+
+	/**
+	 * One level's blocks as the block editor counts them: named blocks except an empty Classic or core/missing block, and
+	 * at the top level a classic chunk that core's autop() does not empty as null (an index, but no block to read).
+	 *
+	 * @since 1.0.8.1
+	 * @param array<mixed> $blocks parse_blocks() output of one level.
+	 * @param bool         $top    The top level (the parser never nests a classic chunk).
+	 * @return list<array<mixed>|null>
+	 */
+	public static function editor_blocks( array $blocks, bool $top ): array {
+		$out = [];
+
+		foreach ( $blocks as $block ) {
+			if ( ! is_array( $block ) ) {
+				continue;
+			}
+
+			$name = is_string( $block['blockName'] ?? null ) ? $block['blockName'] : '';
+			$html = is_string( $block['innerHTML'] ?? null ) ? $block['innerHTML'] : '';
+
+			// parseRawBlock() drops an empty fallback block at any depth; an unknown name keeps its delimiters as content.
+			if ( ( '' === $name || 'core/freeform' === $name ) ? self::autop_empty( $html ) : ( 'core/missing' === $name && 1 === preg_match( self::JS_BLANK, $html ) ) ) {
+				continue;
+			}
+
+			if ( '' !== $name ) {
+				$out[] = $block;
+			} elseif ( $top ) {
+				$out[] = null;
+			}
+		}
+
+		return $out;
+	}
+
+	/**
+	 * Whether core's `autop( html.trim() ).trim()` is '': only `<br>` pairs and JS whitespace. Invalid UTF-8 is not
+	 * empty (the editor shows it as text).
+	 *
+	 * @param string $html Classic content.
+	 * @return bool
+	 */
+	private static function autop_empty( string $html ): bool {
+		$text = preg_replace( self::BR_PAIR, "\n\n", $html );
+
+		return is_string( $text ) && 1 === preg_match( self::JS_BLANK, $text );
 	}
 
 	/**

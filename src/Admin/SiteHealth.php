@@ -218,6 +218,10 @@ final class SiteHealth {
 				'label' => __( 'PerfLocale translated URL bases', 'perflocale' ),
 				'test'  => [ $this, 'test_url_bases' ],
 			],
+			'perflocale_language_domains'   => [
+				'label' => __( 'PerfLocale per-language domains', 'perflocale' ),
+				'test'  => [ $this, 'test_language_domains' ],
+			],
 			'perflocale_multisite_hosts'    => [
 				'label' => __( 'PerfLocale multisite language hosts', 'perflocale' ),
 				'test'  => [ $this, 'test_multisite_language_hosts' ],
@@ -318,6 +322,13 @@ final class SiteHealth {
 				'label' => __( 'PerfLocale GeoIP header source', 'perflocale' ),
 				'test'  => [ $this, 'test_geo_source' ],
 			];
+
+			if ( 'local_mmdb' === $settings->get( 'geo_provider' ) ) {
+				$direct['perflocale_geo_database'] = [
+					'label' => __( 'PerfLocale GeoIP database file', 'perflocale' ),
+					'test'  => [ $this, 'test_geo_database' ],
+				];
+			}
 		}
 
 		// Copies a stock change could not reach (StockDriftFlag), only while inventory sync runs; its class loads with the test.
@@ -328,11 +339,27 @@ final class SiteHealth {
 			];
 		}
 
+		// A network key that a stored address may not receive (MtAddressMark): only a network can have one.
+		if ( is_multisite() ) {
+			$direct['perflocale_mt_address'] = [
+				'label' => __( 'PerfLocale machine translation address', 'perflocale' ),
+				'test'  => [ $this, 'test_mt_address' ],
+			];
+		}
+
 		// The legacy SQLite translator, checked as Resync\Store::legacy_sqlite() does without loading that class.
 		if ( defined( 'DB_ENGINE' ) && 'sqlite' === constant( 'DB_ENGINE' ) && class_exists( 'WP_SQLite_Translator', false ) ) {
 			$direct['perflocale_sqlite_driver'] = [
 				'label' => __( 'PerfLocale SQLite driver', 'perflocale' ),
 				'test'  => [ $this, 'test_sqlite_driver' ],
+			];
+		}
+
+		// A switch-on whose starting points could not be queued (Resync\StartPoints::FAILED_OPTION); literal, no class loads.
+		if ( false !== get_option( 'perflocale_resync_start_failed', false ) ) {
+			$direct['perflocale_resync_start_points'] = [
+				'label' => __( 'PerfLocale Content ReSync starting points', 'perflocale' ),
+				'test'  => [ \PerfLocale\Resync\StartPoints::class, 'site_health' ],
 			];
 		}
 
@@ -425,7 +452,7 @@ final class SiteHealth {
 				continue;
 			}
 
-			$name              = isset( $language->name ) && is_string( $language->name ) && '' !== $language->name ? $language->name : $locale;
+			$name              = LanguageLabel::get( $language );
 			$labels[ $locale ] = esc_html( $name ) . ' (' . esc_html( $locale ) . ')';
 			$locales[]         = $locale;
 		}
@@ -686,6 +713,17 @@ final class SiteHealth {
 	}
 
 	/**
+	 * GeoIP database file provider: path, file, type, age (body in SiteHealth\GeoDatabase).
+	 *
+	 * @return array<string, mixed>
+	 */
+	public function test_geo_database(): array {
+		require_once __DIR__ . '/SiteHealth/GeoDatabase.php';
+
+		return SiteHealth\GeoDatabase::test();
+	}
+
+	/**
 	 * Translated URL bases: suspended values, unverified routes, a pending update (body in UrlBases\Health).
 	 *
 	 * @return array<string, mixed>
@@ -708,6 +746,13 @@ final class SiteHealth {
 				__( 'Rewrite rule check skipped', 'perflocale' ),
 				__( 'Settings service not available.', 'perflocale' )
 			);
+		}
+
+		// Rules not proven for the site-language random content base because a read failed (RuleProof ensures the retry).
+		$repair = \PerfLocale\Router\RuleProof::health();
+
+		if ( null !== $repair ) {
+			return $this->rules_repair( $repair );
 		}
 
 		$mode = $plugin->get( 'settings' )->get_url_mode();
@@ -774,6 +819,90 @@ final class SiteHealth {
 				esc_url( admin_url( 'options-permalink.php' ) ),
 				esc_html__( 'Go to Permalinks', 'perflocale' )
 			)
+		);
+	}
+
+	/**
+	 * Domain mode: every active language has a domain of its own; subdomain mode: the site address is a domain name.
+	 *
+	 * @return array<mixed>
+	 */
+	public function test_language_domains(): array {
+		$plugin = Plugin::get_instance();
+
+		// Subdomain mode (as filtered, as the router uses it): the save's own check of the site address.
+		if ( $plugin->has( 'settings' ) && 'subdomain' === $plugin->settings()->get_url_mode() ) {
+			require_once __DIR__ . '/DomainGuard.php';
+			[ $snap ] = DomainGuard::snapshot();
+
+			if ( null === $snap ) {
+				return $this->recommended( 'perflocale_language_domains', __( 'The language domains could not be checked', 'perflocale' ), esc_html__( 'The language list could not be read. Reload this page to check again.', 'perflocale' ) );
+			}
+
+			if ( [] !== DomainGuard::problem( 'subdomain', [], $snap ) ) {
+				return $this->recommended( 'perflocale_language_domains', __( 'Subdomain mode needs a site address with a domain name', 'perflocale' ), esc_html__( 'This site\'s address is an IP address or has no valid host name, so the languages\' subdomains cannot be reached. Set a site address with a domain name under Settings > General, or choose another URL mode under PerfLocale > Settings > URL & Routing.', 'perflocale' ) );
+			}
+		}
+
+		$text = self::hostless_text();
+
+		if ( null === $text ) {
+			return $this->recommended( 'perflocale_language_domains', __( 'The language domains could not be checked', 'perflocale' ), esc_html__( 'The language list could not be read. Reload this page to check again.', 'perflocale' ) );
+		}
+
+		if ( '' !== $text ) {
+			return $this->recommended( 'perflocale_language_domains', __( 'Some languages have no domain', 'perflocale' ), esc_html( $text ) );
+		}
+
+		return $this->pass(
+			'perflocale_language_domains',
+			__( 'Every language can be reached', 'perflocale' ),
+			__( 'In per-language domain mode each active language has its own domain; in subdomain mode the site address is a domain name. In the other URL modes this check does not apply.', 'perflocale' )
+		);
+	}
+
+	/**
+	 * Domain mode: the sentence naming the active languages no host serves; '' when there are none or in another mode;
+	 * null when the language list could not be read (it lists none then).
+	 *
+	 * @return string|null
+	 */
+	public static function hostless_text(): ?string {
+		$plugin = Plugin::get_instance();
+
+		if ( ! $plugin->has( 'router' ) || 'domain' !== $plugin->settings()->get_url_mode() ) {
+			return '';
+		}
+
+		$router = $plugin->router();
+		$active = $router->get_active_languages();
+
+		if ( [] === $active ) {
+			return null;
+		}
+
+		$served = array_column( $router->routable( $active ), 'slug' );
+		$names  = [];
+
+		foreach ( $active as $lang ) {
+			if ( ! in_array( $lang->slug ?? null, $served, true ) ) {
+				$names[] = LanguageLabel::get( $lang );
+			}
+		}
+
+		if ( [] === $names ) {
+			return '';
+		}
+
+		return sprintf(
+			/* translators: %s: list of language names */
+			_n(
+				'%s has no domain of its own, so visitors cannot reach it and the language switcher, hreflang and sitemaps leave it out. Enter its domain under PerfLocale > Settings > URL & Routing.',
+				'%s have no domain of their own, so visitors cannot reach them and the language switcher, hreflang and sitemaps leave them out. Enter their domains under PerfLocale > Settings > URL & Routing.',
+				count( $names ),
+				'perflocale'
+			),
+			wp_sprintf( '%l', $names )
 		);
 	}
 
@@ -1418,10 +1547,52 @@ final class SiteHealth {
 			),
 			sprintf(
 				'<p><a href="%1$s">%2$s</a></p>',
-				esc_url( admin_url( 'admin.php?page=perflocale-addons' ) ),
-				esc_html__( 'Go to PerfLocale Addons', 'perflocale' )
+				esc_url( admin_url( 'admin.php?page=perflocale-integrations' ) ),
+				esc_html__( 'Go to PerfLocale Integrations', 'perflocale' )
 			)
 		);
+	}
+
+	/**
+	 * Multisite: a network-supplied LibreTranslate or agency key held back from this site's unconfirmed URL (MtAddressMark).
+	 *
+	 * @return array<string, mixed>
+	 */
+	public function test_mt_address(): array {
+		$plugin   = Plugin::get_instance();
+		$settings = $plugin->has( 'settings' ) ? $plugin->get( 'settings' ) : null;
+		$blocked  = $settings instanceof \PerfLocale\Settings && $settings->mt_enabled() ? \PerfLocale\MachineTranslation\MtAddressMark::unconfirmed( $settings ) : [];
+
+		if ( ! $settings instanceof \PerfLocale\Settings || [] === $blocked ) {
+			$result = $this->pass(
+				'perflocale_mt_address',
+				__( 'Machine translation can reach its server', 'perflocale' ),
+				__( 'No network-supplied translation key is held back from this site.', 'perflocale' )
+			);
+
+			return $result;
+		}
+
+		[ $name, $constant ] = $blocked[ array_key_first( $blocked ) ];
+
+		$label = sprintf(
+			/* translators: %s: provider name */
+			__( 'Machine translation with %s is stopped on this site', 'perflocale' ),
+			$name
+		);
+		$desc = sprintf(
+			/* translators: 1: provider name, 2: constant name */
+			__( 'The network supplies the %1$s API key, but a network admin has not confirmed the %1$s URL saved on this site, so nothing is sent to it. This happens when a site admin changes the URL, and on every site at once when the AUTH_KEY or AUTH_SALT security keys in wp-config.php change. To fix it, a network admin opens Settings → Integrations → Machine Translation on this site and saves, or the network defines %2$s.', 'perflocale' ),
+			$name,
+			$constant
+		);
+
+		// Critical when the selected provider is the one stopped.
+		$result = isset( $blocked[ $settings->get_mt_provider() ] )
+			? $this->critical( 'perflocale_mt_address', $label, esc_html( $desc ) )
+			: $this->recommended( 'perflocale_mt_address', $label, esc_html( $desc ) );
+
+		return $result;
 	}
 
 	/**
@@ -1450,7 +1621,8 @@ final class SiteHealth {
 			);
 		}
 
-		$limit = (int) $settings->get( 'mt_monthly_char_limit', 500000 );
+		$budget = \PerfLocale\MachineTranslation\MtBudget::of( Plugin::get_instance()->settings() );
+		$limit  = $budget->limit;
 
 		if ( $limit === 0 ) {
 			return $this->pass(
@@ -1460,7 +1632,7 @@ final class SiteHealth {
 			);
 		}
 
-		$usage   = (int) get_option( 'perflocale_mt_usage_' . gmdate( 'Y_m' ), 0 );
+		$usage   = $budget->used() ?? $limit;
 		$percent = $limit > 0 ? ( $usage / $limit ) : 0.0;
 
 		$formatted = sprintf(
@@ -1476,7 +1648,7 @@ final class SiteHealth {
 			return $this->critical(
 				'perflocale_mt_usage',
 				__( 'The monthly machine-translation limit has been reached', 'perflocale' ),
-				$formatted . '<br>' . esc_html__( 'Translation requests are now being refused and will keep failing until the limit is raised in Settings → Addons → Machine Translation, or until the monthly counter resets.', 'perflocale' )
+				$formatted . '<br>' . esc_html__( 'Translation requests are now being refused and will keep failing until the limit is raised in Settings → Integrations → Machine Translation, or until the monthly counter resets.', 'perflocale' )
 			);
 		}
 
@@ -1485,7 +1657,7 @@ final class SiteHealth {
 				'perflocale_mt_usage',
 				__( 'Machine-translation usage is near the monthly limit', 'perflocale' ),
 				// Says when it bites: requests stop at 100%, not at the 95% that turns the card amber.
-				$formatted . '<br>' . esc_html__( 'Translation requests are still being sent. They stop once the limit is reached - raise it in Settings → Addons → Machine Translation, or wait for the monthly reset.', 'perflocale' )
+				$formatted . '<br>' . esc_html__( 'Translation requests are still being sent. They stop once the limit is reached - raise it in Settings → Integrations → Machine Translation, or wait for the monthly reset.', 'perflocale' )
 			);
 		}
 
@@ -1687,9 +1859,42 @@ final class SiteHealth {
 			);
 		}
 
+		/** @var \PerfLocale\Settings $settings */
 		$settings = $plugin->get( 'settings' );
+		$auto     = (bool) $settings->get( 'wc_exchange_rate_auto', false );
+		$store    = \PerfLocale\Util\Scalar::str( get_option( 'woocommerce_currency', '' ) );
+		$per_lang = (bool) $settings->get( 'wc_currency_per_lang', false );
+		$rebased  = $per_lang ? \PerfLocale\WooCommerce\CurrencyRebased::rebased_codes(
+			$settings->get( 'wc_currencies', [] ),
+			$auto ? get_option( \PerfLocale\WooCommerce\ExchangeRateSync::RATES_OPTION, [] ) : [],
+			$auto ? get_option( \PerfLocale\WooCommerce\ExchangeRateSync::LAST_SYNC_OPTION, [] ) : [],
+			$store
+		) : [];
 
-		if ( ! (bool) $settings->get( 'wc_exchange_rate_auto', false ) ) {
+		if ( [] !== $rebased ) {
+			return $this->critical(
+				'perflocale_fx_staleness',
+				__( 'Some exchange rates are for another store currency', 'perflocale' ),
+				esc_html( \PerfLocale\WooCommerce\CurrencyRebased::rebased_text( $rebased, $store ) )
+			);
+		}
+
+		if ( ! $auto ) {
+			$unpriced = $per_lang ? self::fx_unpriced( $settings->get( 'wc_currencies', [] ), [], [], $store ) : [];
+
+			if ( [] !== $unpriced ) {
+				return $this->critical(
+					'perflocale_fx_staleness',
+					__( 'Some languages have no exchange rate', 'perflocale' ),
+					sprintf(
+						/* translators: 1: comma-separated currency codes, 2: the store's base currency. */
+						esc_html__( '%1$s have a rate of 1 without Manual ticked, so their languages show prices in %2$s. Enter each rate in the currency settings, or tick Manual to keep a rate of 1.', 'perflocale' ),
+						'<code>' . esc_html( implode( ', ', $unpriced ) ) . '</code>',
+						'<code>' . esc_html( $store ) . '</code>'
+					)
+				);
+			}
+
 			return $this->pass(
 				'perflocale_fx_staleness',
 				__( 'Automatic exchange-rate sync is disabled', 'perflocale' ),
@@ -1845,9 +2050,9 @@ final class SiteHealth {
 	}
 
 	/**
-	 * Currencies the storefront does not price: auto-sync on, not manual, no synced rate, the 1.0 placeholder.
+	 * Currencies the storefront does not price: not manual, no synced rate, the 1.0 placeholder.
 	 *
-	 * Mirrors MultiCurrency::load_currencies(); the caller checks that auto-sync is on.
+	 * Mirrors MultiCurrency::load_currencies(); with auto-sync off the caller passes no synced rates.
 	 *
 	 * @param mixed        $currencies wc_currencies.
 	 * @param mixed        $rates      ExchangeRateSync::RATES_OPTION.
@@ -1975,8 +2180,7 @@ final class SiteHealth {
 		$language_id = (int) substr( $flag['key'], strlen( 'all_str2_translations_' ) );
 		$repo        = $plugin->get( 'lang_repo' );
 		$language    = $language_id > 0 && method_exists( $repo, 'find' ) ? $repo->find( $language_id ) : null;
-		$name        = \PerfLocale\Util\Scalar::str( \PerfLocale\Util\Scalar::prop( $language, 'native_name' ) );
-		$name        = '' !== $name ? $name : \PerfLocale\Util\Scalar::str( \PerfLocale\Util\Scalar::prop( $language, 'name' ) );
+		$name        = is_object( $language ) ? LanguageLabel::get( $language ) : '';
 		$name        = '' !== $name ? $name : sprintf( /* translators: %d: language id */ __( 'language %d', 'perflocale' ), $language_id );
 
 		$actions = sprintf(
@@ -2195,6 +2399,7 @@ final class SiteHealth {
 					$st_table
 				)
 			);
+			$read_failed   = '' !== \PerfLocale\Util\Scalar::str( \PerfLocale\Util\Scalar::prop( $wpdb, 'last_error' ) );
 
 			$compilable_translations = 0;
 			$per_language            = [];
@@ -2214,14 +2419,26 @@ final class SiteHealth {
 			}
 
 			// The table total; its difference to the compilable count is the orphan count, reported apart.
-			$total_st_rows = (int) $wpdb->get_var(
+			// COUNT(*) always answers a row: null is a failed read.
+			$total_raw     = $wpdb->get_var(
 				$wpdb->prepare(
 					'SELECT COUNT(*) FROM %i',
 					$st_table
 				)
 			);
+			$total_st_rows = (int) $total_raw;
+			$read_failed   = $read_failed || null === $total_raw;
 
 			// phpcs:enable
+
+			// A failed read is never cached, and its zero counts never pass.
+			if ( $read_failed ) {
+				return $this->recommended(
+					'perflocale_translation_files',
+					__( 'Translation files could not be checked', 'perflocale' ),
+					esc_html__( 'PerfLocale could not read its string tables, so this check was skipped. Reload this page to try again. If it keeps happening, run wp perflocale db-migrate to repair the tables.', 'perflocale' )
+				);
+			}
 
 			set_transient(
 				self::FILES_TRANSIENT,
@@ -2288,7 +2505,7 @@ final class SiteHealth {
 				continue;
 			}
 
-			$name        = (string) $language->name;
+			$name        = LanguageLabel::get( $language );
 			$locale      = (string) $language->locale;
 			$suffix      = '-' . sanitize_file_name( $locale ) . '.l10n.php';
 			$newest_file = 0;
@@ -2702,7 +2919,7 @@ final class SiteHealth {
 									esc_html__( 'Machine translation is enabled and set to %s, but that provider has no API credential saved - so every translation request fails before it is sent.', 'perflocale' ),
 									'<code>' . esc_html( $provider ) . '</code>'
 								),
-							esc_html__( 'Add the credential under PerfLocale → Settings → Addons → Machine Translation, or turn machine translation off so queued jobs stop retrying.', 'perflocale' )
+							esc_html__( 'Add the credential under PerfLocale → Settings → Integrations → Machine Translation, or turn machine translation off so queued jobs stop retrying.', 'perflocale' )
 						)
 					);
 				}
@@ -2876,7 +3093,7 @@ final class SiteHealth {
 		return $this->recommended(
 			'perflocale_object_cache',
 			__( 'Object cache is enabled in settings but no persistent backend is active', 'perflocale' ),
-			__( 'PerfLocale is configured to use the object cache, but WordPress is running with the default per-request cache. Install Redis Object Cache or a comparable drop-in for the performance benefits - or disable the setting under Settings → Performance.', 'perflocale' )
+			__( 'PerfLocale is set to use the object cache, but WordPress is using its default per-request cache. Install a persistent object cache such as Redis or Memcached (an object-cache.php drop-in), or turn off the setting under Settings > Performance.', 'perflocale' )
 		);
 	}
 
@@ -2933,17 +3150,19 @@ final class SiteHealth {
 
 			$body = sprintf(
 				'<p>%1$s</p>%2$s',
-				esc_html( sprintf(
+				esc_html(
+					sprintf(
 					/* translators: 1: number of failed jobs, 2: total jobs run in the same period. */
-					_n(
-						'%1$d of the %2$d background jobs run in the last 24 hours failed.',
-						'%1$d of the %2$d background jobs run in the last 24 hours failed.',
+						_n(
+							'%1$d of the %2$d background jobs run in the last 24 hours failed.',
+							'%1$d of the %2$d background jobs run in the last 24 hours failed.',
+							$recent_failed,
+							'perflocale'
+						),
 						$recent_failed,
-						'perflocale'
-					),
-					$recent_failed,
-					$total
-				) ),
+						$total
+					)
+				),
 				'' !== $last_error
 					? '<p>' . sprintf(
 						/* translators: %s: the most recent error message recorded, e.g. for a failed job or a webhook delivery. */
@@ -2976,7 +3195,8 @@ final class SiteHealth {
 		$web_refused = [];
 
 		foreach ( (array) get_option( 'perflocale_web_limit_refused', [] ) as $refusal ) {
-			if ( is_array( $refusal ) && is_string( $refusal[0] ?? null ) && is_int( $refusal[1] ?? null ) && $refusal[1] > time() - WEEK_IN_SECONDS ) {
+			// Only a measured size proves it; an entry with no reason is 1.0.7.5's, which noted measured sizes only.
+			if ( is_array( $refusal ) && is_string( $refusal[0] ?? null ) && is_int( $refusal[1] ?? null ) && $refusal[1] > time() - WEEK_IN_SECONDS && 'size' === ( $refusal[2] ?? 'size' ) ) {
 				$web_refused[] = $refusal[0];
 			}
 		}
@@ -3437,8 +3657,9 @@ final class SiteHealth {
 		];
 
 		if ( $settings->mt_enabled() ) {
-			$limit      = (int) $settings->get( 'mt_monthly_char_limit', 500000 );
-			$usage      = (int) get_option( 'perflocale_mt_usage_' . gmdate( 'Y_m' ), 0 );
+			$budget     = \PerfLocale\MachineTranslation\MtBudget::of( Plugin::get_instance()->settings() );
+			$limit      = $budget->limit;
+			$usage      = (int) $budget->used();
 			$limit_text = $limit === 0 ? __( 'unlimited', 'perflocale' ) : number_format_i18n( $limit );
 
 			$fields['mt_usage']        = [
@@ -4476,6 +4697,15 @@ final class SiteHealth {
 		);
 	}
 
+	/**
+	 * A passing test result.
+	 *
+	 * @param string $id      Test ID.
+	 * @param string $label   Short human label.
+	 * @param string $desc    Description.
+	 * @param string $actions Optional HTML action block.
+	 * @return array<string, mixed>
+	 */
 	private function pass( string $id, string $label, string $desc, string $actions = '' ): array {
 		return $this->build( $id, 'good', $label, $desc, $actions );
 	}
@@ -4485,6 +4715,45 @@ final class SiteHealth {
 	 */
 	private function recommended( string $id, string $label, string $desc, string $actions = '' ): array {
 		return $this->build( $id, 'recommended', $label, $desc, $actions );
+	}
+
+	/**
+	 * The rewrite-rules result while the random content base cannot be confirmed (Router\\RuleProof::health()).
+	 *
+	 * @param array{reason: string, provisional: bool} $repair The failed read (option:<name> or file:<path>), provisional.
+	 * @return array<string, mixed>
+	 */
+	private function rules_repair( array $repair ): array {
+		$reason = $repair['reason'];
+		$what   = match ( true ) {
+			str_starts_with( $reason, 'file:' )   => sprintf(
+				/* translators: %s: path of a language file */
+				__( 'the language file %s', 'perflocale' ),
+				'<code>' . esc_html( substr( $reason, 5 ) ) . '</code>'
+			),
+			'option:wp_random_base' === $reason => __( 'the random content base setting', 'perflocale' ),
+			default                             => __( 'the site language setting', 'perflocale' ),
+		};
+		$desc = sprintf(
+			/* translators: %s: what could not be read, e.g. "the site language setting" */
+			__( 'PerfLocale could not read %s, so it could not confirm the site-language word for random content links (such as /random/).', 'perflocale' ),
+			$what
+		) . ' ' . ( empty( $repair['provisional'] )
+			? __( 'It kept the previous rewrite rules, so every page still works.', 'perflocale' )
+			: __( 'It saved rewrite rules with the English word "random", so every page still works.', 'perflocale' ) )
+			. ' ' . __( 'It tries again automatically. If this message stays, check that the database is reachable and that the language file is complete and readable.', 'perflocale' );
+
+		if ( defined( 'DISABLE_WP_CRON' ) && DISABLE_WP_CRON ) {
+			$desc .= ' ' . __( 'WP-Cron is turned off on this site: make sure a server cron job runs wp-cron.php, or the retry never runs.', 'perflocale' );
+		}
+
+		return $this->recommended(
+			'perflocale_rewrite_rules',
+			empty( $repair['provisional'] )
+				? __( 'Rewrite rules could not be updated', 'perflocale' )
+				: __( 'Random content links use the English word for now', 'perflocale' ),
+			'<p>' . $desc . '</p>'
+		);
 	}
 
 	/**

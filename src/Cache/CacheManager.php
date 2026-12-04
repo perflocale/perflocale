@@ -56,9 +56,12 @@ final class CacheManager {
 		'perflocale_breaker_',
 		'perflocale_bulk_mt_error_',
 		'perflocale_bulk_mt_warning_',
+		'perflocale_domain_shared_',
 		'perflocale_import_notice_',
+		'perflocale_lang_form_',
 		'perflocale_lang_save_error_',
 		'perflocale_mt_create_notice_',
+		'perflocale_mt_pace_',
 		'perflocale_mt_publisher_',
 		'perflocale_mt_rl_',
 		'perflocale_po_import_result_',
@@ -68,6 +71,7 @@ final class CacheManager {
 		'perflocale_scan_queued_notice_',
 		'perflocale_scan_result_',
 		'perflocale_strings_regenerating',
+		'perflocale_user_notice_',
 	];
 
 	/**
@@ -879,16 +883,9 @@ final class CacheManager {
 			wp_cache_delete( $name, 'options' );
 		}
 
-		if ( ! $record_absent ) {
-			return;
+		if ( $record_absent ) {
+			\PerfLocale\Database\NotOptions::list_local( [ $name ] );
 		}
-
-		$notoptions = wp_cache_get( 'notoptions', 'options' );
-		$notoptions = is_array( $notoptions ) ? $notoptions : [];
-
-		$notoptions[ $name ] = true;
-
-		wp_cache_set( 'notoptions', $notoptions, 'options' );
 	}
 
 	/**
@@ -1368,81 +1365,9 @@ final class CacheManager {
 	 * @return void
 	 */
 	private function delete_group_transients( string $group ): void {
-		$this->delete_transients_by_prefix( 'perflocale_' . $group . '_' );
-	}
+		require_once __DIR__ . '/TransientSweep.php';
 
-	/**
-	 * Delete every L3 transient whose name starts with $transient_prefix, with its timeout twin.
-	 *
-	 * One SELECT and one bulk DELETE, never a per-row delete_transient() loop (thousands of hreflang rows on a
-	 * crawled site). Names under a $keep prefix are neither deleted nor dropped from any cache.
-	 *
-	 * @param string       $transient_prefix Transient-name prefix (the option name without `_transient_`).
-	 * @param list<string> $keep             Transient-name prefixes to keep.
-	 * @return void
-	 */
-	private function delete_transients_by_prefix( string $transient_prefix, array $keep = [] ): void {
-		global $wpdb;
-		/**
-		 * WordPress database access object.
-		 *
-		 * @var \wpdb $wpdb
-		 */
-
-		$prefix         = $wpdb->esc_like( '_transient_' . $transient_prefix ) . '%';
-		$timeout_prefix = $wpdb->esc_like( '_transient_timeout_' . $transient_prefix ) . '%';
-		$kept_values    = [];
-		$kept_timeouts  = [];
-
-		// Write paths only; SiteCleanup adds Pro's and every registered add-on's prefixes to a whole-namespace sweep.
-		foreach ( \PerfLocale\Database\SiteCleanup::flush_keep( $transient_prefix, $keep ) as $kept ) {
-			$kept_values[]   = $wpdb->esc_like( '_transient_' . $kept ) . '%';
-			$kept_timeouts[] = $wpdb->esc_like( '_transient_timeout_' . $kept ) . '%';
-		}
-
-		$not_values   = implode( '', array_fill( 0, count( $kept_values ), ' AND option_name NOT LIKE %s' ) );
-		$not_timeouts = implode( '', array_fill( 0, count( $kept_timeouts ), ' AND option_name NOT LIKE %s' ) );
-
-		// phpcs:disable WordPress.DB.PreparedSQL.InterpolatedNotPrepared, WordPress.DB.PreparedSQLPlaceholders, WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
-		$names = $wpdb->get_col(
-			$wpdb->prepare( "SELECT option_name FROM %i WHERE option_name LIKE %s{$not_values}", $wpdb->options, $prefix, ...$kept_values )
-		);
-
-		// prepare() gives null only for a malformed statement; query('')
-		// then runs nothing.
-		$wpdb->query(
-			$wpdb->prepare(
-				"DELETE FROM %i WHERE ( option_name LIKE %s OR option_name LIKE %s ){$not_values}{$not_timeouts}",
-				$wpdb->options,
-				$prefix,
-				$timeout_prefix,
-				...$kept_values,
-				...$kept_timeouts
-			) ?? ''
-		);
-		// phpcs:enable
-
-		// With a drop-in, get_transient() reads the shared `transient` group, where the hand-rolled transients
-		// (Site Health, add-on boot list, DNS) live: each swept row's object-cache copy goes too.
-		$ext_cache = wp_using_ext_object_cache();
-		$swept     = [];
-
-		foreach ( (array) $names as $name ) {
-			$name      = (string) $name;
-			$transient = substr( $name, strlen( '_transient_' ) );
-			$swept[]   = $name;
-			$swept[]   = '_transient_timeout_' . $transient;
-
-			wp_cache_delete( $name, 'options' );
-			wp_cache_delete( '_transient_timeout_' . $transient, 'options' );
-
-			if ( $ext_cache ) {
-				wp_cache_delete( $transient, 'transient' );
-			}
-		}
-
-		wp_cache_delete( 'alloptions', 'options' );
-		\PerfLocale\Database\NotOptions::unlist( $swept );
+		TransientSweep::run( [ 'perflocale_' . $group . '_' ] );
 	}
 
 	/**
@@ -1462,10 +1387,11 @@ final class CacheManager {
 			$this->bump_generation( $group );
 		}
 
-		// L3: every `perflocale_*` transient but the kept state ones, in one SELECT and one bulk DELETE: this runs
-		// on deactivation, where a per-row loop can time out before `active_plugins` is updated. The bulk DELETE
-		// also reaps rows written before a persistent object cache appeared; see docs-ai/11-code-rationale.md, "CacheManager: flush_all".
-		$this->delete_transients_by_prefix( 'perflocale_', self::FLUSH_KEPT_TRANSIENTS );
+		// L3: the registered cache transients (never an unlisted `perflocale_*` name), the kept state ones aside, in one
+		// SELECT and one bulk DELETE: this runs on deactivation, where a per-row loop can time out before `active_plugins`
+		// is updated. It also reaps rows written before a persistent object cache appeared; see docs-ai/11-code-rationale.md.
+		require_once __DIR__ . '/TransientSweep.php';
+		TransientSweep::run( TransientSweep::FLUSH_DELETED_PREFIXES, self::FLUSH_DELETED_TRANSIENTS, self::FLUSH_KEPT_TRANSIENTS );
 
 		// Under a persistent object cache transients live only in its `transient` group, out of the sweep's
 		// reach: the fixed-name ones go by name. The DNS answers are retired by the generation bump above.
@@ -1672,8 +1598,9 @@ final class CacheManager {
 	public function derive_transient_key( string $key, string $group ): string {
 		$full = 'perflocale_' . $group . '_' . $key;
 
+		// Hashed under the group, so a group flush and the uninstall's cache prefix reach it.
 		if ( strlen( $full ) > 160 ) {
-			return 'perflocale_' . md5( $group . '_' . $key );
+			return 'perflocale_' . $group . '_' . md5( $key );
 		}
 
 		return $full;

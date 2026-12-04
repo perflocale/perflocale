@@ -41,7 +41,8 @@ final class WebLimit {
 	private const MARGIN = 5;
 
 	/**
-	 * Option of the refusals Site Health shows for a week: job type => [ command, time ].
+	 * Option of a week of refusals: job type => [ command, time, reason ]; Site Health shows reason 'size' (measured over
+	 * the cap), not 'unread' (no size read).
 	 */
 	public const NOTE = 'perflocale_web_limit_refused';
 
@@ -58,11 +59,31 @@ final class WebLimit {
 		$limit = 0;
 		$cap   = self::cap( $type, $limit );
 
-		if ( $cap < 0 || $job->estimated_size( $args, $cap < PHP_INT_MAX ? $cap + 1 : $cap ) <= $cap ) {
+		if ( $cap < 0 ) {
 			return '';
 		}
 
-		return self::refuse( $type, $cap, $limit, $command );
+		$size = $job->estimated_size( $args, $cap < PHP_INT_MAX ? $cap + 1 : $cap );
+
+		if ( AbstractJob::SIZE_UNKNOWN === $size ) {
+			self::note( $type, $command, 'unread' );
+
+			if ( 'data_import' === $type ) {
+				return sprintf(
+					/* translators: %s: a WP-CLI command, which stays in English. */
+					__( 'Could not read the size of this file. Try again, or import it with WP-CLI: %s', 'perflocale' ),
+					$command
+				);
+			}
+
+			return sprintf(
+				/* translators: %s: a WP-CLI command, which stays in English. */
+				__( 'Could not read how much there is to do (a database read failed). Try again, or run it with WP-CLI: %s', 'perflocale' ),
+				$command
+			);
+		}
+
+		return $size <= $cap ? '' : self::refuse( $type, $cap, $limit, $command );
 	}
 
 	/**
@@ -116,6 +137,27 @@ final class WebLimit {
 	}
 
 	/**
+	 * Record a refusal of $type for Site Health.
+	 *
+	 * @param string $type    Job type.
+	 * @param string $command The WP-CLI command that runs it.
+	 * @param string $reason  'size' or 'unread'.
+	 */
+	private static function note( string $type, string $command, string $reason ): void {
+		$notes = get_option( self::NOTE, [] );
+		$notes = is_array( $notes ) ? $notes : [];
+		$prior = $notes[ $type ] ?? null;
+
+		// An unread count proves nothing: a measured refusal (no reason: 1.0.7.5's) stays for its Site Health week.
+		if ( 'unread' === $reason && is_array( $prior ) && is_int( $prior[1] ?? null ) && $prior[1] > time() - WEEK_IN_SECONDS && 'size' === ( $prior[2] ?? 'size' ) ) {
+			return;
+		}
+
+		$notes[ $type ] = [ $command, time(), $reason ];
+		update_option( self::NOTE, $notes, false );
+	}
+
+	/**
 	 * Record the refusal for Site Health and return its message.
 	 *
 	 * @param string $type    Job type.
@@ -125,10 +167,7 @@ final class WebLimit {
 	 * @return string
 	 */
 	private static function refuse( string $type, int $cap, int $limit, string $command ): string {
-		$notes          = get_option( self::NOTE, [] );
-		$notes          = is_array( $notes ) ? $notes : [];
-		$notes[ $type ] = [ $command, time() ];
-		update_option( self::NOTE, $notes, false );
+		self::note( $type, $command, 'size' );
 
 		if ( 'data_import' === $type ) {
 			return sprintf(

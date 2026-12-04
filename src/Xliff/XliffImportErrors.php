@@ -47,8 +47,18 @@ final class XliffImportErrors {
 	/** Saving the translated fields failed. */
 	public const SAVE_FAILED = 'save_failed';
 
+	/** The unit holds content a page builder renders from its own layout (detail: the builder name). */
+	public const BUILDER_LAYOUT = 'builder_layout';
 	/** The unit adds markup that is not allowed in translations. */
 	public const UNSAFE_MARKUP = 'unsafe_markup';
+
+	/** The unit changes the original's blocks or block settings, or adds a shortcode. */
+	public const CHANGED_STRUCTURE = 'changed_structure';
+	/** The unit is the content or excerpt of a form definition (HostDocuments). */
+	public const HOST_DOCUMENT = 'host_document';
+
+	/** The translation was not created because another unit of the post was refused. */
+	public const NOT_CREATED = 'not_created';
 
 	/** A stopped import's translation was edited since: left as it is. */
 	public const RECOVERY_EDITED_TRANSLATION = 'recovery_edited_translation';
@@ -85,6 +95,9 @@ final class XliffImportErrors {
 
 	/** A stopped import's translation: copying the original's custom fields, image or terms failed again. */
 	public const RECOVERY_COPY_FAILED = 'recovery_copy_failed';
+
+	/** A stopped import's translation already had its featured image or terms: kept, not copied again. */
+	public const RECOVERY_KEPT_SET = 'recovery_kept_set';
 
 	/** Unit ids listed in full up to this many; a longer list is shortened. */
 	public const UNIT_LIST_MAX = 5;
@@ -162,7 +175,7 @@ final class XliffImportErrors {
 	 * @param string             $title    Title to show, or '' for none.
 	 * @param array<int, string> $units    Unit ids.
 	 * @param int                $other_id The translation or copy source, else 0.
-	 * @param string             $detail   What the cause names (RECOVERY_COPY_FAILED: the items), else ''.
+	 * @param string             $detail   What the cause names (RECOVERY_COPY_FAILED, RECOVERY_KEPT_SET: the items), else ''.
 	 * @return string
 	 */
 	public static function message( string $cause, int $post_id, string $title, array $units, int $other_id = 0, string $detail = '' ): string {
@@ -250,9 +263,28 @@ final class XliffImportErrors {
 				/* translators: 1: the post and its unit ids, for example: Post 42 (unit post-42-title). 2: ID of the post's translation. 3: comma-separated items, for example: custom fields (_price, gallery), featured image. */
 				return sprintf( __( '%1$s: an earlier import stopped while creating its translation (post %2$d), and these items still did not copy from the original: %3$s. Fill them in on the translation.', 'perflocale' ), $subject, $other_id, '' !== $detail ? $detail : __( 'custom fields, image or terms', 'perflocale' ) );
 
+			case self::RECOVERY_KEPT_SET:
+				/* translators: 1: the post and its unit ids, for example: Post 42 (unit post-42-title). 2: ID of the post's translation. 3: comma-separated items, for example: featured image, categories and tags. */
+				return sprintf( __( '%1$s: an earlier import stopped while creating its translation (post %2$d). These were already set on the translation, so they were kept instead of copied from the original: %3$s.', 'perflocale' ), $subject, $other_id, $detail );
+
 			case self::UNSAFE_MARKUP:
 				/* translators: %s: the post and its unit ids, for example: Post 42 (unit post-42-content). */
 				return sprintf( __( '%s: the translation adds HTML that is not allowed in translations (such as a script, an event attribute or a script link), so this unit was not imported. Remove that markup from the file, or keep the original\'s markup unchanged, and import it again.', 'perflocale' ), $subject );
+
+			case self::BUILDER_LAYOUT:
+				/* translators: 1: the post and its unit ids, for example: Post 42 (unit post-42-content). 2: page builder name. 3: page builder name. */
+				return sprintf( __( '%1$s: %2$s shows this page from its own layout, so its text was not imported. Translate the layout in %3$s.', 'perflocale' ), $subject, $detail, $detail );
+
+			case self::CHANGED_STRUCTURE:
+				/* translators: %s: the post and its unit ids, for example: Post 42 (unit post-42-content). */
+				return sprintf( __( '%s: the translation changes the original\'s blocks or block settings, or adds a shortcode, so this unit was not imported. Keep the original\'s blocks, block settings and shortcodes, translate only their text, and import it again.', 'perflocale' ), $subject );
+			case self::HOST_DOCUMENT:
+				/* translators: %s: the post and its unit ids, for example: Post 42 (unit post-42-content). */
+				return sprintf( __( '%s: this is a form definition, not text, so this unit was not imported. Translate the form\'s texts in its own editor.', 'perflocale' ), $subject );
+
+			case self::NOT_CREATED:
+				/* translators: %s: the post and its unit ids, for example: Post 42 (unit post-42-title). */
+				return sprintf( __( '%s: another unit of this post was refused, so its translation was not created and this unit was not imported. Fix the refused unit and import the file again.', 'perflocale' ), $subject );
 
 			case self::CREATE_FAILED:
 				/* translators: %s: the post and its unit ids, for example: Post 42 (unit post-42-title). */

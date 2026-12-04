@@ -115,7 +115,7 @@ final class RestRead {
 		// rest_api_register_rewrites(): the prefix alone or followed by '/', also under index.php/; core tries urldecode() too.
 		// RewriteManager copies each rule under every active language's URL prefix: one leading segment.
 		$bases = [ $prefix, 'index.php/' . $prefix ];
-		foreach ( self::language_prefixes() as $lang ) {
+		foreach ( self::language_prefixes() ?? [] as $lang ) {
 			$bases[] = $lang . '/' . $prefix;
 			$bases[] = $lang . '/index.php/' . $prefix;
 		}
@@ -134,21 +134,29 @@ final class RestRead {
 	/**
 	 * The URL prefixes RewriteManager::filter_rewrite_rules() puts in front of every rule (subdirectory mode only).
 	 *
-	 * The same calls build_language_regex() makes; the active list is the bootstrap row detect_locale_early() read.
+	 * The same calls build_language_regex() makes, on the bootstrap row detect_locale_early() read: no query here.
+	 * Null when that row was not read (a failed read or no tables): unknown, never "no languages".
 	 *
-	 * @return list<string>
+	 * @internal Also CorePath::is_rest().
+	 * @return list<string>|null
 	 */
-	private static function language_prefixes(): array {
+	public static function language_prefixes(): ?array {
 		$plugin = Plugin::get_instance();
 
-		if ( 'subdirectory' !== $plugin->settings()->get_url_mode() || ! $plugin->has( 'lang_repo' ) || ! \PerfLocale\Database\Schema::tables_exist() ) {
+		if ( ! $plugin->has( 'settings' ) || 'subdirectory' !== $plugin->settings()->get_url_mode() ) {
 			return [];
+		}
+
+		$row = $plugin->has( 'cache' ) ? $plugin->cache()->get_static( 'bootstrap', 'perflocale_langs' ) : null;
+
+		if ( ! is_array( $row ) || ! is_array( $row['active'] ?? null ) ) {
+			return null;
 		}
 
 		$out = [];
 
-		foreach ( $plugin->lang_repo()->get_active() as $lang ) {
-			$lang_prefix = $plugin->settings()->get_url_prefix( $lang );
+		foreach ( $row['active'] as $lang ) {
+			$lang_prefix = is_object( $lang ) ? $plugin->settings()->get_url_prefix( $lang ) : '';
 
 			if ( '' !== $lang_prefix ) {
 				$out[] = $lang_prefix;

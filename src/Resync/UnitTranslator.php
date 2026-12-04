@@ -553,15 +553,17 @@ final class UnitTranslator {
 	}
 
 	/**
-	 * Remove a key's kept outputs and index row once the outcome no longer needs them (not KEEP_OUTCOMES).
+	 * Remove a key's kept outputs and index row once the outcome no longer needs them (not KEEP_OUTCOMES). A run stale
+	 * because only the state row moved keeps them: text, source and options are unchanged, so the next run reuses them.
 	 *
 	 * @param array<string, mixed> $kept   What is kept ({@see kept()}, {@see checkpoint()}).
 	 * @param string               $status The pair's outcome.
+	 * @param string               $reason The outcome's reason.
 	 * @phpstan-param Kept $kept
 	 * @return void
 	 */
-	public static function settle( array $kept, string $status ): void {
-		if ( '' === $kept['key'] || in_array( $status, self::KEEP_OUTCOMES, true ) ) {
+	public static function settle( array $kept, string $status, string $reason = '' ): void {
+		if ( '' === $kept['key'] || in_array( $status, self::KEEP_OUTCOMES, true ) || ( 'stale' === $status && 'state' === $reason ) ) {
 			return;
 		}
 
@@ -656,6 +658,28 @@ final class UnitTranslator {
 		// phpcs:enable WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
 
 		return count( $rows );
+	}
+
+	/**
+	 * The requests of a pair's units that need a text; an untrusted source's texts as such a user may store them.
+	 *
+	 * @param Prepared $prepared The prepared pair.
+	 * @param bool     $trusted  Whether the source's markup may be sent as written (SourceTrust::trusted()).
+	 * @return array<int, array<string, mixed>>
+	 * @phpstan-return list<Request>
+	 */
+	public static function unit_requests( Prepared $prepared, bool $trusted ): array {
+		$out = [];
+
+		foreach ( $prepared->units_needing_text() as $unit ) {
+			$out[] = [
+				'index'  => $unit['index'],
+				'text'   => $trusted ? $unit['text'] : Scalar::str( TranslationService::least_text( $unit['text'] ) ),
+				'format' => $unit['format'],
+			];
+		}
+
+		return $out;
 	}
 
 	/**

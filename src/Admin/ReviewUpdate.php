@@ -57,7 +57,7 @@ final class ReviewUpdate {
 	}
 
 	/**
-	 * The review link of each pending change already read the current user may decide; the read checked
+	 * The review link of each pending change already read the current user may see; the read checked
 	 * perflocale_translate (ResyncSwitch::waiting_updates(), pending_updates()).
 	 *
 	 * @param array<int, int> $changes Change id by post id.
@@ -67,7 +67,7 @@ final class ReviewUpdate {
 		$out = [];
 
 		foreach ( $changes as $object_id => $change_id ) {
-			// ChangeService::may_decide() for a post and `approve`, without loading it.
+			// ChangeService::may_act_on() for a post and `approve` (who may see it), without loading it.
 			if ( $object_id <= 0 || ! \PerfLocale\Helper::user_can_edit_object( $object_id ) ) {
 				continue;
 			}

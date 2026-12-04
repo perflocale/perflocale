@@ -40,8 +40,8 @@ final class BulkTranslateJob extends AbstractJob {
 	private const SLICE_MAX_PAIRS = 500;
 
 	/**
-	 * Pairs between two releases under WP-CLI (no slice budget there): each settles the target-language guard and drops
-	 * the runtime caches, bounding a long run's memory.
+	 * Pairs between two releases in the foreground WP-CLI lane (no slice budget there): each settles the target-language
+	 * guard and drops the runtime caches, bounding a long run's memory.
 	 */
 	private const RELEASE_EVERY_PAIRS = TargetLanguageGuard::SETTLE_EVERY;
 
@@ -117,6 +117,14 @@ final class BulkTranslateJob extends AbstractJob {
 	 * @var \Throwable|null
 	 */
 	private ?\Throwable $abort = null;
+
+	/**
+	 * Asked before every send with the source's id: null sends; a reason skips the pair and is reported (first_warning),
+	 * '' skips it silently. Set in process only (a Closure: stored job args never hold one).
+	 *
+	 * @var (\Closure(int): ?string)|null
+	 */
+	private ?\Closure $source_ok = null;
 
 	/**
 	 * The one pair this job may overwrite (the `overwrite` arg PiecesHandOff::overwrite_args() wrote), or null.
@@ -331,9 +339,9 @@ final class BulkTranslateJob extends AbstractJob {
 				}
 			}
 
-			$cli = 'cli' === PHP_SAPI;
+			$cli = ! empty( $slice['foreground'] );
 
-			[ $slice_seconds, $slice_max_pairs, $deadline, $window_seconds ] = self::slice_budget( $cli );
+			[ $slice_seconds, $slice_max_pairs, $deadline, $window_seconds ] = self::slice_budget( $cli, empty( $slice['cli'] ) );
 
 			$release_every = $cli ? self::RELEASE_EVERY_PAIRS : 0;
 			$window        = $slice_max_pairs > 0 ? $slice_max_pairs : $release_every;
@@ -374,7 +382,7 @@ final class BulkTranslateJob extends AbstractJob {
 					return true;
 				}
 
-				// Under WP-CLI, every RELEASE_EVERY_PAIRS pairs: settle the translations written since, drop the
+				// In the foreground lane, every RELEASE_EVERY_PAIRS pairs: settle the translations written since, drop the
 				// runtime caches and prime the next window. A change another process made counts as a checkpoint
 				// change: the next pair re-reads its target.
 				if ( $release_every > 0 && $done >= $next_release ) {
@@ -423,8 +431,10 @@ final class BulkTranslateJob extends AbstractJob {
 		// Source-boundary yield for SiteTranslateJob: one loop lifecycle, a checkpoint only after a whole source; never
 		// an outer suspend_eager_link_map() around repeated calls (a boolean, not a counter).
 		// Why: docs-ai/11-code-rationale.md, "BulkTranslateJob: the source-boundary yield".
-		$yield   = $args['yield_after_source'] ?? null;
+		$yield   = ( $args['yield_after_source'] ?? null ) instanceof \Closure ? $args['yield_after_source'] : null;
 		$stopped = false;
+
+		$this->source_ok = ( $args['source_ok'] ?? null ) instanceof \Closure ? $args['source_ok'] : null;
 
 		$this->guard       = $run_guard;
 		$this->continue_at  = 0;
@@ -875,7 +885,7 @@ final class BulkTranslateJob extends AbstractJob {
 		}
 
 		return $auth
-			? __( 'The provider refused the API key or access, so the job was stopped before sending more posts. Check the key under PerfLocale > Settings > Addons > Machine Translation (or Settings > Connectors for the WordPress AI client), then retry the job.', 'perflocale' )
+			? __( 'The provider refused the API key or access, so the job was stopped before sending more posts. Check the key under PerfLocale > Settings > Integrations > Machine Translation (or Settings > Connectors for the WordPress AI client), then retry the job.', 'perflocale' )
 			: '';
 	}
 
@@ -925,36 +935,39 @@ final class BulkTranslateJob extends AbstractJob {
 	}
 
 	/**
-	 * The budget of one slice: seconds and pairs (each 0 for none) and, on a web request, the time its
+	 * The budget of one slice: seconds and pairs (each 0 for none) and, outside the foreground lane, the time its
 	 * provider calls must end by; the seconds also end before the request's limit ({@see CallDeadline}).
 	 *
-	 * @param bool $cli Whether the run is under WP-CLI.
+	 * @param bool $cli        Whether the run is the foreground WP-CLI lane (`wp perflocale jobs run`).
+	 * @param bool $in_request Whether the slice counts from its request's start (CallDeadline::for_slice()).
 	 * @return array{0: float, 1: int, 2: float|null, 3: float|null}
 	 */
-	private static function slice_budget( bool $cli ): array {
+	private static function slice_budget( bool $cli, bool $in_request = true ): array {
 		/**
 		 * Filter the wall-clock budget of one slice of a background bulk translation, in seconds: a slice stops before
-		 * its next pair once it ran one and reached this or its pair cap. 0 or less: no time budget under WP-CLI; on
-		 * the web never past perflocale/jobs/web_slice_max_seconds (60 s).
+		 * its next pair once it ran one and reached this or its pair cap. 0 or less: no time budget in the foreground
+		 * WP-CLI lane; elsewhere (web, or a scheduler's CLI run) never past perflocale/jobs/web_slice_max_seconds (60 s).
 		 *
 		 * @hook perflocale/jobs/bulk_translate/slice_seconds
-		 * @param float $seconds Default 20 on web requests, 0 under WP-CLI.
+		 * @param float $seconds Default 20; 0 in the foreground WP-CLI lane (`wp perflocale jobs run`).
 		 */
-		$seconds = (float) apply_filters( 'perflocale/jobs/bulk_translate/slice_seconds', $cli ? 0 : self::SLICE_SECONDS );
+		$seconds       = (float) apply_filters( 'perflocale/jobs/bulk_translate/slice_seconds', $cli ? 0 : self::SLICE_SECONDS );
+		$default_pairs = $cli ? 0 : self::SLICE_MAX_PAIRS;
 
 		/**
-		 * Filter the most pairs one slice of a background bulk translation runs. 0 or less: no pair cap.
+		 * Filter the most pairs one slice of a background bulk translation runs. 0: no pair cap.
+		 * A value that is not a whole number of 0 or more keeps the default.
 		 *
 		 * @hook perflocale/jobs/bulk_translate/slice_max_pairs
-		 * @param int $pairs Default 500 on web requests, 0 under WP-CLI.
+		 * @param int $pairs Default 500; 0 in the foreground WP-CLI lane (`wp perflocale jobs run`).
 		 */
-		$pairs = (int) apply_filters( 'perflocale/jobs/bulk_translate/slice_max_pairs', $cli ? 0 : self::SLICE_MAX_PAIRS );
+		$pairs = \PerfLocale\Util\FilterCount::clamp( apply_filters( 'perflocale/jobs/bulk_translate/slice_max_pairs', $default_pairs ), $default_pairs, true );
 
 		$deadline = null;
 		$window   = null;
 
 		if ( ! $cli ) {
-			[ $seconds, $deadline, $window ] = CallDeadline::for_slice( $seconds );
+			[ $seconds, $deadline, $window ] = CallDeadline::for_slice( $seconds, $in_request );
 		}
 
 		return [ $seconds, $pairs, $deadline, $window ];
@@ -1441,13 +1454,18 @@ final class BulkTranslateJob extends AbstractJob {
 
 				if ( null === $send_allowed ) {
 					$source_post  = get_post( (int) $source_id );
-					$send_allowed = ! $source_post instanceof \WP_Post || TranslationService::may_send_post( $source_post, $trigger );
+					// An unread post is never sent; a host document (a form definition) is skipped like a password-protected post.
+					$send_allowed = $source_post instanceof \WP_Post && TranslationService::may_send_post( $source_post, $trigger ) && ! \PerfLocale\MachineTranslation\HostDocuments::covers( $source_post->post_type );
 				}
 
-				if ( ! $send_allowed ) {
+				// The caller's check, read again at each send: null sends; a source withdrawn, protected or moved meanwhile is not.
+				$not_now = $send_allowed && null !== $this->source_ok ? ( $this->source_ok )( (int) $source_id ) : null;
+
+				if ( ! $send_allowed || null !== $not_now ) {
 					++$skipped;
 					++$processed;
 					$tick( $processed );
+					$first_warning = '' === $first_warning ? (string) $not_now : $first_warning;
 					continue;
 				}
 
@@ -1526,10 +1544,16 @@ final class BulkTranslateJob extends AbstractJob {
 
 				try {
 					// fast_fail=false lets the provider's retry loop catch transient errors (rate limit, network blip).
-					$inserted   = false;
-					$row_slug   = TargetLanguageGuard::slug_of( $target_lang );
-					$row_meta   = '' === $meta_path ? $include_meta : TranslationService::include_meta( $include_meta, $meta_path, (int) $source_id, $row_slug );
-					$row_result = $service->translate_post( $source_id, $row_slug, '', false, $row_meta, $inserted, null !== $redo );
+					$inserted = false;
+					$row_slug = TargetLanguageGuard::slug_of( $target_lang );
+					$row_meta = '' === $meta_path ? $include_meta : TranslationService::include_meta( $include_meta, $meta_path, (int) $source_id, $row_slug );
+					// Checked again by the send gate on the copy whose text is sent (a password or a withdrawal since).
+					$row_result = \PerfLocale\MachineTranslation\SendGate::within(
+						\PerfLocale\MachineTranslation\SendOrigin::post( (int) $source_id, $trigger )->silent(),
+						static function () use ( $service, $source_id, $row_slug, $row_meta, &$inserted, $redo ): array {
+							return $service->translate_post( (int) $source_id, $row_slug, '', false, $row_meta, $inserted, null !== $redo );
+						}
+					);
 
 					if ( ! empty( $row_result['post_id'] ) ) {
 						++$created;
@@ -1573,6 +1597,13 @@ final class BulkTranslateJob extends AbstractJob {
 						if ( $first_warning === '' && is_string( $row_result['creation_note'] ?? null ) ) {
 							$first_warning = $row_result['creation_note'];
 						}
+
+						// Meta fields the send rule withheld with a reason ('' is a silent skip): the row is reported.
+						$meta_result = $row_result['meta'] ?? null;
+
+						if ( $first_warning === '' && is_array( $meta_result ) && is_string( $meta_result['withheld'] ?? null ) && '' !== $meta_result['withheld'] ) {
+							$first_warning = $meta_result['withheld'];
+						}
 					} else {
 						++$failed;
 						$row_error = __( 'Provider returned no post ID', 'perflocale' );
@@ -1587,7 +1618,8 @@ final class BulkTranslateJob extends AbstractJob {
 						throw $e;
 					}
 
-					$this->job_stop = '' !== $e->job_stop() ? $e->job_stop() : ( $e->paced() ? $this->paced_stop( $e->wait() ) : '' );
+					// The site's own pacing is no provider wait: never counted toward PACED_STOPS.
+					$this->job_stop = '' !== $e->job_stop() ? $e->job_stop() : ( $e->paced() && ! $e->pacing() ? $this->paced_stop( $e->wait() ) : '' );
 
 					if ( '' !== $this->job_stop ) {
 						$this->cut = $processed;
@@ -1619,7 +1651,11 @@ final class BulkTranslateJob extends AbstractJob {
 
 					// Edited or finished since this run read its mark: skipped. Kept and reported only for a mark no live call
 					// holds: a stopped worker's, this job's own stopped pair's, or one never redone (no fingerprint).
-					if ( null !== $redo && $e instanceof NotSavedException && TranslationService::KEPT_ON_REDO === $e->getCode() ) {
+					if ( TranslationService::WITHHELD === $e->getCode() && $e instanceof \RuntimeException && ! $e instanceof NotSavedException ) {
+						// Withheld on the copy it would send: skipped, as the pair's own check skips it.
+						++$skipped;
+						$first_warning = '' === $first_warning ? $e->getMessage() : $first_warning;
+					} elseif ( null !== $redo && $e instanceof NotSavedException && TranslationService::KEPT_ON_REDO === $e->getCode() ) {
 						++$skipped;
 
 						$mark = TranslationService::stored_mark( $redo );

@@ -238,7 +238,7 @@ final class MetaBox {
 		];
 		foreach ( $languages as $lang ) {
 			echo wp_kses(
-				'<option value="' . esc_attr( $lang->slug ) . '"' . selected( $post_lang && $post_lang->slug === $lang->slug, true, false ) . '>' . esc_html( $lang->name ) . '</option>',
+				'<option value="' . esc_attr( $lang->slug ) . '"' . selected( $post_lang && $post_lang->slug === $lang->slug, true, false ) . '>' . esc_html( LanguageLabel::get( $lang ) ) . '</option>',
 				$select_allowed
 			);
 		}

@@ -2,7 +2,8 @@
 /**
  * PerfLocale ACF addon: the field map producer and the key lists read from it.
  *
- * Loaded only by PerfLocaleAcf on a save, a sync, machine translation, a job or an admin screen.
+ * Loaded only by PerfLocaleAcf on a save, a sync, machine translation, a job or an admin screen, and by
+ * PostTranslationWrites on a copying creation with ACF active (add-on booted or not).
  *
  * @package PerfLocale
  */
@@ -17,9 +18,12 @@ use PerfLocale\Translation\Fields\FieldClass;
 use PerfLocale\Translation\Fields\FieldDescriptor;
 use PerfLocale\Translation\Fields\FieldMap;
 use PerfLocale\Translation\Fields\FieldSnapshot;
+use PerfLocale\Translation\Fields\HardExclusions;
 
 /**
  * The ACF fields of a post as field-map descriptors, and the seed, sync and MT key lists built from that map.
+ *
+ * @phpstan-type BlockWalk array{types: array<string, string>, secret: array<string, true>, dropped: array<string, int>}
  */
 final class PerfLocaleAcfFields {
 
@@ -34,6 +38,11 @@ final class PerfLocaleAcfFields {
 	 * @var array<int, string>
 	 */
 	private const MT_TYPES = [ 'text', 'textarea', 'wysiwyg' ];
+
+	/**
+	 * Block nesting, and value nesting inside block data, checked before the data is dropped whole.
+	 */
+	private const MAX_BLOCK_DEPTH = 16;
 
 	/**
 	 * The concrete MT map of the source post resolved last: [ "{blog}:{post}", [ meta key => 'text' | 'html' ] ].
@@ -424,7 +433,7 @@ final class PerfLocaleAcfFields {
 	}
 
 	/**
-	 * Keep ACF values out of a new translation unless their field resolves to a type other than password.
+	 * Keep ACF values out of a new translation unless their field resolves to a type other than a secret one.
 	 *
 	 * Fail closed: a deleted or unloaded group may have held a password. Each value row `{name}` has a `_{name}` row
 	 * with the field key; an unresolved value leaves both out and is noted on the new translation (note_unresolved()).
@@ -441,6 +450,7 @@ final class PerfLocaleAcfFields {
 		}
 
 		$types            = [];
+		$secret           = null;
 		$this->unresolved = [];
 
 		foreach ( array_keys( $meta ) as $key ) {
@@ -452,8 +462,9 @@ final class PerfLocaleAcfFields {
 			}
 
 			$types[ $reference ] ??= self::reference_type( $reference );
+			$secret              ??= self::secret_types();
 
-			if ( 'password' === $types[ $reference ] ) {
+			if ( isset( $secret[ $types[ $reference ] ] ) ) {
 				$excluded[] = $key;
 			} elseif ( '' === $types[ $reference ] ) {
 				$excluded[]         = $key;
@@ -491,6 +502,209 @@ final class PerfLocaleAcfFields {
 		$at = strrpos( $reference, '_field_' );
 
 		return false !== $at && 'clone' === self::reference_type( substr( $reference, 0, $at ) ) ? self::reference_type( substr( $reference, $at + 1 ) ) : '';
+	}
+
+	/**
+	 * Copied content without ACF block values of a secret-type or unresolved field, or shaped like a password hash.
+	 *
+	 * Rewritten only when a value left; past MAX_BLOCK_DEPTH a block's data or a nested value is dropped (unknown).
+	 *
+	 * @param string             $content Post content.
+	 * @param array<string, int> $dropped Values left out, by reason (secret_type, unresolved, password_hash, too_deep).
+	 * @param-out array<string, int> $dropped
+	 * @return string
+	 */
+	public static function strip_block_secrets( string $content, array &$dropped = [] ): string {
+		if ( ! str_contains( $content, '"data":' ) ) {
+			return $content;
+		}
+
+		$blocks = parse_blocks( $content );
+		$walk   = [
+			'types'   => [],
+			'secret'  => self::secret_types(),
+			'dropped' => [],
+		];
+		$out    = self::strip_blocks( $blocks, 0, $walk ) ? serialize_blocks( self::serializable( $blocks ) ) : $content;
+
+		foreach ( $walk['dropped'] as $reason => $count ) {
+			$dropped[ $reason ] = ( $dropped[ $reason ] ?? 0 ) + $count;
+		}
+
+		return $out;
+	}
+
+	/**
+	 * Field types whose values a copy leaves out: `password` plus the types `perflocale/acf/secret_field_types` adds.
+	 *
+	 * @return array<string, true>
+	 */
+	private static function secret_types(): array {
+		/**
+		 * Extra ACF field types whose values hold secrets (third-party types): left out of a new translation's copied ACF
+		 * meta and block data.
+		 * The built-in `password` type always stays: a filter can add types, never remove one.
+		 *
+		 * @hook  perflocale/acf/secret_field_types
+		 * @since 1.0.8.1
+		 * @api
+		 *
+		 * @param string[] $types Extra field type names; default none.
+		 * @return string[]
+		 */
+		$extra = \PerfLocale\Util\Scalar::strings( apply_filters( 'perflocale/acf/secret_field_types', [] ) );
+		$types = [ 'password' => true ];
+
+		foreach ( $extra as $type ) {
+			if ( '' !== $type ) {
+				$types[ $type ] = true;
+			}
+		}
+
+		return $types;
+	}
+
+	/**
+	 * Values in block data, its `_{name}` reference rows aside.
+	 *
+	 * @param array<mixed> $data Block data.
+	 * @return int
+	 */
+	private static function value_count( array $data ): int {
+		$count = 0;
+
+		foreach ( array_keys( $data ) as $key ) {
+			$key = (string) $key;
+
+			if ( ! str_starts_with( $key, '_' ) || ! array_key_exists( substr( $key, 1 ), $data ) ) {
+				++$count;
+			}
+		}
+
+		return $count;
+	}
+
+	/**
+	 * A walked block list in the shape serialize_blocks() takes; parse_blocks() output passes through unchanged.
+	 *
+	 * @param array<mixed> $blocks Parsed blocks.
+	 * @return list<array{blockName: string|null, attrs: array<mixed>, innerBlocks: array<array<mixed>>, innerHTML: string, innerContent: array<mixed>}>
+	 */
+	private static function serializable( array $blocks ): array {
+		$list = [];
+
+		foreach ( $blocks as $block ) {
+			if ( ! is_array( $block ) ) {
+				continue;
+			}
+
+			$name   = $block['blockName'] ?? null;
+			$attrs  = $block['attrs'] ?? [];
+			$inner  = $block['innerBlocks'] ?? [];
+			$html   = $block['innerHTML'] ?? '';
+			$parts  = $block['innerContent'] ?? [];
+			$list[] = [
+				'blockName'    => is_string( $name ) ? $name : null,
+				'attrs'        => is_array( $attrs ) ? $attrs : [],
+				'innerBlocks'  => is_array( $inner ) ? array_filter( $inner, 'is_array' ) : [],
+				'innerHTML'    => is_string( $html ) ? $html : '',
+				'innerContent' => is_array( $parts ) ? $parts : [],
+			];
+		}
+
+		return $list;
+	}
+
+	/**
+	 * Drop the secret values of the ACF blocks in a parsed block list.
+	 *
+	 * Walks the whole tree core's parser built (its serializer walks it too); values are read only to MAX_BLOCK_DEPTH.
+	 *
+	 * @param array<mixed> $blocks Parsed blocks (changed in place).
+	 * @param int          $depth  Nesting depth.
+	 * @param array<mixed> $walk   Field types read, secret types, drops by reason.
+	 * @phpstan-param BlockWalk $walk
+	 * @return bool Whether a block changed.
+	 */
+	private static function strip_blocks( array &$blocks, int $depth, array &$walk ): bool {
+		$changed = false;
+
+		foreach ( $blocks as &$block ) {
+			if ( ! is_array( $block ) ) {
+				continue;
+			}
+
+			if ( is_array( $block['innerBlocks'] ?? null ) && [] !== $block['innerBlocks'] ) {
+				$changed = self::strip_blocks( $block['innerBlocks'], $depth + 1, $walk ) || $changed;
+			}
+
+			$name  = is_string( $block['blockName'] ?? null ) ? $block['blockName'] : '';
+			$attrs = is_array( $block['attrs'] ?? null ) ? $block['attrs'] : [];
+			$data  = $attrs['data'] ?? null;
+
+			if ( ! is_array( $data ) || [] === $data || ! ( str_starts_with( $name, 'acf/' ) || ( function_exists( 'acf_has_block_type' ) && acf_has_block_type( $name ) ) ) ) {
+				continue;
+			}
+
+			if ( $depth > self::MAX_BLOCK_DEPTH ) {
+				$kept                        = [];
+				$walk['dropped']['too_deep'] = ( $walk['dropped']['too_deep'] ?? 0 ) + self::value_count( $data );
+			} else {
+				$kept = self::without_secrets( $data, 0, $walk );
+			}
+
+			if ( $kept === $data ) {
+				continue;
+			}
+
+			if ( [] === $kept ) {
+				unset( $attrs['data'] );
+			} else {
+				$attrs['data'] = $kept;
+			}
+
+			$block['attrs'] = $attrs;
+			$changed        = true;
+		}
+
+		unset( $block );
+
+		return $changed;
+	}
+
+	/**
+	 * Block data without secret-type or unresolved values (by `_{name}` reference or `field_` key) and password hashes.
+	 *
+	 * @param array<mixed> $data  Block data, or a value nested in it.
+	 * @param int          $depth Value nesting depth.
+	 * @param array<mixed> $walk  Field types read, secret types, drops by reason.
+	 * @phpstan-param BlockWalk $walk
+	 * @return array<mixed>
+	 */
+	private static function without_secrets( array $data, int $depth, array &$walk ): array {
+		foreach ( $data as $key => $value ) {
+			$key       = (string) $key;
+			$reference = str_starts_with( $key, 'field_' ) ? $key : ( $data[ '_' . $key ] ?? null );
+			$type      = is_string( $reference ) && str_starts_with( $reference, 'field_' ) ? ( $walk['types'][ $reference ] ??= self::reference_type( $reference ) ) : null;
+
+			// A key that does not resolve ('') is unknown: not copied, as on the meta path.
+			$reason = match ( true ) {
+				null !== $type && isset( $walk['secret'][ $type ] ) => 'secret_type',
+				'' === $type                                        => 'unresolved',
+				HardExclusions::is_password_hash( $value )          => 'password_hash',
+				is_array( $value ) && $depth >= self::MAX_BLOCK_DEPTH => 'too_deep',
+				default                                             => '',
+			};
+
+			if ( '' !== $reason ) {
+				unset( $data[ $key ], $data[ '_' . $key ] );
+				$walk['dropped'][ $reason ] = ( $walk['dropped'][ $reason ] ?? 0 ) + 1;
+			} elseif ( is_array( $value ) ) {
+				$data[ $key ] = self::without_secrets( $value, $depth + 1, $walk );
+			}
+		}
+
+		return $data;
 	}
 
 	/**
@@ -659,7 +873,9 @@ final class PerfLocaleAcfFields {
 	/**
 	 * Expand another producer's row-0 templates against the post's container meta, one "_0_" level at a time.
 	 *
-	 * The (key|offset) dedup lets row 0, whose key equals the template, still advance to the inner level.
+	 * The (key|offset) dedup lets row 0, whose key equals the template, still advance to the inner level. A count is
+	 * clamped to the post's meta key count as in walk(); each key's rows at every level are distinct meta keys, so its
+	 * work stays within twice that (rows plus one empty pass per row) and the expansion stops there.
 	 *
 	 * @param array<int, string>  $keys      Meta keys queued for sync.
 	 * @param array<string, true> $templates Templates the ACF map owns (left to it).
@@ -667,13 +883,16 @@ final class PerfLocaleAcfFields {
 	 * @return array<int, string>
 	 */
 	private static function expand_foreign_rows( array $keys, array $templates, int $source_id ): array {
-		$out   = [];
-		$seen  = [];
-		$queue = [];
+		$out    = [];
+		$seen   = [];
+		$queue  = [];
+		$budget = count( (array) get_post_meta( $source_id ) );
+		$left   = 0;
 
 		foreach ( $keys as $key ) {
 			if ( ! isset( $templates[ $key ] ) && str_contains( $key, '_0_' ) ) {
 				$queue[] = [ $key, 0 ];
+				$left   += 2 * $budget + substr_count( $key, '_0_' ) + 1;
 			}
 		}
 
@@ -696,9 +915,13 @@ final class PerfLocaleAcfFields {
 			$prefix    = substr( $key, 0, $pos );
 			$suffix    = substr( $key, $pos + 3 );
 			$container = get_post_meta( $source_id, $prefix, true );
-			$count     = is_array( $container ) ? count( $container ) : (int) $container;
+			$count     = min( is_array( $container ) ? count( $container ) : (int) $container, $budget );
 
 			for ( $i = 0; $i < max( 1, $count ); $i++ ) {
+				if ( --$left < 0 ) {
+					break 2;
+				}
+
 				$candidate = $prefix . '_' . $i . '_' . $suffix;
 				$next_off  = strlen( $prefix ) + 1 + strlen( (string) $i ) + 1;
 

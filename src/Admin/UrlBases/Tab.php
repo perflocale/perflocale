@@ -15,6 +15,7 @@ use PerfLocale\Router\UrlBases\Publication;
 use PerfLocale\Router\UrlBases\Registry;
 use PerfLocale\Router\UrlBases\Validator;
 use PerfLocale\Router\UrlBases\Values;
+use PerfLocale\Util\Scalar;
 
 if ( ! defined( 'ABSPATH' ) ) {
 	exit;
@@ -47,6 +48,13 @@ final class Tab {
 	private const STATUSES = [ 'published', 'unchanged', 'busy', 'stale', 'lease_lost', 'read_failed', 'failed', 'too_large', 'notsaved', 'no_rules', 'truncated', 'forget_unconfirmed', 'unknown_key', 'forget_stale', 'forget_invalid', 'forget_too_many', 'forget_none' ];
 
 	/**
+	 * This render prints the suggestions as field values (`ub_fill=1`, the no-JS Fill).
+	 *
+	 * @var bool
+	 */
+	private bool $fill = false;
+
+	/**
 	 * Render the tab.
 	 *
 	 * @return void
@@ -54,7 +62,7 @@ final class Tab {
 	public function render(): void {
 		// The screen an operator opens after a restore: a marker beside restored values goes here at the latest.
 		Lifecycle::validate_none();
-		$this->render_page( Values::get(), Publication::dry_run(), self::languages() );
+		$this->render_page( Values::get(), Publication::dry_run( true ), self::languages() );
 	}
 
 	/**
@@ -69,6 +77,9 @@ final class Tab {
 	public function render_page( array $values, array $build, array $langs ): void {
 		$report = $build['report'];
 		$keys   = $report['keys'];
+
+		// phpcs:ignore WordPress.Security.NonceVerification.Recommended -- A display switch: this GET writes nothing.
+		$this->fill = isset( $_GET['ub_fill'] ) && is_string( $_GET['ub_fill'] ) && '1' === sanitize_key( wp_unslash( $_GET['ub_fill'] ) );
 
 		$this->notices( $keys, $langs );
 		?>
@@ -112,6 +123,7 @@ final class Tab {
 
 			<?php
 			$this->site_problems( $report );
+			$this->suggestions( $keys, $report, $values, $langs );
 
 			foreach ( $report['groups'] as $grp => $label ) {
 				$this->group( $grp, $label, $keys, $report, $values, $langs );
@@ -127,6 +139,77 @@ final class Tab {
 		<?php endif; ?>
 		<?php
 		$this->forget_form( self::kept_redirects( $keys, $report, $values, $langs ) );
+	}
+
+	/**
+	 * The suggestion a field offers (decoded), '' when none: an ok suggestion for an empty field that is neither derived
+	 * nor set by code.
+	 *
+	 * @param string   $key    Key.
+	 * @param KeyRow   $k      Reported key.
+	 * @param Report   $report Report.
+	 * @param ValueSet $values Values.
+	 * @param string   $slug   Language slug.
+	 * @return string
+	 */
+	private static function offer( string $key, array $k, array $report, array $values, string $slug ): string {
+		$cell = $report['suggest'][ $key ][ $slug ] ?? null;
+
+		if ( null === $cell || 'ok' !== $cell['status'] || $k['derived'] || 'undeclared' === $k['status'] || 'ok' === ( $report['code'][ $key ][ $slug ]['status'] ?? '' ) || '' !== ( $values['keys'][ $key ]['tr'][ $slug ] ?? '' ) ) {
+			return '';
+		}
+
+		return rawurldecode( $cell['value'] );
+	}
+
+	/**
+	 * The Fill button (a link: Save stays the form's only submit) and its script, or the no-JS notice, and where
+	 * suggestions come from.
+	 *
+	 * @param array<string, KeyRow> $keys   Reported keys.
+	 * @param Report                $report Report.
+	 * @param ValueSet              $values Values.
+	 * @param array<string, string> $langs  Slug => language name.
+	 * @return void
+	 */
+	private function suggestions( array $keys, array $report, array $values, array $langs ): void {
+		$count = 0;
+
+		foreach ( $keys as $key => $k ) {
+			foreach ( array_keys( $langs ) as $slug ) {
+				$count += '' !== self::offer( $key, $k, $report, $values, (string) $slug ) ? 1 : 0;
+			}
+		}
+
+		if ( 0 === $count && [] === array_intersect_key( $report['suggest_missing'] ?? [], $langs ) ) {
+			return;
+		}
+
+		$done = [ 0 => __( 'No empty fields left to fill.', 'perflocale' ) ];
+
+		for ( $n = 1; $n <= $count; $n++ ) {
+			/* translators: %d: number of fields */
+			$done[ $n ] = sprintf( _n( '%d field filled. Check it, then click Save Changes.', '%d fields filled. Check them, then click Save Changes.', $n, 'perflocale' ), $n );
+		}
+
+		if ( $count > 0 && ! $this->fill ) {
+			wp_enqueue_script( 'perflocale-ub-suggest', Scalar::str( constant( 'PERFLOCALE_URL' ) ) . 'assets/js/url-bases-suggest.js', [], Scalar::str( constant( 'PERFLOCALE_VERSION' ) ), true );
+		}
+		?>
+		<div class="perflocale-ub-suggest">
+			<?php if ( $count > 0 && $this->fill ) : ?>
+				<div class="notice notice-info inline"><p><?php echo esc_html__( 'Suggestions are filled in. Check them, then click Save Changes. Nothing is saved yet.', 'perflocale' ); ?></p></div>
+			<?php elseif ( $count > 0 ) : ?>
+				<p class="perflocale-ub-fill-row">
+					<a id="perflocale-ub-fill" class="button" href="<?php echo esc_url( admin_url( 'admin.php?page=perflocale-settings&tab=url-routing&subtab=url-bases&ub_fill=1' ) ); ?>" data-perflocale-done="<?php echo esc_attr( \PerfLocale\Admin\Assets::attr_json( $done ) ); ?>" data-perflocale-on-note="<?php echo esc_attr( __( 'Suggested words are filled in. Click Save Changes to use them.', 'perflocale' ) ); ?>" aria-describedby="perflocale-ub-fill-help"><?php echo esc_html__( 'Fill in suggestions', 'perflocale' ); ?></a>
+					<span id="perflocale-ub-fill-help" class="description"><?php echo esc_html__( 'The button fills only empty fields. Nothing is saved until you click Save Changes.', 'perflocale' ); ?></span>
+				</p>
+				<noscript><p class="description"><?php echo esc_html__( 'Without JavaScript the button reloads this page: changes you have not saved are lost.', 'perflocale' ); ?></p></noscript>
+				<p id="perflocale-ub-fill-status" role="status" aria-live="polite"></p>
+			<?php endif; ?>
+			<p class="description"><?php echo esc_html__( 'Suggested words come from each plugin\'s language pack. Install the pack for a language to get suggestions for it.', 'perflocale' ); ?></p>
+		</div>
+		<?php
 	}
 
 	/**
@@ -155,10 +238,10 @@ final class Tab {
 	}
 
 	/**
-	 * The redirects "Stop these redirects" ends, one row per redirect the runtime has: a key (a single/archive pair on one
-	 * base is one) and an old address, with every language whose history or off typed value it covers. `entries` are what
-	 * a tick forgets (Values::forget()); a row whose address another alias still needs (a current value, the registered
-	 * base) has `stop` false and the reason in `why`.
+	 * The redirects "Old addresses that still redirect" lists, one row per redirect the runtime has: a key (a
+	 * single/archive pair on one base is one) and an old address, with every language whose history or off typed value it
+	 * covers. `entries` are what its Stop redirecting button forgets (Values::forget()); a row whose address another alias
+	 * still needs (a current value, the registered base) has `stop` false and the reason in `why`.
 	 *
 	 * @param array<string, KeyRow> $keys   Reported keys.
 	 * @param Report                $report Report.
@@ -339,8 +422,8 @@ final class Tab {
 	}
 
 	/**
-	 * The form that stops the kept redirects: one unticked checkbox per row that can be stopped (its id), the reason on a
-	 * row that cannot, "Select All" shown by admin-settings.js, and a required confirmation. Nothing when none.
+	 * The folded list of kept redirects: one Stop redirecting button per row that can be stopped (admin-settings.js asks
+	 * to confirm, naming the address), the reason on a row that cannot. Without the script the server asks (`ub-confirm`).
 	 *
 	 * @param list<KeptRow> $kept Kept redirects.
 	 * @return void
@@ -349,63 +432,98 @@ final class Tab {
 		if ( [] === $kept ) {
 			return;
 		}
+
+		// phpcs:disable WordPress.Security.NonceVerification.Recommended -- Read-only flash arguments of the save redirect.
+		$status = isset( $_GET['ub-status'] ) && is_string( $_GET['ub-status'] ) ? sanitize_key( wp_unslash( $_GET['ub-status'] ) ) : '';
+		// An entry is a norm-form value (sanitize_text_field() would strip its %xx): it only selects a listed row.
+		$asked = isset( $_GET['ub-confirm'] ) && is_string( $_GET['ub-confirm'] ) ? wp_unslash( $_GET['ub-confirm'] ) : ''; // phpcs:ignore WordPress.Security.ValidatedSanitizedInput.InputNotSanitized
+		// phpcs:enable
+
+		$confirm = null;
+
+		foreach ( $kept as $row ) {
+			if ( $row['stop'] && '' !== $asked && $row['entry'] === $asked ) {
+				$confirm = $row;
+			}
+		}
+
+		$open = null !== $confirm || str_starts_with( $status, 'forget_' ) || 'notsaved' === $status || isset( $_GET['ub-stopped'] ); // phpcs:ignore WordPress.Security.NonceVerification.Recommended -- Read-only flash argument.
 		?>
-		<h2><?php echo esc_html__( 'Stop redirecting old addresses', 'perflocale' ); ?></h2>
-		<form method="post" action="<?php echo esc_url( admin_url( 'admin-post.php' ) ); ?>">
-			<?php wp_nonce_field( self::ACTION ); ?>
-			<input type="hidden" name="action" value="<?php echo esc_attr( self::ACTION ); ?>">
-			<input type="hidden" name="ub_forget" value="1">
-			<p class="description"><?php echo esc_html__( 'When you change a translated base, its old address keeps redirecting to the new one, so saved links and search results keep working. Stop these redirects only when you no longer need them, for example to use the old word for something else. The old addresses then show "not found".', 'perflocale' ); ?></p>
-			<div class="perflocale-table-responsive perflocale-ub-table-wrap">
-			<table class="widefat striped perflocale-ub-kept">
-				<caption class="screen-reader-text"><?php echo esc_html__( 'Old addresses that redirect', 'perflocale' ); ?></caption>
-				<thead>
-					<tr>
-						<th scope="col" class="check-column">
-							<span class="screen-reader-text"><?php echo esc_html__( 'Stop redirect', 'perflocale' ); ?></span>
-							<span class="perflocale-ub-forget-all" hidden>
-								<label class="screen-reader-text" for="perflocale-ub-forget-all"><?php echo esc_html__( 'Select All', 'perflocale' ); ?></label>
-								<input type="checkbox" id="perflocale-ub-forget-all">
-							</span>
-						</th>
-						<th scope="col"><?php echo esc_html__( 'Base', 'perflocale' ); ?></th>
-						<th scope="col"><?php echo esc_html__( 'Language', 'perflocale' ); ?></th>
-						<th scope="col"><?php echo esc_html__( 'Old address', 'perflocale' ); ?></th>
-						<th scope="col"><?php echo esc_html__( 'Redirects to', 'perflocale' ); ?></th>
-					</tr>
-				</thead>
-				<tbody>
-					<?php foreach ( $kept as $i => $row ) : ?>
+		<details class="perflocale-ub-kept-list"<?php echo $open ? ' open' : ''; ?>>
+			<summary>
+				<?php
+				/* translators: %d: number of old addresses */
+				echo esc_html( sprintf( __( 'Old addresses that still redirect (%d)', 'perflocale' ), count( $kept ) ) );
+				?>
+			</summary>
+			<p class="description"><?php echo esc_html__( 'When you change a translated base, its old address keeps redirecting to the new one, so saved links and search results keep working. Stop a redirect only when you no longer need it, for example to use the old word for something else. The old address then shows "not found".', 'perflocale' ); ?></p>
+			<?php if ( null !== $confirm ) : ?>
+				<div class="notice notice-warning inline">
+					<form method="post" action="<?php echo esc_url( admin_url( 'admin-post.php' ) ); ?>">
+						<?php wp_nonce_field( self::ACTION ); ?>
+						<input type="hidden" name="action" value="<?php echo esc_attr( self::ACTION ); ?>">
+						<input type="hidden" name="ub_forget" value="1">
+						<input type="hidden" name="ub_forget_entries[]" value="<?php echo esc_attr( $confirm['entry'] ); ?>">
+						<input type="hidden" name="ub_forget_confirm" value="1">
+						<p><?php echo esc_html( self::stop_question( $confirm ) ); ?></p>
+						<p>
+							<button type="submit" class="button"><?php echo esc_html__( 'Stop redirecting', 'perflocale' ); ?></button>
+							<a class="button-link" href="<?php echo esc_url( admin_url( 'admin.php?page=perflocale-settings&tab=url-routing&subtab=url-bases' ) ); ?>"><?php echo esc_html__( 'Cancel', 'perflocale' ); ?></a>
+						</p>
+					</form>
+				</div>
+			<?php endif; ?>
+			<form method="post" action="<?php echo esc_url( admin_url( 'admin-post.php' ) ); ?>">
+				<?php wp_nonce_field( self::ACTION ); ?>
+				<input type="hidden" name="action" value="<?php echo esc_attr( self::ACTION ); ?>">
+				<input type="hidden" name="ub_forget" value="1">
+				<div class="perflocale-table-responsive perflocale-ub-table-wrap">
+				<table class="widefat striped perflocale-ub-kept">
+					<caption class="screen-reader-text"><?php echo esc_html__( 'Old addresses that redirect', 'perflocale' ); ?></caption>
+					<thead>
 						<tr>
-							<td class="check-column">
-								<?php if ( $row['stop'] ) : ?>
-									<input type="checkbox" id="<?php echo esc_attr( 'perflocale-ub-forget-' . $i ); ?>" name="ub_forget_entries[]" value="<?php echo esc_attr( $row['entry'] ); ?>">
-									<label class="screen-reader-text" for="<?php echo esc_attr( 'perflocale-ub-forget-' . $i ); ?>">
-										<?php
-										/* translators: 1: URL base label, 2: language names, 3: old address, e.g. "/produkt/" */
-										echo esc_html( sprintf( __( '%1$s, %2$s: %3$s', 'perflocale' ), $row['label'], $row['lang'], $row['from'] ) );
-										?>
-									</label>
-								<?php endif; ?>
-							</td>
-							<td><?php echo esc_html( $row['label'] ); ?></td>
-							<td><?php echo esc_html( $row['lang'] ); ?></td>
-							<td><code><?php echo esc_html( $row['from'] ); ?></code></td>
-							<td><code><?php echo esc_html( $row['to'] ); ?></code><?php if ( ! $row['stop'] ) : ?><p class="description"><?php echo esc_html( $row['why'] ); ?></p><?php endif; ?></td>
+							<th scope="col"><?php echo esc_html__( 'Base', 'perflocale' ); ?></th>
+							<th scope="col"><?php echo esc_html__( 'Language', 'perflocale' ); ?></th>
+							<th scope="col"><?php echo esc_html__( 'Old address', 'perflocale' ); ?></th>
+							<th scope="col"><?php echo esc_html__( 'Redirects to', 'perflocale' ); ?></th>
+							<th scope="col"><span class="screen-reader-text"><?php echo esc_html__( 'Action', 'perflocale' ); ?></span></th>
 						</tr>
-					<?php endforeach; ?>
-				</tbody>
-			</table>
-			</div>
-			<p>
-				<label>
-					<input type="checkbox" name="ub_forget_confirm" value="1">
-					<?php echo esc_html__( 'Yes, these old addresses may show "not found" from now on', 'perflocale' ); ?>
-				</label>
-			</p>
-			<p class="submit"><button type="submit" class="button"><?php echo esc_html__( 'Stop these redirects', 'perflocale' ); ?></button></p>
-		</form>
+					</thead>
+					<tbody>
+						<?php foreach ( $kept as $row ) : ?>
+							<tr>
+								<td><?php echo esc_html( $row['label'] ); ?></td>
+								<td><?php echo esc_html( $row['lang'] ); ?></td>
+								<td><code><?php echo esc_html( $row['from'] ); ?></code></td>
+								<td><code><?php echo esc_html( $row['to'] ); ?></code><?php if ( ! $row['stop'] ) : ?><p class="description"><?php echo esc_html( $row['why'] ); ?></p><?php endif; ?></td>
+								<td class="perflocale-ub-kept-action">
+									<?php
+									if ( $row['stop'] ) :
+										/* translators: 1: old address, e.g. "/laden/", 2: URL base label, 3: language names */
+										$stop_label = sprintf( __( 'Stop redirecting %1$s (%2$s, %3$s)', 'perflocale' ), $row['from'], $row['label'], $row['lang'] );
+										?>
+										<button type="submit" class="button" name="ub_forget_entries[]" value="<?php echo esc_attr( $row['entry'] ); ?>" aria-label="<?php echo esc_attr( $stop_label ); ?>" data-perflocale-confirm="<?php echo esc_attr( self::stop_question( $row ) ); ?>"><?php echo esc_html__( 'Stop redirecting', 'perflocale' ); ?></button>
+									<?php endif; ?>
+								</td>
+							</tr>
+						<?php endforeach; ?>
+					</tbody>
+				</table>
+				</div>
+			</form>
+		</details>
 		<?php
+	}
+
+	/**
+	 * The question that confirms stopping one row.
+	 *
+	 * @param KeptRow $row Kept redirect.
+	 * @return string
+	 */
+	private static function stop_question( array $row ): string {
+		/* translators: 1: old address, e.g. "/laden/", 2: URL base label, 3: language names */
+		return sprintf( __( 'Stop redirecting %1$s (%2$s, %3$s)? This old address then shows "not found".', 'perflocale' ), $row['from'], $row['label'], $row['lang'] );
 	}
 
 	/**
@@ -427,7 +545,12 @@ final class Tab {
 		}
 		?>
 		<h2><?php echo esc_html( $label ); ?></h2>
-		<?php if ( 'core' !== $grp ) : ?>
+		<?php
+		// Core's words come from the WordPress translation, not from a plugin's.
+		$pack = 'core' === $grp ? 'WordPress' : $label;
+
+		if ( 'core' !== $grp ) :
+			?>
 			<input type="hidden" name="ub[rendered_groups][]" value="<?php echo esc_attr( $grp ); ?>">
 			<p>
 				<label>
@@ -446,7 +569,24 @@ final class Tab {
 					<th scope="col"><?php echo esc_html__( 'Base', 'perflocale' ); ?></th>
 					<th scope="col"><?php echo esc_html__( 'On', 'perflocale' ); ?></th>
 					<?php foreach ( $langs as $slug => $name ) : ?>
-						<th scope="col"><?php echo esc_html( $name ); ?> <code><?php echo esc_html( $slug ); ?></code></th>
+						<th scope="col">
+							<?php echo esc_html( $name ); ?> <code><?php echo esc_html( $slug ); ?></code>
+							<?php
+							$locale = $report['suggest_missing'][ $slug ][ $grp ] ?? '';
+
+							if ( '' !== $locale ) :
+								/* translators: 1: plugin name, e.g. "WooCommerce", 2: locale code, e.g. "fr_FR" */
+								$tip = sprintf( __( 'The %1$s translation (%2$s) is not installed, so this language has no suggestions. Install it on Dashboard > Updates. If it is not listed there, the Languages page says what is missing.', 'perflocale' ), $pack, $locale );
+								?>
+								<span class="perflocale-ub-nopack" title="<?php echo esc_attr( $tip ); ?>">
+									<?php
+									/* translators: %s: plugin name, e.g. "WooCommerce" */
+									echo esc_html( sprintf( __( 'no %s language pack', 'perflocale' ), $pack ) );
+									?>
+									<span class="screen-reader-text"><?php echo esc_html( $tip ); ?></span>
+								</span>
+							<?php endif; ?>
+						</th>
 					<?php endforeach; ?>
 				</tr>
 			</thead>
@@ -496,6 +636,16 @@ final class Tab {
 						?>
 					</p>
 				<?php endif; ?>
+				<?php foreach ( 'ok' === $k['status'] ? $history['*'] ?? [] : [] as $h ) : ?>
+					<?php if ( 'ok' === $h['status'] && isset( $h['clash'] ) ) : ?>
+						<p class="description">
+							<?php
+							/* translators: 1: old base, e.g. "/produkt/", 2: what shares its address */
+							echo esc_html( sprintf( __( 'Old base %1$s: %2$s', 'perflocale' ), '/' . rawurldecode( $h['value'] ) . '/', Validator::clash_text( $h['clash']['reason'], $h['clash']['detail'], false ) ) );
+							?>
+						</p>
+					<?php endif; ?>
+				<?php endforeach; ?>
 			</td>
 			<td>
 				<label class="screen-reader-text" for="<?php echo esc_attr( $id . '-on' ); ?>">
@@ -529,13 +679,48 @@ final class Tab {
 							</p>
 						<?php endif; ?>
 					<?php else : ?>
+						<?php
+						$offer = self::offer( $key, $k, $report, $values, (string) $slug );
+						$sugg  = '' === $value ? $report['suggest'][ $key ][ $slug ] ?? null : null;
+						?>
 						<label class="screen-reader-text" for="<?php echo esc_attr( $field ); ?>">
 							<?php
 							/* translators: 1: URL base label, 2: language name */
 							echo esc_html( sprintf( __( '%1$s base in %2$s', 'perflocale' ), $k['label'], $name ) );
 							?>
 						</label>
-						<input type="text" class="regular-text" id="<?php echo esc_attr( $field ); ?>" name="ub[keys][<?php echo esc_attr( $key ); ?>][tr][<?php echo esc_attr( $slug ); ?>]" value="<?php echo esc_attr( rawurldecode( $value ) ); ?>" placeholder="<?php echo esc_attr( $k['registered'] ); ?>">
+						<?php if ( '' === $offer ) : ?>
+							<input type="text" class="regular-text" id="<?php echo esc_attr( $field ); ?>" name="ub[keys][<?php echo esc_attr( $key ); ?>][tr][<?php echo esc_attr( $slug ); ?>]" value="<?php echo esc_attr( rawurldecode( $value ) ); ?>">
+						<?php else : ?>
+							<input type="text" class="regular-text perflocale-ub-suggested" id="<?php echo esc_attr( $field ); ?>" name="ub[keys][<?php echo esc_attr( $key ); ?>][tr][<?php echo esc_attr( $slug ); ?>]" value="<?php echo esc_attr( $this->fill ? $offer : '' ); ?>" placeholder="<?php echo esc_attr( $offer ); ?>" data-perflocale-suggest="<?php echo esc_attr( $offer ); ?>" aria-describedby="<?php echo esc_attr( $field . '-suggest' ); ?>">
+							<?php // Shown while the field is empty; screen readers get the description below instead. ?>
+							<span class="perflocale-ub-suggest-mark" aria-hidden="true"><?php echo esc_html__( 'Suggested', 'perflocale' ); ?></span>
+							<span id="<?php echo esc_attr( $field . '-suggest' ); ?>" class="screen-reader-text">
+								<?php
+								echo esc_html(
+									'code' === ( $sugg['from'] ?? '' )
+										/* translators: %s: suggested base, e.g. "produkt" */
+										? sprintf( __( 'Suggestion set by code: %s. Not used until you save it.', 'perflocale' ), $offer )
+										/* translators: 1: plugin name, e.g. "WooCommerce", 2: suggested base, e.g. "produkt" */
+										: sprintf( __( 'Suggestion from %1$s: %2$s. Not used until you save it.', 'perflocale' ), 'core' === $k['grp'] ? 'WordPress' : ( $report['groups'][ $k['grp'] ] ?? $k['grp'] ), $offer )
+								);
+								?>
+							</span>
+						<?php endif; ?>
+						<?php if ( 'refused' === ( $sugg['status'] ?? '' ) ) : ?>
+							<p class="description">
+								<?php
+								$why = Validator::reason_text( $sugg['reason'], $sugg['detail'] );
+								echo esc_html(
+									'code' === $sugg['from'] && '' === $sugg['value']
+										/* translators: %s: reason */
+										? sprintf( __( 'Suggestion set by code is not used: %s.', 'perflocale' ), $why )
+										/* translators: 1: suggested base, 2: reason */
+										: sprintf( __( 'Suggestion "%1$s" is not offered: %2$s.', 'perflocale' ), rawurldecode( $sugg['value'] ), $why )
+								);
+								?>
+							</p>
+						<?php endif; ?>
 					<?php endif; ?>
 					<?php if ( 'refused' === ( $code['status'] ?? '' ) ) : ?>
 						<p class="description">
@@ -556,8 +741,11 @@ final class Tab {
 							<?php
 							/* translators: %s: reason, e.g. "a published page uses the address \"produkte\"" */
 							echo esc_html( sprintf( __( 'Not in use: %s.', 'perflocale' ), Validator::reason_text( $cell['reason'], $cell['detail'] ) ) );
+							echo isset( $cell['was_live'] ) ? ' ' . esc_html( Validator::lost_text() ) : '';
 							?>
 						</p>
+					<?php elseif ( 'ok' === $k['status'] && null !== $cell && 'ok' === $cell['status'] && isset( $cell['clash'] ) ) : ?>
+						<p class="description"><?php echo esc_html( Validator::clash_text( $cell['clash']['reason'], $cell['clash']['detail'], $k['bare'] ) ); ?></p>
 					<?php endif; ?>
 					<?php
 					$old = [];
@@ -575,6 +763,16 @@ final class Tab {
 							?>
 						</p>
 					<?php endif; ?>
+					<?php foreach ( 'ok' === $k['status'] ? $history[ $slug ] ?? [] : [] as $h ) : ?>
+						<?php if ( 'ok' === $h['status'] && isset( $h['clash'] ) ) : ?>
+							<p class="description">
+								<?php
+								/* translators: 1: old address, e.g. "/produkt/", 2: what shares its address */
+								echo esc_html( sprintf( __( 'Old %1$s: %2$s', 'perflocale' ), '/' . rawurldecode( $h['value'] ) . '/', Validator::clash_text( $h['clash']['reason'], $h['clash']['detail'], false ) ) );
+								?>
+							</p>
+						<?php endif; ?>
+					<?php endforeach; ?>
 				</td>
 			<?php endforeach; ?>
 		</tr>
@@ -648,8 +846,8 @@ final class Tab {
 			'no_rules'   => [ 'warning', __( 'URL bases saved. WordPress has no rewrite rules stored right now: the previous bases stay in use until Settings > Permalinks is saved.', 'perflocale' ) ],
 			/* translators: %d: the PHP max_input_vars setting */
 			'truncated'  => [ 'error', sprintf( __( 'URL bases not saved: the server dropped the end of the form (PHP max_input_vars is %d). Raise max_input_vars and save again.', 'perflocale' ), (int) ini_get( 'max_input_vars' ) ) ],
-			'forget_unconfirmed' => [ 'warning', __( 'Redirects not stopped: tick the confirmation first.', 'perflocale' ) ],
-			'forget_none'        => [ 'warning', __( 'Redirects not stopped: tick the addresses to stop first.', 'perflocale' ) ],
+			'forget_unconfirmed' => [ 'warning', __( 'Redirect not stopped yet: confirm it under "Old addresses that still redirect" below.', 'perflocale' ) ],
+			'forget_none'        => [ 'warning', __( 'Redirects not stopped: no address was chosen. Click Stop redirecting next to the address.', 'perflocale' ) ],
 			'unknown_key' => [ 'error', __( 'Redirects not stopped: that URL base does not exist on this site.', 'perflocale' ) ],
 			'forget_stale' => [ 'warning', __( 'Redirects not stopped: the list changed since this page loaded. Check the list and try again.', 'perflocale' ) ],
 			'forget_invalid' => [ 'error', __( 'Redirects not stopped: one address could not be read. Reload the page and try again.', 'perflocale' ) ],
@@ -667,12 +865,23 @@ final class Tab {
 
 			if ( 'cap_provenance' === $parts[2] ) {
 				/* translators: 1: URL base label, e.g. "Product", 2: language name, 3: number of addresses, 4: key, e.g. "pt:product" */
-				$lines[] = sprintf( __( 'Not saved: the %1$s base in %2$s already has %3$d addresses that were in use (the current one and old ones). Stop redirecting the old ones you no longer need under "Stop redirecting old addresses" below (or with wp perflocale url-bases forget %4$s), then save again.', 'perflocale' ), $keys[ $parts[0] ]['label'], $langs[ $parts[1] ] ?? $parts[1], Values::PUB_CAP, $parts[0] );
+				$lines[] = sprintf( __( 'Not saved: the %1$s base in %2$s already has %3$d addresses that were in use (the current one and old ones). Stop redirecting the old ones you no longer need under "Old addresses that still redirect" below (or with wp perflocale url-bases forget %4$s), then save again.', 'perflocale' ), $keys[ $parts[0] ]['label'], $langs[ $parts[1] ] ?? $parts[1], Values::PUB_CAP, $parts[0] );
 				continue;
 			}
 
 			/* translators: 1: URL base label, 2: language name, 3: reason */
 			$lines[] = sprintf( __( 'Not saved: %1$s in %2$s - %3$s.', 'perflocale' ), $keys[ $parts[0] ]['label'], $langs[ $parts[1] ] ?? $parts[1], Validator::reason_text( sanitize_key( $parts[2] ) ) );
+		}
+
+		// phpcs:ignore WordPress.Security.NonceVerification.Recommended, WordPress.Security.ValidatedSanitizedInput.InputNotSanitized -- Read-only flash argument, shown only as a norm-form address (Values::is_address()).
+		$stopped = isset( $_GET['ub-stopped'] ) && is_string( $_GET['ub-stopped'] ) ? wp_unslash( $_GET['ub-stopped'] ) : '';
+
+		// Plain path characters only: a crafted link cannot put other text in the notice.
+		if ( 1 === preg_match( '#^[a-z0-9%._~-]+(?:/[a-z0-9%._~-]+)*$#', $stopped ) && Values::is_address( $stopped ) ) {
+			/* translators: %s: old address, e.g. "/laden/" */
+			$text                  = sprintf( __( '%s no longer redirects.', 'perflocale' ), '/' . rawurldecode( $stopped ) . '/' );
+			$texts['published'][1] = $text;
+			$texts['unchanged'][1] = $text;
 		}
 
 		// A save that refused a value never reads as plain success.
@@ -730,8 +939,7 @@ final class Tab {
 			$slug = Typed::str( $row['slug'] ?? null );
 
 			if ( '' !== $slug && empty( $row['is_default'] ) ) {
-				$name         = Typed::str( $row['native_name'] ?? null );
-				$out[ $slug ] = '' !== $name ? $name : ( '' !== Typed::str( $row['name'] ?? null ) ? Typed::str( $row['name'] ) : $slug );
+				$out[ $slug ] = \PerfLocale\Admin\LanguageLabel::get( $lang );
 			}
 		}
 
@@ -784,13 +992,26 @@ final class Tab {
 			$args['ub-refused'] = implode( ',', array_slice( $result['refused'], 0, self::MAX_REFUSED ) );
 		}
 
+		// One row's Stop redirecting: the notice names its address; unconfirmed (no script), the tab asks for it.
+		$posted = ! empty( $_POST['ub_forget'] ) && isset( $_POST['ub_forget_entries'] ) ? Typed::strs( wp_unslash( $_POST['ub_forget_entries'] ) ) : []; // phpcs:ignore WordPress.Security.ValidatedSanitizedInput.InputNotSanitized -- Norm-form entries, validated by Values::entry()/row().
+
+		if ( 1 === count( $posted ) ) {
+			$segs = Values::entry( $posted[0] )[2] ?? Values::row( $posted[0] )[1] ?? '';
+
+			if ( 'forget_unconfirmed' === $result['status'] ) {
+				$args['ub-confirm'] = $posted[0];
+			} elseif ( '' !== $segs && in_array( $result['status'], [ 'published', 'unchanged' ], true ) ) {
+				$args['ub-stopped'] = $segs;
+			}
+		}
+
 		wp_safe_redirect( add_query_arg( array_map( 'rawurlencode', $args ), admin_url( 'admin.php' ) ) );
 		exit;
 	}
 
 	/**
-	 * One posted form (unslashed): the settings form, or the forget form, which needs a ticked row and its confirmation
-	 * and forgets only the ticked entries it listed.
+	 * One posted form (unslashed): the settings form, or a Stop redirecting post, which needs its row and its
+	 * confirmation and forgets only the posted entries it listed.
 	 *
 	 * @param array<string, mixed> $post Posted fields.
 	 * @return array{status: string, refused: list<string>}

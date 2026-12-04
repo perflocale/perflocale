@@ -10,6 +10,7 @@ declare( strict_types=1 );
 namespace PerfLocale\Router\UrlBases\Providers;
 
 use PerfLocale\Contract\UrlBasesProvider;
+use PerfLocale\Contract\UrlBasesSuggestions;
 
 if ( ! defined( 'ABSPATH' ) ) {
 	exit;
@@ -20,7 +21,7 @@ if ( ! defined( 'ABSPATH' ) ) {
  *
  * @internal
  */
-final class Core implements UrlBasesProvider {
+final class Core implements UrlBasesProvider, UrlBasesSuggestions {
 
 	/**
 	 * Post types whose single URL has no base of its own.
@@ -81,6 +82,29 @@ final class Core implements UrlBasesProvider {
 		}
 
 		return $keys;
+	}
+
+	/**
+	 * Category and tag: WordPress has no slug string for them, so their display names (class-wp-taxonomy.php) are read;
+	 * suggested only while the base is still "category" / "tag".
+	 *
+	 * @return array<string, array{domain: string, text: string, context?: string}>
+	 */
+	public function sources(): array {
+		$all = [
+			'tx:category' => [
+				'domain'  => 'default',
+				'text'    => 'Category',
+				'context' => 'taxonomy singular name',
+			],
+			'tx:post_tag' => [
+				'domain'  => 'default',
+				'text'    => 'Tag',
+				'context' => 'taxonomy singular name',
+			],
+		];
+
+		return array_intersect_key( $all, $this->keys() );
 	}
 
 	/**

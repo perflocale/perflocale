@@ -872,9 +872,9 @@ final class PoSync {
 	 * @param string        $path      Input PO path.
 	 * @param string        $lang_slug Target language slug.
 	 * @param bool          $replace   Delete this language's string translations first (sources and other languages kept).
-	 * @param callable|null $sanitize  Applied to every non-empty value of an importable entry before it writes; returns
-	 *                                 what to store. Null stores the file's bytes (WP-CLI); the admin upload passes one
-	 *                                 for users without `unfiltered_html`.
+	 * @param callable|null $sanitize  Called ( value, the row's original ) for every non-empty value of an importable entry
+	 *                                 before it writes; returns what to store. Null stores the file's bytes (WP-CLI); the
+	 *                                 admin upload passes one for users without `unfiltered_html`.
 	 * @param string[]      $exclude_domains Domains skipped and counted in `restricted` (the user may not see them); a
 	 *                                 replace wipes and reloads the visible domains only.
 	 * @return array{
@@ -1639,19 +1639,19 @@ final class PoSync {
 	 * CLDR category).
 	 *
 	 * @param array<int, array{original: string, context: string, translation: string, extra_forms?: array<int, string>}> $forms    Output of {@see self::entry_to_forms()}.
-	 * @param callable                                                                                                    $sanitize Maps a non-empty value to the string to store.
+	 * @param callable                                                                                                    $sanitize Maps ( non-empty value, original ) to the string to store.
 	 * @return array{0: array<int, array{original: string, context: string, translation: string, extra_forms?: array<int, string>}>, 1: bool}
 	 *         The sanitized forms, and whether any value changed.
 	 */
 	private static function sanitize_forms( array $forms, callable $sanitize ): array {
 		$altered = false;
 
-		$apply = static function ( string $value ) use ( $sanitize, &$altered ): string {
+		$apply = static function ( string $value, string $original ) use ( $sanitize, &$altered ): string {
 			if ( $value === '' ) {
 				return '';
 			}
 
-			$clean = self::apply_sanitizer( $sanitize, $value );
+			$clean = self::apply_sanitizer( $sanitize, $value, $original );
 
 			if ( $clean !== $value ) {
 				$altered = true;
@@ -1661,10 +1661,10 @@ final class PoSync {
 		};
 
 		foreach ( $forms as $i => $form ) {
-			$forms[ $i ]['translation'] = $apply( $form['translation'] );
+			$forms[ $i ]['translation'] = $apply( $form['translation'], $form['original'] );
 
 			if ( isset( $form['extra_forms'] ) ) {
-				$forms[ $i ]['extra_forms'] = array_map( $apply, $form['extra_forms'] );
+				$forms[ $i ]['extra_forms'] = array_map( static fn( string $extra ): string => $apply( $extra, $form['original'] ), $form['extra_forms'] );
 			}
 		}
 
@@ -1676,10 +1676,11 @@ final class PoSync {
 	 *
 	 * @param callable $sanitize Import sanitizer.
 	 * @param string   $value    Non-empty translated value.
+	 * @param string   $original The row's original.
 	 * @return string
 	 */
-	private static function apply_sanitizer( callable $sanitize, string $value ): string {
-		$clean = $sanitize( $value );
+	private static function apply_sanitizer( callable $sanitize, string $value, string $original ): string {
+		$clean = $sanitize( $value, $original );
 
 		return is_scalar( $clean ) ? (string) $clean : '';
 	}

@@ -632,7 +632,7 @@ final class StockDriftFlag {
 		$result['status']      = 'recommended';
 		$result['label']       = __( 'Stock differences suspected: run Check stock', 'perflocale' );
 		$result['description'] = '<p>' . esc_html( $text ) . '</p><p>' . esc_html__( 'Check stock lists the copies that differ and refreshes stale stock statuses; Align sets the stock to the default language.', 'perflocale' ) . '</p>';
-		$result['actions']     = '<p><a href="' . esc_url( admin_url( 'admin.php?page=perflocale-settings&tab=addons&subtab=woocommerce' ) ) . '">' . esc_html__( 'Check stock', 'perflocale' ) . '</a></p>';
+		$result['actions']     = '<p><a href="' . esc_url( admin_url( 'admin.php?page=perflocale-settings&tab=integrations&subtab=woocommerce' ) ) . '">' . esc_html__( 'Check stock', 'perflocale' ) . '</a></p>';
 
 		return $result;
 	}

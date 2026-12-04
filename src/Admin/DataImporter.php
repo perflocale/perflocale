@@ -88,6 +88,16 @@ final class DataImporter {
 	private const CONFIGURATION_KEYS = [ 'settings', 'addon_settings', 'disabled_addons', 'roles' ];
 
 	/**
+	 * Free-text columns a NUL byte can reach on a real site (scanned code, REST and PO writes): imported byte-exact, as
+	 * exported. A NUL anywhere else (names, slugs, keys, settings) still refuses the file.
+	 */
+	private const NUL_TEXT = [
+		'languages'           => [ 'name', 'native_name' ],
+		'strings'             => [ 'original', 'context' ],
+		'string_translations' => [ 'translation' ],
+	];
+
+	/**
 	 * First version whose exports always record the site address and fingerprint every id-keyed row whose object exists;
 	 * a file from it on lacking either is treated as from another site (import_from()).
 	 */
@@ -1577,6 +1587,40 @@ final class DataImporter {
 				$result['notes'][]       = self::kept_settings_notice( $kept );
 			}
 
+			// Server paths: applied only for a user who may set them, and only when they pass this server's file checks.
+			$paths = [];
+
+			foreach ( DataRegistry::settings_of_class( 'server_specific' ) as $key ) {
+				if ( ! array_key_exists( $key, $incoming ) ) {
+					continue;
+				}
+
+				$value = $incoming[ $key ];
+				unset( $incoming[ $key ] );
+
+				$problem = 'not_text';
+
+				// Before the equality check: same_setting_value() reads [] and false as this site's value.
+				if ( is_string( $value ) ) {
+					// This site's own value: nothing to apply.
+					if ( self::same_setting_value( $value, $settings instanceof \PerfLocale\Settings ? $settings->get( $key ) : null ) ) {
+						continue;
+					}
+
+					[ $problem, $stored ] = '' === trim( $value ) ? [ 'empty', '' ] : self::server_path_problem( $key, $value );
+
+					if ( '' === $problem ) {
+						$incoming[ $key ] = $stored;
+						$paths[ $key ]    = [ $value, $stored ];
+						continue;
+					}
+				}
+
+				$this->note_skip( 'server_specific' );
+				++$result['skipped'];
+				$result['notes'][] = self::server_path_notice( $key, is_string( $value ) ? $value : '', $problem );
+			}
+
 			// The settings screen's rule: a new agency URL must be https; this site's own value stays, http or not.
 			// Settings::update() judges it again against the row it locks.
 			$http_refused = array_key_exists( 'mt_agency_url', $incoming ) && \PerfLocale\Util\OutboundUrl::refuses_new_plain_http( $incoming['mt_agency_url'], $settings instanceof \PerfLocale\Settings ? $settings->get( 'mt_agency_url' ) : null );
@@ -1592,12 +1636,35 @@ final class DataImporter {
 				$saved        = $settings->update( $incoming ) || \PerfLocale\Settings::last_update_was_noop();
 				$http_refused = $http_refused || ( $saved && array_key_exists( 'mt_agency_url', $incoming ) && \PerfLocale\Util\OutboundUrl::refused_plain_http() );
 
+				// The file turned Content ReSync on: say whether its starting points were queued.
+				if ( class_exists( \PerfLocale\Resync\StartPoints::class, false ) && '' !== \PerfLocale\Resync\StartPoints::last() ) {
+					$result['notes'][] = \PerfLocale\Resync\StartPoints::text( \PerfLocale\Resync\StartPoints::last() );
+				}
+
+				// A server path the locked write checked again and left out (its file changed) is named.
+				foreach ( $paths as $key => [ $value, $stored ] ) {
+					$late = \PerfLocale\Router\Geo\GeoFileCheck::refused( $stored );
+
+					if ( '' !== $late ) {
+						$this->note_skip( 'server_specific' );
+						++$result['skipped'];
+						$result['notes'][] = self::server_path_notice( $key, $value, $late );
+					}
+				}
+
 				// A provider address the update refused (multisite, key from outside the database, not a super admin) is named.
 				$refused = $saved ? \PerfLocale\Settings::last_update_refused_addresses() : [];
 
 				if ( [] !== $refused ) {
 					$result['refused_addresses'] = $refused;
 					$result['address_notice']    = self::refused_address_notice( $refused );
+				}
+
+				// URL mode and language domains the locked write's host check left out (the rest was saved).
+				$why = $saved ? \PerfLocale\Util\SettingsWriter::last_domain_refusal() : [];
+
+				if ( [] !== $why ) {
+					$result['notes'][] = self::domain_refusal_note( $why );
 				}
 			}
 
@@ -1685,10 +1752,11 @@ final class DataImporter {
 			return [];
 		}
 
-		// The keys apply_configuration() stores: known, not secret, not kept as this site has them, not overridden.
+		// The keys apply_configuration() stores: known, not secret, not kept as this site has them, not overridden; server
+		// paths are judged one by one there and never stored unless they are text.
 		$settings = \PerfLocale\Plugin::get_instance()->get( 'settings' );
 		$defaults = method_exists( $settings, 'get_defaults' ) ? Typed::map( $settings->get_defaults() ) : [];
-		$applied  = array_diff_key( self::applicable_settings( $data['settings'], array_keys( $defaults ) ), array_flip( self::kept_setting_keys() ) );
+		$applied  = array_diff_key( self::applicable_settings( $data['settings'], array_keys( $defaults ) ), array_flip( array_merge( self::kept_setting_keys(), DataRegistry::settings_of_class( 'server_specific' ) ) ) );
 		$keys     = [];
 
 		foreach ( $applied as $key => $value ) {
@@ -1710,13 +1778,14 @@ final class DataImporter {
 	 * @return array<int, string>
 	 */
 	public static function kept_setting_keys(): array {
-		$defaults = [ 'language_domains', 'mt_libre_url', 'mt_agency_url', 'mt_agency_batch', 'mt_agency_max_chars', 'delete_data_on_uninstall', 'background_paused' ];
+		$defaults = DataRegistry::settings_of_class( 'site_specific' );
 
 		/**
 		 * Filters the settings a Replace import keeps as this site has them: those describing the site, not its data
 		 * (language domains, provider endpoints, uninstall choice, paused queue); the report names any the file had
 		 * differently. Return [] to apply them all, except a new agency URL that is not https (or http:// to a
-		 * perflocale/mt/trusted_hosts host); API keys are never in a file.
+		 * perflocale/mt/trusted_hosts host); API keys are never in a file. Add geo_database_path to always keep this
+		 * site's GeoIP database path; otherwise it is applied only when it passes this server's checks.
 		 *
 		 * @hook  perflocale/import/keep_target_settings
 		 * @since 1.0.7.3
@@ -1727,9 +1796,91 @@ final class DataImporter {
 		 *                                 background_paused.
 		 * @return array<int, string>
 		 */
-		$keys = apply_filters( 'perflocale/import/keep_target_settings', $defaults );
+		return self::setting_keys_from( apply_filters( 'perflocale/import/keep_target_settings', $defaults ), $defaults );
+	}
 
-		return self::setting_keys_from( $keys, $defaults );
+	/**
+	 * Why a server path from the file may not be applied here, and the form to store: ['', stored] when it may, else
+	 * not_allowed or a GeoFileCheck code.
+	 *
+	 * @param string $key   Setting key (server_specific).
+	 * @param string $value Value in the file.
+	 * @return array{0: string, 1: string}
+	 */
+	private static function server_path_problem( string $key, string $value ): array {
+		// A server_specific key without its own check is never applied.
+		if ( 'geo_database_path' !== $key ) {
+			return [ 'refused', '' ];
+		}
+
+		require_once __DIR__ . '/../Router/Geo/GeoFileCheck.php';
+		require_once __DIR__ . '/SiteHealth/GeoDatabase.php';
+
+		return \PerfLocale\Admin\SiteHealth\GeoDatabase::may_set_path() ? \PerfLocale\Router\Geo\GeoFileCheck::check( $value, true ) : [ 'not_allowed', '' ];
+	}
+
+	/**
+	 * The report sentence for a server path the import did not apply: the path, the cause, where to set it.
+	 *
+	 * @param string $key     Setting key.
+	 * @param string $value   Value in the file.
+	 * @param string $problem server_path_problem() code.
+	 * @return string
+	 */
+	public static function server_path_notice( string $key, string $value, string $problem ): string {
+		require_once __DIR__ . '/../Router/GeoDatabaseSource.php';
+
+		// Plain text (the notice is printed through esc_html()); control bytes would reach a terminal from WP-CLI. A
+		// refused value is shown as the file has it, an allowed one as the full path that was checked.
+		$path  = 'refused' === $problem ? trim( $value ) : \PerfLocale\Router\GeoDatabaseSource::full( trim( $value ) );
+		$path  = (string) preg_replace( '/[\x00-\x1F\x7F]/', '?', $path );
+		$path  = strlen( $path ) > 300 ? substr( $path, 0, 300 ) . '...' : $path;
+		$where = __( 'Set it under PerfLocale → Settings → URL & Routing → Visitor Redirects.', 'perflocale' );
+
+		switch ( $problem ) {
+			case 'not_allowed':
+				$cause = __( 'only a network administrator can set it. Ask one to set it under PerfLocale → Settings → URL & Routing → Visitor Redirects.', 'perflocale' );
+				$where = '';
+				break;
+			case 'missing':
+				/* translators: %s: full path from the file, e.g. "/var/www/example/GeoLite2-Country.mmdb" */
+				$cause = sprintf( __( 'no file was found at %s on this server.', 'perflocale' ), $path );
+				break;
+			case 'unreadable':
+				/* translators: %s: full path from the file */
+				$cause = sprintf( __( 'the web server cannot read %s.', 'perflocale' ), $path );
+				break;
+			case 'invalid':
+				/* translators: %s: full path from the file */
+				$cause = sprintf( __( '%s is not a valid .mmdb file.', 'perflocale' ), $path );
+				break;
+			case 'wrong_type':
+				/* translators: %s: full path from the file */
+				$cause = sprintf( __( '%s has no countries. Use a Country or City database, or IPinfo Lite.', 'perflocale' ), $path );
+				break;
+			case 'changed':
+				/* translators: %s: full path from the file */
+				$cause = sprintf( __( '%s changed during the import.', 'perflocale' ), $path );
+				break;
+			case 'empty':
+				$cause = __( 'the export has no path. This site keeps its own.', 'perflocale' );
+				$where = '';
+				break;
+			case 'not_text':
+				$cause = __( 'the value in the export is not text, so it cannot be a path.', 'perflocale' );
+				break;
+			default:
+				/* translators: %s: full path from the file */
+				$cause = sprintf( __( '%s is not allowed: the path must lead to a .mmdb file on this server.', 'perflocale' ), $path );
+		}
+
+		if ( 'geo_database_path' !== $key ) {
+			/* translators: %s: setting name */
+			return sprintf( __( 'Not applied: %s. Set it under PerfLocale → Settings.', 'perflocale' ), DataExporter::setting_labels()[ $key ] ?? $key );
+		}
+
+		/* translators: 1: the cause, for example "no file was found at /srv/geo.mmdb on this server.", 2: where to set it. "Database File" is the field's label on the settings screen. */
+		return trim( sprintf( __( 'Database File not imported: %1$s %2$s', 'perflocale' ), $cause, $where ) );
 	}
 
 	/**
@@ -1774,15 +1925,7 @@ final class DataImporter {
 	 * @return string
 	 */
 	public static function kept_settings_notice( array $kept ): string {
-		$labels = [
-			'language_domains'         => __( 'Per-language domain', 'perflocale' ),
-			'mt_libre_url'             => __( 'LibreTranslate URL', 'perflocale' ),
-			'mt_agency_url'            => __( 'Agency Endpoint URL', 'perflocale' ),
-			'mt_agency_batch'          => __( 'My endpoint accepts batches', 'perflocale' ),
-			'mt_agency_max_chars'      => __( 'Maximum characters per request', 'perflocale' ),
-			'delete_data_on_uninstall' => __( 'Delete all plugin data when uninstalling', 'perflocale' ),
-			'background_paused'        => __( 'Pause queue', 'perflocale' ),
-		];
+		$labels = DataExporter::setting_labels();
 		$names  = [];
 
 		foreach ( $kept as $key ) {
@@ -2716,7 +2859,7 @@ final class DataImporter {
 						);
 					}
 
-					$errors = array_merge( $errors, self::scan_value( $row, 'data.' . (string) $table . '.' . (string) $i, $max_errors - count( $errors ), $max_value ) );
+					$errors = array_merge( $errors, self::scan_value( $row, 'data.' . (string) $table . '.' . (string) $i, $max_errors - count( $errors ), $max_value, self::NUL_TEXT[ (string) $table ] ?? [] ) );
 
 					if ( count( $errors ) >= $max_errors ) {
 						return $errors;
@@ -2746,19 +2889,21 @@ final class DataImporter {
 	 * Check a value and every string inside it for a null byte, invalid UTF-8 and size; recursion passes the error
 	 * budget down, so the cap holds at every level.
 	 *
-	 * @param mixed  $value     Value.
-	 * @param string $path      JSON path of the value, for the messages.
-	 * @param int    $budget    Most errors to return.
-	 * @param int    $max_value Largest string, in bytes.
+	 * @param mixed        $value     Value.
+	 * @param string       $path      JSON path of the value, for the messages.
+	 * @param int          $budget    Most errors to return.
+	 * @param int          $max_value Largest string, in bytes.
+	 * @param list<string> $nul_cols  Keys of $value whose string may hold a NUL byte (NUL_TEXT).
+	 * @param bool         $nul_ok    Whether this string may hold a NUL byte.
 	 * @return array<int, string>
 	 */
-	private static function scan_value( $value, string $path, int $budget, int $max_value ): array {
+	private static function scan_value( $value, string $path, int $budget, int $max_value, array $nul_cols = [], bool $nul_ok = false ): array {
 		if ( $budget <= 0 ) {
 			return [];
 		}
 
 		if ( is_string( $value ) ) {
-			if ( strpos( $value, "\0" ) !== false ) {
+			if ( ! $nul_ok && strpos( $value, "\0" ) !== false ) {
 				return [
 					sprintf(
 						/* translators: %s: JSON path of the offending value. */
@@ -2797,7 +2942,7 @@ final class DataImporter {
 
 		if ( is_array( $value ) ) {
 			foreach ( $value as $k => $v ) {
-				$found = array_merge( $found, self::scan_value( $v, $path . '.' . (string) $k, $budget - count( $found ), $max_value ) );
+				$found = array_merge( $found, self::scan_value( $v, $path . '.' . (string) $k, $budget - count( $found ), $max_value, [], in_array( (string) $k, $nul_cols, true ) ) );
 
 				if ( count( $found ) >= $budget ) {
 					break;
@@ -2891,9 +3036,12 @@ final class DataImporter {
 	 * round-trips verbatim.
 	 *
 	 * @param string $full_table Prefixed table name (from Schema::table()).
+	 * @param string $table_name Short table name, for the failure message.
+	 * @param bool   $replace    Replace mode, for the failure message.
 	 * @return array<string, string> column => '%d'|'%f'|'%s'
+	 * @throws \RuntimeException When the read fails: an empty answer would leave every row out.
 	 */
-	private function column_formats( string $full_table ): array {
+	private function column_formats( string $full_table, string $table_name, bool $replace ): array {
 		static $cache = [];
 
 		if ( isset( $cache[ $full_table ] ) ) {
@@ -2905,12 +3053,23 @@ final class DataImporter {
 
 		// DESCRIBE, not SHOW COLUMNS: the SQLite 2.2.x legacy translator answers SHOW COLUMNS of a quoted name with no rows.
 		// phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared, WordPress.DB.PreparedSQL.InterpolatedNotPrepared, WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, PluginCheck.Security.DirectDB.UnescapedDBParameter -- $full_table is Schema::table(); schema introspection only.
-		foreach ( (array) $wpdb->get_results(
+		$columns = $wpdb->get_results(
 			$wpdb->prepare(
 				'DESCRIBE %i',
 				$full_table
 			)
-		) as $c ) {
+		);
+
+		// No columns is unread too: the SQLite AST driver answers DESCRIBE of a missing table with no rows and no error.
+		$error = Typed::str( Typed::wpdb()->last_error );
+
+		if ( '' === $error && [] === (array) $columns ) {
+			$error = 'no columns';
+		}
+
+		self::stop_on_read_error( $error, 'reading the columns of ' . $table_name, $table_name, $replace );
+
+		foreach ( (array) $columns as $c ) {
 			$type  = strtolower( (string) ( $c->Type ?? '' ) );
 			$field = (string) ( $c->Field ?? '' );
 
@@ -3058,12 +3217,41 @@ final class DataImporter {
 	}
 
 	/**
+	 * Stop the import when the read just sent failed: wpdb answers a failed read as an empty one (CODING-RULES A).
+	 *
+	 * @param string $error      The read's error ('' when it was answered).
+	 * @param string $where      What was read, for the log line.
+	 * @param string $table_name Short table name, for the message.
+	 * @param bool   $replace    Replace mode: the caller rolls back; Merge keeps what it wrote.
+	 * @return void
+	 * @throws \RuntimeException When the read was not answered.
+	 */
+	private static function stop_on_read_error( string $error, string $where, string $table_name, bool $replace ): void {
+		if ( '' === $error ) {
+			return;
+		}
+
+		self::log_db_error( $where, $error );
+
+		if ( $replace ) {
+			/* translators: %s: table name */
+			$message = __( 'Replace import stopped: the database table "%s" could not be read. Nothing was changed. Run the import again; if it fails again, check the database.', 'perflocale' );
+		} else {
+			/* translators: %s: table name */
+			$message = __( 'Import stopped: the database table "%s" could not be read. Rows imported before the stop were kept. Run the import again to import the rest.', 'perflocale' );
+		}
+
+		throw new \RuntimeException( sprintf( $message, $table_name ) ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Plain text for WP-CLI and the import report; the admin notice escapes it when it prints it.
+	}
+
+	/**
 	 * The unique keys a table holds, read 5,000 rows a page, as row_keys() entries; for the text-keyed tables KEY_LOOKUP
 	 * does not list (small by nature).
 	 *
 	 * @param string $table_name Short table name.
 	 * @param string $full_table Full table name.
 	 * @return array<string, true>
+	 * @throws \RuntimeException When a page read fails (Replace only: the caller rolls back).
 	 */
 	private function taken_keys( string $table_name, string $full_table ): array {
 		global $wpdb;
@@ -3087,6 +3275,10 @@ final class DataImporter {
 		do {
 			// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.InterpolatedNotPrepared, WordPress.DB.PreparedSQLPlaceholders.ReplacementsWrongNumber -- Columns and table bound with %i; the replacements arrive as one list.
 			$rows = (array) $wpdb->get_results( $wpdb->prepare( "SELECT {$select} FROM %i LIMIT %d OFFSET %d", array_merge( $columns, [ $full_table, 5000, $offset ] ) ), ARRAY_A );
+
+			// After the wipe: a page read as empty would let a taken key through (SQLite can end the transaction on it).
+			self::stop_on_read_error( Typed::str( $wpdb->last_error ), 'reading the keys of ' . $table_name, $table_name, true );
+
 			$page = count( $rows );
 
 			foreach ( $rows as $row ) {
@@ -3246,7 +3438,7 @@ final class DataImporter {
 			$natural_key_lookup = $this->build_natural_key_lookup( $table_name );
 
 			// One schema read per table, for formats and for dropping unknown columns.
-			$col_formats = $this->column_formats( $full_table );
+			$col_formats = $this->column_formats( $full_table, $table_name, $replace );
 
 			// In Replace no statement may fail (SQLite ends the transaction), so a row whose key is taken is skipped before the
 			// write; any failure left is real and aborts. Text-keyed tables read whole once, others per piece.
@@ -3379,7 +3571,7 @@ final class DataImporter {
 			}
 
 			// A row naming a language this site lacks would be in no language: left out and counted.
-			if ( $names_language && ! isset( $this->language_ids()[ is_numeric( $row['language_id'] ?? null ) ? (int) $row['language_id'] : 0 ] ) ) {
+			if ( $names_language && ! isset( $this->language_ids( $replace )[ is_numeric( $row['language_id'] ?? null ) ? (int) $row['language_id'] : 0 ] ) ) {
 				++$result['skipped'];
 				$this->note_skip( 'unknown_language' );
 				continue;
@@ -3432,6 +3624,8 @@ final class DataImporter {
 				$row['original_hash'] = \PerfLocale\Database\Repository\StringRepository::compute_hash( $row['domain'], $row['context'], $row['original'] );
 			}
 
+			// The row as the file has it: a language's code is judged before sanitizing could turn e/n into en.
+			$as_filed      = $row;
 			$row_sanitized = $sanitize_strings && match ( $table_name ) {
 				'string_translations' => self::sanitize_string_translation_row( $row ),
 				'languages'           => self::sanitize_language_row( $row ),
@@ -3454,7 +3648,29 @@ final class DataImporter {
 					);
 				}
 
-				if ( ! $replace && $old_id > 0 && $natural_key_lookup !== null ) {
+				// Never mapped to a language its sanitized code names: its child rows are left out with it (parent not saved).
+				continue;
+			}
+
+			// A language row the Languages screen refuses: a name or flag over its column on every path; on the untrusted one also
+			// a code or locale without the screen's shape, empty included (a trusted restore keeps legacy and empty codes).
+			$refusal = 'languages' === $table_name ? self::language_row_refusal( $row, $sanitize_strings, $as_filed ) : '';
+
+			if ( '' !== $refusal ) {
+				++$result['skipped'];
+				++$result['failed'];
+
+				if ( count( $result['errors'] ) < 20 ) {
+					$result['errors'][] = sprintf(
+						/* translators: 1: the language's ID in the export file, 2: why it was not imported. */
+						__( 'The language with export ID %1$d was not imported: %2$s', 'perflocale' ),
+						$old_id,
+						$refusal
+					);
+				}
+
+				// A refused code is never looked up as its sanitized form: its child rows are left out with it.
+				if ( ! $replace && $old_id > 0 && $natural_key_lookup !== null && '' === self::language_code_refusal( $row, $sanitize_strings, $as_filed ) ) {
 					$existing_id = $natural_key_lookup( $row );
 
 					if ( is_int( $existing_id ) && $existing_id > 0 ) {
@@ -3471,7 +3687,7 @@ final class DataImporter {
 
 			if ( 'languages' === $table_name && ! $this->languages_cleared && ! empty( $row['is_default'] ) ) {
 				if ( null === $this->site_default ) {
-					$this->site_default = $this->read_site_default();
+					$this->site_default = $this->read_site_default( $replace );
 				}
 
 				if ( '' !== $this->site_default ) {
@@ -3490,7 +3706,7 @@ final class DataImporter {
 		}
 
 		if ( null !== $fp_column ) {
-			$prepared = $this->check_fingerprints( $prepared, $fp_column, $result );
+			$prepared = $this->check_fingerprints( $prepared, $fp_column, $result, $replace );
 		}
 
 		if ( 'translation_links' === $table_name && ! $replace ) {
@@ -3872,6 +4088,25 @@ final class DataImporter {
 	}
 
 	/**
+	 * The report line for a URL mode and language domains the settings write refused (DomainGuard reasons).
+	 *
+	 * @param array<int, string> $why Refusal from SettingsWriter::last_domain_refusal().
+	 * @return string
+	 */
+	private static function domain_refusal_note( array $why ): string {
+		if ( in_array( $why[0] ?? '', [ 'busy', 'read', 'changed' ], true ) ) {
+			return __( 'Not imported: URL mode and language domains, because the stored settings could not be read to check them. This site keeps its own; run the import again.', 'perflocale' );
+		}
+
+		if ( 'filter' === ( $why[0] ?? '' ) && '' !== ( $why[1] ?? '' ) ) {
+			/* translators: %s: reason given by the perflocale/language_domains/refuse filter */
+			return sprintf( __( 'Not imported: URL mode and language domains: %s This site keeps its own.', 'perflocale' ), (string) $why[1] );
+		}
+
+		return __( 'Not imported: URL mode and language domains, because with them a language could not be reached. This site keeps its own; check them under PerfLocale → Settings → URL & Routing.', 'perflocale' );
+	}
+
+	/**
 	 * The error of a Replace whose connection was lost inside its transaction.
 	 *
 	 * @return string
@@ -3907,17 +4142,19 @@ final class DataImporter {
 
 	/**
 	 * Sanitize one imported `string_translations` row in place: `translation` through
-	 * Helper::sanitize_untrusted_string_translation(), each string of the decoded `extra_forms` likewise (positions and
-	 * empty forms kept). Undecodable extra_forms with a `<` becomes NULL; unchanged values keep their bytes.
+	 * Strings\UntrustedTranslation::clean() against the string's stored original, each string of the decoded
+	 * `extra_forms` likewise (positions and empty forms kept). Undecodable extra_forms with a `<` becomes NULL; unchanged
+	 * values keep their bytes.
 	 *
-	 * @param array<string, mixed> $row Row, after the unknown-column filter.
+	 * @param array<string, mixed> $row Row, after the unknown-column filter and the id rewrite.
 	 * @return bool True when sanitizing changed the row.
 	 */
 	private static function sanitize_string_translation_row( array &$row ): bool {
-		$changed = false;
+		$changed  = false;
+		$original = self::untrusted_original( $row['string_id'] ?? null, $row );
 
 		if ( isset( $row['translation'] ) && is_string( $row['translation'] ) ) {
-			$clean = \PerfLocale\Helper::sanitize_untrusted_string_translation( $row['translation'] );
+			$clean = \PerfLocale\Strings\UntrustedTranslation::clean( $row['translation'], $original );
 
 			if ( $clean !== $row['translation'] ) {
 				$row['translation'] = $clean;
@@ -3931,7 +4168,7 @@ final class DataImporter {
 			if ( is_array( $forms ) ) {
 				$clean = map_deep(
 					$forms,
-					static fn( $form ) => is_string( $form ) ? \PerfLocale\Helper::sanitize_untrusted_string_translation( $form ) : $form
+					static fn( $form ) => is_string( $form ) ? \PerfLocale\Strings\UntrustedTranslation::clean( $form, $original ) : $form
 				);
 
 				if ( $clean !== $forms ) {
@@ -3946,6 +4183,27 @@ final class DataImporter {
 		}
 
 		return $changed;
+	}
+
+	/**
+	 * The stored original of an imported row's string (the strings table is written first), read only when a value of
+	 * the row holds a `"`; '' when not read or unreadable, which clean() takes as the strict side.
+	 *
+	 * @param mixed        $string_id The string id, after the id rewrite.
+	 * @param array<mixed> $row       The row, for its values.
+	 * @return string
+	 */
+	private static function untrusted_original( mixed $string_id, array $row ): string {
+		$wpdb = $GLOBALS['wpdb'] ?? null;
+
+		if ( ! $wpdb instanceof \wpdb || ! is_numeric( $string_id ) || (int) $string_id <= 0 || ! str_contains( (string) wp_json_encode( $row ), '\\"' ) ) {
+			return '';
+		}
+
+		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- One read by primary key during an import.
+		$original = $wpdb->get_var( $wpdb->prepare( 'SELECT original FROM %i WHERE id = %d', \PerfLocale\Database\Schema::table( 'strings' ), (int) $string_id ) );
+
+		return is_string( $original ) && '' === $wpdb->last_error ? $original : '';
 	}
 
 	/**
@@ -4101,11 +4359,12 @@ final class DataImporter {
 			return self::sanitize_pending_post_row( $row, $payload );
 		}
 
-		$clean = [
-			'translation' => is_string( $payload['translation'] ?? null ) ? \PerfLocale\Helper::sanitize_untrusted_string_translation( $payload['translation'] ) : '',
+		$original = self::untrusted_original( $row['object_id'] ?? null, $payload );
+		$clean    = [
+			'translation' => is_string( $payload['translation'] ?? null ) ? \PerfLocale\Strings\UntrustedTranslation::clean( $payload['translation'], $original ) : '',
 			// null keeps the stored forms on approve; only a list is cleaned.
 			'extra_forms' => is_array( $payload['extra_forms'] ?? null ) ? array_map(
-				static fn ( $form ): string => is_string( $form ) ? \PerfLocale\Helper::sanitize_untrusted_string_translation( $form ) : '',
+				static fn ( $form ): string => is_string( $form ) ? \PerfLocale\Strings\UntrustedTranslation::clean( $form, $original ) : '',
 				array_values( $payload['extra_forms'] )
 			) : null,
 		];
@@ -4118,6 +4377,66 @@ final class DataImporter {
 		$row['payload'] = is_string( $encoded ) ? $encoded : '';
 
 		return true;
+	}
+
+	/**
+	 * Why an imported `languages` row is refused, '' when it is not: a name or flag longer than its column; when the
+	 * importer is untrusted, also a code without the slug shape or a locale without the locale shape (empty or missing too).
+	 *
+	 * @param array<string, mixed> $row       Row, sanitized when untrusted.
+	 * @param bool                 $untrusted The importer lacks unfiltered_html.
+	 * @param array<string, mixed> $as_filed  The row before sanitizing: the code is judged as typed, as on the screen.
+	 * @return string
+	 */
+	private static function language_row_refusal( array $row, bool $untrusted, array $as_filed ): string {
+		$long = \PerfLocale\Database\Repository\LanguageWrites::too_long( $row );
+
+		if ( 'flag' === $long ) {
+			return __( 'its flag is longer than 10 characters.', 'perflocale' );
+		}
+
+		if ( '' !== $long ) {
+			return __( 'its name is longer than 100 characters.', 'perflocale' );
+		}
+
+		$code = self::language_code_refusal( $row, $untrusted, $as_filed );
+
+		if ( ! $untrusted || '' !== $code ) {
+			return $code;
+		}
+
+		$locale = $row['locale'] ?? null;
+
+		if ( ! is_string( $locale ) || ! \PerfLocale\Database\Repository\LanguageWrites::locale_ok( $locale ) ) {
+			return __( 'its locale is not a valid WordPress locale.', 'perflocale' );
+		}
+
+		return '';
+	}
+
+	/**
+	 * Why an untrusted language code is refused ('' when it is not, and always on the trusted path): the code as filed must
+	 * be one the Languages screen saves as typed, and the code that will be stored (after sanitize_key() and its filter)
+	 * must be that same code, never a word WordPress reserves.
+	 *
+	 * @param array<string, mixed> $row       Row as it will be stored.
+	 * @param bool                 $untrusted The importer lacks unfiltered_html.
+	 * @param array<string, mixed> $as_filed  The row before sanitizing.
+	 * @return string
+	 */
+	private static function language_code_refusal( array $row, bool $untrusted, array $as_filed ): string {
+		if ( ! $untrusted ) {
+			return '';
+		}
+
+		$slug = $as_filed['slug'] ?? null;
+		$norm = is_string( $slug ) ? \PerfLocale\Database\Repository\LanguageSlugInput::normalize( $slug ) : null;
+
+		if ( null === $norm || '' !== $norm['error'] || $norm['slug'] !== $slug || ( $row['slug'] ?? null ) !== $slug || in_array( $slug, \PerfLocale\Database\Repository\LanguageSlugInput::reserved(), true ) ) {
+			return __( 'its code is not a language code the Languages screen accepts.', 'perflocale' );
+		}
+
+		return '';
 	}
 
 	/**
@@ -4397,9 +4716,11 @@ final class DataImporter {
 	 * @param array<int, array{old_id: int, row: array<string, mixed>, sanitized: bool, demoted: bool, file: array<array-key, mixed>}> $prepared    Rows of the piece.
 	 * @param string                                                                                                                   $type_column The column that names the object's kind.
 	 * @param array{imported: int, skipped: int, failed: int, dropped: int, errors: array<int, string>, sanitized: int}                $result      Table result (updated).
+	 * @param bool                                                                                                                     $replace     Replace mode, for the failure message.
 	 * @return array<int, array{old_id: int, row: array<string, mixed>, sanitized: bool, demoted: bool, file: array<array-key, mixed>}>
+	 * @throws \RuntimeException When a fingerprint read fails: its rows would be left out as changed objects.
 	 */
-	private function check_fingerprints( array $prepared, string $type_column, array &$result ): array {
+	private function check_fingerprints( array $prepared, string $type_column, array &$result, bool $replace ): array {
 		$ids = [];
 
 		foreach ( $prepared as $entry ) {
@@ -4414,10 +4735,15 @@ final class DataImporter {
 			return $prepared;
 		}
 
-		$here = [];
+		$here   = [];
+		$unread = '';
 
 		foreach ( $ids as $kind => $list ) {
-			$here[ $kind ] = ObjectFingerprint::for_ids( $kind, $list );
+			$here[ $kind ] = ObjectFingerprint::for_ids( $kind, $list, $unread );
+
+			if ( '' !== $unread ) {
+				self::stop_on_read_error( Typed::str( Typed::wpdb()->last_error ), 'reading fingerprints from ' . $unread, $unread, $replace );
+			}
 		}
 
 		foreach ( $prepared as $i => $entry ) {
@@ -4646,6 +4972,7 @@ final class DataImporter {
 	 * @param int                                      $checked Rows compared (updated).
 	 * @param int                                      $changed Rows that name a different object here (updated).
 	 * @return void
+	 * @throws \RuntimeException When a fingerprint read fails (Replace, before its transaction).
 	 */
 	private static function count_fingerprints( array $piece, int &$checked, int &$changed ): void {
 		$ids = [];
@@ -4654,10 +4981,15 @@ final class DataImporter {
 			$ids[ $kind ][] = $id;
 		}
 
-		$here = [];
+		$here   = [];
+		$unread = '';
 
 		foreach ( $ids as $kind => $list ) {
-			$here[ $kind ] = ObjectFingerprint::for_ids( $kind, $list );
+			$here[ $kind ] = ObjectFingerprint::for_ids( $kind, $list, $unread );
+
+			if ( '' !== $unread ) {
+				self::stop_on_read_error( Typed::str( Typed::wpdb()->last_error ), 'reading fingerprints from ' . $unread, $unread, true );
+			}
 		}
 
 		foreach ( $piece as [ $kind, $id, $fp ] ) {
@@ -4775,6 +5107,9 @@ final class DataImporter {
 						$count
 					);
 					break;
+				case 'server_specific':
+					// Each one is named with its path and cause by server_path_notice().
+					break;
 				default:
 					break;
 			}
@@ -4786,14 +5121,18 @@ final class DataImporter {
 	/**
 	 * The language ids this site has, read once per import.
 	 *
+	 * @param bool $replace Replace mode, for the failure message.
 	 * @return array<int, true>
+	 * @throws \RuntimeException When the read fails: an empty answer would leave every row out as of an unknown language.
 	 */
-	private function language_ids(): array {
+	private function language_ids( bool $replace ): array {
 		$wpdb = Typed::wpdb();
 
 		if ( null === $this->language_id_set ) {
 			// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- One read per import; table bound with %i.
 			$ids = $wpdb->get_col( $wpdb->prepare( 'SELECT id FROM %i', Schema::table( 'languages' ) ) );
+
+			self::stop_on_read_error( Typed::str( $wpdb->last_error ), 'reading the language ids', 'languages', $replace );
 
 			$this->language_id_set = array_fill_keys( Typed::ints( $ids ), true );
 		}
@@ -4816,13 +5155,17 @@ final class DataImporter {
 	/**
 	 * This site's default language code, or '' when it has none.
 	 *
+	 * @param bool $replace Replace mode, for the failure message.
 	 * @return string
+	 * @throws \RuntimeException When the read fails: '' would let the file's default in as a second one.
 	 */
-	private function read_site_default(): string {
+	private function read_site_default( bool $replace ): string {
 		$wpdb = Typed::wpdb();
 
 		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- One read per import; the table name is bound with %i.
 		$slug = $wpdb->get_var( $wpdb->prepare( 'SELECT slug FROM %i WHERE is_default <> 0 ORDER BY sort_order DESC, id DESC LIMIT 1', Schema::table( 'languages' ) ) );
+
+		self::stop_on_read_error( Typed::str( $wpdb->last_error ), 'reading the default language', 'languages', $replace );
 
 		return is_scalar( $slug ) ? (string) $slug : '';
 	}

@@ -138,7 +138,7 @@ final class LanguageSwitcherBlock {
 			$plugin = \PerfLocale\Plugin::get_instance();
 
 			$this->auto_insert_enabled = $plugin->has( 'settings' )
-				? (bool) $plugin->get( 'settings' )->get( 'switcher_auto_insert', true )
+				? (bool) $plugin->get( 'settings' )->get( 'switcher_auto_insert', false )
 				: true;
 		}
 
@@ -585,7 +585,7 @@ final class LanguageSwitcherBlock {
 			if ( $router === null ) {
 				$languages = [];
 			} else {
-				$languages    = $router->get_active_languages();
+				$languages    = $router->get_routable_languages();
 				$current_slug = $router->get_current_slug();
 			}
 

@@ -46,6 +46,7 @@ final class Settings {
 		'geo_provider'                   => '',
 		'geo_country_map'                => [],
 		'geo_cache_hours'                => 24,
+		'geo_database_path'              => '',
 		'missing_translation_action'     => 'show_default',
 		'language_fallbacks'             => [],
 		'excluded_paths'                 => [ '/wp-json/', '/wp-admin/', '/wp-login.php' ],
@@ -86,11 +87,19 @@ final class Settings {
 		'mt_agency_api_key'              => '',
 		'mt_agency_batch'                => false,
 		'mt_agency_max_chars'            => 0,
+		// Multisite: provider id => mark of an address a super admin or WP-CLI saved (MtAddressMark).
+		'mt_address_auth'                => [],
 		'mt_auto_translate_on_publish'   => false,
 		// Both auto-translate flows; empty = every active language, including later ones.
 		'mt_auto_translate_languages'    => [],
 		'mt_auto_translate_on_create'    => false,
 		'mt_monthly_char_limit'          => 500000,
+		// Characters per minute sent to each provider in jobs and WP-CLI (ProviderPace); 0 is off.
+		'mt_deepl_chars_per_minute'      => 0,
+		'mt_google_chars_per_minute'     => 0,
+		'mt_microsoft_chars_per_minute'  => 0,
+		'mt_libre_chars_per_minute'      => 0,
+		'mt_agency_chars_per_minute'     => 0,
 		// Cost switch for the Strings bulk-MT toolbar; per-row MT stays available.
 		'mt_bulk_strings_enabled'        => true,
 		// Veto a bulk MT dispatch whose estimate exceeds the monthly cap, before any provider spend.
@@ -135,13 +144,14 @@ final class Settings {
 		// Dropdown trigger label format; `inherit` reuses `switcher_name_format`.
 		'switcher_trigger_format'        => 'inherit',
 		'admin_bar_switcher'             => true,
-		// Block Hooks insertion of the switcher after core/site-title in block templates.
-		'switcher_auto_insert'           => true,
+		// Block Hooks insertion of the switcher after core/site-title in block templates; earlier sites keep it on (UpgradeRunner).
+		'switcher_auto_insert'           => false,
 
 		// WooCommerce.
 		'wc_email_translation'           => true,
 		'wc_sync_stock'                  => true,
 		'wc_sync_prices'                 => true,
+		'wc_sync_catalog_terms'          => false,
 		'wc_currency_per_lang'           => false,
 		'wc_currencies'                  => [],
 		'wc_exchange_rate_auto'          => false,
@@ -520,7 +530,10 @@ final class Settings {
 		self::$last_update_refused  = $result['refused'];
 		self::$last_update_was_noop = $result['noop'];
 
-		/** @hook perflocale/settings/updated Fires after settings are saved. */
+		/**
+		 * @hook perflocale/settings/updated Fires after settings are saved: after every update() that took the settings
+		 * lock (a stored change, a no-op, a refused or failed write); not when another save held it nor on a direct write.
+		 */
 		do_action( 'perflocale/settings/updated', $result['merged'], $result['current'] );
 
 		return $result['ok'];
@@ -633,6 +646,7 @@ final class Settings {
 		 * Override the URL mode in code; unknown values fall back to the stored setting.
 		 *
 		 * Vary it per environment or blog, never per request: links, rewrite rules and cached URLs assume one mode.
+		 * An override outside the settings save check (forcing domain skips it); Site Health judges the filtered mode.
 		 *
 		 * @hook perflocale/url_mode
 		 * @param string $mode One of 'subdirectory', 'subdomain', 'domain', 'query'.
@@ -726,31 +740,43 @@ final class Settings {
 	 * @return array<int, string> Ordered list of method keys ('geo', 'browser', 'edge_hint').
 	 */
 	public function get_redirect_priority_order(): array {
-		$order = (array) $this->get( 'redirect_priority_order' );
-
-		// Sanity: drop unknown values, dedupe, preserve order.
-		$known   = [ 'geo', 'browser', 'edge_hint' ];
-		$cleaned = [];
-
-		foreach ( $order as $method ) {
-			if ( is_string( $method ) && in_array( $method, $known, true ) && ! in_array( $method, $cleaned, true ) ) {
-				$cleaned[] = $method;
-			}
-		}
-
-		// Always exhaustive, so callers can array_search() any known method.
-		foreach ( $known as $method ) {
-			if ( ! in_array( $method, $cleaned, true ) ) {
-				$cleaned[] = $method;
-			}
-		}
+		$cleaned = self::clean_priority_order( (array) $this->get( 'redirect_priority_order' ), [] );
 
 		/**
 		 * Filter the redirect priority order per request.
 		 *
 		 * @param array<int, string> $order Sanitised priority order.
 		 */
-		return apply_filters( 'perflocale/redirect/priority_order', $cleaned );
+		$order = apply_filters( 'perflocale/redirect/priority_order', $cleaned );
+
+		// Unchanged: no second pass. A non-array return keeps the stored order; any other array is cleaned again.
+		return $order === $cleaned ? $cleaned : self::clean_priority_order( $order, $cleaned );
+	}
+
+	/**
+	 * Known methods in the given order, deduped, then any missing one, so callers can array_search() each.
+	 *
+	 * @param mixed              $order    Method keys; a filter may return any type.
+	 * @param array<int, string> $fallback Used instead of a non-array $order.
+	 * @return array<int, string>
+	 */
+	private static function clean_priority_order( mixed $order, array $fallback ): array {
+		$known   = [ 'geo', 'browser', 'edge_hint' ];
+		$cleaned = [];
+
+		foreach ( is_array( $order ) ? $order : $fallback as $method ) {
+			if ( is_string( $method ) && in_array( $method, $known, true ) && ! in_array( $method, $cleaned, true ) ) {
+				$cleaned[] = $method;
+			}
+		}
+
+		foreach ( $known as $method ) {
+			if ( ! in_array( $method, $cleaned, true ) ) {
+				$cleaned[] = $method;
+			}
+		}
+
+		return $cleaned;
 	}
 
 	/**

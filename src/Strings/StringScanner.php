@@ -11,10 +11,13 @@ namespace PerfLocale\Strings;
 
 use PerfLocale\Cache\CacheManager;
 use PerfLocale\Database\Repository\StringRepository;
+use PerfLocale\Util\FilePath;
 
 if ( ! defined( 'ABSPATH' ) ) {
 	exit;
 }
+
+require_once __DIR__ . '/../Util/FilePath.php';
 
 /**
  * Scans PHP files for WordPress i18n calls, with batched inserts and a file size cap.
@@ -144,25 +147,28 @@ final class StringScanner {
 			);
 
 			foreach ( $iterator as $file ) {
+				// Not a file entry: nothing was read.
+				if ( ! $file instanceof \SplFileInfo ) {
+					$this->last_scan_complete = false;
+					continue;
+				}
+
 				// Only scan PHP files (case-insensitive).
 				if ( strtolower( $file->getExtension() ) !== 'php' ) {
 					continue;
 				}
 
 				$filepath = $file->getRealPath();
+				$pathname = (string) $file->getPathname();
 
-				if ( $filepath === false ) {
-					// A dangling symlink is skipped; any other unresolved path is in a directory PHP can list but not
-					// enter, so the scan is incomplete unless the path below the directory is excluded.
-					$pathname = (string) $file->getPathname();
+				// Unresolved, or no file there (Windows resolves a broken link to its missing target): a failed read unless
+				// the visible path is excluded.
+				if ( false === $filepath || ! is_file( $filepath ) ) {
+					$base       = rtrim( $directory, '/\\' );
+					$unresolved = str_starts_with( $pathname, $base ) ? substr( $pathname, strlen( $base ) ) : $pathname;
 
-					if ( ! is_link( $pathname ) ) {
-						$base       = rtrim( $directory, '/\\' );
-						$unresolved = str_starts_with( $pathname, $base ) ? substr( $pathname, strlen( $base ) ) : $pathname;
-
-						if ( '' === $exclusion_regex || ! preg_match( $exclusion_regex, '/' . ltrim( $unresolved, '/' ) ) ) {
-							$this->last_scan_complete = false;
-						}
+					if ( '' === $exclusion_regex || ! preg_match( $exclusion_regex, '/' . ltrim( FilePath::local( $unresolved ), '/' ) ) ) {
+						$this->last_scan_complete = false;
 					}
 
 					continue;
@@ -176,20 +182,30 @@ final class StringScanner {
 						$relative = substr( $filepath, strlen( $scan_root ) );
 					}
 
-					// Leading slash, so the segment regex also matches the first directory below the root.
-					if ( preg_match( $exclusion_regex, '/' . ltrim( $relative, '/' ) ) ) {
+					// Leading slash, so the segment regex also matches the first directory below the root; '/' on Windows too.
+					if ( preg_match( $exclusion_regex, '/' . ltrim( FilePath::local( $relative ), '/' ) ) ) {
 						continue;
 					}
 				}
 
-				// Skip files over size limit to prevent memory exhaustion.
-				$filesize = $file->getSize();
+				try {
+					$filesize = $file->getSize();
+				} catch ( \RuntimeException ) {
+					$filesize = false;
+				}
 
-				if ( $filesize === 0 || $filesize > $max_file_size ) {
+				// Not read (over the size cap, or no size): its strings are not re-marked, so coverage is incomplete.
+				if ( ! is_int( $filesize ) || $filesize > $max_file_size ) {
+					$this->last_scan_complete = false;
 					continue;
 				}
 
-				$strings = $this->scan_file( $filepath, $domain );
+				if ( 0 === $filesize ) {
+					continue;
+				}
+
+				// Named by the path below the scanned folder, not the real path: a linked theme stays under wp-content.
+				$strings = $this->scan_file( $filepath, $domain, self::stored_path( $pathname, $directory ) );
 				$found  += count( $strings );
 
 				foreach ( $strings as $string ) {
@@ -231,7 +247,8 @@ final class StringScanner {
 	/**
 	 * Whether the most recent scan() read every directory and PHP file it walked.
 	 *
-	 * If not, unread strings were not re-marked as seen. Size-capped, excluded and dangling files count as read.
+	 * If not, unread strings were not re-marked as seen. Excluded files count as read; a file over the size cap or a path
+	 * that does not resolve does not.
 	 *
 	 * @return bool
 	 */
@@ -251,11 +268,12 @@ final class StringScanner {
 	/**
 	 * Scan a single file for translatable strings.
 	 *
-	 * @param string $filepath Absolute file path.
-	 * @param string $domain Optional domain filter.
+	 * @param string      $filepath  Absolute file path.
+	 * @param string      $domain    Optional domain filter.
+	 * @param string|null $file_path Path to store; null: from $filepath (stored_path()).
 	 * @return array<int, array{domain: string, context: string, original: string, file_path: string, line_number: int}>
 	 */
-	public function scan_file( string $filepath, string $domain = '' ): array {
+	public function scan_file( string $filepath, string $domain = '', ?string $file_path = null ): array {
 		if ( ! is_readable( $filepath ) ) {
 			$this->last_scan_complete = false;
 
@@ -274,7 +292,7 @@ final class StringScanner {
 			return [];
 		}
 
-		$relative_path = str_replace( ABSPATH, '', $filepath );
+		$relative_path = $file_path ?? self::stored_path( $filepath );
 		$strings       = [];
 		$line_offsets  = $this->build_line_offsets( $content );
 
@@ -598,6 +616,36 @@ final class StringScanner {
 	}
 
 	/**
+	 * A scanned file's path to store and export: below the WordPress folder, else below the folder holding wp-content,
+	 * else below the scanned folder's parent, else the file name; '/' separators, never a full server path.
+	 *
+	 * @param string $path File path.
+	 * @param string $root Scanned folder; '' when unknown.
+	 * @return string
+	 */
+	public static function stored_path( string $path, string $root = '' ): string {
+		if ( ! FilePath::is_absolute( $path ) ) {
+			return FilePath::portable( $path );
+		}
+
+		$bases = [ ABSPATH, dirname( FilePath::portable( WP_CONTENT_DIR ) ) ];
+
+		if ( '' !== $root ) {
+			$bases[] = dirname( FilePath::portable( $root ) );
+		}
+
+		foreach ( $bases as $base ) {
+			$below = FilePath::relative( $path, $base );
+
+			if ( null !== $below ) {
+				return $below;
+			}
+		}
+
+		return basename( FilePath::portable( $path ) );
+	}
+
+	/**
 	 * PHP files below the directory up to $limit, for a dispatch estimate; excluded directories are not entered.
 	 *
 	 * An unreadable directory answers $limit (size unknown).
@@ -618,7 +666,7 @@ final class StringScanner {
 		try {
 			$tree = new \RecursiveCallbackFilterIterator(
 				new \RecursiveDirectoryIterator( $directory, \RecursiveDirectoryIterator::SKIP_DOTS | \RecursiveDirectoryIterator::FOLLOW_SYMLINKS ),
-				static fn( \SplFileInfo $file, string $path, \RecursiveDirectoryIterator $it ): bool => '' === $regex || ! $it->hasChildren() || ! preg_match( $regex, '/' . trim( substr( $path, $base ), '/\\' ) . '/' )
+				static fn( \SplFileInfo $file, string $path, \RecursiveDirectoryIterator $it ): bool => '' === $regex || ! $it->hasChildren() || ! preg_match( $regex, '/' . trim( FilePath::local( substr( $path, $base ) ), '/' ) . '/' )
 			);
 
 			foreach ( new \RecursiveIteratorIterator( $tree ) as $file ) {

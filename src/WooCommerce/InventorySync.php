@@ -4129,21 +4129,11 @@ final class InventorySync {
 		}
 
 		if ( $force ) {
-			$notoptions = wp_cache_get( 'notoptions', 'options' );
-			$dropped    = false;
-
 			foreach ( $options as $option ) {
 				wp_cache_delete( $option, 'options' );
-
-				if ( is_array( $notoptions ) && isset( $notoptions[ $option ] ) ) {
-					unset( $notoptions[ $option ] );
-					$dropped = true;
-				}
 			}
 
-			if ( $dropped ) {
-				wp_cache_set( 'notoptions', $notoptions, 'options' );
-			}
+			\PerfLocale\Database\NotOptions::unlist( $options );
 		}
 
 		wp_prime_option_caches( $options );
@@ -4976,26 +4966,14 @@ final class InventorySync {
 		if ( $only_new && 2 !== $written ) {
 			wp_cache_delete( $data, 'options' );
 			wp_cache_delete( $timeout, 'options' );
-
-			$notoptions = wp_cache_get( 'notoptions', 'options' );
-
-			if ( is_array( $notoptions ) && ( isset( $notoptions[ $data ] ) || isset( $notoptions[ $timeout ] ) ) ) {
-				unset( $notoptions[ $data ], $notoptions[ $timeout ] );
-				wp_cache_set( 'notoptions', $notoptions, 'options' );
-			}
+			\PerfLocale\Database\NotOptions::unlist( [ $data, $timeout ] );
 
 			return false;
 		}
 
 		wp_cache_set( $data, $stored, 'options' );
 		wp_cache_set( $timeout, $expires, 'options' );
-
-		$notoptions = wp_cache_get( 'notoptions', 'options' );
-
-		if ( is_array( $notoptions ) && ( isset( $notoptions[ $data ] ) || isset( $notoptions[ $timeout ] ) ) ) {
-			unset( $notoptions[ $data ], $notoptions[ $timeout ] );
-			wp_cache_set( 'notoptions', $notoptions, 'options' );
-		}
+		\PerfLocale\Database\NotOptions::unlist( [ $data, $timeout ] );
 
 		return true;
 	}
@@ -5095,14 +5073,7 @@ final class InventorySync {
 
 		wp_cache_delete( $data, 'options' );
 		wp_cache_delete( $timeout, 'options' );
-
-		$notoptions = wp_cache_get( 'notoptions', 'options' );
-		$notoptions = is_array( $notoptions ) ? $notoptions : [];
-
-		$notoptions[ $data ]    = true;
-		$notoptions[ $timeout ] = true;
-
-		wp_cache_set( 'notoptions', $notoptions, 'options' );
+		\PerfLocale\Database\NotOptions::list_local( [ $data, $timeout ] );
 
 		return true;
 	}

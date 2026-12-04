@@ -597,8 +597,9 @@ final class CacheInvalidator {
 			}
 		}
 
-		// Cached countries are the previous provider's answers: None or another provider applies on the next visit.
-		if ( ( $new_settings['geo_provider'] ?? null ) !== ( $old_settings['geo_provider'] ?? null ) ) {
+		// Cached countries are the previous provider's or file's answers: the new one applies on the next visit.
+		if ( ( $new_settings['geo_provider'] ?? null ) !== ( $old_settings['geo_provider'] ?? null )
+			|| ( $new_settings['geo_database_path'] ?? null ) !== ( $old_settings['geo_database_path'] ?? null ) ) {
 			$this->cache->invalidate_group( 'perflocale_geo_lookup' );
 		}
 
@@ -837,9 +838,10 @@ final class CacheInvalidator {
 	 * Drop the stored untranslated-content count (Admin\SiteHealth\FallbackPages::OPTION) unless it is confirmed absent.
 	 * Read first: delete_option() costs a query even without the row; a read that failed deletes (it proves nothing).
 	 *
+	 * @internal Also TranslationGroupWrites (term links).
 	 * @return void
 	 */
-	private static function forget_fallback_counts(): void {
+	public static function forget_fallback_counts(): void {
 		global $wpdb;
 		/**
 		 * WordPress database access object.

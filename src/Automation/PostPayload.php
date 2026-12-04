@@ -241,14 +241,25 @@ final class PostPayload {
 	}
 
 	/**
-	 * The keys a stored change may write now: its summary's keys the pair still allows.
+	 * The keys a stored change may write now: its summary's keys the pair still allows. False (busy) when the field
+	 * definitions are another blog's or the meta read fails: a cleared key read as "none cleared" would be granted.
 	 *
 	 * @param \WP_Post           $source         Source.
 	 * @param int                $translation_id Translation id.
 	 * @param array<int, string> $fields         `summary.fields`.
-	 * @return list<string>
+	 * @return list<string>|false
 	 */
-	public static function approvable_keys( \WP_Post $source, int $translation_id, array $fields ): array {
-		return array_values( array_intersect( self::allowed_keys( $source, $translation_id ), array_map( 'strval', $fields ) ) );
+	public static function approvable_keys( \WP_Post $source, int $translation_id, array $fields ): array|false {
+		$fields = array_map( 'strval', $fields );
+
+		if ( [] === $fields ) {
+			return [];
+		}
+
+		if ( \PerfLocale\Translation\Fields\FieldMap::definitions_unavailable() || ! PostTarget::meta_primed( [ $source->ID, $translation_id ] ) ) {
+			return false;
+		}
+
+		return array_values( array_intersect( self::allowed_keys( $source, $translation_id ), $fields ) );
 	}
 }

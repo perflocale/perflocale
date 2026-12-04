@@ -20,6 +20,11 @@ if ( ! defined( 'ABSPATH' ) ) {
 final class BuilderLayout {
 
 	/**
+	 * ReSync reason of a pair refused for a page builder's layout; the builder name follows.
+	 */
+	public const RESYNC_REASON = 'builder: ';
+
+	/**
 	 * Stored values that hold no layout.
 	 */
 	private const EMPTY_VALUES = [ '', '[]', '{}', 'a:0:{}', 'null' ];
@@ -41,8 +46,9 @@ final class BuilderLayout {
 		 * @hook perflocale/mt/builder_documents
 		 * @since 1.0.7.4
 		 * @param array $builders Entries: name (shown in the warning), keys (document meta keys), optional mode
-		 *                        [meta key, value] when the builder renders the post only while that meta holds that value,
-		 *                        optional always (true) when it renders any document that holds a layout.
+		 *                        [meta key, value] when the builder renders the post only while that meta holds that value
+		 *                        ('!value': unless it holds that value, also when it is missing), optional always (true)
+		 *                        when it renders any document that holds a layout.
 		 */
 		$raw = apply_filters( 'perflocale/mt/builder_documents', [] );
 		$out = [];
@@ -105,10 +111,124 @@ final class BuilderLayout {
 	public static function name_for( string $content, array $meta, array $builders ): string {
 		$no_text = '' === (string) preg_replace( '/[\s\x{00A0}]+|&nbsp;/u', '', strip_tags( $content ) ); // phpcs:ignore WordPress.WP.AlternativeFunctions.strip_tags_strip_tags -- A text check, not output; same result as before for every content.
 
+		return self::rendering( $no_text, $meta, $builders );
+	}
+
+	/**
+	 * The builder whose layout renders a post in place of its post_content, or '': the builder's own mode meta says it
+	 * renders the post, or it renders any layout (always), and the layout is not empty. That post_content is the
+	 * builder's copy (Elementor's plain text, Beaver's rendered HTML, Bricks' block copy), which visitors never see.
+	 *
+	 * @since 1.0.8.1
+	 *
+	 * @param int $post_id Post.
+	 * @return string The builder name, '', or unread() when the builder meta could not be read.
+	 */
+	public static function owner( int $post_id ): string {
+		$builders = self::declared();
+		$meta     = [];
+
+		foreach ( self::meta_keys( $builders ) as $key ) {
+			$meta[ $key ] = get_post_meta( $post_id, $key, true );
+		}
+
+		$name = [] === $builders ? '' : self::rendering( false, $meta, $builders );
+
+		// Core caches a failed meta read as "no meta", so "not owned" is confirmed from the table.
+		if ( '' === $name && [] !== $builders ) {
+			$heads = self::heads( [ $post_id ], $builders );
+
+			if ( null === $heads ) {
+				return self::unread();
+			}
+
+			$name = isset( $heads[ $post_id ] ) ? self::rendering( false, $heads[ $post_id ], $builders ) : '';
+		}
+
+		return self::owned( $post_id, $name );
+	}
+
+	/**
+	 * The builder name given for a post whose builder meta could not be read: its content is treated as a builder's copy.
+	 *
+	 * @since 1.0.8.1
+	 *
+	 * @return string
+	 */
+	public static function unread(): string {
+		return __( 'the page builder', 'perflocale' );
+	}
+
+	/**
+	 * The owner() answers for many posts in one meta read: post id => builder name, posts without one left out.
+	 *
+	 * @since 1.0.8.1
+	 *
+	 * @param array<int, int> $post_ids Post IDs.
+	 * @return array<int, string> Every post as unread() when the meta read failed.
+	 */
+	public static function owners_by_post( array $post_ids ): array {
+		$builders = self::declared();
+		$post_ids = array_values( array_unique( array_filter( array_map( 'intval', $post_ids ), static fn( int $i ): bool => $i > 0 ) ) );
+		$heads    = self::heads( $post_ids, $builders );
+		$owners   = [];
+
+		// Not through the filter: a filter may not clear a post nothing could be read for.
+		if ( null === $heads ) {
+			return array_fill_keys( $post_ids, self::unread() );
+		}
+
+		foreach ( $post_ids as $id ) {
+			$name = self::owned( $id, isset( $heads[ $id ] ) ? self::rendering( false, $heads[ $id ], $builders ) : '' );
+
+			if ( '' !== $name ) {
+				$owners[ $id ] = $name;
+			}
+		}
+
+		return $owners;
+	}
+
+	/**
+	 * The filtered owner answer.
+	 *
+	 * @param int    $post_id Post.
+	 * @param string $name    Builder name the declarations give, or ''.
+	 * @return string
+	 */
+	private static function owned( int $post_id, string $name ): string {
+		/**
+		 * Which page builder's copy stands in a post's post_content: machine translation, its estimate, Content ReSync and
+		 * XLIFF leave that content out. Return '' when the post's content renders, a builder name when a layout stored
+		 * elsewhere renders in its place.
+		 *
+		 * @hook perflocale/mt/builder_owned_content
+		 * @since 1.0.8.1
+		 * @param string $name    Builder name from perflocale/mt/builder_documents (its mode meta matches, or always), or ''.
+		 * @param int    $post_id Post ID.
+		 */
+		/**
+		 * A filter may return anything; only a string answer replaces $name.
+		 *
+		 * @var mixed $answer
+		 */
+		$answer = apply_filters( 'perflocale/mt/builder_owned_content', $name, $post_id );
+
+		return is_string( $answer ) ? $answer : $name;
+	}
+
+	/**
+	 * The first builder that renders the post and holds a layout; $no_text also counts a content without text.
+	 *
+	 * @param bool                                                                                                         $no_text  The post's content holds no text.
+	 * @param array<string, mixed>                                                                                         $meta     Meta values by key (raw or unserialized).
+	 * @param array<int, array{name: string, keys: array<int, string>, mode?: array{0: string, 1: string}, always?: true}> $builders From declared().
+	 * @return string
+	 */
+	private static function rendering( bool $no_text, array $meta, array $builders ): string {
 		foreach ( $builders as $builder ) {
 			$mode    = $builder['mode'] ?? null;
-			$flag    = null === $mode ? null : ( $meta[ $mode[0] ] ?? null );
-			$renders = $no_text || isset( $builder['always'] ) || ( null !== $mode && is_scalar( $flag ) && (string) $flag === $mode[1] );
+			$renders = $no_text || isset( $builder['always'] ) || ( null !== $mode && self::mode_renders( $meta[ $mode[0] ] ?? null, $mode[1] ) );
 
 			if ( ! $renders ) {
 				continue;
@@ -134,12 +254,14 @@ final class BuilderLayout {
 	 * @return array<string, mixed>
 	 */
 	public static function report( array $result, string $name ): array {
-		$warning = sprintf(
-			/* translators: 1: page builder name, 2: page builder name. */
-			__( 'The %1$s layout was not machine-translated. Translate it in %2$s.', 'perflocale' ),
-			$name,
-			$name
-		);
+		$warning = self::unread() === $name
+			? __( 'The page builder data of this post could not be read, so its content was not machine-translated. Run the translation again.', 'perflocale' )
+			: sprintf(
+				/* translators: 1: page builder name, 2: page builder name. */
+				__( 'The %1$s layout was not machine-translated. Translate it in %2$s.', 'perflocale' ),
+				$name,
+				$name
+			);
 
 		$result['warnings']        = array_merge( (array) ( $result['warnings'] ?? [] ), [ $warning ] );
 		$result['kept']            = array_values( array_unique( array_merge( array_filter( (array) ( $result['kept'] ?? [] ), 'is_string' ), [ 'builder' ] ) ) );
@@ -153,43 +275,21 @@ final class BuilderLayout {
 	 * no mode meta decides.
 	 *
 	 * @param array<int, int> $post_ids Post IDs.
-	 * @return array<int, string>
+	 * @return array<int, string> Posts whose reads failed as unread().
 	 */
 	public static function names_by_post( array $post_ids ): array {
 		global $wpdb;
 
 		$builders = self::declared();
-		$keys     = self::meta_keys( $builders );
 		$post_ids = array_values( array_filter( array_map( 'intval', $post_ids ), static fn( int $i ): bool => $i > 0 ) );
+		$meta     = self::heads( $post_ids, $builders );
 
-		if ( [] === $keys || [] === $post_ids || ! $wpdb instanceof \wpdb ) {
-			return [];
+		if ( null === $meta ) {
+			return array_fill_keys( $post_ids, self::unread() );
 		}
 
-		$idph  = implode( ',', array_fill( 0, count( $post_ids ), '%d' ) );
-		$keyph = implode( ',', array_fill( 0, count( $keys ), '%s' ) );
-
-		// A short document is read whole (empty root check), a longer one by its head; the first row per key counts.
-		// phpcs:disable WordPress.DB.PreparedSQL.NotPrepared, WordPress.DB.PreparedSQL.InterpolatedNotPrepared, WordPress.DB.PreparedSQLPlaceholders.UnfinishedPrepare, WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, PluginCheck.Security.DirectDB.UnescapedDBParameter, WordPress.DB.PreparedSQLPlaceholders.ReplacementsWrongNumber
-		$rows = $wpdb->get_results(
-			$wpdb->prepare(
-				"SELECT post_id, meta_key, CASE WHEN LENGTH( meta_value ) <= %d THEN meta_value ELSE LEFT( meta_value, 64 ) END AS head FROM %i WHERE post_id IN ({$idph}) AND meta_key IN ({$keyph}) ORDER BY meta_id ASC",
-				array_merge( [ self::ROOT_MAX, $wpdb->postmeta ], $post_ids, $keys )
-			),
-			ARRAY_A
-		);
-		// phpcs:enable
-
-		$meta = [];
-
-		foreach ( is_array( $rows ) ? $rows : [] as $row ) {
-			$id   = $row['post_id'] ?? null;
-			$key  = $row['meta_key'] ?? null;
-			$head = $row['head'] ?? '';
-
-			if ( is_numeric( $id ) && is_string( $key ) ) {
-				$meta[ (int) $id ][ $key ] ??= is_string( $head ) ? $head : '';
-			}
+		if ( [] === $meta || ! $wpdb instanceof \wpdb ) {
+			return [];
 		}
 
 		$names      = [];
@@ -212,6 +312,11 @@ final class BuilderLayout {
 			// phpcs:disable WordPress.DB.PreparedSQL.NotPrepared, WordPress.DB.PreparedSQL.InterpolatedNotPrepared, WordPress.DB.PreparedSQLPlaceholders.UnfinishedPrepare, WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, PluginCheck.Security.DirectDB.UnescapedDBParameter
 			$contents = $wpdb->get_results( $wpdb->prepare( "SELECT ID, post_content FROM %i WHERE ID IN ({$cph})", array_merge( [ $wpdb->posts ], $candidates ) ), ARRAY_A );
 			// phpcs:enable
+
+			if ( '' !== $wpdb->last_error ) {
+				$names   += array_fill_keys( $candidates, self::unread() );
+				$contents = [];
+			}
 		}
 
 		foreach ( is_array( $contents ) ? $contents : [] as $row ) {
@@ -256,6 +361,70 @@ final class BuilderLayout {
 		$root = is_array( $doc ) && is_array( $doc['root'] ?? null ) ? $doc['root'] : $doc;
 
 		return is_array( $root ) && ( 'root' === ( $root['name'] ?? null ) || ( is_array( $root['data'] ?? null ) && 'root' === ( $root['data']['type'] ?? null ) ) ) && empty( $root['children'] );
+	}
+
+	/**
+	 * Whether the mode meta says the builder renders the post: it holds the value, or for '!value' anything else
+	 * (missing too: Bricks renders every mode but 'wordpress').
+	 *
+	 * @param mixed  $flag  The mode meta's value.
+	 * @param string $value Declared value.
+	 * @return bool
+	 */
+	private static function mode_renders( mixed $flag, string $value ): bool {
+		$negated = str_starts_with( $value, '!' );
+		$held    = is_scalar( $flag ) && (string) $flag === ( $negated ? substr( $value, 1 ) : $value );
+
+		return $negated ? ! $held : $held;
+	}
+
+	/**
+	 * Declared document and mode meta of posts, by post id and key: a short document whole (empty root check), a longer
+	 * one by its head; the first row per key counts. Posts without such meta are left out.
+	 *
+	 * @param array<int, int>                                                                                              $post_ids Post IDs (positive).
+	 * @param array<int, array{name: string, keys: array<int, string>, mode?: array{0: string, 1: string}, always?: true}> $builders From declared().
+	 * @return array<int, array<string, string>>|null Null when the read failed.
+	 */
+	private static function heads( array $post_ids, array $builders ): ?array {
+		global $wpdb;
+
+		$keys = self::meta_keys( $builders );
+
+		if ( [] === $keys || [] === $post_ids || ! $wpdb instanceof \wpdb ) {
+			return [];
+		}
+
+		$idph  = implode( ',', array_fill( 0, count( $post_ids ), '%d' ) );
+		$keyph = implode( ',', array_fill( 0, count( $keys ), '%s' ) );
+
+		// phpcs:disable WordPress.DB.PreparedSQL.NotPrepared, WordPress.DB.PreparedSQL.InterpolatedNotPrepared, WordPress.DB.PreparedSQLPlaceholders.UnfinishedPrepare, WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, PluginCheck.Security.DirectDB.UnescapedDBParameter, WordPress.DB.PreparedSQLPlaceholders.ReplacementsWrongNumber
+		$rows = $wpdb->get_results(
+			$wpdb->prepare(
+				"SELECT post_id, meta_key, CASE WHEN LENGTH( meta_value ) <= %d THEN meta_value ELSE LEFT( meta_value, 64 ) END AS head FROM %i WHERE post_id IN ({$idph}) AND meta_key IN ({$keyph}) ORDER BY meta_id ASC",
+				array_merge( [ self::ROOT_MAX, $wpdb->postmeta ], $post_ids, $keys )
+			),
+			ARRAY_A
+		);
+		// phpcs:enable
+
+		if ( ! is_array( $rows ) || '' !== $wpdb->last_error ) {
+			return null;
+		}
+
+		$meta = [];
+
+		foreach ( $rows as $row ) {
+			$id   = $row['post_id'] ?? null;
+			$key  = $row['meta_key'] ?? null;
+			$head = $row['head'] ?? '';
+
+			if ( is_numeric( $id ) && is_string( $key ) ) {
+				$meta[ (int) $id ][ $key ] ??= is_string( $head ) ? $head : '';
+			}
+		}
+
+		return $meta;
 	}
 
 	/**

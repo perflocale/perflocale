@@ -1,0 +1,5 @@
+/* Cross-document View Transitions for language switches, RTL twin: identical, the rules have no direction. */
+@view-transition { navigation: auto; }
+::view-transition-old(root),::view-transition-new(root){animation-duration:.24s;animation-timing-function:cubic-bezier(.4,0,.2,1);}
+/* Reduced motion: no crossfade (WCAG 2.1 SC 2.3.3). */
+@media (prefers-reduced-motion: reduce){::view-transition-old(root),::view-transition-new(root){animation-duration:0s;animation:none;}}

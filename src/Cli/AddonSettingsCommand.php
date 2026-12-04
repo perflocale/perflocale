@@ -131,6 +131,9 @@ final class AddonSettingsCommand {
 	 *   - json
 	 * ---
 	 *
+	 * [--force]
+	 * : Store the value for an add-on that is not active on this site. The value is not checked.
+	 *
 	 * ## EXAMPLES
 	 *
 	 * wp perflocale addon settings set woocommerce wc_sync_stock true --type=bool
@@ -152,6 +155,15 @@ final class AddonSettingsCommand {
 		}
 		if ( $key === '' ) {
 			\WP_CLI::error( 'Setting key required.' );
+		}
+
+		// Only a registered add-on's fields can check the value; a typo would otherwise create an entry nothing reads.
+		if ( null === $this->registered_addon( $addon_id ) ) {
+			if ( empty( $assoc_args['force'] ) ) {
+				\WP_CLI::error( "{$addon_id}.{$key} not saved: no add-on with the id '{$addon_id}' is active on this site, so the value cannot be checked. Check the id with 'wp perflocale addon list', or add --force to store it anyway." );
+			}
+
+			\WP_CLI::warning( "Add-on '{$addon_id}' is not loaded on this site; value not validated." );
 		}
 
 		switch ( $type ) {
@@ -325,14 +337,7 @@ final class AddonSettingsCommand {
 	 * @return array<string, mixed>|null
 	 */
 	private function get_field_def( string $addon_id, string $key ): ?array {
-		$reg = Plugin::get_instance()->has( 'addon_registry' )
-			? Plugin::get_instance()->get( 'addon_registry' )
-			: null;
-		if ( ! $reg || ! method_exists( $reg, 'get_addons' ) ) {
-			return null;
-		}
-		$addons = $reg->get_addons();
-		$addon  = $addons[ $addon_id ] ?? null;
+		$addon = $this->registered_addon( $addon_id );
 		if ( ! $addon || ! method_exists( $addon, 'get_settings_fields' ) ) {
 			return null;
 		}
@@ -342,6 +347,24 @@ final class AddonSettingsCommand {
 			return null;
 		}
 		return is_array( $fields[ $key ] ?? null ) ? $fields[ $key ] : null;
+	}
+
+	/**
+	 * The registered add-on with this id, or null (not registered, or no registry).
+	 *
+	 * @param string $addon_id Add-on id.
+	 * @return object|null
+	 */
+	private function registered_addon( string $addon_id ): ?object {
+		$reg = Plugin::get_instance()->has( 'addon_registry' )
+			? Plugin::get_instance()->get( 'addon_registry' )
+			: null;
+		if ( ! is_object( $reg ) || ! method_exists( $reg, 'get_addons' ) ) {
+			return null;
+		}
+		$addon = ( (array) $reg->get_addons() )[ $addon_id ] ?? null;
+
+		return is_object( $addon ) ? $addon : null;
 	}
 
 	/**
@@ -419,6 +442,8 @@ final class AddonSettingsCommand {
 					. ( defined( 'WP_DEBUG_LOG' ) && WP_DEBUG_LOG ? 'The database error is in the debug log.' : 'To log the database error, turn on WP_DEBUG_LOG and run the command again.' );
 			case 'unchanged':
 				return "Could not save '{$item}': a filter on the option perflocale_addon_settings kept the stored value. Check the plugins that filter it, then run the command again.";
+			case 'unreadable':
+				return "Could not save '{$item}': the stored add-on settings could not be read, so nothing was saved. Run the command again.";
 		}
 
 		return "Could not save '{$item}'. Check the add-on id and key, then run the command again.";

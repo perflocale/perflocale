@@ -12,6 +12,7 @@ namespace PerfLocale\Database\Repository;
 use PerfLocale\Cache\CacheManager;
 use PerfLocale\Contract\RepositoryInterface;
 use PerfLocale\Database\Schema;
+use PerfLocale\Util\Scalar;
 
 if ( ! defined( 'ABSPATH' ) ) {
 	exit;
@@ -21,6 +22,9 @@ if ( ! defined( 'ABSPATH' ) ) {
  * Low-level access to the translation links table for the post and term managers, and the status counts.
  */
 final class TranslationLinkRepository implements RepositoryInterface {
+
+	/** Live posts of a status group (posts alias p): a live translation marked Outdated also counts as published. */
+	private const LIVE_SQL = "SUM( CASE WHEN p.post_status = 'publish' THEN 1 ELSE 0 END )";
 
 	/**
 	 * @var \wpdb
@@ -65,7 +69,7 @@ final class TranslationLinkRepository implements RepositoryInterface {
 
 	/**
 	 * SQL for a link's effective status joined to its post: TranslationStatus::effective()'s arms in its order, so a
-	 * filter, a count and a cell agree. A NULL post (term or string link, missing post) keeps the stored value.
+	 * filter and a cell agree. A NULL post (term or string link, missing post) keeps the stored value.
 	 *
 	 * @param literal-string $link_alias Alias of the translation_links table (a literal in the caller's SQL).
 	 * @param literal-string $post_alias Alias of the posts table, LEFT JOINed on object_id (a literal in the caller's SQL).
@@ -83,13 +87,33 @@ final class TranslationLinkRepository implements RepositoryInterface {
 	}
 
 	/**
-	 * Count a language's translations by status.
+	 * Add an effective-status group to the counts. 'published' counts every live translation, as core counts posts by
+	 * post_status; 'needs_update' every Outdated one; 'published_outdated' the live ones among them (in both).
+	 *
+	 * @param array<string, int> $counts Status => count.
+	 * @param string             $status Effective status.
+	 * @param int                $count  Links in the group.
+	 * @param int                $live   Of them, live posts.
+	 * @return void
+	 */
+	private static function add_count( array &$counts, string $status, int $count, int $live ): void {
+		$counts[ $status ] = ( $counts[ $status ] ?? 0 ) + $count;
+
+		if ( 'needs_update' === $status && $live > 0 ) {
+			$counts['published']          = ( $counts['published'] ?? 0 ) + $live;
+			$counts['published_outdated'] = ( $counts['published_outdated'] ?? 0 ) + $live;
+		}
+	}
+
+	/**
+	 * Count a language's translations by status (add_count(): a live Outdated one is in 'published' too).
 	 *
 	 * @param int    $language_id Language ID.
-	 * @param string $type Object type filter (optional).
+	 * @param string $type        Post type filter (optional).
+	 * @param string $group_type  Group type filter: post, term or string (optional; '' counts every link).
 	 * @return array<string, int> Status => count.
 	 */
-	public function count_by_status( int $language_id, string $type = '' ): array {
+	public function count_by_status( int $language_id, string $type = '', string $group_type = '' ): array {
 		// phpcs:disable WordPress.DB.PreparedSQL.NotPrepared, WordPress.DB.PreparedSQL.InterpolatedNotPrepared, WordPress.DB.PreparedSQLPlaceholders, PluginCheck.Security.DirectDB.UnescapedDBParameter
 		$groups_table = Schema::table( 'translation_groups' );
 		$posts_table  = $this->wpdb->posts;
@@ -109,11 +133,16 @@ final class TranslationLinkRepository implements RepositoryInterface {
 			$args[] = $type;
 		}
 
+		if ( $group_type !== '' ) {
+			$where .= ' AND g.type = %s';
+			$args[] = $group_type;
+		}
+
 		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
 		$results = $this->wpdb->get_results(
 			$this->wpdb->prepare(
 				// Not aliased `status`: GROUP BY resolves a bare name against the FROM columns first, so it would group by l.status.
-				"SELECT {$status_expr} AS effective_status, COUNT(*) as count
+				"SELECT {$status_expr} AS effective_status, COUNT(*) as count, " . self::LIVE_SQL . " AS live
 				FROM %i l
 				{$join}
 				WHERE {$where}
@@ -126,7 +155,7 @@ final class TranslationLinkRepository implements RepositoryInterface {
 
 		if ( is_array( $results ) ) {
 			foreach ( $results as $row ) {
-				$counts[ $row->effective_status ] = (int) $row->count;
+				self::add_count( $counts, Scalar::str( Scalar::prop( $row, 'effective_status' ) ), Scalar::int( Scalar::prop( $row, 'count' ) ), Scalar::int( Scalar::prop( $row, 'live' ) ) );
 			}
 		}
 
@@ -135,7 +164,7 @@ final class TranslationLinkRepository implements RepositoryInterface {
 	}
 
 	/**
-	 * Status counts per (language, post type, status) in one query for the Dashboard, by effective status.
+	 * Status counts per (language, post type, status) in one query for the Dashboard, as count_by_status().
 	 *
 	 * @param int[]    $language_ids Languages to count for.
 	 * @param string[] $post_types   Post types to count for.
@@ -180,7 +209,7 @@ final class TranslationLinkRepository implements RepositoryInterface {
 
 		$sql = "SELECT l.language_id AS lid, p.post_type AS pt,
 				{$status_expr} AS effective_status,
-				COUNT(*) AS cnt
+				COUNT(*) AS cnt, " . self::LIVE_SQL . " AS live
 			FROM %i l
 			INNER JOIN %i g ON l.group_id = g.id
 			INNER JOIN {$posts_table} p ON l.object_id = p.ID
@@ -200,9 +229,11 @@ final class TranslationLinkRepository implements RepositoryInterface {
 		}
 
 		foreach ( $rows as $row ) {
-			$lid = (int) $row->lid;
-			$pt  = (string) $row->pt;
-			$matrix[ $lid ][ $pt ][ (string) $row->effective_status ] = (int) $row->cnt;
+			$lid = Scalar::int( Scalar::prop( $row, 'lid' ) );
+			$pt  = Scalar::str( Scalar::prop( $row, 'pt' ) );
+
+			$matrix[ $lid ][ $pt ] ??= [];
+			self::add_count( $matrix[ $lid ][ $pt ], Scalar::str( Scalar::prop( $row, 'effective_status' ) ), Scalar::int( Scalar::prop( $row, 'cnt' ) ), Scalar::int( Scalar::prop( $row, 'live' ) ) );
 		}
 
 		return $matrix;

@@ -303,7 +303,7 @@ final class LanguageSwitcher {
 			return $items;
 		}
 
-		$languages = $this->router->get_active_languages();
+		$languages = $this->router->get_routable_languages();
 
 		if ( count( $languages ) < 2 ) {
 			return $items;

@@ -24,11 +24,14 @@ if ( ! defined( 'ABSPATH' ) ) {
  * @phpstan-import-type ValueSet from Values
  * @phpstan-type Work array{desc: KeyDesc, eff: string, front: string, base: string, own: array<string, string>, primary: array{0: string, 1: string}, on: bool, bare: bool}
  * @phpstan-type Accepted array{0: string, 1: string, 2: string}
- * @phpstan-type Cell array{value: string, status: string, reason: string, detail: string}
- * @phpstan-type HistRow array{value: string, status: string, reason: string, detail: string, kind: string}
+ * @phpstan-type Clash array{reason: string, detail: string}
+ * @phpstan-type Cell array{value: string, status: string, reason: string, detail: string, clash?: Clash, was_live?: true}
+ * @phpstan-type HistRow array{value: string, status: string, reason: string, detail: string, kind: string, clash?: Clash, was_live?: true}
+ * @phpstan-type ClashRow array{key: string, lang: string, value: string, kind: string, reason: string, detail: string}
  * @phpstan-type KeyRow array{label: string, grp: string, role: string, on: bool, declared: bool, status: string, reason: string, detail: string, eff: string, stale: bool, derived: bool, registered: string, bare: bool, bare_by: string}
  * @phpstan-type TestRow array{sample: string, swapped: string|null, original: array<string, string|null>}
- * @phpstan-type Report array{state: string, keys: array<string, KeyRow>, entries: array<string, array<string, Cell>>, code?: array<string, array<string, Cell>>, history: array<string, array<string, list<HistRow>>>, providers: list<array{provider: string, code: string, detail: string}>, unv: list<string>, selftest: array<string, TestRow>, caps: array{keys: int, languages: int, bytes: int, max_per_segment: int, max_bytes: int}, errors: list<string>, groups: array<string, string>}
+ * @phpstan-type SuggestCell array{value: string, status: string, reason: string, detail: string, from: string}
+ * @phpstan-type Report array{state: string, keys: array<string, KeyRow>, entries: array<string, array<string, Cell>>, code?: array<string, array<string, Cell>>, suggest?: array<string, array<string, SuggestCell>>, suggest_missing?: array<string, array<string, string>>, history: array<string, array<string, list<HistRow>>>, providers: list<array{provider: string, code: string, detail: string}>, unv: list<string>, selftest: array<string, TestRow>, caps: array{keys: int, languages: int, bytes: int, max_per_segment: int, max_bytes: int}, errors: list<string>, groups: array<string, string>}
  * @phpstan-type Durable array{grp: string, reg?: list<string>, hist?: array<string, list<string>>}
  * @phpstan-type Build array{map: array<string, mixed>|null, report: Report, fp: string, durable: array<string, Durable>}
  *
@@ -129,11 +132,30 @@ final class Compiler {
 	private array $code = [];
 
 	/**
+	 * Full paths of the other offered suggestions while they are checked against each other (rule 4 only, never the map).
+	 *
+	 * @var array<string, list<string>>
+	 */
+	private array $offered = [];
+
+	/**
 	 * Current and history values of the stored map by key, for rule 4 (CodeValues::held()).
 	 *
 	 * @var array<string, list<string>>
 	 */
 	private array $held = [];
+
+	/**
+	 * What the published state serves (W23 F1 R1): the stored map's aliases and old bases, `pub`, and `reg` without a map.
+	 *
+	 * @var array{served: array<string, array<string, list<string>>>, previous: array<string, list<string>>, recorded: array<string, array<string, list<string>>>, reg: array<string, list<string>>}
+	 */
+	private array $live = [
+		'served'   => [],
+		'previous' => [],
+		'recorded' => [],
+		'reg'      => [],
+	];
 
 	/**
 	 * Typed values never live that would serve only as aliases (an off key's, the default language's): key => lang =>
@@ -299,9 +321,10 @@ final class Compiler {
 	/**
 	 * Compile.
 	 *
+	 * @param bool $suggest The URL Bases tab's dry run: report suggestions.
 	 * @return Build
 	 */
-	public function build(): array {
+	public function build( bool $suggest = false ): array {
 		$values = $this->in->values;
 		$langs  = $this->languages();
 
@@ -326,18 +349,29 @@ final class Compiler {
 
 		$this->unused = $this->unused_values( $values );
 		$this->held   = CodeValues::held( $this->in->prev_map, $this->forget );
+		$this->live   = $this->live_sets();
+
+		// Suggestions load only for the tab and for a value filter's context (rule 13: compile cost only there).
+		$hooked = has_filter( CodeValues::HOOK );
+		$sugg   = $suggest || $hooked ? new Suggestions( $this->in ) : null;
+
+		$sugg?->lookup( $this->work, $this->derived );
 
 		// Values set by code: checked as typed ones, first against the stored values, then against each other.
-		if ( has_filter( CodeValues::HOOK ) ) {
+		if ( $hooked || ( null !== $sugg && has_filter( Suggestions::HOOK ) ) ) {
 			$code       = new CodeValues();
-			$check      = fn( string $key, string $value ): array => $this->check( $key, $this->work[ $key ], $value, false );
-			$this->code = $code->validate( $code->ask( $this->work, $this->derived, $this->in->languages, $values ), $check );
+			$check      = fn( string $key, string $lang, string $value ): array => $this->check( $key, $this->work[ $key ], $value, false, 'current', $lang );
+			$this->code = $code->validate( $code->ask( $this->work, $this->derived, $this->in->languages, $values, $sugg, $hooked ? $this->previous_values() : null ), $check );
 			$this->code = $code->validate( $this->code, $check );
 
 			if ( [] !== $code->report() ) {
 				$this->report['code'] = $code->report();
 				$this->extra['code']  = $code->inputs();
 			}
+		}
+
+		if ( $suggest && null !== $sugg ) {
+			$this->suggest( $sugg, $values );
 		}
 
 		foreach ( $this->work as $key => $w ) {
@@ -385,6 +419,82 @@ final class Compiler {
 			'fp'      => $fp,
 			'durable' => $this->durable,
 		];
+	}
+
+	/**
+	 * The value filter's `previous`: a key's earlier values in a language that still redirect, decoded, as the stored
+	 * history would keep them (CodeValues::history()).
+	 *
+	 * @return callable(string, string, string): list<string>
+	 */
+	private function previous_values(): callable {
+		$prev = [];
+
+		return function ( string $key, string $lang, string $current ) use ( &$prev ): array {
+			$prev[ $key ] ??= isset( $this->in->values['keys'][ $key ] ) ? $this->previous_entries( $key ) : [];
+			$pub            = $prev[ $key ];
+			$hist           = CodeValues::history( $pub['current'][ $lang ] ?? [], $pub['history'][ $lang ] ?? [], $this->in->values['keys'][ $key ]['hist'][ $lang ] ?? [], [ $current, $this->work[ $key ]['base'] ] );
+
+			return array_map( 'rawurldecode', $hist );
+		};
+	}
+
+	/**
+	 * Validate the suggestions for empty fields as typed values, then as one set (Fill writes them together): the
+	 * second pass adds the other offered ones to rule 4.
+	 *
+	 * @param Suggestions $sugg   Suggestions.
+	 * @param ValueSet    $values Values.
+	 * @return void
+	 */
+	private function suggest( Suggestions $sugg, array $values ): void {
+		$skip = [];
+
+		foreach ( $values['keys'] as $key => $entry ) {
+			foreach ( $entry['tr'] ?? [] as $lang => $value ) {
+				if ( '' !== $value ) {
+					$skip[ $key ][ $lang ] = true;
+				}
+			}
+		}
+
+		foreach ( $this->report['code'] ?? [] as $key => $by_lang ) {
+			foreach ( $by_lang as $lang => $cell ) {
+				if ( 'ok' === $cell['status'] ) {
+					$skip[ $key ][ $lang ] = true;
+				}
+			}
+		}
+
+		$set     = $sugg->offered( $skip );
+		$refused = [];
+
+		for ( $pass = 0; $pass < 2; ++$pass ) {
+			foreach ( $set as $key => $by_lang ) {
+				foreach ( $by_lang as $lang => $value ) {
+					[ $reason, $detail ] = $this->check( $key, $this->work[ $key ], $value, false );
+
+					if ( '' !== $reason ) {
+						$refused[ $key ][ $lang ] = [ $reason, $detail ];
+						unset( $set[ $key ][ $lang ] );
+					}
+				}
+			}
+
+			$this->offered = [];
+
+			foreach ( 0 === $pass ? $set : [] as $key => $by_lang ) {
+				foreach ( $by_lang as $value ) {
+					$this->offered[ $key ][] = trim( ( '' !== $this->work[ $key ]['front'] ? $this->work[ $key ]['front'] . '/' : '' ) . $value, '/' );
+				}
+			}
+		}
+
+		$this->report['suggest'] = $sugg->report( $skip, $refused );
+
+		if ( [] !== $sugg->missing() ) {
+			$this->report['suggest_missing'] = $sugg->missing();
+		}
 	}
 
 	/**
@@ -946,25 +1056,32 @@ final class Compiler {
 	 * @return void
 	 */
 	private function accept( string $key, array $w, string $lang, string $value, string $kind, bool $derived ): void {
-		[ $reason, $detail, $unv ] = $this->check( $key, $w, $value, $derived, $kind );
+		$checked                   = $this->check( $key, $w, $value, $derived, $kind, $lang );
+		[ $reason, $detail, $unv ] = $checked;
 
-		$status = '' === $reason ? 'ok' : 'suspended';
+		$cell = [
+			'value'  => $value,
+			'status' => '' === $reason ? 'ok' : 'suspended',
+			'reason' => $reason,
+			'detail' => $detail,
+		];
+
+		if ( '' === $reason && isset( $checked[3] ) ) {
+			$cell['clash'] = [
+				'reason' => $checked[3][0],
+				'detail' => $checked[3][1],
+			];
+		}
+
+		// Only the record holds it (the map lost it): the content that took its address keeps it; the screens say so.
+		if ( in_array( $reason, [ 'page', 'root_post', 'category', 'term', 'author' ], true ) && ! isset( $this->derived[ $key ] ) && 1 === $this->live_level( $key, $lang, $value ) ) {
+			$cell['was_live'] = true;
+		}
 
 		if ( 'current' === $kind ) {
-			$this->report['entries'][ $key ][ $lang ] = [
-				'value'  => $value,
-				'status' => $status,
-				'reason' => $reason,
-				'detail' => $detail,
-			];
+			$this->report['entries'][ $key ][ $lang ] = $cell;
 		} else {
-			$this->report['history'][ $key ][ $lang ][] = [
-				'value'  => $value,
-				'status' => $status,
-				'reason' => $reason,
-				'detail' => $detail,
-				'kind'   => $kind,
-			];
+			$this->report['history'][ $key ][ $lang ][] = $cell + [ 'kind' => $kind ];
 		}
 
 		if ( '' !== $reason ) {
@@ -979,16 +1096,18 @@ final class Compiler {
 	}
 
 	/**
-	 * Rules 1-5 (DESIGN-step1 3.10) for one value.
+	 * Rules 1-5 (DESIGN-step1 3.10) for one value. A live value keeps its address against content (rule 2) and another
+	 * site's unprefixed path (rule 5): the first such hit comes back as its clash.
 	 *
 	 * @param string $key     Key.
 	 * @param Work   $w       Work row.
 	 * @param string $value   Value.
 	 * @param bool   $derived Follows the shop page.
 	 * @param string $kind    current, history or previous.
-	 * @return array{0: string, 1: string, 2: list<string>} [ reason, detail, unverified rules ]
+	 * @param string $lang    Language slug, `*` for a previous base; '' never live (suggestions, the off-key check).
+	 * @return array{0: string, 1: string, 2: list<string>, 3?: array{0: string, 1: string}} [ reason, detail, unverified rules, clash ]
 	 */
-	private function check( string $key, array $w, string $value, bool $derived, string $kind = 'current' ): array {
+	private function check( string $key, array $w, string $value, bool $derived, string $kind = 'current', string $lang = '' ): array {
 		if ( ! Values::is_address( $value ) ) {
 			return [ 'cap_address', (string) Values::MAX_ADDRESS_BYTES, [] ];
 		}
@@ -1032,32 +1151,47 @@ final class Compiler {
 					return [ 'other_key', $o['desc']['label'] . ' (' . $other . ')', [] ];
 				}
 			}
+
+			foreach ( $this->offered[ $other ] ?? [] as $path ) {
+				if ( $pair ? $path === $full : Validator::overlaps( $path, $full ) ) {
+					return [ 'other_suggestion', $o['desc']['label'] . ' (' . $other . ')', [] ];
+				}
+			}
 		}
 
-		// Rule 2: content that already owns the address; the permalink structure's first tag where the value sits.
+		// Rule 2: content that owns the address; the permalink structure's first tag where the value sits. A key that follows
+		// the Shop page holds page addresses: a page published at its old address wins, as before.
+		$live  = '' === $lang || isset( $this->derived[ $key ] ) ? 0 : $this->live_level( $key, $lang, $value );
+		$clash = null;
+		$hits  = [];
+
 		if ( ! $derived ) {
 			$page = $this->content->page_with_prefix( $this->unrooted( $full ) );
 
 			if ( null !== $page ) {
-				return [ 'page', $page, [] ];
+				$hits[] = [ 'page', $page ];
 			}
 		}
 
-		if ( $w['front'] === $this->lead['front'] ) {
+		if ( ( [] === $hits || $this->yields( $live ) ) && $w['front'] === $this->lead['front'] ) {
 			$fseg = explode( '/', $value )[0];
-			$kind = $this->lead['kind'];
+			$lead = $this->lead['kind'];
 
-			if ( 'post' === $kind && null !== $this->content->root_post( $fseg ) ) {
-				return [ 'root_post', $fseg, [] ];
+			if ( 'post' === $lead && null !== $this->content->root_post( $fseg ) ) {
+				$hits[] = [ 'root_post', $fseg ];
+			} elseif ( 'term' === $lead && null !== $this->content->term( $this->lead['taxonomy'], $fseg ) ) {
+				$hits[] = [ 'category' === $this->lead['taxonomy'] ? 'category' : 'term', $fseg ];
+			} elseif ( 'author' === $lead && null !== $this->content->author( $fseg ) ) {
+				$hits[] = [ 'author', $fseg ];
+			}
+		}
+
+		if ( [] !== $hits ) {
+			if ( ! $this->yields( $live ) ) {
+				return [ $hits[0][0], $hits[0][1], [] ];
 			}
 
-			if ( 'term' === $kind && null !== $this->content->term( $this->lead['taxonomy'], $fseg ) ) {
-				return [ 'category' === $this->lead['taxonomy'] ? 'category' : 'term', $fseg, [] ];
-			}
-
-			if ( 'author' === $kind && null !== $this->content->author( $fseg ) ) {
-				return [ 'author', $fseg, [] ];
-			}
+			$clash = $hits[0];
 		}
 
 		// Rule 3: routes by literal-prefix overlap; a shared namespace counts only under this key's own base.
@@ -1078,16 +1212,167 @@ final class Compiler {
 				$paths[] = $site . $prefix . '/' . $full . '/';
 			}
 
-			foreach ( $paths as $path ) {
+			foreach ( $paths as $i => $path ) {
 				$other = $this->content->other_site( $path );
 
-				if ( null !== $other ) {
-					return [ 'site_path', $other, [] ];
+				if ( null === $other ) {
+					continue;
+				}
+
+				// The unprefixed path is none of a live value's URLs where its language has a path prefix.
+				if ( 0 === $i && $live > 0 && $this->path_prefixed( $lang ) ) {
+					$clash ??= [ 'site_path', $other ];
+					continue;
+				}
+
+				return [ 'site_path', $other, [] ];
+			}
+		}
+
+		return null === $clash ? [ '', '', $overlap['unv'] ] : [ '', '', $overlap['unv'], $clash ];
+	}
+
+	/**
+	 * What the published state serves (R1): the stored map's aliases and old bases; `pub` (a maintained set only); the
+	 * values' earlier registered bases only without a stored map. Entry forgets apply; `*` and key forgets do not (Q5 b:
+	 * both records are this site's own). Nothing on a failed read.
+	 *
+	 * @return array{served: array<string, array<string, list<string>>>, previous: array<string, list<string>>, recorded: array<string, array<string, list<string>>>, reg: array<string, list<string>>}
+	 */
+	private function live_sets(): array {
+		$out = [
+			'served'   => [],
+			'previous' => [],
+			'recorded' => [],
+			'reg'      => [],
+		];
+
+		if ( $this->in->read_failed ) {
+			return $out;
+		}
+
+		$entries = array_values( array_filter( $this->forget, static fn( string $f ): bool => str_contains( $f, '|' ) ) );
+		$map     = $this->in->prev_map;
+
+		if ( null !== $map ) {
+			$out['served'] = Values::unforgotten( Values::served( $map ), $entries );
+
+			foreach ( Typed::arr( $map['alias'] ?? null ) as $list ) {
+				foreach ( Typed::arr( $list ) as $e ) {
+					$e    = Typed::map( $e );
+					$key  = Typed::str( $e['key'] ?? null );
+					$segs = is_array( $e['segs'] ?? null ) ? implode( '/', Typed::strs( $e['segs'] ) ) : '';
+
+					if ( in_array( $e['kind'] ?? '', [ 'registered', 'previous' ], true ) && '' !== $segs && ! in_array( Values::entry_id( $key, '*', $segs ), $entries, true ) ) {
+						$out['previous'][ $key ][] = $segs;
+					}
+				}
+			}
+		} else {
+			foreach ( $this->in->values['keys'] as $key => $entry ) {
+				$out['reg'][ $key ] = array_values( array_filter( array_slice( $entry['reg'] ?? [], 1 ), static fn( string $segs ): bool => ! in_array( Values::entry_id( $key, '*', $segs ), $entries, true ) ) );
+			}
+		}
+
+		if ( 2 === $this->in->values['v'] ) {
+			$out['recorded'] = Values::unforgotten( $this->in->values['pub'], $entries );
+		}
+
+		return $out;
+	}
+
+	/**
+	 * How a value is live for its key and language (exact match): 2 the stored map serves it, 1 only the record holds it
+	 * (`pub`, or `reg` without a map: a value the map lost), 0 not live.
+	 *
+	 * @param string $key   Key.
+	 * @param string $lang  Language slug, or `*`.
+	 * @param string $value Value.
+	 * @return int
+	 */
+	private function live_level( string $key, string $lang, string $value ): int {
+		if ( '*' === $lang ) {
+			return in_array( $value, $this->live['previous'][ $key ] ?? [], true ) ? 2 : ( in_array( $value, $this->live['reg'][ $key ] ?? [], true ) ? 1 : 0 );
+		}
+
+		return in_array( $value, $this->live['served'][ $key ][ $lang ] ?? [], true ) ? 2 : ( in_array( $value, $this->live['recorded'][ $key ][ $lang ] ?? [], true ) ? 1 : 0 );
+	}
+
+	/**
+	 * Whether rule 2 lets a value of this live level keep its address against content: only one the stored map serves
+	 * now, so a restore never takes an address content serves now (A's rule for Q1).
+	 *
+	 * @param int $live Live level (live_level()).
+	 * @return bool
+	 */
+	private function yields( int $live ): bool {
+		return 2 === $live;
+	}
+
+	/**
+	 * Whether a language's URLs carry a path prefix (subdirectory mode, not a hidden default).
+	 *
+	 * @param string $lang Language slug.
+	 * @return bool
+	 */
+	private function path_prefixed( string $lang ): bool {
+		$default = $this->in->default_language()['slug'] ?? '';
+
+		return 'subdirectory' === $this->in->url_mode && '' !== ( $this->in->prefixes[ $lang ] ?? '' ) && ! ( $this->in->hide_default && $lang === $default );
+	}
+
+	/**
+	 * The clashes of a report that a map serves: values kept against content that claims their address.
+	 *
+	 * @param array                     $report Report.
+	 * @param array<string, mixed>|null $map    The map published (or the dry run's).
+	 * @return list<ClashRow>
+	 * @phpstan-param Report $report
+	 */
+	public static function clashes( array $report, ?array $map ): array {
+		$served = [];
+
+		foreach ( Typed::arr( $map['alias'] ?? null ) as $list ) {
+			foreach ( Typed::arr( $list ) as $e ) {
+				$e = Typed::map( $e );
+
+				if ( is_array( $e['segs'] ?? null ) ) {
+					$served[ Typed::str( $e['key'] ?? null ) . '|' . Typed::str( $e['lang'] ?? null ) . '|' . implode( '/', Typed::strs( $e['segs'] ) ) ] = true;
 				}
 			}
 		}
 
-		return [ '', '', $overlap['unv'] ];
+		$out  = [];
+		$rows = [];
+
+		foreach ( $report['entries'] as $key => $by_lang ) {
+			foreach ( $by_lang as $lang => $cell ) {
+				$rows[] = [ $key, (string) $lang, $cell, 'current' ];
+			}
+		}
+
+		foreach ( $report['history'] as $key => $by_lang ) {
+			foreach ( $by_lang as $lang => $list ) {
+				foreach ( $list as $row ) {
+					$rows[] = [ $key, (string) $lang, $row, $row['kind'] ];
+				}
+			}
+		}
+
+		foreach ( $rows as [ $key, $lang, $cell, $kind ] ) {
+			if ( isset( $cell['clash'] ) && 'ok' === $cell['status'] && isset( $served[ $key . '|' . $lang . '|' . $cell['value'] ] ) ) {
+				$out[] = [
+					'key'    => $key,
+					'lang'   => $lang,
+					'value'  => $cell['value'],
+					'kind'   => $kind,
+					'reason' => $cell['clash']['reason'],
+					'detail' => $cell['clash']['detail'],
+				];
+			}
+		}
+
+		return $out;
 	}
 
 	/**
@@ -1319,6 +1604,7 @@ final class Compiler {
 				$this->report['entries'][ $key ][ $lang ]['status'] = 'suspended';
 				$this->report['entries'][ $key ][ $lang ]['reason'] = $reason;
 				$this->report['entries'][ $key ][ $lang ]['detail'] = $detail;
+				unset( $this->report['entries'][ $key ][ $lang ]['clash'] );
 			}
 			return;
 		}

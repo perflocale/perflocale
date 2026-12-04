@@ -71,15 +71,8 @@ final class SlugTranslationRepository implements RepositoryInterface {
 			return self::$has_any_slugs_memo;
 		}
 
-		// L0: an autoloaded option, free across requests without Redis (as has_any_groups()).
-		if ( get_option( 'perflocale_has_any_slugs', '' ) === '1' ) {
-			self::$has_any_slugs_memo = true;
-			return self::$has_any_slugs_memo;
-		}
-
-		$l1 = $this->cache->get_static( 'has_any_slugs', 'perflocale_trans' );
-
-		if ( $l1 === 1 || $l1 === true ) {
+		// L0: an autoloaded option, free across requests without Redis (as has_any_groups()); then L1, which only ever holds 1.
+		if ( get_option( 'perflocale_has_any_slugs', '' ) === '1' || 1 === $this->cache->get_static( 'has_any_slugs', 'perflocale_trans' ) ) {
 			self::$has_any_slugs_memo = true;
 			return self::$has_any_slugs_memo;
 		}
@@ -103,6 +96,11 @@ final class SlugTranslationRepository implements RepositoryInterface {
 			)
 		);
 		// phpcs:enable WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.NotPrepared
+
+		// A failed read is unknown, not "none": nothing memoised or stored (as has_any_groups()).
+		if ( '' !== $this->wpdb->last_error ) {
+			return true;
+		}
 
 		if ( $exists ) {
 			$this->cache->set_static( 'has_any_slugs', 1, 'perflocale_trans' );

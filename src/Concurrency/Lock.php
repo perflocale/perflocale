@@ -9,6 +9,7 @@ declare( strict_types=1 );
 
 namespace PerfLocale\Concurrency;
 
+use PerfLocale\Database\Readback;
 use PerfLocale\Helper;
 
 if ( ! defined( 'ABSPATH' ) ) {
@@ -68,7 +69,7 @@ final class Lock {
 	}
 
 	/**
-	 * Seconds until a held lock self-expires, or 0 when it is not held.
+	 * Seconds until a held lock self-expires, or 0 when it is not held (or the row could not be read: see remaining()).
 	 *
 	 * Only the acquiring process can release(), so a run that fatals holds its lock until the TTL:
 	 * callers show this wait. Reads the row itself; the options cache may not have it.
@@ -77,27 +78,126 @@ final class Lock {
 	 * @return int Seconds remaining, 0 when free or already expired.
 	 */
 	public static function seconds_remaining( string $name ): int {
-		global $wpdb;
+		return self::remaining( $name ) ?? 0;
+	}
 
-		$key = self::PREFIX . $name;
+	/**
+	 * Seconds until the lock self-expires, 0 when free, null when the row could not be read (never "free": rule A).
+	 *
+	 * @since 1.0.8.1
+	 *
+	 * @param string $name Lock name.
+	 * @return int|null
+	 */
+	public static function remaining( string $name ): ?int {
+		$wpdb = $GLOBALS['wpdb'] ?? null;
 
-		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
-		$value = $wpdb->get_var(
-			$wpdb->prepare( "SELECT option_value FROM {$wpdb->options} WHERE option_name = %s LIMIT 1", $key )
-		);
+		if ( ! $wpdb instanceof \wpdb ) {
+			return null;
+		}
 
-		if ( ! is_string( $value ) || $value === '' ) {
+		$sql  = $wpdb->prepare( "SELECT option_value FROM {$wpdb->options} WHERE option_name = %s LIMIT 1", self::PREFIX . $name );
+		$rows = Readback::select( $wpdb, is_string( $sql ) ? $sql : null );
+
+		if ( null === $rows ) {
+			return null;
+		}
+
+		$value = $rows[0]['option_value'] ?? null;
+
+		return is_string( $value ) ? self::seconds_left( $value, time() ) : 0;
+	}
+
+	/**
+	 * Delete a lock row only when it is expired or malformed, compared by the value read, so a takeover in between stays.
+	 *
+	 * @since 1.0.8.1
+	 *
+	 * @param string $name Lock name.
+	 * @return int|null 0 when no row is left, the seconds its holder still has, or null when a read or the delete failed.
+	 */
+	public static function clear_expired( string $name ): ?int {
+		$wpdb = $GLOBALS['wpdb'] ?? null;
+
+		if ( ! $wpdb instanceof \wpdb ) {
+			return null;
+		}
+
+		$key   = self::PREFIX . $name;
+		$value = self::stored( $wpdb, $key );
+
+		if ( ! is_string( $value ) ) {
+			return $value;
+		}
+
+		$left = self::seconds_left( $value, time() );
+
+		if ( $left > 0 ) {
+			return $left;
+		}
+
+		$drop = $wpdb->prepare( 'DELETE FROM %i WHERE option_name = %s AND option_value = %s', $wpdb->options, $key, $value );
+		$done = self::write( $wpdb, is_string( $drop ) ? $drop : null );
+		self::invalidate_option_caches( $key );
+
+		if ( ! is_int( $done ) ) {
+			return null;
+		}
+
+		if ( 1 === $done ) {
 			return 0;
 		}
 
-		$expires = (int) strtok( $value, '|' );
+		// 0 rows: the row changed since the read (a takeover, or wpdb's resend after a lost reply): gone is 0, a holder its
+		// seconds, anything else unknown.
+		$after = self::stored( $wpdb, $key );
+		$left  = is_string( $after ) ? self::seconds_left( $after, time() ) : 0;
 
-		return max( 0, $expires - time() );
+		return 0 === $after ? 0 : ( $left > 0 ? $left : null );
+	}
+
+	/**
+	 * One lock row's stored value read past every cache.
+	 *
+	 * @param \wpdb  $wpdb Database.
+	 * @param string $key  Lock option name.
+	 * @return string|int|null The value; 0 when there is no row; null when the read failed.
+	 */
+	private static function stored( \wpdb $wpdb, string $key ): string|int|null {
+		$sql  = $wpdb->prepare( 'SELECT option_value FROM %i WHERE option_name = %s LIMIT 1', $wpdb->options, $key );
+		$rows = Readback::select( $wpdb, is_string( $sql ) ? $sql : null );
+
+		if ( null === $rows ) {
+			return null;
+		}
+
+		if ( [] === $rows ) {
+			return 0;
+		}
+
+		$value = $rows[0]['option_value'] ?? null;
+
+		return is_string( $value ) ? $value : null;
+	}
+
+	/**
+	 * Seconds another request must still wait before it may take over a stored value: its expiry second counts as held
+	 * (acquire()); 0 when expired or unparseable. The holder itself treats that second as lapsed (Readback::row()).
+	 *
+	 * @param string $stored Raw option_value.
+	 * @param int    $now    Unix time.
+	 * @return int
+	 */
+	private static function seconds_left( string $stored, int $now ): int {
+		$expiry = self::parse_expiry( $stored );
+
+		return $expiry > 0 && $expiry >= $now ? max( 1, $expiry - $now ) : 0;
 	}
 
 	/**
 	 * Attempt to atomically acquire a named lock.
 	 *
+	 * @phpstan-impure
 	 * @param string $name Lock name (will be prefixed to avoid collisions).
 	 * @param int    $ttl Seconds until the lock self-expires (frees it after a crash).
 	 * @return bool True if the lock was acquired.
@@ -118,84 +218,49 @@ final class Lock {
 			}
 		}
 
+		if ( ! $wpdb instanceof \wpdb ) {
+			return false;
+		}
+
 		$expires = time() + max( 1, $ttl );
 		$value   = self::format_value( $expires, self::generate_token() );
+		$insert  = $wpdb->prepare( "INSERT IGNORE INTO {$wpdb->options} (option_name, option_value, autoload) VALUES (%s, %s, %s)", $key, $value, 'no' );
 
-		// The unique option_name key lets exactly one concurrent INSERT IGNORE affect a row.
-		// phpcs:disable WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.InterpolatedNotPrepared, PluginCheck.Security.DirectDB.UnescapedDBParameter
-		$inserted = $wpdb->query(
-			$wpdb->prepare(
-				"INSERT IGNORE INTO {$wpdb->options} (option_name, option_value, autoload) VALUES (%s, %s, %s)",
-				$key,
-				$value,
-				'no'
-			)
-		);
+		// The unique option_name key lets exactly one concurrent INSERT IGNORE affect a row; 0 rows is unknown (a resend).
+		$proof = self::settle( $wpdb, $key, $value, $expires, $insert, self::write( $wpdb, $insert ) );
 
-		if ( 1 === $inserted ) {
-			self::invalidate_option_caches( $key );
-			self::$owned[ $owned_key ] = $value;
-			return true;
-		}
+		if ( 'no_row' === $proof['reason'] ) {
+			// Released between the INSERT and the read: one more INSERT, then one read.
+			$proof = self::settle( $wpdb, $key, $value, $expires, $insert, self::write( $wpdb, $insert ) );
+		} elseif ( 'other_owner' === $proof['reason'] ) {
+			$stored        = $proof['row']['option_value'] ?? null;
+			$stored        = is_string( $stored ) ? $stored : '';
+			$stored_expiry = self::parse_expiry( $stored );
 
-		// Row exists: read its expiry past the object cache, which another process's release leaves stale.
-		$stored = $wpdb->get_var(
-			$wpdb->prepare(
-				"SELECT option_value FROM {$wpdb->options} WHERE option_name = %s LIMIT 1",
-				$key
-			)
-		);
-
-		// Released between the INSERT and the SELECT: retry the INSERT once.
-		if ( $stored === null ) {
-			$inserted = $wpdb->query(
-				$wpdb->prepare(
-					"INSERT IGNORE INTO {$wpdb->options} (option_name, option_value, autoload) VALUES (%s, %s, %s)",
-					$key,
-					$value,
-					'no'
-				)
-			);
-
-			if ( 1 === $inserted ) {
-				self::invalidate_option_caches( $key );
-				self::$owned[ $owned_key ] = $value;
-				return true;
+			// Live, or unparseable (treated as live: never take over an unexpected row).
+			if ( $stored_expiry <= 0 || self::seconds_left( $stored, $proof['read_at'] ) > 0 ) {
+				return false;
 			}
 
+			// Expired: CAS takeover, matching only the expired value read above, so one contender wins.
+			$update = $wpdb->prepare( "UPDATE {$wpdb->options} SET option_value = %s WHERE option_name = %s AND option_value = %s", $value, $key, $stored );
+			$proof  = self::settle( $wpdb, $key, $value, $expires, $update, self::write( $wpdb, $update ) );
+		}
+
+		if ( ! $proof['held'] ) {
 			return false;
 		}
 
-		$stored_expiry = self::parse_expiry( (string) $stored );
+		// Only assignments between the verdict and the return (the caches were dropped before the verdict).
+		self::$owned[ $owned_key ] = $value;
 
-		if ( $stored_expiry <= 0 || $stored_expiry >= time() ) {
-			// Live, or unparseable (treated as live: never take over an unexpected row).
-			return false;
-		}
-
-		// Expired: CAS takeover, matching only the expired value read above, so one contender wins.
-		$updated = $wpdb->query(
-			$wpdb->prepare(
-				"UPDATE {$wpdb->options} SET option_value = %s WHERE option_name = %s AND option_value = %s",
-				$value,
-				$key,
-				(string) $stored
-			)
-		);
-		// phpcs:enable WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.InterpolatedNotPrepared, PluginCheck.Security.DirectDB.UnescapedDBParameter
-
-		if ( 1 === (int) $updated ) {
-			self::invalidate_option_caches( $key );
-			self::$owned[ $owned_key ] = $value;
-			return true;
-		}
-
-		return false;
+		return true;
 	}
 
 	/**
 	 * Release a lock this request acquired; a no-op for any other lock.
 	 *
+	 * @phpstan-impure
 	 * @param string $name Lock name.
 	 * @return void
 	 */
@@ -241,6 +306,7 @@ final class Lock {
 	 *
 	 * Lets a long run keep a short TTL, so a crashed one still frees the lock soon.
 	 *
+	 * @phpstan-impure
 	 * @param string $name Lock name.
 	 * @param int    $ttl  Seconds from the current time.
 	 * @return bool False when this request does not hold the lock.
@@ -260,17 +326,14 @@ final class Lock {
 			return false;
 		}
 
-		$value = self::format_value( time() + max( 1, $ttl ), self::generate_token() );
+		$expires = time() + max( 1, $ttl );
+		$value   = self::format_value( $expires, self::generate_token() );
+		$sql     = $wpdb->prepare( 'UPDATE %i SET option_value = %s WHERE option_name = %s AND option_value = %s', $wpdb->options, $value, $key, $owned );
 
-		$sql = $wpdb->prepare( 'UPDATE %i SET option_value = %s WHERE option_name = %s AND option_value = %s', $wpdb->options, $value, $key, $owned );
-		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.NotPrepared -- Prepared on the line above.
-		$updated = is_string( $sql ) ? $wpdb->query( $sql ) : false;
-
-		if ( 1 !== (int) $updated ) {
+		if ( ! self::settle( $wpdb, $key, $value, $expires, $sql, self::write( $wpdb, $sql ) )['held'] ) {
 			return false;
 		}
 
-		self::invalidate_option_caches( $key );
 		self::$owned[ $owned_key ] = $value;
 
 		return true;
@@ -279,6 +342,7 @@ final class Lock {
 	/**
 	 * Like extend(), but a failed renewal forgets the lock (release() then deletes nothing) and keeps both values for regain().
 	 *
+	 * @phpstan-impure
 	 * @since 1.0.8
 	 *
 	 * @param string $name Lock name.
@@ -312,6 +376,7 @@ final class Lock {
 	 * Take back a lock whose renew() just failed: CAS over either kept value (the UPDATE failed, or committed and lost
 	 * its answer), else acquire(). A lock another process holds matches neither and is never taken.
 	 *
+	 * @phpstan-impure
 	 * @since 1.0.8
 	 *
 	 * @param string $name Lock name.
@@ -354,17 +419,68 @@ final class Lock {
 		}
 
 		$sql = $wpdb->prepare( 'UPDATE %i SET option_value = %s WHERE option_name = %s AND option_value = %s', $wpdb->options, $to, $key, $from );
-		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.NotPrepared -- Prepared on the line above.
-		$updated = is_string( $sql ) ? $wpdb->query( $sql ) : false;
 
+		return self::settle( $wpdb, $key, $to, self::parse_expiry( $to ), $sql, self::write( $wpdb, $sql ) )['held'];
+	}
+
+	/**
+	 * Run one guarded lock write.
+	 *
+	 * @param \wpdb       $wpdb Database.
+	 * @param string|null $sql  What prepare() returned, passed on as is.
+	 * @return int|bool|null What wpdb::query() returned; null when prepare() refused it.
+	 */
+	private static function write( \wpdb $wpdb, $sql ): int|bool|null {
+		if ( null === $sql || '' === $sql ) {
+			return null;
+		}
+
+		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.NotPrepared, PluginCheck.Security.DirectDB.UnescapedDBParameter -- Prepared by the caller.
+		return $wpdb->query( $sql );
+	}
+
+	/**
+	 * Whether a lock write of $value holds: the option caches are dropped first (the one step that may block), then its
+	 * own answer, else one read-back, judged by the clock after both (a write wpdb resent after a lost reply counts 0
+	 * rows). Each value carries a fresh token, so only this call wrote it. A value of ours that lapsed before the
+	 * verdict is deleted again (CAS on our value): another request may take the row now.
+	 *
+	 * @param \wpdb         $wpdb    Database.
+	 * @param string        $key     Lock option name.
+	 * @param string        $value   Value this call wrote.
+	 * @param int           $expires Its expiry.
+	 * @param mixed         $sql     The write as prepared.
+	 * @param int|bool|null $rows    The write's answer.
+	 * @return array{held: bool, reason: string, row: array<string, mixed>|null, read_at: int}
+	 */
+	private static function settle( \wpdb $wpdb, string $key, string $value, int $expires, $sql, int|bool|null $rows ): array {
 		self::invalidate_option_caches( $key );
 
-		return 1 === (int) $updated;
+		$proof = Readback::written( $wpdb, is_string( $sql ) ? $sql : null, $rows, $expires );
+
+		if ( 'unknown' === $proof['reason'] ) {
+			$read  = $wpdb->prepare( "SELECT option_value FROM {$wpdb->options} WHERE option_name = %s LIMIT 1", $key );
+			$proof = Readback::row(
+				$wpdb,
+				is_string( $read ) ? $read : null,
+				static fn( array $row ): bool => ( $row['option_value'] ?? null ) === $value,
+				static fn( array $row ): int => self::parse_expiry( is_string( $row['option_value'] ?? null ) ? $row['option_value'] : '' )
+			);
+		}
+
+		if ( 'expired' === $proof['reason'] ) {
+			$drop = $wpdb->prepare( "DELETE FROM {$wpdb->options} WHERE option_name = %s AND option_value = %s", $key, $value );
+			self::write( $wpdb, is_string( $drop ) ? $drop : null );
+			self::invalidate_option_caches( $key );
+		}
+
+		return $proof;
 	}
 
 	/**
 	 * Run a callable under a lock, released in a finally block.
 	 *
+	 * @phpstan-impure
 	 * @param string   $name Lock name.
 	 * @param int      $ttl TTL in seconds.
 	 * @param callable $callback Callback to run when the lock is held.

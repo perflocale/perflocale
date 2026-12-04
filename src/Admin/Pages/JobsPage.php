@@ -754,7 +754,7 @@ final class JobsPage {
 
 		// An import's root posts a language prefix now takes.
 		if ( 'complete' === $status && in_array( $type, self::CLASH_RESULT_TYPES, true ) ) {
-			$attention = array_merge( $attention, \PerfLocale\Migration\MigrationRunner::clash_lines( $result ) );
+			$attention = array_merge( $attention, \PerfLocale\Migration\MigrationRunner::protection_lines( $result ), \PerfLocale\Migration\MigrationRunner::clash_lines( $result ) );
 		}
 
 		// A Polylang job under a non-default conflict policy says so: the policy it ran under, or the one it will read.

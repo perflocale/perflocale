@@ -194,11 +194,25 @@ final class MachineTranslateController extends RestController {
 	 * @return \WP_REST_Response|\WP_Error
 	 */
 	public function translate_object( \WP_REST_Request $request ): \WP_REST_Response|\WP_Error {
+		return self::paced( $this->translate_object_request( $request ) );
+	}
+
+	/**
+	 * The body of translate_object(), before a 429 gets its Retry-After header.
+	 *
+	 * @param \WP_REST_Request $request Request.
+	 * @return \WP_REST_Response|\WP_Error
+	 */
+	private function translate_object_request( \WP_REST_Request $request ): \WP_REST_Response|\WP_Error {
 		$type        = sanitize_key( (string) $request->get_param( 'object_type' ) );
 		$id          = absint( $request->get_param( 'object_id' ) );
 		$target_lang = sanitize_key( (string) $request->get_param( 'target_lang' ) );
 		$overwrite   = (bool) $request->get_param( 'overwrite' );
-		$provider_id = sanitize_key( (string) ( $request->get_param( 'provider' ) ?? '' ) );
+		$provider_id = $this->requested_provider( $request );
+
+		if ( $provider_id instanceof \WP_Error ) {
+			return $provider_id;
+		}
 
 		if ( $id <= 0 || $target_lang === '' ) {
 			return $this->error( 'invalid_params', __( 'object_id and target_lang are required.', 'perflocale' ) );
@@ -289,9 +303,9 @@ final class MachineTranslateController extends RestController {
 			try {
 				// Fast fail: an interactive call gets a quick retryable error, not a long retry loop.
 				$meta   = TranslationService::include_meta( true, 'rest', $id, $target_lang );
-				$result = self::translate_or_queue( $service, $provider_id, static fn(): array => $service->translate_post( $id, $target_lang, $provider_id, true, $meta ) );
+				$result = self::translate_or_queue( $service, $provider_id, static fn(): array => \PerfLocale\MachineTranslation\SendGate::within( \PerfLocale\MachineTranslation\SendOrigin::post( $id, 'rest' ), static fn(): array => $service->translate_post( $id, $target_lang, $provider_id, true, $meta ) ) );
 			} catch ( \Throwable $e ) {
-				return $this->error( 'mt_failed', $e->getMessage(), \PerfLocale\MachineTranslation\AbstractProvider::rest_status( $e ) );
+				return self::provider_error( 'mt_failed', $e );
 			}
 
 			if ( isset( $result['job_id'] ) ) {
@@ -365,18 +379,13 @@ final class MachineTranslateController extends RestController {
 		try {
 			$default     = $plugin->get( 'lang_repo' )->get_default();
 			$source_lang = $default ? $default->slug : 'en';
-			$translated  = $service->translate_term_fields(
-				[
-					'name'        => (string) $term->name,
-					'description' => (string) $term->description,
-				],
-				$source_lang,
-				$target_lang,
-				$provider_id,
-				true
-			);
+			$fields      = [
+				'name'        => (string) $term->name,
+				'description' => (string) $term->description,
+			];
+			$translated  = \PerfLocale\MachineTranslation\SendGate::within( \PerfLocale\MachineTranslation\SendOrigin::site( 'term' ), fn() => $service->translate_term_fields( $fields, $source_lang, $target_lang, $provider_id, true ) );
 		} catch ( \Throwable $e ) {
-			return $this->error( 'mt_failed', $e->getMessage(), \PerfLocale\MachineTranslation\AbstractProvider::rest_status( $e ) );
+			return self::provider_error( 'mt_failed', $e );
 		}
 
 		if ( ! $sibling ) {
@@ -485,7 +494,7 @@ final class MachineTranslateController extends RestController {
 
 		$target_lang_ids = array_map( 'intval', (array) $request->get_param( 'target_lang_ids' ) );
 
-		// Clients that know only slugs (the visual editor) may pass target_langs.
+		// Clients that know only slugs may pass target_langs.
 		foreach ( (array) $request->get_param( 'target_langs' ) as $slug ) {
 			$lang = \PerfLocale\Plugin::get_instance()->get( 'lang_repo' )->find_by_slug( sanitize_key( (string) $slug ) );
 			if ( $lang ) {
@@ -560,9 +569,23 @@ final class MachineTranslateController extends RestController {
 	 * @return \WP_REST_Response|\WP_Error
 	 */
 	public function translate( \WP_REST_Request $request ): \WP_REST_Response|\WP_Error {
+		return self::paced( $this->translate_request( $request ) );
+	}
+
+	/**
+	 * The body of translate(), before a 429 gets its Retry-After header.
+	 *
+	 * @param \WP_REST_Request $request Request.
+	 * @return \WP_REST_Response|\WP_Error
+	 */
+	private function translate_request( \WP_REST_Request $request ): \WP_REST_Response|\WP_Error {
 		$post_id     = absint( $request->get_param( 'post_id' ) );
 		$target_lang = sanitize_key( $request->get_param( 'target_lang' ) ?? '' );
-		$provider_id = sanitize_key( $request->get_param( 'provider' ) ?? '' );
+		$provider_id = $this->requested_provider( $request );
+
+		if ( $provider_id instanceof \WP_Error ) {
+			return $provider_id;
+		}
 
 		if ( $post_id === 0 || $target_lang === '' ) {
 			return $this->error( 'invalid_params', __( 'post_id and target_lang are required.', 'perflocale' ) );
@@ -621,14 +644,14 @@ final class MachineTranslateController extends RestController {
 
 		try {
 			$meta   = TranslationService::include_meta( true, 'rest', $post_id, $target_lang );
-			$result = self::translate_or_queue( $service, $provider_id, static fn(): array => $service->translate_post( $post_id, $target_lang, $provider_id, true, $meta ) );
+			$result = self::translate_or_queue( $service, $provider_id, static fn(): array => \PerfLocale\MachineTranslation\SendGate::within( \PerfLocale\MachineTranslation\SendOrigin::post( $post_id, 'rest' ), static fn(): array => $service->translate_post( $post_id, $target_lang, $provider_id, true, $meta ) ) );
 
 			return $this->success( $result, isset( $result['job_id'] ) ? 202 : 200 );
 		} catch ( \PerfLocale\MachineTranslation\SameLanguageException $e ) {
 			// A request error: the post is already in the target language.
 			return $this->error( 'same_language', $e->getMessage(), 400 );
 		} catch ( \Throwable $e ) {
-			return $this->error( 'translation_failed', $e->getMessage(), \PerfLocale\MachineTranslation\AbstractProvider::rest_status( $e ) );
+			return self::provider_error( 'translation_failed', $e );
 		}
 	}
 
@@ -657,7 +680,8 @@ final class MachineTranslateController extends RestController {
 
 			if ( '' === $job ) {
 				if ( '' !== $e->unqueued() ) {
-					throw new \RuntimeException( esc_html( $e->unqueued() ), 'wait' === $e->reason ? 429 : 504 );
+					// phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- The message is escaped; the previous exception is not output.
+					throw new \RuntimeException( esc_html( $e->unqueued() ), 'wait' === $e->reason ? 429 : 504, $e );
 				}
 
 				$service->hand_off_above( 0 );

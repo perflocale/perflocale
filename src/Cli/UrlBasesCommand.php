@@ -79,7 +79,14 @@ final class UrlBasesCommand {
 			$own = 'ok' === $k['status'];
 
 			foreach ( $cells as $lang => $cell ) {
-				$rows[] = $this->row( $key, $k, $lang, rawurldecode( $cell['value'] ), $own ? $cell['status'] : $k['status'], $own ? $cell['reason'] : $k['reason'], $own ? $cell['detail'] : $k['detail'] );
+				$row = $this->row( $key, $k, $lang, rawurldecode( $cell['value'] ), $own ? $cell['status'] : $k['status'], $own ? $cell['reason'] : $k['reason'], $own ? $cell['detail'] : $k['detail'] );
+
+				// Kept against content that claims the address: status stays ok, no new column (scripts parse the table).
+				if ( $own && 'ok' === $cell['status'] && isset( $cell['clash'] ) ) {
+					$row['reason'] = 'clash: ' . Validator::clash_text( $cell['clash']['reason'], $cell['clash']['detail'], $k['bare'] );
+				}
+
+				$rows[] = $row;
 			}
 		}
 

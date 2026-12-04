@@ -2,7 +2,7 @@
  * PerfLocale - language badges on the Appearance > Menus screen.
  *
  * Reads the post-id -> language-slug map from window.perflocaleMenuBadges
- * (seeded by wp_add_inline_script 'before') and decorates checkbox labels
+ * (seeded by wp_localize_script) and decorates checkbox labels
  * with a small uppercase badge showing the language code.
  */
 ( function () {

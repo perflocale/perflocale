@@ -31,15 +31,29 @@ final class SettingsPage {
 
 	/** Integer fields read with absint(), checked first on the posted text => whether 0 is valid (an empty field saves it, else the default). */
 	private const ABSINT_FIELDS = [
-		'cookie_lifetime'       => false,
-		'geo_cache_hours'       => true,
-		'mt_monthly_char_limit' => true,
-		'mt_context_neighbours' => false,
-		'mt_context_max_chars'  => false,
+		'cookie_lifetime'               => false,
+		'geo_cache_hours'               => true,
+		'mt_monthly_char_limit'         => true,
+		'mt_deepl_chars_per_minute'     => true,
+		'mt_google_chars_per_minute'    => true,
+		'mt_microsoft_chars_per_minute' => true,
+		'mt_libre_chars_per_minute'     => true,
+		'mt_agency_chars_per_minute'    => true,
+		'mt_context_neighbours'         => false,
+		'mt_context_max_chars'          => false,
+	];
+
+	/** Each built-in provider's characters-per-minute setting => its name on screen. */
+	private const PACE_FIELDS = [
+		'mt_deepl_chars_per_minute'     => 'DeepL',
+		'mt_google_chars_per_minute'    => 'Google',
+		'mt_microsoft_chars_per_minute' => 'Microsoft',
+		'mt_libre_chars_per_minute'     => 'LibreTranslate',
+		'mt_agency_chars_per_minute'    => 'External Agency',
 	];
 
 	/** Main tab keys, in order. */
-	private const TABS = [ 'url-routing', 'translation', 'seo', 'performance', 'language-switcher', 'addons', 'export-import', 'advanced' ];
+	private const TABS = [ 'url-routing', 'translation', 'seo', 'performance', 'language-switcher', 'integrations', 'export-import', 'advanced' ];
 
 	/** Subtabs of a main tab, in order; the first is the tab's own address. */
 	public const SUBTABS = [
@@ -51,7 +65,7 @@ final class SettingsPage {
 	private const SUBTAB_FIELDS = [
 		'url-routing' => [
 			'general'   => [ 'url_mode', 'url_prefix_type', 'hide_default_prefix', 'language_domains', 'missing_translation_action', 'language_fallbacks', 'excluded_paths' ],
-			'redirects' => [ 'redirect_browser_lang', 'redirect_geo_enabled', 'redirect_edge_hint_enabled', 'redirect_priority_order', 'geo_provider', 'geo_cache_hours', 'geo_country_map', 'cookie_lifetime', 'disable_language_cookie' ],
+			'redirects' => [ 'redirect_browser_lang', 'redirect_geo_enabled', 'redirect_edge_hint_enabled', 'redirect_priority_order', 'geo_provider', 'geo_cache_hours', 'geo_database_path', 'geo_country_map', 'cookie_lifetime', 'disable_language_cookie' ],
 		],
 		'translation' => [
 			'general'        => [ 'translatable_post_types', 'translatable_taxonomies', 'default_translation_status', 'auto_create_stubs', 'sync_fields', 'translate_slugs', 'sync_term_hierarchy' ],
@@ -118,7 +132,7 @@ final class SettingsPage {
 			'seo'               => __( 'SEO', 'perflocale' ),
 			'performance'       => __( 'Performance', 'perflocale' ),
 			'language-switcher' => __( 'Language Switcher', 'perflocale' ),
-			'addons'            => __( 'Addons', 'perflocale' ),
+			'integrations'      => __( 'Integrations', 'perflocale' ),
 			'export-import'     => __( 'Export & Import', 'perflocale' ),
 			'advanced'          => __( 'Advanced', 'perflocale' ),
 		];
@@ -177,15 +191,6 @@ final class SettingsPage {
 			true
 		);
 
-		// One-row tab strip with a "More" menu.
-		wp_enqueue_script(
-			'perflocale-settings-tabs',
-			PERFLOCALE_URL . 'assets/js/settings-tabs.js',
-			[],
-			PERFLOCALE_VERSION,
-			true
-		);
-
 		// Conditional fields of the auto-generated addon subtab; a no-op without an addon form.
 		wp_enqueue_script(
 			'perflocale-addon-settings-conditional',
@@ -224,19 +229,33 @@ final class SettingsPage {
 		$agency_url_refused = isset( $_GET['mt-agency-http'] );
 
 		// phpcs:ignore WordPress.Security.NonceVerification.Recommended -- Read-only message display.
-		$rate_refused = isset( $_GET['rate-refused'] ) && is_string( $_GET['rate-refused'] ) ? array_filter( array_map( 'trim', explode( ',', sanitize_text_field( wp_unslash( $_GET['rate-refused'] ) ) ) ) ) : [];
+		$geo_path_refused = isset( $_GET['geo-path-refused'] );
+
+		// phpcs:ignore WordPress.Security.NonceVerification.Recommended -- Read-only message display.
+		$rate_refused = isset( $_GET['rate-refused'] ) && is_string( $_GET['rate-refused'] ) ? self::refused_rate_rows( sanitize_text_field( wp_unslash( $_GET['rate-refused'] ) ) ) : [];
 
 		// phpcs:ignore WordPress.Security.NonceVerification.Recommended -- Read-only message display.
 		$slug_clash = isset( $_GET['slug-clash'] );
+
+		// phpcs:ignore WordPress.Security.NonceVerification.Recommended, WordPress.Security.ValidatedSanitizedInput.InputNotSanitized -- Read-only message display; sanitize_key() is the sanitiser, then two literals.
+		$resync_start = isset( $_GET['resync-start'] ) ? sanitize_key( \PerfLocale\Util\Scalar::str( wp_unslash( $_GET['resync-start'] ) ) ) : '';
 
 		// phpcs:ignore WordPress.Security.NonceVerification.Recommended -- Read-only message display.
 		$number_refused = isset( $_GET['number-refused'] ) && is_string( $_GET['number-refused'] ) ? self::refused_number_labels( sanitize_text_field( wp_unslash( $_GET['number-refused'] ) ) ) : [];
 
 		// phpcs:ignore WordPress.Security.NonceVerification.Recommended -- Read-only message display.
-		$sync_refused = isset( $_GET['sync-refused'] ) && is_string( $_GET['sync-refused'] ) ? array_filter( array_map( 'trim', explode( ',', sanitize_text_field( wp_unslash( $_GET['sync-refused'] ) ) ) ) ) : [];
+		$sync_refused = isset( $_GET['sync-refused'] ) && is_string( $_GET['sync-refused'] ) ? self::refused_sync_keys( sanitize_text_field( wp_unslash( $_GET['sync-refused'] ) ) ) : [];
+
+		// phpcs:ignore WordPress.Security.NonceVerification.Recommended -- Read-only message display.
+		$domain_shared = isset( $_GET['domain-shared'] ) && is_string( $_GET['domain-shared'] ) ? sanitize_key( $_GET['domain-shared'] ) : '';
+
+		if ( '' !== $domain_shared ) {
+			require_once __DIR__ . '/../DomainRows.php';
+			$domain_shared = \PerfLocale\Admin\DomainRows::notice( $domain_shared );
+		}
 
 		// Read from the parsed lists, so a redirect argument that prints no refusal notice keeps the plain line.
-		$any_refused = [] !== $number_refused || [] !== $rate_refused || [] !== $sync_refused || $agency_url_refused || $address_refused;
+		$any_refused = [] !== $number_refused || [] !== $rate_refused || [] !== $sync_refused || $agency_url_refused || $address_refused || $geo_path_refused || '' !== $domain_shared;
 
 		?>
 		<div class="wrap perflocale-settings">
@@ -259,7 +278,7 @@ final class SettingsPage {
 						<?php
 						printf(
 							/* translators: %s: comma-separated list of languages with their currency code. */
-							esc_html__( 'Exchange rate not saved for %s: it must be a number above 0 and at most 1000000000 (with Manual ticked or Auto-Sync off, no synced rate replaces it). The stored row is unchanged.', 'perflocale' ),
+							esc_html__( 'Exchange rate not saved for %s. Enter a number above 0 and at most 1000000000. To use a rate of 1 for a currency other than the store currency, tick Manual. Your earlier rate is kept.', 'perflocale' ),
 							wp_kses( implode( ', ', array_map( static fn( string $row ): string => '<code>' . esc_html( $row ) . '</code>', $rate_refused ) ), [ 'code' => [] ] )
 						);
 						?>
@@ -293,6 +312,12 @@ final class SettingsPage {
 				</div>
 			<?php endif; ?>
 
+			<?php if ( in_array( $resync_start, [ 'queued', 'failed', 'skipped' ], true ) ) : ?>
+				<div class="notice notice-<?php echo 'failed' === $resync_start ? 'warning' : 'info'; ?> is-dismissible">
+					<p><?php echo esc_html( \PerfLocale\Resync\StartPoints::text( $resync_start ) ); ?></p>
+				</div>
+			<?php endif; ?>
+
 			<?php
 			if ( $slug_clash ) {
 				require_once dirname( __DIR__ ) . '/SlugClashNotice.php';
@@ -303,6 +328,14 @@ final class SettingsPage {
 			<?php if ( $agency_url_refused ) : ?>
 				<div class="notice notice-error is-dismissible">
 					<p><?php echo esc_html( sprintf( /* translators: %s: filter name */ __( 'Agency Endpoint URL not saved: it must start with https:// (http:// only for a host added to the %s filter). Enter an https:// address and save again; the stored URL and API key are unchanged.', 'perflocale' ), 'perflocale/mt/trusted_hosts' ) ); ?></p>
+				</div>
+			<?php endif; ?>
+
+			<?php self::render_geo_path_refusal(); ?>
+
+			<?php if ( '' !== $domain_shared ) : ?>
+				<div class="notice notice-error is-dismissible">
+					<p><?php echo esc_html( $domain_shared ); ?></p>
 				</div>
 			<?php endif; ?>
 
@@ -318,6 +351,16 @@ final class SettingsPage {
 			// so unregistered language hostnames get "site does not exist". Checked on the tab that sets the
 			// mode; SiteHealth::language_host_report() costs no query outside multisite host modes.
 			if ( $active_tab === 'url-routing' && 'general' === $active_subtab ) :
+				$perflocale_hostless = \PerfLocale\Admin\SiteHealth::hostless_text();
+
+				if ( is_string( $perflocale_hostless ) && '' !== $perflocale_hostless ) :
+					?>
+					<div class="notice notice-warning">
+						<p><?php echo esc_html( $perflocale_hostless ); ?></p>
+					</div>
+					<?php
+				endif;
+
 				$perflocale_host_report = \PerfLocale\Admin\SiteHealth::language_host_report();
 
 				if ( $perflocale_host_report['applies'] && ( $perflocale_host_report['unresolved'] !== [] || $perflocale_host_report['conflicts'] !== [] ) ) :
@@ -345,7 +388,7 @@ final class SettingsPage {
 			?>
 
 			<?php
-			// Addon-settings saves redirect back here with perflocale_msg; the Addons list page's flash
+			// Addon-settings saves redirect back here with perflocale_msg; the Integrations page's flash
 			// renderer does not run on this screen.
 			// phpcs:disable WordPress.Security.NonceVerification.Recommended -- read-only flash params on a redirect.
 			$perflocale_flash_msg  = isset( $_GET['perflocale_msg'] ) ? sanitize_key( $_GET['perflocale_msg'] ) : '';
@@ -495,7 +538,7 @@ final class SettingsPage {
 
 			<?php if ( $active_tab === 'export-import' ) : ?>
 				<?php $this->render_export_import_tab(); ?>
-			<?php elseif ( $active_tab === 'addons' ) : ?>
+			<?php elseif ( $active_tab === 'integrations' ) : ?>
 				<?php $this->render_addons_tab(); ?>
 			<?php elseif ( 'url-bases' === $active_subtab ) : ?>
 				<?php ( new \PerfLocale\Admin\UrlBases\Tab() )->render(); ?>
@@ -512,6 +555,10 @@ final class SettingsPage {
 					<input type="hidden" name="perflocale_settings_subtab" value="<?php echo esc_attr( $active_subtab ); ?>">
 				<?php endif; ?>
 
+				<?php if ( 'performance' === $active_tab ) : ?>
+					<?php // Headed sections, each with its own table. ?>
+					<?php $this->render_performance_tab(); ?>
+				<?php else : ?>
 				<table class="form-table" role="presentation">
 					<?php
 					match ( $active_tab ) {
@@ -519,12 +566,12 @@ final class SettingsPage {
 						'translation' => $this->render_translation_tab( $active_subtab ),
 						'seo' => $this->render_seo_tab(),
 						'language-switcher' => $this->render_language_switcher_tab(),
-						'performance' => $this->render_performance_tab(),
 						'advanced' => $this->render_advanced_tab(),
 						default => $this->render_url_routing_tab( 'general' ),
 					};
 	?>
 				</table>
+				<?php endif; ?>
 
 				<?php submit_button(); ?>
 			</form>
@@ -534,7 +581,7 @@ final class SettingsPage {
 	}
 
 	/**
-	 * The tab and subtab a request opens, old addresses included (tab=url-bases, the small-screen "tab__subtab").
+	 * The tab and subtab a request opens, old addresses included (tab=url-bases, tab=addons, the small-screen "tab__subtab").
 	 *
 	 * @param string $tab    Requested tab key.
 	 * @param string $subtab Requested subtab key.
@@ -547,7 +594,9 @@ final class SettingsPage {
 			[ $tab, $subtab ] = explode( '__', $tab, 2 );
 		}
 
-		if ( ! in_array( $tab, self::TABS, true ) ) {
+		if ( 'addons' === $tab ) {
+			$tab = 'integrations';
+		} elseif ( ! in_array( $tab, self::TABS, true ) ) {
 			$tab = 'url-routing';
 		}
 
@@ -614,7 +663,7 @@ final class SettingsPage {
 		?>
 		<nav class="perflocale-subtabs" aria-label="<?php echo esc_attr( $tab_label ); ?>">
 			<?php foreach ( $items as $key => $label ) : ?>
-				<?php // The old #perflocale-content-resync links land here; settings-tabs.js opens the subtab. ?>
+				<?php // The old #perflocale-content-resync links land here; admin-settings.js opens the subtab. ?>
 				<a class="perflocale-subtabs__item<?php echo $key === $active ? ' is-active' : ''; ?>" href="<?php echo esc_url( self::tab_url( $tab, $key ) ); ?>"<?php echo $key === $active ? ' aria-current="page"' : ''; ?><?php echo 'content-resync' === $key ? ' id="perflocale-content-resync"' : ''; ?>><?php echo esc_html( $label ); ?></a>
 			<?php endforeach; ?>
 		</nav>
@@ -843,7 +892,7 @@ final class SettingsPage {
 			'seo'               => 'https://perflocale.com/docs/seo/',
 			'performance'       => 'https://perflocale.com/docs/production-tuning/',
 			'language-switcher' => 'https://perflocale.com/docs/language-switcher/',
-			'addons'            => 'https://perflocale.com/docs/addons/',
+			'integrations'      => 'https://perflocale.com/docs/addons/',
 			'export-import'     => 'https://perflocale.com/docs/export-import/',
 			'advanced'          => 'https://perflocale.com/docs/hooks/',
 		];
@@ -859,6 +908,95 @@ final class SettingsPage {
 			<span class="dashicons dashicons-editor-help"></span>
 			<?php echo esc_html__( 'Help', 'perflocale' ); ?>
 		</a>
+		<?php
+	}
+
+	/**
+	 * The geo_database_path to save; the admin class loads only for a changed path.
+	 *
+	 * @param string|null $typed Posted path, unslashed, not sanitized; null when the form has no such field.
+	 * @return string
+	 */
+	private function geo_database_path( ?string $typed ): string {
+		$stored = $this->stored_string( 'geo_database_path', '' );
+
+		if ( null === $typed ) {
+			return $stored;
+		}
+
+		// Over 1,024 bytes as typed skips the unchanged shortcuts: to_store() refuses it.
+		if ( strlen( $typed ) <= 1024 ) {
+			$posted = trim( sanitize_text_field( $typed ) );
+
+			if ( $posted === $stored ) {
+				return $stored;
+			}
+
+			require_once __DIR__ . '/../../Util/FilePath.php';
+
+			// The field shows full( stored ); posted back unchanged (on Windows in either separator), it is the same setting.
+			if ( '' !== $stored && \PerfLocale\Util\FilePath::local( $posted ) === \PerfLocale\Util\FilePath::local( \PerfLocale\Router\GeoDatabaseSource::full( $stored ) ) ) {
+				return $stored;
+			}
+		}
+
+		require_once __DIR__ . '/../SiteHealth/GeoDatabase.php';
+
+		return \PerfLocale\Admin\SiteHealth\GeoDatabase::to_store( $this->settings, $typed );
+	}
+
+	/**
+	 * Per-language domain table: used in domain mode only, but printed hidden in every mode (admin-settings.js toggles it).
+	 * Each row posts its value and the value it was printed with, signed as one set; no inputs when a read failed.
+	 *
+	 * @param string $url_mode Stored URL mode.
+	 * @return void
+	 */
+	private function render_domain_table( string $url_mode ): void {
+		require_once __DIR__ . '/../DomainRows.php';
+		$form      = \PerfLocale\Admin\DomainRows::form();
+		$base_host = wp_parse_url( home_url(), PHP_URL_HOST ) ?: 'example.com';
+		$printed   = [];
+		?>
+		<div id="perflocale-domain-config" style="margin-top:12px;"<?php echo 'domain' !== $url_mode ? ' hidden' : ''; ?>>
+			<p class="description" style="margin-bottom:8px;">
+				<?php echo esc_html__( 'Configure the domain for each language. DNS must be pointed to this server.', 'perflocale' ); ?>
+			</p>
+			<?php if ( null === $form ) : ?>
+				<p class="notice notice-error inline"><?php echo esc_html__( 'The languages or their stored domains could not be read, so the domains are not shown. Saving keeps the stored domains. Reload this page to edit them.', 'perflocale' ); ?></p>
+			<?php else : ?>
+				<table class="widefat fixed" style="max-width:500px;">
+					<caption class="screen-reader-text"><?php echo esc_html__( 'Per-language domain mapping.', 'perflocale' ); ?></caption>
+					<thead>
+						<tr>
+							<th scope="col" style="padding-left:8px;"><?php echo esc_html__( 'Language', 'perflocale' ); ?></th>
+							<th scope="col"><?php echo esc_html__( 'Domain', 'perflocale' ); ?></th>
+						</tr>
+					</thead>
+					<tbody>
+						<?php
+						foreach ( $form[0] as $lang ) :
+							$slug = is_string( $lang->slug ?? null ) ? $lang->slug : '';
+
+							if ( '' === $slug ) {
+								continue;
+							}
+
+							$printed[ $slug ] = $form[1][ $slug ] ?? '';
+							?>
+							<tr>
+								<td style="padding-left:8px;"><?php echo esc_html( \PerfLocale\Admin\LanguageLabel::flagged( $lang ) ); ?></td>
+								<td>
+									<input type="text" name="language_domains[<?php echo esc_attr( $slug ); ?>]" value="<?php echo esc_attr( $printed[ $slug ] ); ?>" placeholder="<?php echo esc_attr( $base_host ); ?>" class="regular-text" style="width:100%;">
+									<input type="hidden" name="language_domains_orig[<?php echo esc_attr( $slug ); ?>]" value="<?php echo esc_attr( $printed[ $slug ] ); ?>">
+								</td>
+							</tr>
+						<?php endforeach; ?>
+					</tbody>
+				</table>
+				<input type="hidden" name="language_domains_token" value="<?php echo esc_attr( \PerfLocale\Admin\DomainRows::token( $printed ) ); ?>">
+			<?php endif; ?>
+		</div>
 		<?php
 	}
 
@@ -893,7 +1031,8 @@ final class SettingsPage {
 
 		match ( $tab ) {
 			'url-routing' => $values = [
-				'url_mode'                   => isset( $_POST['url_mode'] ) && in_array( $_POST['url_mode'], [ 'subdirectory', 'subdomain', 'domain', 'query' ], true ) ? sanitize_key( wp_unslash( $_POST['url_mode'] ) ) : 'subdirectory',
+				// Null (dropped below) when absent or unknown: a truncated form keeps the stored mode.
+				'url_mode'                   => isset( $_POST['url_mode'] ) && in_array( $_POST['url_mode'], [ 'subdirectory', 'subdomain', 'domain', 'query' ], true ) ? sanitize_key( wp_unslash( $_POST['url_mode'] ) ) : null,
 				'url_prefix_type'            => isset( $_POST['url_prefix_type'] ) && in_array( $_POST['url_prefix_type'], [ 'slug', 'locale' ], true ) ? sanitize_key( wp_unslash( $_POST['url_prefix_type'] ) ) : 'slug',
 				'hide_default_prefix'        => isset( $_POST['hide_default_prefix'] ),
 				'redirect_browser_lang'      => isset( $_POST['redirect_browser_lang'] ),
@@ -901,6 +1040,7 @@ final class SettingsPage {
 				// A form without the select keeps the stored id.
 				'geo_provider'               => isset( $_POST['geo_provider'] ) ? sanitize_key( wp_unslash( $_POST['geo_provider'] ) ) : $this->stored_string( 'geo_provider', '' ),
 				'geo_cache_hours'            => isset( $_POST['geo_cache_hours'] ) ? absint( $_POST['geo_cache_hours'] ) : 24,
+				'geo_database_path'          => $this->geo_database_path( isset( $_POST['geo_database_path'] ) && is_string( $_POST['geo_database_path'] ) ? wp_unslash( $_POST['geo_database_path'] ) : null ), // phpcs:ignore WordPress.Security.ValidatedSanitizedInput.InputNotSanitized -- sanitized after the length check (geo_database_path(), to_store()).
 				'geo_country_map'            => $this->sanitize_geo_country_map( $_POST['geo_country_map'] ?? [] ), // phpcs:ignore WordPress.Security.ValidatedSanitizedInput.InputNotSanitized,WordPress.Security.ValidatedSanitizedInput.MissingUnslash -- sanitize_geo_country_map handles unslash + per-key sanitisation.
 				'missing_translation_action' => isset( $_POST['missing_translation_action'] ) && in_array( $_POST['missing_translation_action'], \PerfLocale\Settings::MISSING_ACTIONS, true ) ? sanitize_key( wp_unslash( $_POST['missing_translation_action'] ) ) : 'show_default',
 				'language_fallbacks'         => self::merge_language_map(
@@ -937,38 +1077,8 @@ final class SettingsPage {
 				'cookie_lifetime'            => isset( $_POST['cookie_lifetime'] ) ? absint( $_POST['cookie_lifetime'] ) : 365,
 				'disable_language_cookie'    => isset( $_POST['disable_language_cookie'] ),
 				'excluded_paths'             => isset( $_POST['excluded_paths'] ) ? array_map( 'sanitize_text_field', array_filter( array_map( 'trim', explode( "\n", sanitize_textarea_field( wp_unslash( $_POST['excluded_paths'] ) ) ) ) ) ) : [],
-				// Stored as a bare lowercase host: apply_domain() compares hosts and replaces ://host. A blank
-				// row is not stored.
-				'language_domains'           => self::merge_language_map(
-					array_filter( (array) $this->settings->get( 'language_domains', [] ), 'is_string' ),
-					isset( $_POST['language_domains'] )
-					? ( static function ( array $raw ): array {
-						$out = [];
-
-						foreach ( $raw as $slug => $v ) {
-							// Keys are language slugs and arrive from the POST
-							// body too - sanitize them, not just the values.
-							$slug = sanitize_key( (string) $slug );
-
-							if ( $slug === '' ) {
-								continue;
-							}
-
-							$v    = is_string( $v ) ? sanitize_text_field( wp_unslash( $v ) ) : '';
-							$host = wp_parse_url( str_contains( $v, '//' ) ? $v : '//' . $v, PHP_URL_HOST );
-							$host = strtolower( (string) ( $host ?: $v ) );
-
-							if ( $host !== '' ) {
-								$out[ $slug ] = $host;
-							}
-						}
-
-						return $out;
-					// phpcs:ignore WordPress.Security.ValidatedSanitizedInput.InputNotSanitized, WordPress.Security.ValidatedSanitizedInput.MissingUnslash -- keys sanitize_key'd and each value sanitized + host-normalized inside the closure above.
-					} )( (array) $_POST['language_domains'] )
-					: [],
-					$rendered_slugs
-				),
+				// Never taken from here: DomainRows::judge() keeps the changed rows for the locked write.
+				'language_domains'           => [],
 				// Rendered only while edge integration is on; otherwise keep the stored value, since an
 				// unprinted checkbox would read as unticked.
 				'redirect_edge_hint_enabled' => $this->settings->edge_integration_enabled()
@@ -1154,20 +1264,28 @@ final class SettingsPage {
 				'wc_email_translation'      => isset( $_POST['wc_email_translation'] ),
 				'wc_sync_stock'             => isset( $_POST['wc_sync_stock'] ),
 				'wc_sync_prices'            => isset( $_POST['wc_sync_prices'] ),
+				'wc_sync_catalog_terms'     => isset( $_POST['wc_sync_catalog_terms'] ),
 				'wc_currency_per_lang'      => isset( $_POST['wc_currency_per_lang'] ),
-				// The currency table is hidden while per-language currency is
-				// off, so its rendered defaults are not stored then.
-				'wc_currencies'             => ! isset( $_POST['wc_currency_per_lang'] )
-					? (array) $this->settings->get( 'wc_currencies', [] )
-					: ( class_exists( 'PerfLocaleWooCommerce' ) ? \PerfLocaleWooCommerce::sanitize_currencies_post() : [] ),
 				'wc_exchange_rate_auto'     => isset( $_POST['wc_exchange_rate_auto'] ),
 				// A form without the select keeps the stored id.
 				'wc_exchange_rate_provider' => isset( $_POST['wc_exchange_rate_provider'] ) ? sanitize_key( wp_unslash( $_POST['wc_exchange_rate_provider'] ) ) : $this->stored_string( 'wc_exchange_rate_provider', '' ),
 				'wc_exchange_rate_interval' => isset( $_POST['wc_exchange_rate_interval'] ) ? sanitize_key( wp_unslash( $_POST['wc_exchange_rate_interval'] ) ) : 'daily',
-			],
+			]
+			// Only the add-on's visible table edits the map. A hidden table, or an add-on turned off since the form
+			// rendered, leaves the key out, so the locked merge keeps the stored map.
+			+ ( isset( $_POST['wc_currency_per_lang'] ) && class_exists( 'PerfLocaleWooCommerce' ) ? [ 'wc_currencies' => \PerfLocaleWooCommerce::sanitize_currencies_post() ] : [] ),
 			'export-import' => $values = [], // Export/import handled separately via admin_init.
 			default => $values         = [],
 		};
+
+		// Each provider's characters per minute, printed only while machine translation is on (as the fields above).
+		if ( 'machine-translation' === $tab && isset( $values['mt_provider'] ) ) {
+			require_once __DIR__ . '/../../MachineTranslation/ProviderPace.php';
+
+			foreach ( array_keys( self::PACE_FIELDS ) as $pace_key ) {
+				$values[ $pace_key ] = isset( $_POST[ $pace_key ] ) ? \PerfLocale\MachineTranslation\ProviderPace::value( wp_unslash( $_POST[ $pace_key ] ) ) : 0; // phpcs:ignore WordPress.Security.ValidatedSanitizedInput.InputNotSanitized -- Reduced to an int in bounds by value().
+			}
+		}
 
 		// A subtab form stores only its own keys; an unknown subtab stores nothing. A post without one is the whole tab.
 		if ( isset( self::SUBTAB_FIELDS[ $tab ], $_POST['perflocale_settings_subtab'] ) ) {
@@ -1220,12 +1338,24 @@ final class SettingsPage {
 			$values = (array) apply_filters( 'perflocale/settings/extract_addon_values', $values, $tab );
 		}
 
+		if ( array_key_exists( 'url_mode', $values ) && null === $values['url_mode'] ) {
+			unset( $values['url_mode'] );
+		}
+
 		// A new agency URL must be https; a stored http URL stays. A key typed with a refused URL is dropped
 		// too, or it would go to the stored address.
 		self::$refused_agency_url = array_key_exists( 'mt_agency_url', $values ) && OutboundUrl::refuses_new_plain_http( $values['mt_agency_url'], $this->settings->get( 'mt_agency_url' ) );
 
 		if ( self::$refused_agency_url ) {
 			unset( $values['mt_agency_url'], $values['mt_agency_api_key'] );
+		}
+
+		// The domain rows and the URL mode are judged as one unit (a switch to domain mode without its domains would
+		// hide languages); a refusal keeps both stored, the rest of the tab saves.
+		if ( array_key_exists( 'language_domains', $values ) ) {
+			require_once __DIR__ . '/../DomainRows.php';
+			// phpcs:ignore WordPress.Security.ValidatedSanitizedInput.InputNotSanitized, WordPress.Security.ValidatedSanitizedInput.MissingUnslash -- DomainRows checks each shape, unslashes and sanitizes.
+			$values = \PerfLocale\Admin\DomainRows::judge( $values, $_POST['language_domains'] ?? null, $_POST['language_domains_orig'] ?? null, $_POST['language_domains_token'] ?? null );
 		}
 
 		return $values;
@@ -1276,7 +1406,7 @@ final class SettingsPage {
 		}
 
 		/**
-		 * Filter addon subtabs shown in the Addons settings tab.
+		 * Filter addon subtabs shown in the Integrations settings tab.
 		 *
 		 * @param array<string, string> $subtabs Subtab slug => label.
 		 */
@@ -1344,7 +1474,7 @@ final class SettingsPage {
 	}
 
 	/**
-	 * Render the Addons tab with sidebar sub-navigation.
+	 * Render the Integrations tab with sidebar sub-navigation.
 	 *
 	 * @return void
 	 */
@@ -1361,7 +1491,7 @@ final class SettingsPage {
 		// Reachable only when the public addon_subtabs filter empties the list (admin-render.php drives
 		// this path): explain instead of rendering an empty form.
 		if ( $subtab === null ) {
-			$addons_url = admin_url( 'admin.php?page=perflocale-addons' );
+			$addons_url = admin_url( 'admin.php?page=perflocale-integrations' );
 			?>
 			<div class="perflocale-addons-wrap perflocale-addons-wrap--empty">
 				<p><strong><?php echo esc_html__( 'No addon settings to show yet.', 'perflocale' ); ?></strong></p>
@@ -1379,11 +1509,11 @@ final class SettingsPage {
 					?>
 				</p>
 				<p>
-					<?php echo esc_html__( 'Machine Translation, WooCommerce and any third-party addons are switched on from the Addons screen. Come back here afterwards to configure them.', 'perflocale' ); ?>
+					<?php echo esc_html__( 'Machine Translation, WooCommerce and any third-party addons are switched on from the PerfLocale > Integrations page. Come back here afterwards to configure them.', 'perflocale' ); ?>
 				</p>
 				<p>
 					<a class="button button-primary" href="<?php echo esc_url( $addons_url ); ?>">
-						<?php echo esc_html__( 'Go to Addons', 'perflocale' ); ?>
+						<?php echo esc_html__( 'Go to the Integrations page', 'perflocale' ); ?>
 					</a>
 				</p>
 			</div>
@@ -1425,7 +1555,7 @@ final class SettingsPage {
 					<?php
 					foreach ( $subtabs as $key => $label ) :
 						$is_active = ( $key === $subtab );
-						$url       = admin_url( 'admin.php?page=perflocale-settings&tab=addons&subtab=' . $key );
+						$url       = admin_url( 'admin.php?page=perflocale-settings&tab=integrations&subtab=' . $key );
 						// Auto-addon subtabs reflect registry-booted state; built-ins use the $statuses map.
 						$enabled = isset( $auto_addon_subtabs[ $key ] )
 							? $this->is_auto_addon_active( $key )
@@ -1453,17 +1583,18 @@ final class SettingsPage {
 					$this->render_auto_addon_subtab( $subtab );
 				else :
 					?>
-					<form method="post" action="<?php echo esc_url( admin_url( 'admin.php?page=perflocale-settings&tab=addons&subtab=' . $subtab ) ); ?>">
+					<form method="post" action="<?php echo esc_url( admin_url( 'admin.php?page=perflocale-settings&tab=integrations&subtab=' . $subtab ) ); ?>">
 						<?php wp_nonce_field( 'perflocale_save_settings' ); ?>
 						<input type="hidden" name="perflocale_settings_tab" value="<?php echo esc_attr( $subtab ); ?>">
 
 						<table class="form-table" role="presentation">
 							<?php
 							$builtin_subtabs = [ 'machine-translation', 'woocommerce' ];
+							$has_fields      = true;
 
 							match ( $subtab ) {
 								'machine-translation' => $this->render_machine_translation_tab(),
-								'woocommerce' => $this->delegate_to_wc_addon(),
+								'woocommerce' => $has_fields = $this->delegate_to_wc_addon(),
 								default => null,
 							};
 
@@ -1478,7 +1609,11 @@ final class SettingsPage {
 						<?php
 						/** @hook perflocale/settings/addon_subtab_after Fires after the form-table, before submit. */
 						do_action( 'perflocale/settings/addon_subtab_after', $subtab, $this->settings );
-						submit_button();
+
+						// A notice-only subtab has no fields: a Save there would store every unposted switch as off.
+						if ( $has_fields ) {
+							submit_button();
+						}
 						?>
 					</form>
 				<?php endif; ?>
@@ -1492,9 +1627,9 @@ final class SettingsPage {
 	 *
 	 * It uses the main settings form: its data lives in the `perflocale_settings.wc_*` keys.
 	 *
-	 * @return void
+	 * @return bool Whether the add-on printed its fields (false: only the "not active" notice).
 	 */
-	private function delegate_to_wc_addon(): void {
+	private function delegate_to_wc_addon(): bool {
 		$plugin = \PerfLocale\Plugin::get_instance();
 
 		if ( $plugin->has( 'addon_registry' ) ) {
@@ -1504,7 +1639,7 @@ final class SettingsPage {
 
 			if ( $wc && method_exists( $wc, 'render_settings_subtab' ) ) {
 				$wc->render_settings_subtab( $this->settings );
-				return;
+				return true;
 			}
 		}
 
@@ -1519,6 +1654,7 @@ final class SettingsPage {
 			</td>
 		</tr>
 		<?php
+		return false;
 	}
 
 	/**
@@ -1591,6 +1727,13 @@ final class SettingsPage {
 			return;
 		}
 
+		// A failed read or a malformed entry shows defaults; saving them would overwrite the stored values.
+		if ( \PerfLocale\Addon\AddonSettings::read_failed( $addon_id ) ) {
+			/* translators: %s: add-on name */
+			echo '<div class="notice notice-error inline"><p>' . esc_html( sprintf( __( 'The stored settings for %s could not be read, so the form is not shown. Reload the page to try again.', 'perflocale' ), $addon instanceof \PerfLocale\Addon\AddonInterface ? $addon->get_name() : $addon_id ) ) . '</p></div>';
+			return;
+		}
+
 		\PerfLocale\Addon\AddonSettings::render_form(
 			$addon_id,
 			$editable,
@@ -1650,45 +1793,7 @@ final class SettingsPage {
 					</p>
 				</fieldset>
 
-				<?php
-				// Per-language domain table: used in domain mode only, but rendered hidden in every mode so a
-				// save keeps the stored domains; admin-settings.js toggles it with the URL mode.
-				$lang_repo = new \PerfLocale\Database\Repository\LanguageRepository( \PerfLocale\Plugin::get_instance()->get( 'cache' ) );
-				$all_langs = $lang_repo->get_active();
-				$domains   = $this->settings->get_language_domains();
-				$base_host = wp_parse_url( home_url(), PHP_URL_HOST ) ?: 'example.com';
-				?>
-				<div id="perflocale-domain-config" style="margin-top:12px;"<?php echo 'domain' !== $url_mode ? ' hidden' : ''; ?>>
-					<p class="description" style="margin-bottom:8px;">
-						<?php echo esc_html__( 'Configure the domain for each language. DNS must be pointed to this server.', 'perflocale' ); ?>
-					</p>
-					<table class="widefat fixed" style="max-width:500px;">
-						<caption class="screen-reader-text"><?php echo esc_html__( 'Per-language domain mapping.', 'perflocale' ); ?></caption>
-						<thead>
-							<tr>
-								<th scope="col" style="padding-left:8px;"><?php echo esc_html__( 'Language', 'perflocale' ); ?></th>
-								<th scope="col"><?php echo esc_html__( 'Domain', 'perflocale' ); ?></th>
-							</tr>
-						</thead>
-						<tbody>
-							<?php
-							foreach ( $all_langs as $lang ) :
-								$flag    = \PerfLocale\Helper::get_flag_emoji( $lang );
-								$default = $domains[ $lang->slug ] ?? '';
-								?>
-								<tr>
-									<td style="padding-left:8px;"><?php echo esc_html( $flag . ' ' . ( $lang->native_name ?: $lang->name ) ); ?></td>
-									<td>
-										<input type="text" name="language_domains[<?php echo esc_attr( $lang->slug ); ?>]"
-											value="<?php echo esc_attr( $default ); ?>"
-											placeholder="<?php echo esc_attr( $base_host ); ?>"
-											class="regular-text" style="width:100%;">
-									</td>
-								</tr>
-							<?php endforeach; ?>
-						</tbody>
-					</table>
-				</div>
+				<?php $this->render_domain_table( $url_mode ); ?>
 
 			</td>
 		</tr>
@@ -1732,7 +1837,7 @@ final class SettingsPage {
 					<option value="show_404" <?php selected( $missing_action, 'show_404' ); ?>><?php echo esc_html__( 'Show 404 error', 'perflocale' ); ?></option>
 					<option value="redirect_default" <?php selected( $missing_action, 'redirect_default' ); ?>><?php echo esc_html__( 'Redirect to the original version', 'perflocale' ); ?></option>
 				</select>
-				<p class="description"><?php echo esc_html__( 'Applies to single posts, pages and products reached in a language they have no published translation in. Archives (categories, tags) are not covered yet.', 'perflocale' ); ?></p>
+				<p class="description"><?php echo esc_html__( 'Applies to single posts, pages and products reached in a language they have no published translation in, and to category, tag and other term archives with no version in that language.', 'perflocale' ); ?></p>
 				<?php
 				require_once __DIR__ . '/../SiteHealth/FallbackPages.php';
 				\PerfLocale\Admin\SiteHealth\FallbackPages::setting_line();
@@ -1779,12 +1884,12 @@ final class SettingsPage {
 						<div class="pl-fb-row" data-slug="<?php echo esc_attr( $lang->slug ); ?>">
 							<div class="pl-fb-row__label">
 								<span class="pl-fb-flag"><?php echo esc_html( $flag ); ?></span>
-								<span class="pl-fb-row__name"><?php echo esc_html( $lang->native_name ?: $lang->name ); ?></span>
+								<span class="pl-fb-row__name"><?php echo esc_html( \PerfLocale\Admin\LanguageLabel::get( $lang ) ); ?></span>
 							</div>
 
 							<div class="pl-fb-row__body <?php echo count( $current_row ) >= $max_fb ? 'pl-fb-row__body--full' : ''; ?>"
 								role="group"
-								aria-label="<?php echo esc_attr( sprintf( /* translators: %s: language name */ __( 'Fallback chain for %s', 'perflocale' ), $lang->native_name ?: $lang->name ) ); ?>">
+								aria-label="<?php echo esc_attr( sprintf( /* translators: %s: language name */ __( 'Fallback chain for %s', 'perflocale' ), \PerfLocale\Admin\LanguageLabel::get( $lang ) ) ); ?>">
 
 								<span class="pl-fb-empty"><?php echo esc_html__( 'No fallbacks - uses Missing Translation Action.', 'perflocale' ); ?></span>
 
@@ -1794,7 +1899,7 @@ final class SettingsPage {
 									if ( ! $fb_lang ) {
 										continue; }
 									$fb_flag = \PerfLocale\Helper::get_flag_emoji( $fb_lang );
-									$fb_name = $fb_lang->native_name ?: $fb_lang->name;
+									$fb_name = \PerfLocale\Admin\LanguageLabel::get( $fb_lang );
 									?>
 									<div class="pl-fb-chip" data-slug="<?php echo esc_attr( $fb_slug ); ?>"
 										draggable="true"
@@ -1817,7 +1922,7 @@ final class SettingsPage {
 										if ( $opt_lang->slug === $lang->slug ) {
 											continue; }
 										$opt_flag = \PerfLocale\Helper::get_flag_emoji( $opt_lang );
-										$opt_name = $opt_lang->native_name ?: $opt_lang->name;
+										$opt_name = \PerfLocale\Admin\LanguageLabel::get( $opt_lang );
 										$already  = in_array( $opt_lang->slug, $current_row, true );
 										?>
 										<option
@@ -1990,7 +2095,7 @@ final class SettingsPage {
 					<?php
 					// A stored id nothing offers (its plugin is off, or the id changed) gets its own option,
 					// so saving the tab unchanged keeps it.
-					if ( '' !== $geo_provider && ! isset( $geo_headers[ $geo_provider ] ) && ! isset( $geo_providers[ $geo_provider ] ) ) :
+					if ( '' !== $geo_provider && 'local_mmdb' !== $geo_provider && ! isset( $geo_headers[ $geo_provider ] ) && ! isset( $geo_providers[ $geo_provider ] ) ) :
 						?>
 						<option value="<?php echo esc_attr( $geo_provider ); ?>" selected="selected">
 							<?php
@@ -2005,6 +2110,11 @@ final class SettingsPage {
 							<option value="<?php echo esc_attr( $pid ); ?>" <?php selected( $geo_provider, $pid ); ?>><?php echo esc_html( $label ); ?></option>
 						<?php endforeach; ?>
 					</optgroup>
+					<?php if ( ! isset( $geo_providers['local_mmdb'] ) ) : ?>
+						<optgroup label="<?php echo esc_attr__( 'Database file on this server', 'perflocale' ); ?>">
+							<option value="local_mmdb" <?php selected( $geo_provider, 'local_mmdb' ); ?>><?php echo esc_html__( 'GeoIP database file (.mmdb)', 'perflocale' ); ?></option>
+						</optgroup>
+					<?php endif; ?>
 					<?php if ( ! empty( $geo_providers ) ) : ?>
 						<optgroup label="<?php echo esc_attr__( 'Registered by your site', 'perflocale' ); ?>">
 							<?php foreach ( $geo_providers as $pid => $pdef ) : ?>
@@ -2014,6 +2124,7 @@ final class SettingsPage {
 					<?php endif; ?>
 				</select>
 				<p class="description"><?php echo esc_html__( 'A CDN or server header sends no visitor IP anywhere and is never cached. A CDN header counts only on requests from that CDN: Cloudflare\'s published addresses, or the addresses in geo_trusted_proxies (needed for CloudFront and behind a load balancer).', 'perflocale' ); ?></p>
+				<p class="description"><?php echo esc_html__( 'A database file is read on this server: the visitor IP is not sent anywhere.', 'perflocale' ); ?></p>
 				<p class="description" style="margin-top:6px;">
 					<?php echo esc_html__( 'Or register a provider with the perflocale/geo/providers filter, or return a country code from perflocale/geo/lookup_country.', 'perflocale' ); ?>
 					<a href="https://perflocale.com/docs/geo-redirect/#geoip-provider" target="_blank" rel="noopener" style="margin-left:4px;"><?php echo esc_html__( 'Provider examples', 'perflocale' ); ?> <span class="dashicons dashicons-external" style="font-size:11px;width:11px;height:11px;vertical-align:text-bottom;"></span></a>
@@ -2021,13 +2132,18 @@ final class SettingsPage {
 			</td>
 		</tr>
 
+		<?php
+		require_once __DIR__ . '/../SiteHealth/GeoDatabase.php';
+		\PerfLocale\Admin\SiteHealth\GeoDatabase::setting_row( $this->settings, $redirect_geo && 'local_mmdb' === $geo_provider );
+		?>
+
 		<tr class="perflocale-geo-field"<?php echo $redirect_geo ? '' : ' hidden'; ?>>
 			<th scope="row">
 				<label for="perflocale-geo-cache"><?php echo esc_html__( 'Cache Duration', 'perflocale' ); ?></label>
 			</th>
 			<td>
 				<input type="number" id="perflocale-geo-cache" name="geo_cache_hours" value="<?php echo absint( $geo_cache_hours ); ?>" class="small-text" min="0" max="720"> <?php echo esc_html__( 'hours', 'perflocale' ); ?>
-				<p class="description"><?php echo esc_html__( 'How long to cache GeoIP lookups per IP address. Set to 0 to disable caching (every request will query the GeoIP provider).', 'perflocale' ); ?></p>
+				<p class="description"><?php echo esc_html__( 'How long to keep the country found for a visitor\'s network. Set to 0 to look it up on every first visit. Not used with a GeoIP database file: reading the file is as fast as reading a kept country, so nothing is kept.', 'perflocale' ); ?></p>
 			</td>
 		</tr>
 		<?php
@@ -2048,7 +2164,7 @@ final class SettingsPage {
 				<?php
 				// The note depends on whether the default locale has a country: GeoIP redirects only away from
 				// the default, so a generic default (ar) needs no mapping.
-				$default_label        = is_object( $geo_default ) ? ( $geo_default->native_name ?? $geo_default->name ?? $geo_default_slug ) : $geo_default_slug;
+				$default_label        = is_object( $geo_default ) ? \PerfLocale\Admin\LanguageLabel::get( $geo_default ) : $geo_default_slug;
 				$default_locale       = is_object( $geo_default ) ? (string) ( $geo_default->locale ?? '' ) : '';
 				$default_locale_parts = explode( '_', $default_locale );
 				$default_has_country  = isset( $default_locale_parts[1] ) && preg_match( '/^[A-Za-z]{2}$/', $default_locale_parts[1] );
@@ -2098,7 +2214,7 @@ final class SettingsPage {
 							: '';
 						?>
 						<tr>
-							<td style="padding-left:8px;"><?php echo esc_html( $flag . ' ' . ( $gl->native_name ?: $gl->name ) ); ?></td>
+							<td style="padding-left:8px;"><?php echo esc_html( \PerfLocale\Admin\LanguageLabel::flagged( $gl ) ); ?></td>
 							<td>
 								<input type="text" name="geo_country_map[<?php echo esc_attr( $gl->slug ); ?>]" value="<?php echo esc_attr( $saved_val ); ?>" class="regular-text" placeholder="<?php echo esc_attr( $placeholder_code !== '' ? $placeholder_code : __( 'e.g. SA, AE, EG', 'perflocale' ) ); ?>" pattern="^([A-Za-z]{2})(\s*,\s*[A-Za-z]{2})*$" style="width:100%;">
 							</td>
@@ -2180,6 +2296,26 @@ final class SettingsPage {
 	}
 
 	/**
+	 * The `rate-refused` rows in the shape the writers build ("de (EUR)"); a crafted link names no sentence.
+	 *
+	 * @param string $rows Comma-separated rows from the redirect.
+	 * @return list<string>
+	 */
+	private static function refused_rate_rows( string $rows ): array {
+		return array_values( array_filter( array_map( 'trim', explode( ',', $rows ) ), static fn( string $row ): bool => 1 === preg_match( '/^[a-z0-9_-]{1,32} \([A-Za-z0-9]{0,10}\)$/', $row ) ) );
+	}
+
+	/**
+	 * The `sync-refused` keys merge_sync_fields() refuses (no space; never synced); a crafted link names no sentence.
+	 *
+	 * @param string $keys Comma-separated meta keys from the redirect.
+	 * @return list<string>
+	 */
+	private static function refused_sync_keys( string $keys ): array {
+		return array_values( array_filter( array_map( 'trim', explode( ',', $keys ) ), static fn( string $key ): bool => 1 === preg_match( '/^[^\s\p{Z}\p{C}]{1,255}$/u', $key ) && DataRegistry::is_never_sync_meta( $key ) ) );
+	}
+
+	/**
 	 * Screen labels of the refused whole-number fields named in the redirect; unknown keys are dropped.
 	 *
 	 * @param string $keys Comma-separated field keys.
@@ -2190,9 +2326,15 @@ final class SettingsPage {
 			'cookie_lifetime'       => __( 'Cookie Lifetime', 'perflocale' ),
 			'geo_cache_hours'       => __( 'Cache Duration', 'perflocale' ),
 			'mt_monthly_char_limit' => __( 'Monthly Character Limit', 'perflocale' ),
+			'mt_network_char_limit' => __( 'Monthly Character Limit', 'perflocale' ),
 			'mt_context_neighbours' => __( 'Neighbouring parts', 'perflocale' ),
 			'mt_context_max_chars'  => __( 'Maximum context characters per piece', 'perflocale' ),
 		];
+
+		foreach ( self::PACE_FIELDS as $key => $provider ) {
+			/* translators: %s: machine translation provider name */
+			$labels[ $key ] = sprintf( __( 'Characters per minute (%s)', 'perflocale' ), $provider );
+		}
 
 		return array_values( array_intersect_key( $labels, array_flip( explode( ',', $keys ) ) ) );
 	}
@@ -2602,8 +2744,7 @@ final class SettingsPage {
 					<input type="checkbox" name="resync_enabled" value="1" <?php checked( $resync_stored ); ?>>
 					<?php echo esc_html__( 'Turn on Content ReSync', 'perflocale' ); ?>
 				</label>
-				<p class="description"><?php echo esc_html__( 'Updates translations after you change the original, with an estimate first and a review screen.', 'perflocale' ); ?></p>
-				<p class="description"><?php echo esc_html__( 'While it is off, it adds nothing to your site: no screens, buttons, background jobs or notices. Its records are kept, and the first run after you turn it back on reads every source again.', 'perflocale' ); ?></p>
+				<p class="description"><?php echo esc_html__( 'Brings the changes you make to the original over to its translations when you choose Resync from source or Update translations. You see an estimate first, and changes to published translations wait on a review screen. While it is off, it adds nothing to your site.', 'perflocale' ); ?></p>
 				<?php if ( $resync_on !== $resync_stored ) : ?>
 					<p class="description"><strong><?php echo esc_html( $resync_on ? __( 'A filter on this site keeps Content ReSync on, whatever this setting says.', 'perflocale' ) : __( 'A filter on this site keeps Content ReSync off, whatever this setting says.', 'perflocale' ) ); ?></strong></p>
 				<?php endif; ?>
@@ -2627,7 +2768,7 @@ final class SettingsPage {
 						</label><br>
 					<?php endforeach; ?>
 				</fieldset>
-				<p class="description"><?php echo esc_html__( 'Update translations and Resync from source cover the ticked content types. An unticked type is never resynced. A post type the site starts to translate later is included.', 'perflocale' ); ?></p>
+				<p class="description"><?php echo esc_html__( 'Which content types and custom fields to keep up to date. Content types you start translating later are included.', 'perflocale' ); ?></p>
 			</td>
 		</tr>
 		<tr>
@@ -2639,7 +2780,7 @@ final class SettingsPage {
 						<legend class="screen-reader-text"><?php echo esc_html__( 'Content ReSync: changed and new parts', 'perflocale' ); ?></legend>
 						<label>
 							<input type="radio" name="resync_changed_parts" value="source" <?php checked( $resync_changed, 'source' ); ?>>
-							<?php echo esc_html__( 'Leave them in the source language for a translator', 'perflocale' ); ?>
+							<?php echo esc_html__( 'Leave them in the original language for a translator', 'perflocale' ); ?>
 						</label>
 						<?php if ( $resync_mt_on ) : ?>
 							<br>
@@ -2652,23 +2793,23 @@ final class SettingsPage {
 					<?php if ( ! $resync_mt_on && 'machine' === $resync_changed ) : ?>
 						<p class="description"><?php echo esc_html__( 'Set to machine translate them, but machine translation is off: nothing runs until machine translation is switched on, or until you choose to leave them for a translator.', 'perflocale' ); ?></p>
 					<?php endif; ?>
-					<p class="description"><?php echo esc_html__( 'The parts of a translation whose source text changed or is new. Machine translated parts are sent to your machine translation provider, with the context set in the machine translation settings, and the estimate shows the characters before anything runs. When the person who runs it may not use machine translation, or no provider is ready, nothing runs and the estimate says why. This choice applies to changes from then on: parts an earlier update left in the source language stay as they are until a person translates them or their source text changes.', 'perflocale' ); ?></p>
+					<p class="description"><?php echo esc_html__( 'Parts such as paragraphs and headings that are new or changed in the original. Machine translation shows the characters it will use before anything runs. Parts left for a translator stay as they are until someone translates them or the original changes again.', 'perflocale' ); ?></p>
 					<?php if ( ! $resync_mt_on ) : ?>
 						<p class="description">
 							<?php echo esc_html__( 'Machine translated parts can be chosen when machine translation is on.', 'perflocale' ); ?>
-							<a href="<?php echo esc_url( admin_url( 'admin.php?page=perflocale-settings&tab=addons&subtab=machine-translation' ) ); ?>"><?php echo esc_html__( 'Machine translation settings', 'perflocale' ); ?></a>
+							<a href="<?php echo esc_url( admin_url( 'admin.php?page=perflocale-settings&tab=integrations&subtab=machine-translation' ) ); ?>"><?php echo esc_html__( 'Machine translation settings', 'perflocale' ); ?></a>
 						</p>
 					<?php endif; ?>
 				<?php else : ?>
 					<p class="description">
-						<?php echo esc_html__( 'Changed and new parts stay in the source language for a translator. To machine translate them, turn on machine translation.', 'perflocale' ); ?>
-						<a href="<?php echo esc_url( admin_url( 'admin.php?page=perflocale-settings&tab=addons&subtab=machine-translation' ) ); ?>"><?php echo esc_html__( 'Machine translation settings', 'perflocale' ); ?></a>
+						<?php echo esc_html__( 'Changed and new parts stay in the original language for a translator. To machine translate them, turn on machine translation.', 'perflocale' ); ?>
+						<a href="<?php echo esc_url( admin_url( 'admin.php?page=perflocale-settings&tab=integrations&subtab=machine-translation' ) ); ?>"><?php echo esc_html__( 'Machine translation settings', 'perflocale' ); ?></a>
 					</p>
 				<?php endif; ?>
 			</td>
 		</tr>
 		<tr>
-			<th scope="row"><label for="perflocale-resync-match-threshold"><?php echo esc_html__( 'Near matches', 'perflocale' ); ?></label></th>
+			<th scope="row"><label for="perflocale-resync-match-threshold"><?php echo esc_html__( 'Keep the translation for small edits', 'perflocale' ); ?></label></th>
 			<td>
 				<select id="perflocale-resync-match-threshold" name="resync_match_threshold" aria-describedby="perflocale-resync-match-threshold-description">
 					<?php foreach ( \PerfLocale\Resync\RunOptions::THRESHOLDS as $resync_value ) : ?>
@@ -2684,7 +2825,7 @@ final class SettingsPage {
 						</option>
 					<?php endforeach; ?>
 				</select>
-				<p class="description" id="perflocale-resync-match-threshold-description"><?php echo esc_html__( 'A part whose source text changed only a little keeps its old translation instead of being updated. The update lists it as a near match, and the translation stays Outdated until a person checks it.', 'perflocale' ); ?></p>
+				<p class="description" id="perflocale-resync-match-threshold-description"><?php echo esc_html__( 'Example: you fix a typo in the original. The translation keeps its text and is marked Outdated, so someone can check it.', 'perflocale' ); ?></p>
 			</td>
 		</tr>
 		<tr>
@@ -2692,26 +2833,36 @@ final class SettingsPage {
 			<td>
 				<label>
 					<input type="checkbox" name="resync_keep_exceptions" value="1" <?php checked( $resync_keep ); ?>>
-					<?php echo esc_html__( 'Keep blocks that exist only in a translation, and images and links changed for its language', 'perflocale' ); ?>
+					<?php echo esc_html__( 'Keep the blocks, images and links that only a translation has', 'perflocale' ); ?>
 				</label>
-				<p class="description"><?php echo esc_html__( 'When this is off, an update makes the translation follow the source: blocks that exist only in the translation are removed, blocks removed from it come back, and the source\'s images and links replace its own. Such an update always waits for review.', 'perflocale' ); ?></p>
+				<p class="description"><?php echo esc_html__( 'Example: the French page has an extra block about a local office, or a different image. When this is on, updates keep them. When it is off, the translation follows the original exactly: extra blocks are removed, missing ones come back, and the original\'s images and links replace its own. Such an update always waits for review.', 'perflocale' ); ?></p>
 			</td>
 		</tr>
 		<tr>
-			<th scope="row"><?php echo esc_html__( 'Blocks changed outside ReSync in a translation', 'perflocale' ); ?></th>
+			<th scope="row"><?php echo esc_html__( 'When a translation was edited outside ReSync', 'perflocale' ); ?></th>
 			<td>
 				<fieldset>
-					<legend class="screen-reader-text"><?php echo esc_html__( 'Content ReSync: blocks changed outside ReSync in a translation', 'perflocale' ); ?></legend>
+					<legend class="screen-reader-text"><?php echo esc_html__( 'Content ReSync: when a translation was edited outside ReSync', 'perflocale' ); ?></legend>
 					<label>
 						<input type="radio" name="resync_person_blocks" value="<?php echo esc_attr( \PerfLocale\Resync\ResyncSettings::PERSON_BLOCKS_ALWAYS ); ?>" <?php checked( $resync_person, \PerfLocale\Resync\ResyncSettings::PERSON_BLOCKS_ALWAYS ); ?>>
-						<?php echo esc_html__( 'Always hold changes to them for review (recommended)', 'perflocale' ); ?>
-					</label><br>
+						<?php echo esc_html__( 'Ask every time (recommended)', 'perflocale' ); ?>
+					</label>
+					<p class="description"><?php echo esc_html__( 'Example: an editor rewrote a German paragraph. Each time its English original changes, the update waits on the review screen, so the edit is never replaced without someone checking.', 'perflocale' ); ?></p>
 					<label>
 						<input type="radio" name="resync_person_blocks" value="<?php echo esc_attr( \PerfLocale\Resync\ResyncSettings::PERSON_BLOCKS_ONCE ); ?>" <?php checked( $resync_person, \PerfLocale\Resync\ResyncSettings::PERSON_BLOCKS_ONCE ); ?>>
-						<?php echo esc_html__( 'Hold once, then follow the source', 'perflocale' ); ?>
+						<?php echo esc_html__( 'Ask once, then follow the original', 'perflocale' ); ?>
 					</label>
+					<p class="description"><?php echo esc_html__( 'The first update after the edit waits for review. After you apply or keep it, later updates no longer wait because of that edit.', 'perflocale' ); ?></p>
+					<label>
+						<input type="radio" name="resync_person_blocks" value="<?php echo esc_attr( \PerfLocale\Resync\ResyncSettings::PERSON_BLOCKS_NEVER ); ?>" <?php checked( $resync_person, \PerfLocale\Resync\ResyncSettings::PERSON_BLOCKS_NEVER ); ?>>
+						<?php echo esc_html__( 'Never ask: replace those edits with the original', 'perflocale' ); ?>
+					</label>
+					<p class="description"><?php echo esc_html__( 'Example: the edited German paragraph is replaced when its English original changes. Every update can be undone. Good for sites that use only machine translation. Runs without a signed-in user (scheduled or command-line) still ask.', 'perflocale' ); ?></p>
 				</fieldset>
-				<p class="description"><?php echo esc_html__( 'With the first choice, every update that changes or removes a block that was written or changed outside ReSync in a translation waits for review, also for a draft. With the second, only the first update after a change outside ReSync waits; later updates follow the source. Text outside blocks (classic content) is held only for the first update after a change outside ReSync.', 'perflocale' ); ?></p>
+				<?php if ( \PerfLocale\Resync\ResyncSettings::PERSON_BLOCKS_NEVER === $resync_person ) : ?>
+				<p class="description"><strong><?php echo esc_html__( 'Edits made outside ReSync in a translation are replaced by the next update from the original. Each update can be undone.', 'perflocale' ); ?></strong></p>
+				<?php endif; ?>
+				<p class="description"><?php echo esc_html__( 'Edits in the editor and changes made by other plugins both count. Text outside blocks (classic content) that was changed outside ReSync: with the first choice, every later update that changes it waits for review.', 'perflocale' ); ?></p>
 			</td>
 		</tr>
 			<?php if ( $resync_mt_on ) : ?>
@@ -2720,7 +2871,7 @@ final class SettingsPage {
 				<td>
 					<p>
 						<?php echo esc_html( $this->mt_context_label() ); ?>
-						<a href="<?php echo esc_url( admin_url( 'admin.php?page=perflocale-settings&tab=addons&subtab=machine-translation' ) ); ?>"><?php echo esc_html__( 'Change it in the machine translation settings', 'perflocale' ); ?></a>
+						<a href="<?php echo esc_url( admin_url( 'admin.php?page=perflocale-settings&tab=integrations&subtab=machine-translation' ) ); ?>"><?php echo esc_html__( 'Change it in the machine translation settings', 'perflocale' ); ?></a>
 					</p>
 				</td>
 			</tr>
@@ -3027,7 +3178,7 @@ final class SettingsPage {
 						?>
 						<label style="display:inline-block;margin:2px 14px 2px 0;">
 							<input type="checkbox" name="mt_auto_translate_languages[]" value="<?php echo esc_attr( (string) $al->slug ); ?>" <?php checked( $checked ); ?>>
-							<?php echo esc_html( (string) ( $al->native_name ?: $al->name ?: $al->slug ) ); ?>
+							<?php echo esc_html( \PerfLocale\Admin\LanguageLabel::get( $al ) ); ?>
 						</label>
 					<?php endforeach; ?>
 				</fieldset>
@@ -3093,8 +3244,24 @@ final class SettingsPage {
 				<label for="perflocale-mt-char-limit"><?php echo esc_html__( 'Monthly Character Limit', 'perflocale' ); ?></label>
 			</th>
 			<td>
-				<input type="number" id="perflocale-mt-char-limit" name="mt_monthly_char_limit" value="<?php echo absint( $char_limit ); ?>" class="regular-text" min="0" step="1000">
-				<p class="description"><?php echo esc_html__( 'Maximum characters to send to the translation API per month. Set to 0 for unlimited.', 'perflocale' ); ?></p>
+				<?php if ( \PerfLocale\MachineTranslation\MtBudget::network_key( $this->settings, $mt_provider ) ) : ?>
+					<?php $network_limit = \PerfLocale\MachineTranslation\MtBudget::network_limit(); ?>
+					<?php // The network's key: one network cap; the site's own value stays stored, unused. ?>
+					<input type="hidden" name="mt_monthly_char_limit" value="<?php echo absint( $char_limit ); ?>">
+					<?php if ( is_super_admin() ) : ?>
+						<input type="number" id="perflocale-mt-char-limit" name="mt_network_char_limit" value="<?php echo null === $network_limit ? '' : absint( $network_limit ); ?>" class="regular-text" min="0" step="1000">
+					<?php else : ?>
+						<p><strong><?php echo esc_html( null === $network_limit ? __( 'The limit could not be read. Reload the page.', 'perflocale' ) : number_format_i18n( $network_limit ) ); ?></strong></p>
+					<?php endif; ?>
+					<?php if ( 'wp_ai_client' === $mt_provider ) : ?>
+						<p class="description"><?php echo esc_html__( 'The WordPress AI Client translations of every site of the network count toward this limit, and only a super admin (or WP-CLI) can change it. 0 means unlimited.', 'perflocale' ); ?></p>
+					<?php else : ?>
+						<p class="description"><?php echo esc_html__( 'The network supplies this provider key, so this limit is shared by every site of the network and only a super admin (or WP-CLI) can change it. 0 means unlimited.', 'perflocale' ); ?></p>
+					<?php endif; ?>
+				<?php else : ?>
+					<input type="number" id="perflocale-mt-char-limit" name="mt_monthly_char_limit" value="<?php echo absint( $char_limit ); ?>" class="regular-text" min="0" step="1000">
+					<p class="description"><?php echo esc_html__( 'Maximum characters to send to the translation API per month. Set to 0 for unlimited.', 'perflocale' ); ?></p>
+				<?php endif; ?>
 				<p class="description" style="margin-top:6px;">
 					<?php echo esc_html__( 'This is the only ceiling on what your translation provider can bill you in a month - 0 means unlimited, which with auto-translate on publish leaves the spend uncapped.', 'perflocale' ); ?>
 					<a href="https://perflocale.com/docs/machine-translation/#char-limit" target="_blank" rel="noopener"><?php echo esc_html__( 'What happens when the cap is reached', 'perflocale' ); ?> <span class="dashicons dashicons-external" style="font-size:11px;width:11px;height:11px;vertical-align:text-bottom;"></span></a>
@@ -3173,6 +3340,7 @@ final class SettingsPage {
 				</select>
 			</td>
 		</tr>
+		<?php $this->render_pace_row( 'mt_deepl_chars_per_minute' ); ?>
 
 		<tr>
 			<td colspan="2"><h3><?php echo esc_html__( 'Google Translate Settings', 'perflocale' ); ?></h3></td>
@@ -3185,6 +3353,7 @@ final class SettingsPage {
 				<?php $this->render_api_key_field( 'mt_google_api_key', 'perflocale-google-key', $google_key ); ?>
 			</td>
 		</tr>
+		<?php $this->render_pace_row( 'mt_google_chars_per_minute' ); ?>
 
 		<tr>
 			<td colspan="2"><h3><?php echo esc_html__( 'Microsoft Translator Settings', 'perflocale' ); ?></h3></td>
@@ -3206,6 +3375,7 @@ final class SettingsPage {
 				<p class="description"><?php echo esc_html__( 'Azure region for the Translator resource (e.g., "global", "eastus").', 'perflocale' ); ?></p>
 			</td>
 		</tr>
+		<?php $this->render_pace_row( 'mt_microsoft_chars_per_minute' ); ?>
 
 		<tr>
 			<td colspan="2"><h3><?php echo esc_html__( 'LibreTranslate Settings', 'perflocale' ); ?></h3></td>
@@ -3235,6 +3405,7 @@ final class SettingsPage {
 				<?php $this->render_api_key_field( 'mt_libre_api_key', 'perflocale-libre-key', $libre_key ); ?>
 			</td>
 		</tr>
+		<?php $this->render_pace_row( 'mt_libre_chars_per_minute' ); ?>
 		<tr>
 			<td colspan="2"><h3><?php echo esc_html__( 'External Agency Settings', 'perflocale' ); ?></h3></td>
 		</tr>
@@ -3282,7 +3453,7 @@ final class SettingsPage {
 				<label for="perflocale-agency-max-chars"><?php echo esc_html__( 'Maximum characters per request', 'perflocale' ); ?></label>
 			</th>
 			<td>
-				<input type="number" id="perflocale-agency-max-chars" name="mt_agency_max_chars" value="<?php echo $agency_max > 0 ? absint( $agency_max ) : ''; ?>" class="small-text" min="<?php echo absint( ExternalAgencyProvider::MAX_CHARS_MIN ); ?>" max="<?php echo absint( ExternalAgencyProvider::MAX_CHARS_MAX ); ?>" step="1">
+				<input type="number" id="perflocale-agency-max-chars" name="mt_agency_max_chars" value="<?php echo $agency_max > 0 ? absint( $agency_max ) : ''; ?>" class="perflocale-number perflocale-number--group" min="<?php echo absint( ExternalAgencyProvider::MAX_CHARS_MIN ); ?>" max="<?php echo absint( ExternalAgencyProvider::MAX_CHARS_MAX ); ?>" step="1">
 				<p class="description">
 					<?php
 					printf(
@@ -3293,6 +3464,31 @@ final class SettingsPage {
 					);
 					?>
 				</p>
+			</td>
+		</tr>
+		<?php
+		$this->render_pace_row( 'mt_agency_chars_per_minute' );
+	}
+
+	/**
+	 * One provider's "Characters per minute" row (owner L-7868: a value per provider, 0 or empty is off).
+	 *
+	 * @param string $key Setting key, one of PACE_FIELDS.
+	 * @return void
+	 */
+	private function render_pace_row( string $key ): void {
+		require_once __DIR__ . '/../../MachineTranslation/ProviderPace.php';
+
+		$value = \PerfLocale\MachineTranslation\ProviderPace::value( $this->settings->get( $key, 0 ) );
+		$id    = 'perflocale-' . str_replace( '_', '-', $key );
+		?>
+		<tr>
+			<th scope="row">
+				<label for="<?php echo esc_attr( $id ); ?>"><?php echo esc_html__( 'Characters per minute', 'perflocale' ); ?></label>
+			</th>
+			<td>
+				<input type="number" id="<?php echo esc_attr( $id ); ?>" name="<?php echo esc_attr( $key ); ?>" value="<?php echo $value > 0 ? absint( $value ) : ''; ?>" class="perflocale-number perflocale-number--group" min="0" max="<?php echo absint( \PerfLocale\MachineTranslation\ProviderPace::MAX ); ?>" step="1000" aria-describedby="<?php echo esc_attr( $id ); ?>-description">
+				<p class="description" id="<?php echo esc_attr( $id ); ?>-description"><?php echo esc_html__( 'Background jobs and WP-CLI wait between requests so no more than this many characters go to this provider per minute. Use it when your plan limits characters per minute or hour and runs stop with "rate limit". Empty or 0: no waiting.', 'perflocale' ); ?></p>
 			</td>
 		</tr>
 		<?php
@@ -3487,7 +3683,7 @@ final class SettingsPage {
 		$untranslated_link = (string) $this->settings->get( 'switcher_untranslated_link' );
 		$arrow_style       = (string) $this->settings->get( 'switcher_arrow_style' );
 		$trigger_format    = (string) $this->settings->get( 'switcher_trigger_format' );
-		$auto_insert       = (bool) $this->settings->get( 'switcher_auto_insert', true );
+		$auto_insert       = (bool) $this->settings->get( 'switcher_auto_insert', false );
 		// Stored verbatim (case-sensitive) - nav-menu location slugs can be
 		// mixed-case; lowercasing here would break the checked() match.
 		$menu_locations    = array_map( 'strval', (array) $this->settings->get( 'switcher_menu_locations', [] ) );
@@ -3703,7 +3899,7 @@ final class SettingsPage {
 	}
 
 	/**
-	 * Render the Performance tab fields.
+	 * Render the Performance tab: page speed settings, then background jobs.
 	 *
 	 * @return void
 	 */
@@ -3712,6 +3908,8 @@ final class SettingsPage {
 		$preload_slugs = (bool) $this->settings->get( 'cache_preload_slugs' );
 		$str_mode      = (string) $this->settings->get( 'string_translation_mode' );
 		?>
+		<h2><?php echo esc_html__( 'Page speed', 'perflocale' ); ?></h2>
+		<table class="form-table" role="presentation">
 		<tr>
 			<th scope="row"><?php echo esc_html__( 'String Translation Mode', 'perflocale' ); ?></th>
 			<td>
@@ -3745,7 +3943,7 @@ final class SettingsPage {
 					<?php echo esc_html__( 'Use the WordPress object cache (Redis, Memcached, etc.) for persistent caching.', 'perflocale' ); ?>
 				</label>
 				<p class="description">
-					<?php echo esc_html__( 'Leave this on. When a persistent object cache drop-in is installed, PerfLocale skips its database transient fallback entirely, which makes this setting its only persistent layer - so unchecking it leaves no persistent caching at all, and every language, translation and slug look-up is recomputed on each request. Uncheck it only to isolate PerfLocale from a misbehaving cache backend.', 'perflocale' ); ?>
+					<?php echo esc_html__( 'Keeps languages, translation links and URL slugs in the object cache, so they are not looked up again on every page view. With Redis, Memcached or a similar object cache, this is the only place PerfLocale keeps them between page views, so leave it on. Turn it off only to check whether a faulty object cache is showing outdated or wrong pages.', 'perflocale' ); ?>
 				</p>
 			</td>
 		</tr>
@@ -3787,8 +3985,12 @@ final class SettingsPage {
 			</td>
 		</tr>
 		<?php endif; ?>
+		</table>
 
-		<?php $this->render_background_processing_rows(); ?>
+		<h2><?php echo esc_html__( 'Background jobs', 'perflocale' ); ?></h2>
+		<table class="form-table" role="presentation">
+			<?php $this->render_background_processing_rows(); ?>
+		</table>
 		<?php
 	}
 
@@ -4322,6 +4524,32 @@ final class SettingsPage {
 	}
 
 	/**
+	 * The notice for a refused Database File save (the saving user's record): the file, the cause, the next step.
+	 *
+	 * @return void
+	 */
+	public static function render_geo_path_refusal(): void {
+		// phpcs:ignore WordPress.Security.NonceVerification.Recommended -- Read-only message display.
+		$code = isset( $_GET['geo-path-refused'] ) && is_string( $_GET['geo-path-refused'] ) ? sanitize_key( wp_unslash( $_GET['geo-path-refused'] ) ) : '';
+
+		if ( '' === $code ) {
+			return;
+		}
+
+		// The text, with the path, is the saving user's own record (AdminForms), never the URL.
+		\PerfLocale\Admin\UserNotice::render();
+	}
+
+	/**
+	 * The line on what an export leaves out and an import keeps (DataExporter::scope_note(), from the registry).
+	 *
+	 * @return void
+	 */
+	public static function render_export_scope(): void {
+		echo '<p class="description">' . esc_html( \PerfLocale\Admin\DataExporter::scope_note() ) . '</p>';
+	}
+
+	/**
 	 * The size of the automation history a Replace import deletes in its transaction, with a warning when that can be slow.
 	 *
 	 * @param int $rows  History rows.
@@ -4421,6 +4649,7 @@ final class SettingsPage {
 			<th scope="row"><?php echo esc_html__( 'Export', 'perflocale' ); ?></th>
 			<td>
 				<p class="description" style="margin-top:0;"><?php echo esc_html__( 'Select which data to include in the export.', 'perflocale' ); ?></p>
+				<?php self::render_export_scope(); ?>
 				<form method="post" action="<?php echo esc_url( admin_url( 'admin.php?page=perflocale-settings&tab=export-import' ) ); ?>" style="margin-top:8px;">
 					<?php wp_nonce_field( 'perflocale_export_data' ); ?>
 					<input type="hidden" name="perflocale_action" value="export">

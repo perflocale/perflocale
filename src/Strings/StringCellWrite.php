@@ -30,7 +30,7 @@ final class StringCellWrite {
 
 	/**
 	 * Save a cell while the row is as read, or over a machine translation, then label the link $label. MySQL/MariaDB hold
-	 * the link row, SQLite a cell lock, for the whole unit, so another person's save never lands between value and label.
+	 * the string row and the link row, SQLite a cell lock, for the whole unit, so another person's save never lands between value and label.
 	 *
 	 * @param TranslationGroupRepository $repo        Group/link repository.
 	 * @param int                        $group_id    The string's group (a string group).
@@ -428,7 +428,8 @@ final class StringCellWrite {
 	}
 
 	/**
-	 * The unit's statements: the link's source (locked on MySQL/MariaDB), the value statement, then the label or the link delete.
+	 * The unit's statements: the string row, the link's source (both locked on MySQL/MariaDB), the value statement, then the
+	 * label or the link delete.
 	 *
 	 * @param TranslationGroupRepository $repo        Group/link repository.
 	 * @param int                        $group_id    String group.
@@ -449,15 +450,20 @@ final class StringCellWrite {
 		$guard = ConnectionGuard::applies() ? new ConnectionGuard( 'string_cell' ) : null;
 
 		// phpcs:disable WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.NotPrepared, WordPress.DB.PreparedSQLPlaceholders.ReplacementsWrongNumber, PluginCheck.Security.DirectDB.UnescapedDBParameter -- Prepared here; the replacements arrive as one array.
+		// The string row first, then the link (design R9); a string that is gone refuses the unit before any write.
+		$gone = false;
+
 		if ( null === $guard ) {
-			$source = $wpdb->get_var( $wpdb->prepare( 'SELECT source FROM %i WHERE group_id = %d AND language_id = %d', $links, $group_id, $language_id ) );
-			$source = '' !== $wpdb->last_error ? false : ( null === $source ? null : (string) $source );
+			$alive  = $wpdb->get_var( $wpdb->prepare( 'SELECT id FROM %i WHERE id = %d', Schema::table( 'strings' ), $string_id ) );
+			$gone   = '' === $wpdb->last_error && null === $alive;
+			$link   = '' === $wpdb->last_error && ! $gone ? $wpdb->get_var( $wpdb->prepare( 'SELECT source FROM %i WHERE group_id = %d AND language_id = %d', $links, $group_id, $language_id ) ) : null;
+			$source = $gone || '' !== $wpdb->last_error ? false : ( null === $link ? null : (string) $link );
 		} else {
-			$source = StringLinkLabel::lock( $wpdb, $guard, $group_id, $language_id );
+			$source = StringLinkLabel::lock( $wpdb, $guard, $string_id, $group_id, $language_id, $gone );
 		}
 
 		if ( false === $source ) {
-			return 'failed';
+			return $gone ? 'refused' : 'failed';
 		}
 
 		$is_mt  = SourceType::MachineTranslation->value === $source;

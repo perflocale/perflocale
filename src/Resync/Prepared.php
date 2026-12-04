@@ -25,7 +25,7 @@ if ( ! defined( 'ABSPATH' ) ) {
  * @phpstan-import-type Result from FieldMerge
  * @phpstan-type Request array{index: int, text: string, format: string, role: string, kind: string, block: string, status: string, previous: string|null}
  * @phpstan-type FieldRequest array{key: string, text: string, status: string, previous: string|null}
- * @phpstan-type Part array{role: string, block: string, status: string, source: string, current: string, proposed: string, person?: true}
+ * @phpstan-type Part array{role: string, block: string, status: string, source: string, current: string, proposed: string, person?: true, machine?: true}
  */
 final class Prepared {
 
@@ -224,10 +224,11 @@ final class Prepared {
 	 * @param array<int, string>    $texts        Machine outputs per unit index.
 	 * @param array<string, string> $field_texts  Machine outputs per key.
 	 * @param array<int, int>       $person_units Unit indexes whose part replaces a person's text.
+	 * @param array<int, Unit>      $person_removed Translation units outside blocks of a sticky pair the change removes.
 	 * @return array<int, array<string, string|true>>
 	 * @phpstan-return list<Part>
 	 */
-	public function parts( array $texts, array $field_texts, array $person_units = [] ): array {
+	public function parts( array $texts, array $field_texts, array $person_units = [], array $person_removed = [] ): array {
 		$out    = [];
 		$person = array_fill_keys( $person_units, true );
 
@@ -243,11 +244,13 @@ final class Prepared {
 
 			$current  = null === $match->translation ? '' : $match->translation->text;
 			$proposed = $match->unit->text;
+			$machine  = false;
 
 			if ( $match->status === Matcher::STATUS_FUZZY ) {
 				$proposed = $current;
 			} elseif ( isset( $texts[ $index ] ) && Verifier::accepts_for( $match->unit, $texts[ $index ] ) ) {
 				$proposed = $texts[ $index ];
+				$machine  = true;
 			}
 
 			$part = [
@@ -263,7 +266,24 @@ final class Prepared {
 				$part['person'] = true;
 			}
 
+			// The review screen's "Machine translated" label reads this record, never a guess.
+			if ( $machine ) {
+				$part['machine'] = true;
+			}
+
 			$out[] = $part;
+		}
+
+		foreach ( $person_removed as $unit ) {
+			$out[] = [
+				'role'     => $unit->role,
+				'block'    => self::block_name( $unit ),
+				'status'   => Matcher::STATUS_REMOVED,
+				'source'   => '',
+				'current'  => $unit->text,
+				'proposed' => '',
+				'person'   => true,
+			];
 		}
 
 		foreach ( $this->field_plan['status'] as $key => $decision ) {
@@ -278,14 +298,16 @@ final class Prepared {
 			$current = is_scalar( $current ) ? (string) $current : '';
 
 			$proposed = $source;
+			$machine  = false;
 
 			if ( $decision === FieldMerge::STATUS_FUZZY ) {
 				$proposed = $current;
 			} elseif ( isset( $field_texts[ $key ] ) && Verifier::accepts_text( $field_texts[ $key ] ) ) {
 				$proposed = $field_texts[ $key ];
+				$machine  = true;
 			}
 
-			$out[] = [
+			$part = [
 				'role'     => Keys::role_meta( $key ),
 				'block'    => '',
 				'status'   => $decision,
@@ -293,6 +315,12 @@ final class Prepared {
 				'current'  => $current,
 				'proposed' => $proposed,
 			];
+
+			if ( $machine ) {
+				$part['machine'] = true;
+			}
+
+			$out[] = $part;
 		}
 
 		return $out;
@@ -306,5 +334,15 @@ final class Prepared {
 	 */
 	private static function block_name( Unit $unit ): string {
 		return $unit->node instanceof BlockNode ? (string) $unit->node->name : '';
+	}
+
+	/**
+	 * This pair with another ownership block map (the proof's); alignment stays as prepared.
+	 *
+	 * @param array<mixed> $block_map The block map ownership is judged by.
+	 * @return self
+	 */
+	public function with_block_map( array $block_map ): self {
+		return new self( $this->base, $this->translation, $this->source, [ 'block_map' => $block_map ] + $this->options, $this->seg_b, $this->seg_t, $this->seg_n, $this->fields_b, $this->fields_t, $this->fields_n, $this->alignment, $this->matching, $this->field_plan );
 	}
 }

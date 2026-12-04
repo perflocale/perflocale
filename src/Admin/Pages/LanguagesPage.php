@@ -105,7 +105,7 @@ final class LanguagesPage {
 						printf(
 							/* translators: 1: language name, 2: language slug. */
 							esc_html__( 'You are about to permanently delete %1$s (%2$s).', 'perflocale' ),
-							esc_html( (string) $language->name ),
+							esc_html( \PerfLocale\Admin\LanguageLabel::get( $language ) ),
 							esc_html( (string) $language->slug )
 						);
 						?>
@@ -419,7 +419,7 @@ final class LanguagesPage {
 										sprintf(
 											/* translators: %s: language name */
 											__( 'Move %s up', 'perflocale' ),
-											$language->name
+											\PerfLocale\Admin\LanguageLabel::get( $language )
 										)
 									);
 									?>
@@ -437,7 +437,7 @@ final class LanguagesPage {
 										sprintf(
 											/* translators: %s: language name */
 											__( 'Move %s down', 'perflocale' ),
-											$language->name
+											\PerfLocale\Admin\LanguageLabel::get( $language )
 										)
 									);
 									?>
@@ -606,8 +606,7 @@ final class LanguagesPage {
 
 		$findings    = $packs['locales'][ $locale ];
 		$can_install = current_user_can( 'install_languages' );
-		$name        = isset( $language->name ) && is_string( $language->name ) && '' !== $language->name ? $language->name : $locale;
-		$label       = esc_html( $name ) . ' (' . esc_html( $locale ) . ')';
+		$label       = esc_html( \PerfLocale\Admin\LanguageLabel::get( $language ) ) . ' (' . esc_html( $locale ) . ')';
 		$parts       = [];
 
 		if ( LanguagePacks::MISSING === $findings['core'] ) {
@@ -743,6 +742,25 @@ final class LanguagesPage {
 		$time_format    = $is_edit ? (string) ( $language->time_format ?? '' ) : '';
 		$is_active      = $is_edit ? (bool) $language->is_active : true;
 		$is_default     = $is_edit && ! empty( $language->is_default );
+		$make_default   = $is_default;
+		$kept_renames   = [];
+
+		// A refused submit's typed fields (LanguageFormKeep): nothing typed is lost, nothing comes from the URL.
+		$kept = \PerfLocale\Admin\LanguageFormKeep::take( $is_edit ? 'edit' : 'add', $is_edit ? \PerfLocale\Util\Scalar::int( \PerfLocale\Util\Scalar::prop( $language, 'id' ) ) : 0 );
+
+		if ( null !== $kept ) {
+			$slug           = $kept['slug'];
+			$locale         = $kept['locale'];
+			$name           = $kept['name'];
+			$native_name    = $kept['native_name'];
+			$flag           = $kept['flag'];
+			$text_direction = in_array( $kept['text_direction'], [ 'ltr', 'rtl' ], true ) ? $kept['text_direction'] : $text_direction;
+			$date_format    = $kept['date_format'];
+			$time_format    = $kept['time_format'];
+			$is_active      = '' !== $kept['is_active'] || $is_default;
+			$make_default   = '' !== $kept['is_default'] || $is_default;
+			$kept_renames   = explode( ',', $kept['perflocale_rename'] );
+		}
 
 		// Load predefined languages for the quick-select.
 		$predefined = [];
@@ -846,7 +864,7 @@ final class LanguagesPage {
 							'<span class="perflocale-combo__locale">%s</span>' .
 							'</li>',
 							$index,
-							esc_attr( (string) $pl['slug'] ),
+							esc_attr( \PerfLocale\Database\Repository\LanguageSlugInput::for_preset( $pl ) ),
 							esc_attr( (string) $pl['locale'] ),
 							esc_attr( (string) $pl['name'] ),
 							esc_attr( (string) $pl['native_name'] ),
@@ -904,7 +922,7 @@ final class LanguagesPage {
 								<option value=""><?php echo esc_html__( 'Choose a language...', 'perflocale' ); ?></option>
 								<?php foreach ( array_merge( $popular, $rest ) as $pl ) : ?>
 									<option
-										value="<?php echo esc_attr( $pl['slug'] ); ?>"
+										value="<?php echo esc_attr( \PerfLocale\Database\Repository\LanguageSlugInput::for_preset( $pl ) ); ?>"
 										data-locale="<?php echo esc_attr( $pl['locale'] ); ?>"
 										data-name="<?php echo esc_attr( $pl['name'] ); ?>"
 										data-native="<?php echo esc_attr( $pl['native_name'] ); ?>"
@@ -930,13 +948,13 @@ final class LanguagesPage {
 					<div class="perflocale-lang-form__grid">
 						<div class="perflocale-lang-form__field">
 							<label for="perflocale-slug"><?php echo esc_html__( 'Slug', 'perflocale' ); ?> <span class="required">*</span></label>
-							<input type="text" id="perflocale-slug" name="slug" value="<?php echo esc_attr( $slug ); ?>" required aria-required="true" maxlength="10" pattern="[a-z0-9\-]+" placeholder="en" autocomplete="off">
+							<input type="text" id="perflocale-slug" name="slug" value="<?php echo esc_attr( $slug ); ?>" required aria-required="true" maxlength="64" placeholder="en" autocomplete="off">
 							<span class="perflocale-lang-form__hint"><?php echo esc_html__( 'URL identifier (e.g. "en", "fr", "de")', 'perflocale' ); ?></span>
 						</div>
 
 						<div class="perflocale-lang-form__field">
 							<label for="perflocale-locale"><?php echo esc_html__( 'Locale', 'perflocale' ); ?> <span class="required">*</span></label>
-							<input type="text" id="perflocale-locale" name="locale" value="<?php echo esc_attr( $locale ); ?>" required aria-required="true" maxlength="20" placeholder="en_US" autocomplete="off">
+							<input type="text" id="perflocale-locale" name="locale" value="<?php echo esc_attr( $locale ); ?>" required aria-required="true" maxlength="20" placeholder="en_US" autocomplete="off"<?php echo $is_edit ? '' : ' data-perflocale-slug-map="' . esc_attr( \PerfLocale\Admin\Assets::attr_json( \PerfLocale\Database\Repository\LanguageSlugInput::locale_map() ) ) . '"'; ?>>
 							<span class="perflocale-lang-form__hint"><?php echo esc_html__( 'WordPress locale (e.g. "en_US", "fr_FR")', 'perflocale' ); ?></span>
 						</div>
 
@@ -995,7 +1013,7 @@ final class LanguagesPage {
 					<?php if ( $is_edit ) : ?>
 					<div class="perflocale-lang-form__toggle">
 						<label>
-							<input type="checkbox" name="is_default" value="1" <?php checked( $is_default ); ?><?php echo $is_default ? ' disabled' : ''; ?>>
+							<input type="checkbox" name="is_default" value="1" <?php checked( $make_default ); ?><?php echo $is_default ? ' disabled' : ''; ?>>
 							<?php echo esc_html__( 'Default language - the primary language of the site', 'perflocale' ); ?>
 							<?php if ( $is_default ) : ?>
 								<input type="hidden" name="is_default" value="1">
@@ -1030,7 +1048,7 @@ final class LanguagesPage {
 								style="background:#f0f6fc;border:1px solid #c3c4c7;border-left:4px solid #2271b1;padding:10px 12px;margin:8px 0;display:none;"
 								data-perflocale-rename-prefix="<?php echo esc_attr( $cand_slug ); ?>">
 								<label style="display:block;cursor:pointer;font-weight:400;">
-									<input type="checkbox" name="perflocale_rename[<?php echo esc_attr( $cand_slug ); ?>]" value="<?php echo esc_attr( $cand_target ); ?>" style="margin-right:6px;">
+									<input type="checkbox" name="perflocale_rename[<?php echo esc_attr( $cand_slug ); ?>]" value="<?php echo esc_attr( $cand_target ); ?>" style="margin-right:6px;"<?php checked( in_array( $cand_slug, $kept_renames, true ) ); ?>>
 									<?php
 									printf(
 										/* translators: 1: current bare slug, 2: suggested rename target */
@@ -1071,36 +1089,59 @@ final class LanguagesPage {
 	}
 
 	/**
+	 * A value from the redirect that may be named in a notice: no space, at most 32 characters; '' otherwise.
+	 *
+	 * A crafted link must not put a sentence into a notice; a slug or locale has no space.
+	 *
+	 * @param string $value Sanitized query value.
+	 * @return string
+	 */
+	private static function url_value( string $value ): string {
+		return 1 === preg_match( '/^[^\s\p{Z}\p{C}]{1,32}$/u', $value ) ? $value : '';
+	}
+
+	/**
 	 * Render admin notice.
 	 *
 	 * @param string $message Message key.
 	 * @return void
 	 */
 	private function render_admin_notice( string $message ): void {
-		if ( $message === '' ) {
+		// The user's own notices (UserNotice, flagged redirects only); a flagged slug refusal shows nothing else.
+		\PerfLocale\Admin\UserNotice::render();
+
+		// phpcs:ignore WordPress.Security.NonceVerification.Recommended -- Only the flag's presence is read.
+		if ( $message === '' || ( isset( $_GET[ \PerfLocale\Admin\UserNotice::FLAG ] ) && in_array( $message, [ 'duplicate_slug', 'invalid_slug', 'slug_refused' ], true ) ) ) {
 			return;
 		}
 
 		// Duplicate slug or locale, caught by AdminController before the insert.
 		if ( $message === 'duplicate_slug' || $message === 'duplicate_locale' ) {
 			// phpcs:ignore WordPress.Security.NonceVerification.Recommended
-			$dup     = isset( $_GET['dup'] ) ? sanitize_text_field( wp_unslash( $_GET['dup'] ) ) : '';
-			$is_slug = $message === 'duplicate_slug';
+			$dup = isset( $_GET['dup'] ) && is_string( $_GET['dup'] ) ? self::url_value( sanitize_text_field( wp_unslash( $_GET['dup'] ) ) ) : '';
 
-			$text = $is_slug
-				? sprintf(
-					/* translators: %s: slug that already exists */
-					__( 'A language with the slug %s already exists. Pick a different slug - each language must have a unique URL identifier.', 'perflocale' ),
-					'<code>' . esc_html( $dup ) . '</code>'
-				)
-				: sprintf(
+			if ( '' === $dup ) {
+				return;
+			}
+
+			// A slug is named only when a language has it, with that language (the form's own refusals use UserNotice).
+			if ( $message === 'duplicate_slug' ) {
+				$repo = \PerfLocale\Plugin::get_instance()->get( 'lang_repo' );
+				$lang = $repo instanceof \PerfLocale\Database\Repository\LanguageRepository ? $repo->find_by_slug( $dup ) : null;
+
+				if ( is_object( $lang ) ) {
+					echo '<div class="notice notice-error is-dismissible"><p>' . esc_html( \PerfLocale\Database\Repository\LanguageSlugInput::duplicate_text( $dup, \PerfLocale\Admin\LanguageLabel::get( $lang ) ) ) . '</p></div>';
+				}
+
+				return;
+			}
+
+			echo '<div class="notice notice-error is-dismissible"><p>' . wp_kses(
+				sprintf(
 					/* translators: %s: locale that already exists */
 					__( 'A language with the locale %s already exists. Pick a different locale - each language must have a unique WordPress locale.', 'perflocale' ),
 					'<code>' . esc_html( $dup ) . '</code>'
-				);
-
-			echo '<div class="notice notice-error is-dismissible"><p>' . wp_kses(
-				$text,
+				),
 				[ 'code' => [] ]
 			) . '</p></div>';
 			return;
@@ -1123,16 +1164,56 @@ final class LanguagesPage {
 			$reason = isset( $_GET['reason'] ) && is_string( $_GET['reason'] ) ? sanitize_key( wp_unslash( $_GET['reason'] ) ) : '';
 			// phpcs:ignore WordPress.Security.NonceVerification.Recommended
 			$slug = isset( $_GET['dup'] ) && is_string( $_GET['dup'] ) ? sanitize_key( wp_unslash( $_GET['dup'] ) ) : '';
-			$text = \PerfLocale\Database\Repository\LanguageWrites::refusal( in_array( $reason, [ 'data', 'data_new', 'changed', 'unknown', 'failed' ], true ) ? $reason : 'busy', $slug );
+			// Named only in the slug shape (a link value): never a sentence.
+			$slug = 1 === preg_match( \PerfLocale\Database\Repository\LanguageRepository::SLUG_PATTERN, $slug ) ? $slug : '';
+			$text = \PerfLocale\Database\Repository\LanguageWrites::refusal( in_array( $reason, [ 'data', 'data_new', 'content', 'changed', 'unknown', 'failed', 'default_inactive' ], true ) ? $reason : 'busy', $slug );
 
 			echo '<div class="notice notice-error is-dismissible"><p>' . esc_html( $text ) . '</p></div>';
+			return;
+		}
+
+		// A name, native name or flag longer than its column: nothing was saved.
+		if ( $message === 'too_long' ) {
+			// phpcs:ignore WordPress.Security.NonceVerification.Recommended
+			$field = isset( $_GET['field'] ) && is_string( $_GET['field'] ) ? sanitize_key( wp_unslash( $_GET['field'] ) ) : '';
+
+			echo '<div class="notice notice-error is-dismissible"><p>' . esc_html( \PerfLocale\Database\Repository\LanguageWrites::too_long_notice( $field ) ) . '</p></div>';
+			return;
+		}
+
+		// A locale without the locale shape: nothing was saved.
+		if ( $message === 'invalid_locale' ) {
+			echo '<div class="notice notice-error is-dismissible"><p>' . wp_kses(
+				sprintf(
+					/* translators: %1$s, %2$s and %3$s: example locales */
+					__( 'The locale is not valid, so nothing was saved. Use a WordPress locale of up to 20 characters, for example %1$s, %2$s or %3$s.', 'perflocale' ),
+					'<code>en_US</code>',
+					'<code>pt_BR</code>',
+					'<code>de_DE_formal</code>'
+				),
+				[ 'code' => [] ]
+			) . '</p></div>';
 			return;
 		}
 
 		// A slug routing cannot express: update() refused it before writing, so nothing was saved.
 		if ( $message === 'invalid_slug' ) {
 			// phpcs:ignore WordPress.Security.NonceVerification.Recommended
-			$bad = isset( $_GET['dup'] ) ? sanitize_text_field( wp_unslash( $_GET['dup'] ) ) : '';
+			$typed = isset( $_GET['dup'] ) && is_string( $_GET['dup'] ) ? sanitize_text_field( wp_unslash( $_GET['dup'] ) ) : '';
+			$bad   = self::url_value( $typed );
+
+			if ( '' !== $typed && '' === $bad ) {
+				echo '<div class="notice notice-error is-dismissible"><p>' . wp_kses(
+					sprintf(
+						/* translators: %1$s and %2$s: example slugs */
+						__( 'This slug cannot be used in URLs, so nothing was saved. Use two or three lowercase letters, optionally followed by a hyphen and two or three more - for example %1$s or %2$s.', 'perflocale' ),
+						'<code>de</code>',
+						'<code>pt-br</code>'
+					),
+					[ 'code' => [] ]
+				) . '</p></div>';
+				return;
+			}
 
 			if ( '' === $bad ) {
 				echo '<div class="notice notice-error is-dismissible"><p>' . wp_kses(

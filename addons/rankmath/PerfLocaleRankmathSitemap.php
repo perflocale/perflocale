@@ -219,6 +219,11 @@ final class PerfLocaleRankmathSitemap {
 		// Active languages only: find_by_slug() also resolves deactivated languages.
 		$slug_map = $this->lang_repo()->get_slug_map();
 
+		// Protected and noindex siblings stay out, as in Rank Math's own sitemap (its post, type and global robots).
+		$skip = $object_type === \PerfLocale\Enum\ObjectType::Post
+			? \PerfLocale\Seo\IndexableSibling::sitemap_skips( $links, static fn( int $id ): bool => class_exists( '\RankMath\Sitemap\Sitemap' ) && ! \RankMath\Sitemap\Sitemap::is_object_indexable( $id ) )
+			: [];
+
 		$xml   = '';
 		$count = 0;
 
@@ -232,7 +237,7 @@ final class PerfLocaleRankmathSitemap {
 				continue;
 			}
 
-			if ( $object_type === \PerfLocale\Enum\ObjectType::Post && \PerfLocale\Helper::is_seo_excluded( (int) $link->object_id ) ) {
+			if ( isset( $skip[ (int) $link->object_id ] ) || ( $object_type === \PerfLocale\Enum\ObjectType::Post && \PerfLocale\Helper::is_seo_excluded( (int) $link->object_id ) ) ) {
 				continue;
 			}
 

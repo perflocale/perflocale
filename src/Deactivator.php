@@ -97,14 +97,12 @@ final class Deactivator {
 				++$entered;
 				switch_to_blog( $site_id );
 				try {
+					// Its failed steps are logged inside; the blog still counts as swept (every step ran).
 					self::deactivate_for_blog();
-					// Fully cleaned blogs, for the out-of-time log line.
 					++$swept;
 				} catch ( \Throwable $e ) {
-					// One blog's failure does not stop the sweep.
-					if ( defined( 'WP_DEBUG_LOG' ) && WP_DEBUG_LOG ) {
-						error_log( '[PerfLocale] deactivate_for_blog failed on site ' . $site_id . ': ' . $e->getMessage() ); // phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log
-					}
+					// One blog's failure does not stop the sweep; always logged, as the failed steps are.
+					error_log( '[PerfLocale] deactivation cleanup failed on site ' . $site_id . ': ' . Database\UpgradeRunner::describe( $e ) ); // phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log
 				} finally {
 					restore_current_blog();
 				}
@@ -160,56 +158,204 @@ final class Deactivator {
 	/**
 	 * Per-blog deactivation cleanup of the current blog: schedules, rewrite rules and caches.
 	 *
-	 * Roles and capabilities stay (the owner's edits to them are data, as options are); uninstall removes them.
+	 * Every step runs even when another fails; a failed step is tried once more after the rest, then logged (the
+	 * plugin is off by then, so no screen can show it). Roles and capabilities stay; uninstall removes them.
 	 *
-	 * @return void
+	 * @return array<string, string> Steps that failed twice: step => cause.
 	 */
-	private static function deactivate_for_blog(): void {
-		self::unschedule_background_events();
+	private static function deactivate_for_blog(): array {
+		$steps  = self::blog_steps();
+		$failed = [];
 
-		// Unhooked first: the still-hooked filter would add every language rule back when the rules regenerate.
-		$plugin = \PerfLocale\Plugin::get_instance();
+		foreach ( $steps as $name => $step ) {
+			$cause = self::run_step( $step );
 
-		if ( $plugin->has( 'rewrite_manager' ) ) {
-			remove_filter( 'rewrite_rules_array', [ $plugin->get( 'rewrite_manager' ), 'filter_rewrite_rules' ] );
+			if ( null !== $cause ) {
+				$failed[ $name ] = $cause;
+			}
 		}
 
-		// First: deleting the rules below would queue a compile that autoloads the URL bases rows again.
-		\PerfLocale\Router\UrlBases\Lifecycle::stop();
+		// A lost database reply fails one query and wpdb reconnects for the next, so one more try can succeed.
+		foreach ( array_keys( $failed ) as $name ) {
+			$cause = self::run_step( $steps[ $name ] );
+
+			if ( null === $cause ) {
+				unset( $failed[ $name ] );
+			} else {
+				$failed[ $name ] = $cause;
+			}
+		}
+
+		if ( [] !== $failed ) {
+			self::log_failed_steps( $failed );
+		}
+
+		return $failed;
+	}
+
+	/**
+	 * The per-blog cleanup steps, in order: step name => callable that throws on failure.
+	 *
+	 * @return array<string, callable(): void>
+	 */
+	private static function blog_steps(): array {
+		$steps = [
+			'background events' => [ self::class, 'unschedule_background_events' ],
+			// Unhooked first: the still-hooked filter would add every language rule back when the rules regenerate.
+			'rewrite filter'    => static function (): void {
+				$plugin = Plugin::get_instance();
+
+				if ( $plugin->has( 'rewrite_manager' ) ) {
+					remove_filter( 'rewrite_rules_array', [ $plugin->get( 'rewrite_manager' ), 'filter_rewrite_rules' ] );
+				}
+			},
+			// Before the rules go: deleting them would queue a compile that autoloads the URL bases rows again.
+			'url bases'         => [ \PerfLocale\Router\UrlBases\Lifecycle::class, 'stop' ],
+		];
 
 		// Deleted, not flush_rewrite_rules(): switch_to_blog() keeps the first blog's $wp_rewrite, so a flush would write
 		// its rules into this blog, and they would stick. Each blog regenerates its own on its next front-end request.
-		delete_option( 'rewrite_rules' );
+		$steps['option rewrite_rules'] = static function (): void {
+			self::clear_db_error();
+			self::throw_on_db_error( delete_option( 'rewrite_rules' ) );
+		};
 
 		// Per-blog flag set by the Activator.
-		delete_option( 'perflocale_flush_rules' );
+		$steps['option perflocale_flush_rules'] = static function (): void {
+			self::clear_db_error();
+			self::throw_on_db_error( delete_option( 'perflocale_flush_rules' ) );
+		};
+
+		// Repair state of unproven rewrite rules (the next generation after reactivation proves or records them again).
+		$steps['option perflocale_rules_repair'] = static function (): void {
+			self::clear_db_error();
+			self::throw_on_db_error( delete_option( 'perflocale_rules_repair' ) );
+		};
 
 		// Derived: rewritten by the next URL-bases read after reactivation.
-		delete_option( 'perflocale_url_bases_none' );
+		$steps['option perflocale_url_bases_none'] = static function (): void {
+			self::clear_db_error();
+			self::throw_on_db_error( delete_option( 'perflocale_url_bases_none' ) );
+		};
 
 		// The 6-hour throttle of the recurring-schedule check: the first admin load after reactivation checks the events again.
-		delete_option( 'perflocale_schedules_verified_at' );
+		$steps['option perflocale_schedules_verified_at'] = static function (): void {
+			self::clear_db_error();
+			self::throw_on_db_error( delete_option( 'perflocale_schedules_verified_at' ) );
+		};
 
 		// Kept, but not loaded on every request while inactive; Activator::seed_request_options() autoloads them again.
-		wp_set_option_autoload_values(
-			[
-				'perflocale_url_bases_map'     => false,
-				'perflocale_url_bases_dirty'   => false,
-				'perflocale_url_bases_checked' => false,
-			]
-		);
+		$steps['autoload'] = static function (): void {
+			self::clear_db_error();
+			$done = wp_set_option_autoload_values(
+				[
+					'perflocale_url_bases_map'     => false,
+					'perflocale_url_bases_dirty'   => false,
+					'perflocale_url_bases_checked' => false,
+				]
+			);
+
+			// False also means "already off" or "absent"; only a database error is a failure.
+			self::throw_on_db_error( ! in_array( false, $done, true ) );
+		};
 
 		// Every plugin cache of this blog, or stale links serve wrong-language content after reactivation.
-		try {
-			$plugin = Plugin::get_instance();
+		$steps['caches'] = static function (): void {
+			try {
+				$plugin = Plugin::get_instance();
 
-			if ( $plugin->has( 'cache' ) ) {
-				$plugin->get( 'cache' )->flush_all();
+				if ( $plugin->has( 'cache' ) ) {
+					$plugin->get( 'cache' )->flush_all();
+				}
+			} catch ( \Throwable $e ) {
+				// The container may not be initialised: flush_all()'s steps without it.
+				self::flush_without_container();
 			}
+		};
+
+		return $steps;
+	}
+
+	/**
+	 * Run one cleanup step.
+	 *
+	 * @param callable(): void $step The step.
+	 * @return string|null The cause when it failed, null when it ran.
+	 */
+	private static function run_step( callable $step ): ?string {
+		try {
+			$step();
+			return null;
 		} catch ( \Throwable $e ) {
-			// The container may not be initialised: flush_all()'s steps without it.
-			self::flush_without_container();
+			return \PerfLocale\Database\UpgradeRunner::describe( $e );
 		}
+	}
+
+	/**
+	 * Throw when a write answered false with a database error; false alone also means "absent" or "unchanged".
+	 *
+	 * @param bool $done The write's answer.
+	 * @return void
+	 * @throws \RuntimeException On a database error (the server's text stays out: it can carry data).
+	 */
+	private static function throw_on_db_error( bool $done ): void {
+		if ( ! $done && '' !== self::db_error() ) {
+			throw new \RuntimeException( 'database error', \PerfLocale\Database\UpgradeRunner::OWN_ERROR ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- An int constant.
+		}
+	}
+
+	/**
+	 * Forget wpdb's last error before a write that may run no query (delete_option() with a notoptions hit).
+	 *
+	 * @return void
+	 */
+	private static function clear_db_error(): void {
+		global $wpdb;
+		/**
+		 * WordPress database access object.
+		 *
+		 * @var \wpdb $wpdb
+		 */
+		$wpdb->last_error = '';
+	}
+
+	/**
+	 * The error of wpdb's last query ('' when it succeeded).
+	 *
+	 * @return string
+	 */
+	private static function db_error(): string {
+		global $wpdb;
+		/**
+		 * WordPress database access object.
+		 *
+		 * @var \wpdb $wpdb
+		 */
+		return (string) $wpdb->last_error;
+	}
+
+	/**
+	 * Always logged: the plugin is off, so no screen can show which cleanup steps this blog still needs.
+	 *
+	 * @param array<string, string> $failed Step => cause.
+	 * @return void
+	 */
+	private static function log_failed_steps( array $failed ): void {
+		$parts = [];
+
+		foreach ( $failed as $name => $cause ) {
+			$parts[] = $name . ' (' . $cause . ')';
+		}
+
+		// phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log -- Diagnostic on the incomplete-cleanup path.
+		error_log(
+			sprintf(
+				'[PerfLocale] deactivation of site %d left %d cleanup step(s) undone: %s. Activate and deactivate PerfLocale again (WP-CLI on a network) to retry them.',
+				get_current_blog_id(),
+				count( $failed ),
+				implode( '; ', $parts )
+			)
+		);
 	}
 
 	/**
@@ -233,8 +379,8 @@ final class Deactivator {
 	}
 
 	/**
-	 * Delete this blog's `perflocale_` transient rows without the container, minus the state ones flush_all() keeps (paid
-	 * MT checkpoints, rate limits, breakers), Pro's and every registered add-on's.
+	 * Delete this blog's registered cache transients without the container, as flush_all() does: never an unlisted
+	 * `perflocale_` name, and never the state ones it keeps (paid MT checkpoints, rate limits, breakers).
 	 *
 	 * @return void
 	 */
@@ -246,26 +392,42 @@ final class Deactivator {
 		 * @var \wpdb $wpdb
 		 */
 
-		// As CacheManager::flush_all(): the state transients, Pro's and every registered add-on's stay.
-		$not = [];
+		$like = [];
+		$not  = [];
 
-		// An unread add-on list keeps the whole namespace (the DELETE matches nothing).
-		foreach ( array_merge( \PerfLocale\Cache\CacheManager::FLUSH_KEPT_TRANSIENTS, \PerfLocale\Database\SiteCleanup::protected_prefixes() ?? [ 'perflocale_' ] ) as $kept ) {
+		require_once __DIR__ . '/Cache/TransientSweep.php';
+
+		foreach ( \PerfLocale\Cache\TransientSweep::FLUSH_DELETED_PREFIXES as $prefix ) {
+			$like[] = $wpdb->esc_like( '_transient_' . $prefix ) . '%';
+			$like[] = $wpdb->esc_like( '_transient_timeout_' . $prefix ) . '%';
+		}
+
+		$exact = [];
+
+		foreach ( \PerfLocale\Cache\CacheManager::FLUSH_DELETED_TRANSIENTS as $name ) {
+			$exact[] = '_transient_' . $name;
+			$exact[] = '_transient_timeout_' . $name;
+		}
+
+		foreach ( \PerfLocale\Cache\CacheManager::FLUSH_KEPT_TRANSIENTS as $kept ) {
 			$not[] = $wpdb->esc_like( '_transient_' . $kept ) . '%';
 			$not[] = $wpdb->esc_like( '_transient_timeout_' . $kept ) . '%';
 		}
 
+		// Placeholders from counts: literal parts (PHPStan) joined by calls Plugin Check follows (no array_merge(), sprintf()
+		// or literal at the end).
+		$any     = implode( ' OR ', [ implode( ' OR ', array_fill( 0, count( $like ), 'option_name LIKE %s' ) ), implode( '', [ 'option_name IN (', implode( ', ', array_fill( 0, count( $exact ), '%s' ) ), ')' ] ) ] );
 		$not_sql = implode( '', array_fill( 0, count( $not ), ' AND option_name NOT LIKE %s' ) );
 
 		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.InterpolatedNotPrepared, WordPress.DB.PreparedSQLPlaceholders.UnfinishedPrepare -- The placeholders are built above.
 		$wpdb->query(
-			// phpcs:ignore WordPress.DB.PreparedSQLPlaceholders.ReplacementsWrongNumber -- ...$not fills the NOT LIKE placeholders of $not_sql.
+			// phpcs:ignore WordPress.DB.PreparedSQLPlaceholders.ReplacementsWrongNumber -- the spread arrays fill the placeholders of $any and $not_sql.
 			$wpdb->prepare(
-				// phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- $not_sql holds only placeholders.
-				"DELETE FROM %i WHERE ( option_name LIKE %s OR option_name LIKE %s ){$not_sql}",
+				// phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- $any and $not_sql hold only placeholders.
+				"DELETE FROM %i WHERE ( {$any} ){$not_sql}",
 				$wpdb->options,
-				$wpdb->esc_like( '_transient_perflocale_' ) . '%',
-				$wpdb->esc_like( '_transient_timeout_perflocale_' ) . '%',
+				...$like,
+				...$exact,
 				...$not
 			) ?? ''
 		);
@@ -274,7 +436,10 @@ final class Deactivator {
 	/**
 	 * Clear this blog's pending background work in WP-Cron and Action Scheduler, both per blog.
 	 *
+	 * Each hook on its own, so one failure never leaves the other hooks pending.
+	 *
 	 * @return void
+	 * @throws \RuntimeException With the failure count and the first one, after every hook ran.
 	 */
 	private static function unschedule_background_events(): void {
 		global $wpdb;
@@ -282,19 +447,33 @@ final class Deactivator {
 		// Errors silenced: a never-visited subsite has no Action Scheduler tables, and wpdb logs (and may print) each
 		// failed query even without WP_DEBUG, which breaks the redirect. An absent table means nothing to cancel.
 		$suppress_errors = $wpdb->suppress_errors( true );
+		$errors          = [];
 
 		try {
 			// Every occurrence in both engines: the engine setting can change, leaving a hook pending in the other one.
 			foreach ( self::cron_hooks() as $hook ) {
-				\PerfLocale\Background\BackgroundEvents::unschedule_all( $hook );
+				try {
+					\PerfLocale\Background\BackgroundEvents::unschedule_all( $hook );
+				} catch ( \Throwable $e ) {
+					$errors[] = $hook . ': ' . \PerfLocale\Database\UpgradeRunner::describe( $e );
+				}
 			}
 
 			// The whole group too, for hooks not in cron_hooks() (per-job runner hooks); Action Scheduler may be absent.
 			if ( function_exists( 'as_unschedule_all_actions' ) ) {
-				as_unschedule_all_actions( '', [], \PerfLocale\Background\ActionSchedulerRunner::GROUP );
+				try {
+					as_unschedule_all_actions( '', [], \PerfLocale\Background\ActionSchedulerRunner::GROUP );
+				} catch ( \Throwable $e ) {
+					$errors[] = 'group ' . \PerfLocale\Background\ActionSchedulerRunner::GROUP . ': ' . \PerfLocale\Database\UpgradeRunner::describe( $e );
+				}
 			}
 		} finally {
 			$wpdb->suppress_errors( $suppress_errors );
+		}
+
+		if ( [] !== $errors ) {
+			// phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Logged by log_failed_steps(), never printed.
+			throw new \RuntimeException( sprintf( '%d unschedule call(s) failed, first: %s', count( $errors ), $errors[0] ), \PerfLocale\Database\UpgradeRunner::OWN_ERROR );
 		}
 	}
 

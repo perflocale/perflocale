@@ -16,7 +16,8 @@ if ( ! defined( 'ABSPATH' ) ) {
 /**
  * A node's child indexes from the root as a chain (each path links to its parent's), so a tree holds one small object
  * per node whatever its depth: a list per node would cost d²/2 integers (over a GB for a 460 KB document 10,000 deep).
- * Top-level freeform nodes take an index too, so this is not `BlockAttributeSource::path_is_skip_marked()`'s path.
+ * Every top-level freeform node takes an index (whitespace too), so this is not the editor path
+ * (`BlockAttributeSource::editor_blocks()`).
  */
 final class BlockPath {
 

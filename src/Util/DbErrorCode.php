@@ -28,11 +28,7 @@ final class DbErrorCode {
 	 * @return string
 	 */
 	public static function of( string $error ): string {
-		if ( 1 === preg_match( '~class="error_message"[^>]*>\s*(.*?)\s*</div>~s', $error, $m ) ) {
-			$error = (string) preg_replace( '~^Error occurred at line \d+ in Function .*?\. Error message was: ~s', '', $m[1] );
-		}
-
-		$error = (string) preg_replace( '~^SQLSTATE\[\w+\]: [^:]*: (?:\d+ )?~', '', ltrim( $error ) );
+		$error = self::message( $error );
 		$codes = [
 			'duplicate_key'  => '~^(?:Duplicate entry|UNIQUE constraint failed)~',
 			'too_long'       => '~^Data too long~',
@@ -56,5 +52,19 @@ final class DbErrorCode {
 		}
 
 		return 'other';
+	}
+
+	/**
+	 * The driver's own message, without the SQLite integration's HTML (which quotes the query) and the SQLSTATE prefix.
+	 *
+	 * @param string $error The database error.
+	 * @return string
+	 */
+	public static function message( string $error ): string {
+		if ( 1 === preg_match( '~class="error_message"[^>]*>\s*(.*?)\s*</div>~s', $error, $m ) ) {
+			$error = (string) preg_replace( '~^Error occurred at line \d+ in Function .*?\. Error message was: ~s', '', $m[1] );
+		}
+
+		return (string) preg_replace( '~^SQLSTATE\[\w+\]: [^:]*: (?:\d+ )?~', '', ltrim( $error ) );
 	}
 }

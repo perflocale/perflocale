@@ -50,6 +50,9 @@ final class PostTranslationWrites extends PostTranslationManager {
 	 */
 	private static bool $unread = false;
 
+	/** @var int The trashed original the last create_translation() refused to copy, or 0. */
+	private static int $trashed_source = 0;
+
 	private const SENSITIVE_META_PATTERNS = [
 		'_password',
 		'_secret',
@@ -77,6 +80,18 @@ final class PostTranslationWrites extends PostTranslationManager {
 	];
 
 	/**
+	 * Single-value builder keys a builder writes on insert: the copied row replaces that default (lab B3, Elementor 4.4).
+	 * Listed here, not in the add-on, so the add-on's front-end main file stays as it is (rule 13).
+	 */
+	private const SINGLE_VALUE_KEYS = [
+		'_elementor_template_type'    => true,
+		'_elementor_data_last_editor' => true,
+	];
+
+	/** Nesting depth a copied meta row is walked to; deeper rows are not copied. */
+	private const ROW_DEPTH = 64;
+
+	/**
 	 * Create a translation of a post in a target language, copied from the group's default-language post.
 	 *
 	 * Applies no user policy: a caller acting for a user must also authorize get_copy_source_id()'s post.
@@ -91,7 +106,8 @@ final class PostTranslationWrites extends PostTranslationManager {
 	 *     false on failure or when another process's creation lock gave no answer.
 	 */
 	public function create_translation( int $source_id, string $target_slug, bool $copy_content = false, SourceType $source = SourceType::Manual, ?bool &$created = null ): int|false {
-		self::$unread = false;
+		self::$unread         = false;
+		self::$trashed_source = 0;
 
 		$created     = false;
 		$source_post = get_post( $source_id );
@@ -242,6 +258,15 @@ final class PostTranslationWrites extends PostTranslationManager {
 	}
 
 	/**
+	 * The trashed original the last create_translation() refused to copy from, or 0.
+	 *
+	 * @return int
+	 */
+	public static function create_refused_trashed(): int {
+		return self::$trashed_source;
+	}
+
+	/**
 	 * Whether the post row is confirmed absent; null when the read failed.
 	 *
 	 * @param int $post_id Post.
@@ -322,6 +347,12 @@ final class PostTranslationWrites extends PostTranslationManager {
 			return false;
 		}
 
+		// A trashed original would give its `__trashed` slug and outgoing content to a new post.
+		if ( 'trash' === $content_source->post_status ) {
+			self::$trashed_source = (int) $content_source->ID;
+			return false;
+		}
+
 		// Resolve post status from the Default Translation Status setting.
 		$status_setting = (string) $this->settings->get( 'default_translation_status', 'empty' );
 		$post_status    = match ( $status_setting ) {
@@ -364,22 +395,32 @@ final class PostTranslationWrites extends PostTranslationManager {
 
 		// Hierarchical types: the parent is the source parent's translation in this language, else top level.
 		if ( is_post_type_hierarchical( $content_source->post_type ) && (int) $content_source->post_parent > 0 ) {
-			$parent_translation = $this->get_translation_id( (int) $content_source->post_parent, $target_slug );
+			$parent_translation = (int) $this->get_translation_id( (int) $content_source->post_parent, $target_slug );
 
-			// Present, not trashed and same type: a trashed parent stays linked and is renamed `slug__trashed`,
-			// which the child's URL would inherit.
-			$parent_post = $parent_translation !== null ? get_post( $parent_translation ) : null;
-
-			if ( $parent_post instanceof \WP_Post
-				&& $parent_post->post_status !== 'trash'
-				&& $parent_post->post_type === $content_source->post_type
-			) {
-				$new_post_data['post_parent'] = (int) $parent_post->ID;
+			if ( ContentSync::usable_parent( $parent_translation, $content_source->post_type ) ) {
+				$new_post_data['post_parent'] = $parent_translation;
 			}
 		}
 
 		/** @hook perflocale/translation/post_data Filter the new translation post data before insertion. */
 		$new_post_data = (array) apply_filters( 'perflocale/translation/post_data', $new_post_data, $source_id, $target_slug );
+
+		// After the filter: no password value in copied ACF block data. ACF's field API, add-on on or off: turning the
+		// integration off never widens a copy.
+		$derive  = null;
+		$dropped = [];
+
+		if ( $copy_content && is_string( $new_post_data['post_content'] ?? null ) && function_exists( 'acf_get_field' ) ) {
+			require_once dirname( __DIR__, 2 ) . '/addons/acf/PerfLocaleAcfFields.php';
+			$stripped = \PerfLocaleAcfFields::strip_block_secrets( $new_post_data['post_content'], $dropped );
+
+			// A copy that lost a value keeps the source's markup only as the strip of the source stored at save time.
+			if ( $stripped !== $new_post_data['post_content'] ) {
+				$derive = static fn( string $value, string $column ): string => 'post_content' === $column ? \PerfLocaleAcfFields::strip_block_secrets( $value ) : $value;
+			}
+
+			$new_post_data['post_content'] = $stripped;
+		}
 
 		// A filter that publishes it with the seeded future date would get it scheduled: drop the date instead.
 		if ( $seeded_date && 'publish' === ( $new_post_data['post_status'] ?? '' ) && ( $new_post_data['post_date_gmt'] ?? '' ) === $content_source->post_date_gmt ) {
@@ -402,7 +443,7 @@ final class PostTranslationWrites extends PostTranslationManager {
 
 		// wp_slash(): get_post() values are unslashed and wp_insert_post() unslashes. The hint and
 		// auto-assign are restored in finally; CopiedContentSave keeps copied markup past the user's content filters.
-		$copied = $copy_content ? CopiedContentSave::for_insert( $new_post_data, (int) $content_source->ID, $source_id ) : null;
+		$copied = $copy_content ? CopiedContentSave::for_insert( $new_post_data, (int) $content_source->ID, $source_id, $derive ) : null;
 
 		add_filter( 'wp_insert_post_empty_content', $not_empty, 1, 0 );
 
@@ -421,6 +462,24 @@ final class PostTranslationWrites extends PostTranslationManager {
 
 		if ( is_wp_error( $new_post_id ) || $new_post_id === 0 ) {
 			return false;
+		}
+
+		if ( [] !== $dropped && has_action( 'perflocale/copy/secret_values_dropped' ) ) {
+			foreach ( $dropped as $reason => $count ) {
+				/**
+				 * Fires after a new translation's post was inserted with copied content that left values out, once per reason.
+				 *
+				 * @hook  perflocale/copy/secret_values_dropped
+				 * @since 1.0.8.1
+				 * @api
+				 *
+				 * @param int    $translation_id New translation post.
+				 * @param int    $source_id      Post the content was copied from.
+				 * @param int    $count          Values left out for this reason.
+				 * @param string $reason         secret_type, unresolved (field not found), password_hash or too_deep.
+				 */
+				do_action( 'perflocale/copy/secret_values_dropped', $new_post_id, (int) $content_source->ID, $count, (string) $reason );
+			}
 		}
 
 		// A marked creation (CreationMark) claims its pair here, then links insert-only: it never takes the slot from a
@@ -530,31 +589,48 @@ final class PostTranslationWrites extends PostTranslationManager {
 	private function finish_new_translation( \WP_Post $content_source, int $new_post_id, string $target_slug, int $source_id, bool $replace = false ): void {
 		$copy_errors = [];
 		$stopped     = [];
+		$left_out    = [];
+		$thrown      = [];
 
 		try {
-			$this->copy_post_meta( $content_source->ID, $new_post_id, $stopped );
+			$this->copy_post_meta( $content_source->ID, $new_post_id, $stopped, $left_out );
 		} catch ( \Throwable $e ) {
+			$thrown['post_meta'] = get_class( $e );
+
 			$copy_errors[] = [
 				'step'    => 'post_meta',
-				'message' => $e->getMessage(),
+				'message' => [] !== $stopped ? 'rows_not_saved' : 'copy_failed',
 			] + ( [] !== $stopped ? [ 'rows' => $stopped ] : [] );
+		}
+
+		// Rows or parts of rows the copy left out on purpose (writer trust, damaged data): named in the copy warning.
+		foreach ( $left_out as $step => $keys ) {
+			$copy_errors[] = [
+				'step'    => $step,
+				'message' => '',
+				'keys'    => array_values( array_unique( $keys ) ),
+			];
 		}
 
 		try {
 			$this->copy_featured_image( $content_source->ID, $new_post_id, $target_slug );
 		} catch ( \Throwable $e ) {
+			$thrown['featured_image'] = get_class( $e );
+
 			$copy_errors[] = [
 				'step'    => 'featured_image',
-				'message' => $e->getMessage(),
+				'message' => 'copy_failed',
 			];
 		}
 
 		try {
 			$this->copy_taxonomy_terms( $content_source->ID, $new_post_id, $target_slug );
 		} catch ( \Throwable $e ) {
+			$thrown['taxonomy_terms'] = get_class( $e );
+
 			$copy_errors[] = [
 				'step'    => 'taxonomy_terms',
-				'message' => $e->getMessage(),
+				'message' => 'copy_failed',
 			];
 		}
 
@@ -567,8 +643,9 @@ final class PostTranslationWrites extends PostTranslationManager {
 
 			if ( defined( 'WP_DEBUG' ) && WP_DEBUG ) {
 				foreach ( $copy_errors as $err ) {
+					// A fixed code and the class only: an exception's text may hold stored data.
 					// phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log -- intentional debug logging
-					error_log( 'PerfLocale: copy_' . $err['step'] . ' failed during create_translation for post ' . $new_post_id . ': ' . $err['message'] );
+					error_log( 'PerfLocale: copy_' . $err['step'] . ' failed during create_translation for post ' . $new_post_id . ': ' . $err['message'] . ( isset( $thrown[ $err['step'] ] ) ? ' (' . $thrown[ $err['step'] ] . ')' : '' ) );
 				}
 			}
 
@@ -581,7 +658,8 @@ final class PostTranslationWrites extends PostTranslationManager {
 			 * @param int                                                  $new_post_id Newly-created translation post ID.
 			 * @param int                                                  $source_id   Source post ID the translation was created from.
 			 * @param string                                               $target_slug Target language slug.
-			 * @param array<int, array{step: string, message: string}>     $errors      One entry per failed copy step.
+			 * @param array<int, array{step: string, message: string}>     $errors      One entry per failed copy step; message is a
+			 *                                                                          fixed code (copy_failed, rows_not_saved) or ''.
 			 */
 			do_action( 'perflocale/translation/meta_copy_failed', $new_post_id, $content_source->ID, $target_slug, $copy_errors );
 		}
@@ -779,14 +857,18 @@ final class PostTranslationWrites extends PostTranslationManager {
 	/**
 	 * Copy post meta from source to target, excluding internal WP keys.
 	 *
-	 * @param int                $source_id Source post ID.
-	 * @param int                $target_id Target post ID.
-	 * @param array<string, int> $stopped   Set to each key a failed insert stopped => the rows it should hold.
+	 * @param int                               $source_id Source post ID.
+	 * @param int                               $target_id Target post ID.
+	 * @param array<string, int>                $stopped   Set to each key a failed insert stopped => the rows it should hold.
+	 * @param array<string, array<int, string>> $left_out  Set to step => keys: 'cleaned_values' (writer trust left a part
+	 *                                                     out), 'damaged_rows' (damaged data), 'unreadable_rows' (an
+	 *                                                     object of a class not loaded), 'switched' (not copied across sites).
 	 * @return void
 	 * @throws \RuntimeException After the other keys, naming the keys a failed insert stopped.
 	 */
-	private function copy_post_meta( int $source_id, int $target_id, array &$stopped = [] ): void {
+	private function copy_post_meta( int $source_id, int $target_id, array &$stopped = [], array &$left_out = [] ): void {
 		$stopped  = [];
+		$left_out = [];
 		$all_meta = get_post_meta( $source_id );
 
 		if ( ! is_array( $all_meta ) ) {
@@ -818,6 +900,9 @@ final class PostTranslationWrites extends PostTranslationManager {
 
 		/** @hook perflocale/translation/excluded_meta_keys Filter meta keys excluded from copying. */
 		$excluded = apply_filters( 'perflocale/translation/excluded_meta_keys', $excluded, $source_id );
+
+		// Password fields of a field plugin whose add-on is off: leaving the add-on off never widens the copy.
+		$excluded = HostPasswordFields::exclude( (array) $excluded, $source_id );
 
 		// Prefixes with copy `no`, such as the per-language featured-image overrides, which would shadow the
 		// translation's own image with no panel there to clear them.
@@ -854,6 +939,8 @@ final class PostTranslationWrites extends PostTranslationManager {
 		// may store them (core never filters meta); the same rows every run, so a resumed copy matches.
 		require_once __DIR__ . '/SourceTrust.php';
 		$least = ! SourceTrust::trusted( $source_id );
+		// A builder document is copied whole or not at all: an emptied leaf could break the layout.
+		$documents = $least ? array_fill_keys( array_merge( [], ...array_column( \PerfLocale\MachineTranslation\BuilderLayout::declared(), 'keys' ) ), true ) : [];
 
 		add_action( 'add_post_meta', $tried, PHP_INT_MAX, 2 );
 		add_action( 'added_post_meta', $landed, PHP_INT_MIN, 3 );
@@ -861,10 +948,6 @@ final class PostTranslationWrites extends PostTranslationManager {
 		try {
 			foreach ( $all_meta as $key => $values ) {
 				if ( in_array( $key, $excluded, true ) || str_starts_with( $key, '_wp_trash' ) ) {
-					continue;
-				}
-
-				if ( $own_only && ! \PerfLocale\Translation\Fields\FieldMap::travels_switched( (string) $key ) ) {
 					continue;
 				}
 
@@ -879,45 +962,90 @@ final class PostTranslationWrites extends PostTranslationManager {
 					continue;
 				}
 
+				if ( $own_only && ! \PerfLocale\Translation\Fields\FieldMap::travels_switched( (string) $key ) ) {
+					$left_out['switched'][] = (string) $key;
+					continue;
+				}
+
 				$rows = [];
 
-				foreach ( $values as $value ) {
-					// Meta is user data: no class with unserialize side effects is instantiated.
-					if ( is_string( $value ) && is_serialized( $value ) ) {
-						// Only stdClass (no gadget): Beaver Builder stores stdClass nodes, which an incomplete class breaks.
-						// phpcs:ignore WordPress.PHP.DiscouragedPHPFunctions.serialize_unserialize, WordPress.PHP.NoSilencedErrors.Discouraged -- allowed_classes restricted to gadget-free stdClass.
-						$decoded = @unserialize( $value, [ 'allowed_classes' => [ 'stdClass' ] ] );
-					} else {
-						$decoded = $value;
+				// One key's failure (a throw from another plugin's filter or listener) stops that key only.
+				try {
+					foreach ( $values as $value ) {
+						// Meta is user data: no class with unserialize side effects is instantiated.
+						if ( is_string( $value ) && is_serialized( $value ) ) {
+							// Only stdClass (no gadget): Beaver Builder stores stdClass nodes, which an incomplete class breaks.
+							// phpcs:ignore WordPress.PHP.DiscouragedPHPFunctions.serialize_unserialize, WordPress.PHP.NoSilencedErrors.Discouraged -- allowed_classes restricted to gadget-free stdClass.
+							$decoded = @unserialize( $value, [ 'allowed_classes' => [ 'stdClass' ] ] );
+							$damaged = false === $decoded && 'b:0;' !== trim( $value );
+						} else {
+							$decoded = $value;
+							// Serialized-looking but unreadable: WordPress never stores such a string itself (it would serialize it).
+							// phpcs:ignore WordPress.PHP.DiscouragedPHPFunctions.serialize_unserialize, WordPress.PHP.NoSilencedErrors.Discouraged -- No class is instantiated.
+							$damaged = is_string( $value ) && is_serialized( $value, false ) && false === @unserialize( $value, [ 'allowed_classes' => false ] );
+						}
+
+						// Damaged data is skipped and reported, never stored as a string.
+						if ( $damaged ) {
+							$left_out['damaged_rows'][] = (string) $key;
+							continue;
+						}
+
+						// An object of a class not loaded here cannot be written back (core's slashing throws on it).
+						if ( self::unreadable_row( $decoded ) ) {
+							$left_out['unreadable_rows'][] = (string) $key;
+							continue;
+						}
+
+						if ( $least && null !== $decoded ) {
+							$cut     = false;
+							$changed = false;
+							$decoded = SourceTrust::least_row( $decoded, 0, $cut, $changed );
+
+							if ( $cut && isset( $documents[ $key ] ) ) {
+								$decoded = null;
+							}
+
+							if ( null === $decoded || $cut || $changed ) {
+								$left_out['cleaned_values'][] = (string) $key;
+							}
+
+							if ( null === $decoded ) {
+								continue;
+							}
+						}
+
+						$rows[] = $decoded;
 					}
 
-					if ( $least && null !== $decoded ) {
-						$decoded = SourceTrust::least_row( $decoded );
+					// Meta Box group rows lose their password sub-fields before they are written, not after.
+					$rows = HostPasswordFields::rows( (string) $key, $rows, $target_id );
 
-						if ( null === $decoded ) {
-							continue;
+					// Core unslashes the key before its actions, and the row is stored under that name.
+					$current = stripslashes( (string) $key );
+					$added   = false;
+
+					foreach ( $rows as $decoded ) {
+						$pending = 0;
+
+						// add_post_meta() unslashes: deep_slash() (arrays and objects) keeps builder JSON intact.
+						$added = add_post_meta( $target_id, $key, \PerfLocale\Helper::deep_slash( $decoded ) );
+
+						// False after this insert started and did not land is a failed insert, not a filter's refusal or a resume's
+						// skip: it stops the key, so a stopped copy holds a prefix of the rows, as the resume rules need. The count
+						// of rows it should hold lets a save tell a partly copied key from a copied one.
+						if ( $started() && false === $added ) {
+							$stopped[ $current ] = count( $rows );
+							break;
 						}
 					}
 
-					$rows[] = $decoded;
-				}
-
-				// Core unslashes the key before its actions, and the row is stored under that name.
-				$current = stripslashes( (string) $key );
-
-				foreach ( $rows as $decoded ) {
-					$pending = 0;
-
-					// add_post_meta() unslashes: deep_slash() (arrays and objects) keeps builder JSON intact.
-					$added = add_post_meta( $target_id, $key, \PerfLocale\Helper::deep_slash( $decoded ) );
-
-					// False after this insert started and did not land is a failed insert, not a filter's refusal or a resume's
-					// skip: it stops the key, so a stopped copy holds a prefix of the rows, as the resume rules need. The count
-					// of rows it should hold lets a save tell a partly copied key from a copied one.
-					if ( $started() && false === $added ) {
-						$stopped[ $current ] = count( $rows );
-						break;
+					if ( 1 === count( $rows ) && is_int( $added ) && $added > 0 && isset( self::SINGLE_VALUE_KEYS[ $current ] ) ) {
+						self::drop_insert_defaults( $target_id, $current, $added );
 					}
+				} catch ( \Throwable $e ) {
+					unset( $e );
+					$stopped[ stripslashes( (string) $key ) ] = [] !== $rows ? count( $rows ) : count( (array) $values );
 				}
 			}
 		} finally {
@@ -927,6 +1055,66 @@ final class PostTranslationWrites extends PostTranslationManager {
 
 		if ( [] !== $stopped ) {
 			throw new \RuntimeException( esc_html( 'Meta rows not saved, key stopped: ' . implode( ', ', array_keys( $stopped ) ) ) );
+		}
+	}
+
+	/**
+	 * Whether a decoded row holds an object of a class not loaded here, or nests deeper than ROW_DEPTH.
+	 *
+	 * @param mixed $value Decoded row.
+	 * @param int   $depth Nesting depth.
+	 * @return bool
+	 */
+	private static function unreadable_row( mixed $value, int $depth = 0 ): bool {
+		if ( $value instanceof \__PHP_Incomplete_Class ) {
+			return true;
+		}
+
+		if ( ! is_array( $value ) && ! is_object( $value ) ) {
+			return false;
+		}
+
+		if ( $depth >= self::ROW_DEPTH ) {
+			return true;
+		}
+
+		foreach ( is_array( $value ) ? $value : get_object_vars( $value ) as $leaf ) {
+			if ( self::unreadable_row( $leaf, $depth + 1 ) ) {
+				return true;
+			}
+		}
+
+		return false;
+	}
+
+	/**
+	 * Delete the rows an insert hook wrote before the copied row of a single-value key, by their exact ids.
+	 *
+	 * Positive proof: the read must see the copied row; a failed read deletes nothing.
+	 *
+	 * @param int    $post_id The new translation.
+	 * @param string $key     A SINGLE_VALUE_KEYS key.
+	 * @param int    $mine    Meta id of the copied row.
+	 * @return void
+	 */
+	private static function drop_insert_defaults( int $post_id, string $key, int $mine ): void {
+		$wpdb = $GLOBALS['wpdb'] ?? null;
+
+		if ( ! $wpdb instanceof \wpdb ) {
+			return;
+		}
+
+		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- Meta ids, which no meta API returns; read once.
+		$ids = array_map( static fn( mixed $id ): int => is_numeric( $id ) ? (int) $id : 0, $wpdb->get_col( $wpdb->prepare( 'SELECT meta_id FROM %i WHERE post_id = %d AND meta_key = %s', $wpdb->postmeta, $post_id, $key ) ) );
+
+		if ( '' !== $wpdb->last_error || ! in_array( $mine, $ids, true ) ) {
+			return;
+		}
+
+		foreach ( $ids as $id ) {
+			if ( $id > 0 && $id !== $mine ) {
+				delete_metadata_by_mid( 'post', $id );
+			}
 		}
 	}
 
@@ -946,6 +1134,18 @@ final class PostTranslationWrites extends PostTranslationManager {
 	}
 
 	/**
+	 * Whether a stopped creation's redo keeps this step (RedoKeep); the class is loaded only by a redo.
+	 *
+	 * @param int         $post_id  The translation.
+	 * @param string      $step     'featured_image' or 'taxonomy_terms'.
+	 * @param string|null $taxonomy The taxonomy, for 'taxonomy_terms'.
+	 * @return bool
+	 */
+	private static function kept_on_redo( int $post_id, string $step, ?string $taxonomy = null ): bool {
+		return class_exists( RedoKeep::class, false ) && RedoKeep::keeps( $post_id, $step, $taxonomy );
+	}
+
+	/**
 	 * Copy featured image from source to target.
 	 *
 	 * @param int    $source_id   Source post ID.
@@ -956,7 +1156,7 @@ final class PostTranslationWrites extends PostTranslationManager {
 	private function copy_featured_image( int $source_id, int $target_id, string $target_slug ): void {
 		$thumbnail_id = get_post_thumbnail_id( $source_id );
 
-		if ( $thumbnail_id ) {
+		if ( $thumbnail_id && ! self::kept_on_redo( $target_id, 'featured_image' ) ) {
 			set_post_thumbnail( $target_id, $this->attachment_in_language( (int) $thumbnail_id, $target_slug ) );
 		}
 	}
@@ -991,15 +1191,24 @@ final class PostTranslationWrites extends PostTranslationManager {
 	 * @param int    $target_id Target post ID.
 	 * @param string $target_slug Target language slug.
 	 * @return void
+	 * @throws \RuntimeException When a term was not assigned, or in a redo a source term got no translation, the terms did
+	 *                           not land, the placeholder stayed or other terms are beside it.
 	 */
 	private function copy_taxonomy_terms( int $source_id, int $target_id, string $target_slug ): void {
 		$taxonomies   = $this->settings->get_translatable_taxonomies();
 		$term_manager = new TermTranslationManager( $this->cache );
+		$failed       = false;
 
 		foreach ( $taxonomies as $taxonomy ) {
 			$terms = wp_get_object_terms( $source_id, $taxonomy );
 
 			if ( is_wp_error( $terms ) || empty( $terms ) ) {
+				continue;
+			}
+
+			// Before any term translation is looked up or created: a redo's kept taxonomy gets none.
+			if ( self::kept_on_redo( $target_id, 'taxonomy_terms', (string) $taxonomy ) ) {
+				$failed = $failed || RedoKeep::fails( $target_id, (string) $taxonomy );
 				continue;
 			}
 
@@ -1032,22 +1241,39 @@ final class PostTranslationWrites extends PostTranslationManager {
 				}
 			}
 
-			if ( ! empty( $target_term_ids ) ) {
-				$assigned = wp_set_object_terms( $target_id, $target_term_ids, $taxonomy );
-
-				// A WP_Error is not a throw, so the caller's try/catch cannot see it.
-				if ( is_wp_error( $assigned ) && function_exists( 'error_log' ) ) {
-					// phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log -- Diagnostic on a silent term-copy failure path.
-					error_log(
-						sprintf(
-							'[perflocale] copy_taxonomy_terms: failed to assign %s terms to post %d: %s',
-							$taxonomy,
-							$target_id,
-							$assigned->get_error_message()
-						)
-					);
-				}
+			// In a redo, a source term without a translation (busy lock, failed read or insert, deleted term) fails the step
+			// and none is written, so the retry finds the taxonomy as it was (core writes the earlier rows, then fails).
+			if ( count( $target_term_ids ) < count( $terms ) && class_exists( RedoKeep::class, false ) && RedoKeep::fail( $target_id, (string) $taxonomy ) ) {
+				$failed = true;
+				continue;
 			}
+
+			if ( [] === $target_term_ids ) {
+				continue;
+			}
+
+			// A redo appends and removes only the insert's placeholder (RedoKeep); its failure fails the step.
+			$redo     = class_exists( RedoKeep::class, false ) ? RedoKeep::set_terms( $target_id, (string) $taxonomy, $target_term_ids ) : null;
+			$assigned = $redo ?? wp_set_object_terms( $target_id, $target_term_ids, $taxonomy );
+			// Core skips a term deleted since its lookup.
+			$failed = $failed || is_wp_error( $redo ) || ( null === $redo && is_array( $assigned ) && count( $assigned ) < count( array_unique( $target_term_ids ) ) );
+
+			// A WP_Error is not a throw, so the caller's try/catch cannot see it.
+			if ( is_wp_error( $assigned ) && function_exists( 'error_log' ) ) {
+				// phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log -- Diagnostic on a silent term-copy failure path.
+				error_log(
+					sprintf(
+						'[perflocale] copy_taxonomy_terms: failed to assign %s terms to post %d: %s',
+						$taxonomy,
+						$target_id,
+						$assigned->get_error_message()
+					)
+				);
+			}
+		}
+
+		if ( $failed ) {
+			throw new \RuntimeException( 'Terms not copied.' );
 		}
 	}
 

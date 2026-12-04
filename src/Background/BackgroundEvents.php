@@ -290,11 +290,14 @@ final class BackgroundEvents {
 	 * @return void
 	 */
 	public static function unschedule_all( string $hook ): void {
-		if ( JobRunnerFactory::action_scheduler_available() ) {
-			as_unschedule_all_actions( $hook );
+		// WP-Cron is cleared even when Action Scheduler throws; the exception still reaches the caller.
+		try {
+			if ( JobRunnerFactory::action_scheduler_available() ) {
+				as_unschedule_all_actions( $hook );
+			}
+		} finally {
+			wp_unschedule_hook( $hook );
 		}
-
-		wp_unschedule_hook( $hook );
 	}
 
 	/**

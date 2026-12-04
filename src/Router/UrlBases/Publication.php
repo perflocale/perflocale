@@ -43,9 +43,9 @@ final class Publication {
 	public const RETIRE_ATTEMPTS = 3;
 
 	/**
-	 * Dry-run builds of this request by blog id; dropped by every publish and value write.
+	 * Dry-run builds of this request by blog id and suggestions flag; dropped by every publish and value write.
 	 *
-	 * @var array<int, Build>
+	 * @var array<int, array<int, Build>>
 	 */
 	private static array $dry = [];
 
@@ -55,6 +55,13 @@ final class Publication {
 	 * @var bool
 	 */
 	private static bool $locked = false;
+
+	/**
+	 * Clashes of the map the last compile under the lock published or kept (Compiler::clashes()), fired after the lease.
+	 *
+	 * @var list<array{key: string, lang: string, value: string, kind: string, reason: string, detail: string}>
+	 */
+	private static array $clashes = [];
 
 	/**
 	 * Compile and publish.
@@ -81,6 +88,21 @@ final class Publication {
 		$marker = OptionRead::of( self::DIRTY );
 
 		if ( ! Lifecycle::configured() && ! $marker->failed && [] === self::retire_state( $marker->bytes ?? '' ) ) {
+			// No marker to keep: a cached read that failed or is stale may not skip, so the row decides; unknown marks.
+			if ( null === $marker->bytes ) {
+				$row = Values::read();
+
+				if ( $row->failed || Lifecycle::uses( null !== $row->bytes ? maybe_unserialize( $row->bytes ) : false ) ) {
+					self::mark_dirty( $reason );
+
+					return [
+						'status' => 'busy',
+						'gen'    => 0,
+						'report' => [],
+					];
+				}
+			}
+
 			self::retire_unused();
 
 			return [
@@ -93,8 +115,9 @@ final class Publication {
 		// In use from here on: a request that began without URL bases (the first save) hooks the triggers now.
 		LifecycleHooks::register();
 
-		$registry = Registry::build();
-		$out      = \PerfLocale\Database\Tx::leased(
+		$registry      = Registry::build();
+		self::$clashes = [];
+		$out           = \PerfLocale\Database\Tx::leased(
 			self::LOCK,
 			self::LEASE,
 			static function () use ( $registry, $forget ): array {
@@ -121,7 +144,49 @@ final class Publication {
 		self::$dry = [];
 
 		/** @var Result $out */
+		if ( in_array( $out['status'], [ 'published', 'unchanged', 'too_large' ], true ) ) {
+			self::fire_clashes();
+		}
+
+		self::$clashes = [];
+
 		return $out;
+	}
+
+	/**
+	 * `perflocale/url_bases/clash` once per clash, outside the lock; a listener that throws is logged and changes nothing
+	 * (a dirty marker here would compile on every admin request).
+	 *
+	 * @return void
+	 */
+	private static function fire_clashes(): void {
+		if ( [] === self::$clashes || ! has_action( 'perflocale/url_bases/clash' ) ) {
+			return;
+		}
+
+		try {
+			foreach ( self::$clashes as $c ) {
+				/**
+				 * Fires after a URL bases compile that kept a live translated base against content that claims its address.
+				 *
+				 * @hook  perflocale/url_bases/clash
+				 * @since 1.0.8.1
+				 * @api
+				 *
+				 * @param string $key      Base key, e.g. "pt:product".
+				 * @param string $language Language slug, or "*" for a previous registered base.
+				 * @param string $value    The base value, decoded.
+				 * @param string $kind     current, history or previous.
+				 * @param string $reason   page, root_post, category, term, author or site_path.
+				 * @param string $detail   The content's path, slug, nicename or site path.
+				 */
+				do_action( 'perflocale/url_bases/clash', $c['key'], $c['lang'], rawurldecode( $c['value'] ), $c['kind'], $c['reason'], 'site_path' === $c['reason'] ? $c['detail'] : rawurldecode( $c['detail'] ) );
+			}
+		} catch ( \Throwable $e ) {
+			if ( defined( 'WP_DEBUG_LOG' ) && WP_DEBUG_LOG ) {
+				error_log( 'PerfLocale url bases: a perflocale/url_bases/clash listener failed: ' . get_class( $e ) ); // phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log
+			}
+		}
 	}
 
 	/**
@@ -370,6 +435,8 @@ final class Publication {
 		$failed  = [] !== $pending ? self::retire( $pending ) : [];
 
 		self::ack( $snapshot, self::count_failures( $snapshot, $failed ), array_values( array_diff( $pending, $failed ) ) );
+
+		self::$clashes = Compiler::clashes( $report, $map );
 
 		return [
 			'status' => $over ? 'too_large' : ( $changed ? 'published' : 'unchanged' ),
@@ -685,12 +752,13 @@ final class Publication {
 	/**
 	 * A compile without any write, for the screens, Site Health and the CLI.
 	 *
+	 * @param bool $suggest With suggestions (the URL Bases tab only).
 	 * @return Build
 	 */
-	public static function dry_run(): array {
+	public static function dry_run( bool $suggest = false ): array {
 		$blog = get_current_blog_id();
 
-		return self::$dry[ $blog ] ??= ( new Compiler( Inputs::read(), new Content() ) )->build();
+		return self::$dry[ $blog ][ (int) $suggest ] ??= ( new Compiler( Inputs::read(), new Content() ) )->build( $suggest );
 	}
 
 	/**

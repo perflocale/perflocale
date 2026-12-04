@@ -39,6 +39,22 @@ final class AddonUninstaller {
 	/** The registered add-ons could not be read: nothing is purged, the manifest stays for the next pass. */
 	public const CLAIMS_ERROR = 'the registered add-ons could not be read; nothing purged, the manifest is kept for the next pass';
 
+	/** This add-on's manifest could not be read: nothing is purged, and the blog's sweeps wait for the next pass. */
+	public const MANIFEST_ERROR = 'the add-on manifest could not be read; nothing purged, the manifest is kept for the next pass';
+
+	/** The upgrade lock (add-on schema steps, manifest writes) was held, unread or refused: nothing purged, the manifest stays. */
+	public const BUSY_ERROR = 'the add-on schema lock could not be taken; nothing purged, the manifest is kept for the next pass';
+
+	/**
+	 * The upgrade lock was taken over before the DROP: no table dropped, the rest purged, the manifest kept.
+	 *
+	 * @since 1.0.8.1
+	 */
+	public const LOST_ERROR = 'the add-on schema lock was taken over before its tables were dropped; they and the manifest are kept for the next pass';
+
+	/** Lease of the upgrade lock over the recheck and the DROP. */
+	private const LOCK_TTL = 300;
+
 	/** The delete-data setting could not be read: nothing is purged, the manifest stays for the next pass. */
 	public const SETTING_ERROR = 'the delete-data setting could not be read; nothing purged, the manifest is kept for the next pass';
 
@@ -170,21 +186,11 @@ final class AddonUninstaller {
 		/** @hook perflocale/addon/before_uninstall */
 		do_action( 'perflocale/addon/before_uninstall', $addon_id, $plan );
 
-		/**
-		 * Per-addon override of delete_data_on_uninstall; false keeps this addon's data and its manifest.
-		 *
-		 * @hook perflocale/addon/delete_data_on_uninstall
-		 *
-		 * @param bool $delete Whether to delete this addon's data.
-		 * @param string $addon_id Addon identifier.
-		 * @param PurgePlan $plan The plan that would be executed.
-		 */
-		// The stored row first, past every cache: uninstall.php runs without a booted Settings service, whose default could win.
-		$plugin_setting = true;
-		$settings_row   = \PerfLocale\Database\OptionRead::of( 'perflocale_settings' );
+		// No decision on an unread plan (the filter would judge an empty one): it ends in MANIFEST_ERROR below.
+		$should_delete = $unread ? true : self::delete_wanted( $addon_id, $plan );
 
 		// A failed read never grants: nothing is purged.
-		if ( $settings_row->failed ) {
+		if ( null === $should_delete ) {
 			$result = new PurgeResult( $plan, 0, 0, 0, 0, [], 0, 0, ( microtime( true ) - $t_start ) * 1000, [ self::SETTING_ERROR ], false, null );
 
 			/**
@@ -196,22 +202,6 @@ final class AddonUninstaller {
 
 			return $result;
 		}
-
-		$raw_settings = null !== $settings_row->bytes ? maybe_unserialize( $settings_row->bytes ) : null;
-		if ( is_array( $raw_settings ) && array_key_exists( 'delete_data_on_uninstall', $raw_settings ) ) {
-			$plugin_setting = (bool) $raw_settings['delete_data_on_uninstall'];
-		} elseif ( function_exists( 'perflocale' ) && class_exists( \PerfLocale\Plugin::class ) ) {
-			$p = \PerfLocale\Plugin::get_instance();
-			if ( $p->has( 'settings' ) ) {
-				$plugin_setting = (bool) $p->get( 'settings' )->get( 'delete_data_on_uninstall', true );
-			}
-		}
-		$should_delete = (bool) apply_filters(
-			'perflocale/addon/delete_data_on_uninstall',
-			$plugin_setting,
-			$addon_id,
-			$plan
-		);
 
 		if ( ! $should_delete ) {
 			// Short-circuit: no data touched, no manifest cleared.
@@ -248,7 +238,7 @@ final class AddonUninstaller {
 
 		// A failed read never grants: without the other add-ons' names or this add-on's manifest nothing is purged.
 		if ( null === $claims || $unread || null === $deferred ) {
-			$result = new PurgeResult( $plan, 0, 0, 0, 0, [], 0, 0, ( microtime( true ) - $t_start ) * 1000, [ self::CLAIMS_ERROR ], false, null );
+			$result = new PurgeResult( $plan, 0, 0, 0, 0, [], 0, 0, ( microtime( true ) - $t_start ) * 1000, [ $unread ? self::MANIFEST_ERROR : self::CLAIMS_ERROR ], false, null );
 
 			/** @hook perflocale/addon/uninstalled */
 			do_action( 'perflocale/addon/uninstalled', $addon_id, $result );
@@ -308,22 +298,45 @@ final class AddonUninstaller {
 			);
 		}
 
-		// A name another component owns is never this add-on's: skipped with an error, the rest purges.
-		$claim_errors = [];
-		$meta         = [];
+		// Judged again after the uninstall hooks, under the lock add-on schema steps and manifest writes take, so no sibling
+		// claims a name between this read and the DROP. Busy or unread: nothing purged. No Lock class: a host removed its
+		// file (uninstall.php lists it).
+		$lockable = class_exists( '\\PerfLocale\\Concurrency\\Lock' );
+		$locked   = ! $lockable || \PerfLocale\Concurrency\Lock::acquire( \PerfLocale\Database\UpgradeRunner::LOCK, self::LOCK_TTL );
+		$claims   = $locked ? self::others_claims( $addon_id ) : null;
+		$deferred = $defer_shared ? self::shared_targets( $addon_id, $claims ) : [];
 
-		foreach ( $plan->meta as $type => $keys ) {
-			$meta[ $type ] = self::own_names( $addon_id, (array) $keys, $type . ' meta key', $claims, false, $claim_errors );
+		if ( null === $claims || null === $deferred ) {
+			if ( $lockable && $locked ) {
+				\PerfLocale\Concurrency\Lock::release( \PerfLocale\Database\UpgradeRunner::LOCK );
+			}
+
+			$result = new PurgeResult( $plan, 0, 0, 0, 0, [], 0, 0, ( microtime( true ) - $t_start ) * 1000, [ $locked ? self::CLAIMS_ERROR : self::BUSY_ERROR ], $custom_ran, $custom_err );
+
+			/**
+			 * Fires after an addon uninstall ends, including this exit when the claims could not be read.
+			 *
+			 * @hook perflocale/addon/uninstalled
+			 */
+			do_action( 'perflocale/addon/uninstalled', $addon_id, $result );
+
+			return $result;
 		}
 
-		$options    = self::own_names( $addon_id, $plan->options, 'option', $claims, false, $claim_errors );
-		$site_opts  = self::own_names( $addon_id, $plan->site_options, 'site_option', $claims, false, $claim_errors );
-		$transients = self::own_names( $addon_id, $plan->transient_prefixes, 'transient prefix', $claims, true, $claim_errors );
-		$caps       = self::own_names( $addon_id, $plan->capabilities, 'capability', $claims, false, $claim_errors );
-		$crons      = self::own_names( $addon_id, $plan->cron_hooks, 'cron hook', $claims, false, $claim_errors );
+		try {
+			[ $claim_errors, $meta, $options, $site_opts, $transients, $caps, $crons, $tables ] = self::own_targets( $addon_id, $plan, $claims );
+
+			// Renewed right before a DROP: a lock taken over meanwhile proves nothing, so no table goes.
+			$lost = [] !== $tables && $lockable && ! \PerfLocale\Concurrency\Lock::extend( \PerfLocale\Database\UpgradeRunner::LOCK, self::LOCK_TTL );
+
+			[ $tables_dropped, $table_errors, $tables_refused ] = $lost ? [ 0, [ self::LOST_ERROR ], count( $tables ) ] : self::drop_tables( $tables );
+		} finally {
+			if ( $lockable ) {
+				\PerfLocale\Concurrency\Lock::release( \PerfLocale\Database\UpgradeRunner::LOCK );
+			}
+		}
 
 		// One failed target does not stop the rest.
-		[ $tables_dropped, $table_errors, $tables_refused ]           = self::drop_tables( $plan->tables );
 		[ $options_deleted ]                                          = self::delete_options( $options );
 		[ $site_options_deleted, $site_errors, $site_refused ]        = self::delete_site_options( $site_opts );
 		[ $transient_deleted, $transient_errors, $transient_refused ] = self::delete_transients( $transients );
@@ -348,8 +361,11 @@ final class AddonUninstaller {
 		if ( $defer_shared && null !== $journal && ! $journal( $shared ) ) {
 			$errors[] = self::JOURNAL_ERROR;
 		} elseif ( $tables_refused + $site_refused + $transient_refused + $meta_refused > 0 ) {
-			// Without the manifest nothing could find what is left; every step is a no-op when it runs again.
-			$errors[] = self::LEFT_ERROR;
+			// Without the manifest nothing could find what is left; every step is a no-op when it runs again. LOST_ERROR says
+			// so for its tables: no DROP was sent, so none was refused.
+			if ( ! $lost || $site_refused + $transient_refused + $meta_refused > 0 ) {
+				$errors[] = self::LEFT_ERROR;
+			}
 		} else {
 			AddonManifestWriter::forget( $addon_id );
 			AddonSchemaManager::forget( $addon_id );
@@ -394,6 +410,49 @@ final class AddonUninstaller {
 	}
 
 	/**
+	 * Whether this add-on's data goes: the stored delete_data_on_uninstall, then the per-add-on filter.
+	 *
+	 * @param string    $addon_id Addon identifier.
+	 * @param PurgePlan $plan     The plan that would run.
+	 * @return bool|null Null when the settings row could not be read.
+	 */
+	public static function delete_wanted( string $addon_id, PurgePlan $plan ): ?bool {
+		// The stored row first, past every cache: uninstall.php runs without a booted Settings service, whose default could win.
+		$plugin_setting = true;
+		$settings_row   = \PerfLocale\Database\OptionRead::of( 'perflocale_settings' );
+
+		if ( $settings_row->failed ) {
+			return null;
+		}
+
+		$raw_settings = null !== $settings_row->bytes ? maybe_unserialize( $settings_row->bytes ) : null;
+		if ( is_array( $raw_settings ) && array_key_exists( 'delete_data_on_uninstall', $raw_settings ) ) {
+			$plugin_setting = \PerfLocale\Database\SiteCleanup::consents( $raw_settings );
+		} elseif ( function_exists( 'perflocale' ) && class_exists( \PerfLocale\Plugin::class ) ) {
+			$p = \PerfLocale\Plugin::get_instance();
+			if ( $p->has( 'settings' ) ) {
+				$plugin_setting = (bool) $p->get( 'settings' )->get( 'delete_data_on_uninstall', true );
+			}
+		}
+
+		/**
+		 * Per-addon narrowing of delete_data_on_uninstall: only true deletes; the owner's "keep" is never overridden.
+		 *
+		 * @hook perflocale/addon/delete_data_on_uninstall
+		 *
+		 * @param bool $delete Whether to delete this addon's data.
+		 * @param string $addon_id Addon identifier.
+		 * @param PurgePlan $plan The plan that would be executed.
+		 */
+		return $plugin_setting && true === apply_filters(
+			'perflocale/addon/delete_data_on_uninstall',
+			$plugin_setting,
+			$addon_id,
+			$plan
+		);
+	}
+
+	/**
 	 * The add-on ids a SiteCleanup pass read before purging any of them: they stay siblings after their manifests go.
 	 *
 	 * @param array<array-key, string> $ids Add-on ids.
@@ -401,6 +460,51 @@ final class AddonUninstaller {
 	 */
 	public static function set_pass_ids( array $ids ): void {
 		self::$pass_ids = array_values( array_filter( $ids, static fn( $id ): bool => '' !== $id ) );
+	}
+
+	/**
+	 * The add-on's targets no other component claims, by kind; each name a claim keeps adds an error.
+	 *
+	 * @param string                                                                                                 $addon_id Addon identifier.
+	 * @param PurgePlan                                                                                              $plan     The plan.
+	 * @param array{exact: list<string>, prefixes: list<string>, tables: list<string>, table_prefixes: list<string>} $claims   others_claims().
+	 * @return array{0: array<int, string>, 1: array<string, array<int, string>>, 2: array<int, string>, 3: array<int, string>, 4: array<int, string>, 5: array<int, string>, 6: array<int, string>, 7: list<string>}
+	 */
+	private static function own_targets( string $addon_id, PurgePlan $plan, array $claims ): array {
+		// A name another component owns is never this add-on's: skipped with an error, the rest purges.
+		$claim_errors = [];
+		$meta         = [];
+
+		foreach ( $plan->meta as $type => $keys ) {
+			$meta[ $type ] = self::own_names( $addon_id, (array) $keys, $type . ' meta key', $claims, false, $claim_errors );
+		}
+
+		$options    = self::own_names( $addon_id, $plan->options, 'option', $claims, false, $claim_errors );
+		$site_opts  = self::own_names( $addon_id, $plan->site_options, 'site_option', $claims, false, $claim_errors );
+		$transients = self::own_names( $addon_id, $plan->transient_prefixes, 'transient prefix', $claims, true, $claim_errors );
+		$caps       = self::own_names( $addon_id, $plan->capabilities, 'capability', $claims, false, $claim_errors );
+		$crons      = self::own_names( $addon_id, $plan->cron_hooks, 'cron hook', $claims, false, $claim_errors );
+
+		// A name another add-on declares, or one under the prefix of an add-on whose tables are unknown, is not this one's.
+		$tables = [];
+
+		foreach ( $plan->tables as $table ) {
+			$lower   = strtolower( $table );
+			$claimed = in_array( $lower, $claims['tables'], true );
+
+			foreach ( $claims['table_prefixes'] as $other ) {
+				$claimed = $claimed || str_starts_with( $lower, $other );
+			}
+
+			if ( $claimed ) {
+				$claim_errors[] = "Addon '{$addon_id}' table '{$table}' belongs to another component (skipped)";
+				continue;
+			}
+
+			$tables[] = $table;
+		}
+
+		return [ $claim_errors, $meta, $options, $site_opts, $transients, $caps, $crons, $tables ];
 	}
 
 	/**
@@ -454,10 +558,12 @@ final class AddonUninstaller {
 
 	/**
 	 * What other components own, lowercase without leading underscores: the core registry's names and name prefixes (not
-	 * its namespace-wide entries), core's capabilities, and the prefixes of Pro and of every other registered add-on.
+	 * its namespace-wide entries), core's capabilities, and the prefixes of every other registered add-on;
+	 * `tables`: the tables other manifests declare; `table_prefixes`: those of an add-on with a schema version and no manifest,
+	 * and every other add-on's prefix at least as long as this one's (its tables may be that add-on's).
 	 *
 	 * @param string $addon_id The add-on being purged.
-	 * @return array{exact: list<string>, prefixes: list<string>}|null Null when the stored manifests or schema versions could not be read.
+	 * @return array{exact: list<string>, prefixes: list<string>, tables: list<string>, table_prefixes: list<string>}|null Null when a stored manifest or the schema versions could not be read.
 	 */
 	private static function others_claims( string $addon_id ): ?array {
 		global $wpdb;
@@ -484,25 +590,54 @@ final class AddonUninstaller {
 			return null;
 		}
 
-		$versions = null !== $versions->bytes ? maybe_unserialize( $versions->bytes ) : null;
-		$ids      = array_merge( $ids, is_array( $versions ) ? array_map( 'strval', array_keys( $versions ) ) : [] );
+		$versions  = null !== $versions->bytes ? maybe_unserialize( $versions->bytes ) : null;
+		$versioned = is_array( $versions ) ? array_map( 'strval', array_keys( $versions ) ) : [];
+		$ids       = array_merge( $ids, $versioned );
+		$tables    = [];
+		$t_pfx     = [];
+		$own       = strtolower( AddonSchemaManager::addon_table_prefix( $addon_id ) );
 
 		foreach ( array_diff( array_unique( $ids ), [ $addon_id ] ) as $id ) {
-			$prefixes[] = 'perflocale_' . str_replace( '-', '_', $id ) . '_';
+			// The sibling's exact `perflocale_<id>` too (ids foo and foo_bar), in every spelling in_namespace() accepts.
+			foreach ( AddonManifestWriter::id_spellings( $id ) as $spelling ) {
+				$exact[]    = 'perflocale_' . $spelling;
+				$prefixes[] = 'perflocale_' . $spelling . '_';
+			}
+			$manifest = self::manifest_row( $id );
+
+			if ( false === $manifest ) {
+				return null;
+			}
+
+			foreach ( (array) ( $manifest['tables'] ?? [] ) as $short ) {
+				if ( is_string( $short ) && '' !== $short ) {
+					$tables[] = strtolower( AddonSchemaManager::table_name( $id, $short ) );
+				}
+			}
+
+			$sibling = strtolower( AddonSchemaManager::addon_table_prefix( $id ) );
+
+			// Tables were created (schema version) but none are listed, or a prefix as long as this one's (ids zz and zz_k):
+			// every name under it may be that add-on's. A shorter one is judged by its manifest alone.
+			if ( ( null === $manifest && in_array( $id, $versioned, true ) ) || strlen( $sibling ) >= strlen( $own ) ) {
+				$t_pfx[] = $sibling;
+			}
 		}
 
 		$bare = static fn( string $n ): string => strtolower( ltrim( $n, '_' ) );
 
 		return [
-			'exact'    => array_values( array_unique( array_map( $bare, $exact ) ) ),
-			'prefixes' => array_values( array_unique( array_filter( array_map( $bare, $prefixes ), static fn( string $p ): bool => strlen( $p ) > strlen( 'perflocale_' ) ) ) ),
+			'exact'          => array_values( array_unique( array_map( $bare, $exact ) ) ),
+			'prefixes'       => array_values( array_unique( array_filter( array_map( $bare, $prefixes ), static fn( string $p ): bool => strlen( $p ) > strlen( 'perflocale_' ) ) ) ),
+			'tables'         => array_values( array_unique( $tables ) ),
+			'table_prefixes' => array_values( array_unique( $t_pfx ) ),
 		];
 	}
 
 	/**
-	 * $names without those another component may own (others_claims()): under a sibling's prefix is refused even when it
-	 * is also under this add-on's longer one (ids `foo` and `foo_bar`): ownership is unproven.
-	 * A transient prefix ($prefix) is also refused when it would cover another's name.
+	 * $names under this add-on's own namespace (`perflocale_<id>_`) and not another component's (others_claims()): under a
+	 * sibling's prefix is refused even when it is also under this add-on's longer one (ids `foo` and `foo_bar`): ownership is
+	 * unproven. A transient prefix ($prefix) is also refused when it would cover another's name.
 	 *
 	 * @param string                                             $addon_id Add-on id.
 	 * @param array<int, mixed>                                  $names    Declared names.
@@ -536,6 +671,12 @@ final class AddonUninstaller {
 
 			if ( $claimed ) {
 				$errors[] = "Addon '{$addon_id}' {$kind} '{$name}' belongs to another component (skipped)";
+				continue;
+			}
+
+			// Positive proof: nothing registers another component's names at uninstall, so only the add-on's namespace is its own.
+			if ( ! AddonManifestWriter::in_namespace( $addon_id, $name, $prefix ) ) {
+				$errors[] = "Addon '{$addon_id}' {$kind} '{$name}' is outside its namespace perflocale_{$addon_id}_ (skipped)";
 				continue;
 			}
 

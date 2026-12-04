@@ -32,13 +32,6 @@ final class MenuManager {
 	private readonly CacheManager $cache;
 
 	/**
-	 * Menu Language field data (JSON) for the Menus screen's footer, or null.
-	 *
-	 * @var string|null
-	 */
-	private ?string $menu_lang_json = null;
-
-	/**
 	 * Constructor.
 	 *
 	 * @param LanguageRouter $router Language router.
@@ -72,9 +65,6 @@ final class MenuManager {
 
 		// Admin: Menu Language field and language badges on the Menus screen.
 		add_action( 'admin_enqueue_scripts', [ $this, 'enqueue_nav_menus_assets' ], 20 );
-
-		// Admin: the field's data at admin_footer, which runs before the footer scripts print.
-		add_action( 'admin_footer', [ $this, 'print_menu_language_data' ] );
 
 		// Admin: filter "Add to Menu" items by menu language; admin_head installs the filters before the metaboxes render.
 		add_action( 'admin_head-nav-menus.php', [ $this, 'setup_menu_item_filtering' ] );
@@ -138,13 +128,13 @@ final class MenuManager {
 	}
 
 	/**
-	 * Point classic menu post/term items at the current language's published sibling.
+	 * Point classic menu post/term items at the current language's published sibling; unlabelled ones show its title.
 	 *
 	 * An item renders its saved object's permalink, which resolves to that object's own language.
 	 *
-	 * @param array<int, \WP_Post> $items Menu items.
-	 * @param object|null          $args  wp_nav_menu args (carries the menu term).
-	 * @return array<int, \WP_Post>
+	 * @param array<int, \WP_Post|object> $items Menu items; plugins may add plain objects.
+	 * @param object|null                  $args  wp_nav_menu args (carries the menu term).
+	 * @return array<int, \WP_Post|object>
 	 */
 	public function localize_menu_item_urls( array $items, $args = null ): array {
 		if ( is_admin() || $items === [] ) {
@@ -203,8 +193,15 @@ final class MenuManager {
 				$url = get_permalink( $sibling_id );
 			}
 
-			if ( is_string( $url ) && $url !== '' ) {
+			// Foreign objects without a url property get none: no dynamic property on a class that may forbid it.
+			if ( is_string( $url ) && $url !== '' && property_exists( $item, 'url' ) ) {
 				$item->url = $url;
+
+				// Empty post_title = no custom label (core stores '' when a saved label equals the title).
+				if ( $item instanceof \WP_Post && '' === $item->post_title ) {
+					require_once __DIR__ . '/NavigationLabels.php';
+					NavigationLabels::classic( $item, $is_term, $object_id, $sibling_id, $current_slug );
+				}
 			}
 		}
 
@@ -369,24 +366,15 @@ final class MenuManager {
 	 * @return void
 	 */
 	public function inject_menu_language_field(): void {
-		$this->menu_lang_json = MenuAdmin::inject_menu_language_field();
+		MenuAdmin::inject_menu_language_field();
 	}
 
 	/**
-	 * Print the Menu Language field's JSON in a hidden data attribute for menu-lang-field.js, once.
+	 * Print the Menu Language field's data (MenuAdmin hooks it to admin_footer when the field was injected).
 	 *
 	 * @return void
 	 */
 	public function print_menu_language_data(): void {
-		if ( null === $this->menu_lang_json ) {
-			return;
-		}
-
-		printf(
-			'<div id="perflocale-menu-lang-data" hidden data-perflocale-menu-lang="%s"></div>' . "\n",
-			esc_attr( $this->menu_lang_json )
-		);
-
-		$this->menu_lang_json = null;
+		MenuAdmin::print_menu_language_data();
 	}
 }

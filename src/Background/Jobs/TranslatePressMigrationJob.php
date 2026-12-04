@@ -52,26 +52,34 @@ final class TranslatePressMigrationJob extends AbstractJob {
 	/**
 	 * {@inheritDoc}
 	 *
-	 * TranslatePress's `trp_original_strings` rows; 0 without TranslatePress (nothing to migrate).
+	 * TranslatePress's `trp_original_strings` rows; 0 without TranslatePress (nothing to migrate), SIZE_UNKNOWN on a
+	 * failed read.
 	 */
 	protected function args_size( array $args ): int {
 		global $wpdb;
-		$table = $wpdb->prefix . 'trp_original_strings';
-		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.InterpolatedNotPrepared
-		$exists = $wpdb->get_var( $wpdb->prepare( 'SHOW TABLES LIKE %s', $table ) );
 
-		if ( ! $exists ) {
-			return 0;
+		if ( ! $wpdb instanceof \wpdb ) {
+			return self::SIZE_UNKNOWN;
+		}
+
+		$table = $wpdb->prefix . 'trp_original_strings';
+		$found = \PerfLocale\Database\SchemaWrites::probe_tables( $table );
+
+		if ( true !== $found ) {
+			return null === $found ? self::SIZE_UNKNOWN : 0;
 		}
 
 		// $table is the prefixed `trp_original_strings` name built above, not user input.
 		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.InterpolatedNotPrepared, PluginCheck.Security.DirectDB.UnescapedDBParameter
-		return (int) $wpdb->get_var(
+		$rows = $wpdb->get_var(
 			$wpdb->prepare(
 				'SELECT COUNT(*) FROM %i',
 				$table
 			)
 		);
+
+		// A drop-in may answer null with no error: only a numeric answer is a count (a failed read never grants).
+		return '' === $wpdb->last_error && is_numeric( $rows ) && (int) $rows >= 0 ? (int) $rows : self::SIZE_UNKNOWN;
 	}
 
 	/**

@@ -601,8 +601,9 @@ final class AddonRegistry {
 		}
 
 		// Addons that keep throwing are quarantined, so one broken addon cannot degrade every request.
-		$failures      ??= (array) get_option( self::FAILURE_OPTION, [] );
-		$failure_changed = false;
+		$failures ??= (array) get_option( self::FAILURE_OPTION, [] );
+		$failed     = [];
+		$cleared    = [];
 
 		$disabled ??= self::get_disabled();
 		$seeded     = null;
@@ -684,10 +685,7 @@ final class AddonRegistry {
 				// Clear the counter and the `boot` record: boot failures are often transient (a file mid-update), and a stale
 				// notice would stay. A failed migration or uninstall is a separate fact and stays.
 				if ( isset( $failures[ $id ] ) ) {
-					unset( $failures[ $id ] );
-					$failure_changed = true;
-
-					AddonMigrationErrors::clear_stage( $id, 'boot' );
+					$cleared[] = $id;
 				}
 
 				// After boot(), so a failed boot leaves no half-seeded entry; skipped while the marker holds this version.
@@ -704,27 +702,25 @@ final class AddonRegistry {
 						$checked[ $id ] = $version;
 					}
 				}
+			} catch ( \Throwable $e ) {
+				// A boot failure must not crash the site; the persistent counter quarantines repeat offenders, and its record
+				// shows the cause on the Integrations card (class and place, never the add-on's message).
+				$failed[ $id ] = $e;
 
+				continue;
+			}
+
+			// Outside the boot try: a throwing listener is not the add-on's boot failure and never counts toward quarantine.
+			try {
 				/** @hook perflocale/addon/activated Fires after an addon is booted. */
 				do_action( 'perflocale/addon/activated', $id );
 			} catch ( \Throwable $e ) {
-				// A boot failure must not crash the site; the persistent counter quarantines repeat offenders.
-				$failures[ $id ] = (int) ( $failures[ $id ] ?? 0 ) + 1;
-				$failure_changed = true;
-
-				// Persisted so the Addons page can show the cause on the card.
-				// The class and place, never the add-on's message (it can carry data or credentials).
-				$cause = \PerfLocale\Database\UpgradeRunner::describe( $e );
-				AddonMigrationErrors::record( $id, 'boot', (int) $failures[ $id ], $cause );
-
-				if ( defined( 'WP_DEBUG' ) && WP_DEBUG ) {
-					error_log( sprintf( 'PerfLocale addon %s failed to boot (%d/%d): %s', $id, $failures[ $id ], self::failure_threshold(), $cause ) ); // phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log
-				}
+				AddonMigrationErrors::listener_failed( $id, $e );
 			}
 		}
 
-		if ( $failure_changed ) {
-			update_option( self::FAILURE_OPTION, $failures, true );
+		if ( $failed || $cleared ) {
+			AddonFailures::after_boot( $failed, $cleared, $failures, self::failure_threshold() );
 		}
 
 		// Under the settings-write lock, so a settings reset since the check is not undone.
@@ -836,18 +832,13 @@ final class AddonRegistry {
 	}
 
 	/**
-	 * Clear a quarantined addon's failure counter so it can attempt to boot again.
+	 * Clear a quarantined addon's failure counter and its boot records so it can attempt to boot again.
 	 *
 	 * @param string $id Addon ID.
-	 * @return void
+	 * @return bool False when nothing was changed (another request is writing the counters, or they could not be read).
 	 */
-	public function reset_quarantine( string $id ): void {
-		$failures = (array) get_option( self::FAILURE_OPTION, [] );
-		unset( $failures[ $id ] );
-		update_option( self::FAILURE_OPTION, $failures, true );
-
-		// Drop the boot records too: the notice is what the operator sees. A failed migration is not retried by this.
-		AddonMigrationErrors::clear_stage( $id, 'boot' );
+	public function reset_quarantine( string $id ): bool {
+		return AddonFailures::clear( $id );
 	}
 
 	/**
@@ -1077,29 +1068,14 @@ final class AddonRegistry {
 
 		AddonSeedMarker::$entries[ $id ] = true;
 
-		// get_addon() returns [] for a missing and an empty entry alike; both seed.
+		// get_addon() returns [] for a missing, an empty and an unread entry; seed_addon() decides from its locked read.
 		$existing = AddonSettings::get_addon( $id );
 
 		if ( ! empty( $existing ) ) {
 			return true;
 		}
 
-		$seeded = AddonSettings::set_addon( $id, $defaults );
-
-		if ( $seeded ) {
-			/**
-			 * Fires after an addon's declared defaults are seeded on its first successful boot.
-			 *
-			 * For one-shot first-activation work; it fires again only when the addon's settings entry is removed or emptied.
-			 *
-			 * @hook perflocale/addon/seeded Fires after auto-seed on first boot.
-			 * @param string                $addon_id Addon's get_id() value.
-			 * @param array<string, mixed>  $defaults The defaults that were seeded.
-			 */
-			do_action( 'perflocale/addon/seeded', $id, $defaults );
-		}
-
-		return $seeded;
+		return AddonSettings::seed_addon( $id, $defaults );
 	}
 
 }

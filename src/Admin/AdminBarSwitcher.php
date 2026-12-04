@@ -41,6 +41,13 @@ final class AdminBarSwitcher {
 	private readonly CacheManager $cache;
 
 	/**
+	 * Active languages, read once per request so the stylesheet and the menu agree.
+	 *
+	 * @var array<int, object>|null
+	 */
+	private ?array $languages = null;
+
+	/**
 	 * Constructor.
 	 *
 	 * @param LanguageRouter $router Language router.
@@ -77,8 +84,8 @@ final class AdminBarSwitcher {
 		}
 
 		add_action( 'admin_bar_menu', [ $this, 'add_menu' ], 90 );
-		add_action( 'wp_enqueue_scripts', [ $this, 'inline_css' ] );
-		add_action( 'admin_enqueue_scripts', [ $this, 'inline_css' ] );
+		add_action( 'wp_enqueue_scripts', [ $this, 'enqueue_style' ] );
+		add_action( 'admin_enqueue_scripts', [ $this, 'enqueue_style' ] );
 	}
 
 	/**
@@ -88,7 +95,7 @@ final class AdminBarSwitcher {
 	 * @return void
 	 */
 	public function add_menu( \WP_Admin_Bar $wp_admin_bar ): void {
-		$languages = $this->router->get_active_languages();
+		$languages = $this->languages();
 
 		if ( count( $languages ) < 2 ) {
 			return;
@@ -416,18 +423,25 @@ final class AdminBarSwitcher {
 	}
 
 	/**
-	 * Output minimal inline CSS for the admin bar language items.
+	 * Enqueue the stylesheet of the admin bar language items, only where add_menu() renders them (two or more languages).
 	 *
 	 * @return void
 	 */
-	public function inline_css(): void {
-		if ( ! is_admin_bar_showing() ) {
+	public function enqueue_style(): void {
+		if ( ! is_admin_bar_showing() || count( $this->languages() ) < 2 ) {
 			return;
 		}
 
-		wp_add_inline_style(
-			'admin-bar',
-			'#wpadminbar .perflocale-ab-flag{margin-right:4px;font-size:16px;vertical-align:middle;line-height:1;}#wpadminbar #wp-admin-bar-perflocale-lang .ab-submenu .ab-item{padding-top:4px;padding-bottom:4px;}'
-		);
+		wp_enqueue_style( 'perflocale-admin-bar', ( defined( 'PERFLOCALE_URL' ) && is_string( PERFLOCALE_URL ) ? PERFLOCALE_URL : '' ) . 'assets/css/admin-bar-switcher.css', [ 'admin-bar' ], defined( 'PERFLOCALE_VERSION' ) && is_string( PERFLOCALE_VERSION ) ? PERFLOCALE_VERSION : null );
+		wp_style_add_data( 'perflocale-admin-bar', 'rtl', 'replace' );
+	}
+
+	/**
+	 * The filtered active languages, one read per request.
+	 *
+	 * @return array<int, object>
+	 */
+	private function languages(): array {
+		return $this->languages ??= $this->router->get_active_languages();
 	}
 }

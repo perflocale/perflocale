@@ -12,6 +12,7 @@ namespace PerfLocale\MachineTranslation\Provider;
 use PerfLocale\MachineTranslation\AbstractProvider;
 use PerfLocale\MachineTranslation\CallDeadline;
 use PerfLocale\MachineTranslation\DeadlineReachedException;
+use PerfLocale\MachineTranslation\NotSentException;
 use PerfLocale\MachineTranslation\ContextAwareProviderInterface;
 
 if ( ! defined( 'ABSPATH' ) ) {
@@ -25,16 +26,6 @@ if ( ! defined( 'ABSPATH' ) ) {
  * provider is not offered; `perflocale/mt/wp_ai_client_resolver` installs a custom resolver.
  */
 final class WpAiClientProvider extends AbstractProvider implements ContextAwareProviderInterface {
-
-	/**
-	 * Characters of the current translate call's send (text and context).
-	 */
-	private int $call_chars = 0;
-
-	/**
-	 * Client calls of the current translate call so far.
-	 */
-	private int $tries = 0;
 
 	/**
 	 * Default model preference for core: small models of OpenAI, Anthropic and Google; the first one offered wins.
@@ -112,7 +103,7 @@ final class WpAiClientProvider extends AbstractProvider implements ContextAwareP
 	 * @return bool
 	 */
 	public function is_ready_for_text(): bool {
-		if ( $this->custom_resolver() !== null ) {
+		if ( self::custom_resolver() !== null ) {
 			return true;
 		}
 
@@ -120,7 +111,7 @@ final class WpAiClientProvider extends AbstractProvider implements ContextAwareP
 			return false;
 		}
 
-		$args        = $this->client_args( true );
+		$args        = self::client_args( true );
 		$provider    = isset( $args['provider'] ) && is_string( $args['provider'] ) ? trim( $args['provider'] ) : '';
 		$fingerprint = self::connectors_fingerprint( $provider );
 		$cached      = get_transient( self::READY_TRANSIENT );
@@ -184,11 +175,11 @@ final class WpAiClientProvider extends AbstractProvider implements ContextAwareP
 	 * @return string
 	 */
 	private function text_provider(): string {
-		if ( null !== $this->custom_resolver() ) {
+		if ( null !== self::custom_resolver() ) {
 			return '';
 		}
 
-		$args = $this->client_args( false );
+		$args = self::client_args( false );
 
 		if ( is_string( $args['provider'] ?? null ) && '' !== trim( $args['provider'] ) ) {
 			return strtolower( trim( $args['provider'] ) );
@@ -282,7 +273,11 @@ final class WpAiClientProvider extends AbstractProvider implements ContextAwareP
 	/**
 	 * {@inheritDoc}
 	 *
-	 * @param string $format Destination format hint ('html'|'text'), sent to the model as a prompt rule.
+	 * @param string $text        Text to translate.
+	 * @param string $source_lang Source language code.
+	 * @param string $target_lang Target language code.
+	 * @param bool   $fast_fail   Whether to fail at once instead of waiting for a retry.
+	 * @param string $format      Destination format hint ('html'|'text'), sent to the model as a prompt rule.
 	 *
 	 * @throws \RuntimeException When the AI Client API is unavailable or the underlying client call fails.
 	 * @throws DeadlineReachedException When the call does not fit before a background slice's deadline.
@@ -346,26 +341,29 @@ final class WpAiClientProvider extends AbstractProvider implements ContextAwareP
 	 * @throws \RuntimeException When the AI Client API is unavailable or the underlying client call fails.
 	 */
 	private function translate_one( string $text, string $source_lang, string $target_lang, bool $fast_fail, string $format, string $context ): string {
-		$text = apply_filters( 'perflocale/machine_translation/text_before_send', $text, $this->get_id(), $target_lang );
+		$text = $this->before_send( $text, $this->get_id(), $target_lang );
 
 		if ( ! is_string( $text ) ) {
 			throw new \RuntimeException( esc_html__( 'A filter on the text before it is sent returned no text; nothing was sent.', 'perflocale' ) );
 		}
 
 		if ( '' !== $context ) {
-			/** This filter is documented in DeepLProvider::translate(). */
-			$context = \PerfLocale\Util\Scalar::str( apply_filters( 'perflocale/machine_translation/text_before_send', $context, $this->get_id(), $target_lang ) );
+			$context = \PerfLocale\Util\Scalar::str( $this->before_send( $context, $this->get_id(), $target_lang ) );
 		}
 
-		$this->guard_send( \PerfLocale\Util\Utf8::length( $text ) + \PerfLocale\Util\Utf8::length( $context ) );
+		// A local, so no hook (a nested translation on this instance too) can change what each client call admits.
+		$chars = \PerfLocale\Util\Utf8::length( $text ) + \PerfLocale\Util\Utf8::length( $context );
+		$this->guard_send( $chars );
 
-		$client = $this->resolve_client_callback();
+		$client = self::custom_resolver() ?? self::core_client();
 
 		if ( $client === null ) {
 			throw new \RuntimeException(
 				esc_html__( 'The WordPress AI Client API is not available on this site.', 'perflocale' )
 			);
 		}
+
+		$args = self::client_args( $fast_fail );
 
 		// Breaker gate: this provider calls a PHP callback, not make_request() (the HTTP providers' gate), and an
 		// outage would otherwise burn the API quota one call at a time. Same key as the Site Health card.
@@ -386,14 +384,8 @@ final class WpAiClientProvider extends AbstractProvider implements ContextAwareP
 			);
 		}
 
-		// The send guard_send() admitted, for each client call below.
-		$this->call_chars = $this->sending;
-		$this->sending    = 0;
-		$this->tries      = 0;
-
 		$boundary = '' === $context ? '' : self::boundary();
 		$prompt   = $this->build_prompt( $text, $source_lang, $target_lang, $format, $context, $boundary );
-		$args     = $this->client_args( $fast_fail );
 		$route    = self::route_key( $args );
 
 		// This route's model refused the temperature in this request: send none straight away.
@@ -402,10 +394,12 @@ final class WpAiClientProvider extends AbstractProvider implements ContextAwareP
 		}
 
 		try {
-			$result = $this->paced_call( $client, $prompt, $args, $breaker_key, $fast_fail );
-		} catch ( DeadlineReachedException $e ) {
+			$result = $this->paced_call( $client, $prompt, $args, $breaker_key, $fast_fail, $chars );
+		} catch ( DeadlineReachedException | NotSentException $e ) {
 			throw $e;
 		} catch ( \Throwable $e ) {
+			self::rethrow_withheld( $e );
+
 			// A model refusing the temperature (HTTP 400, not billed), or core finding no model with it, is no provider
 			// fault: retry once without it; only the retry's outcome counts on the breaker.
 			if ( ! isset( $args['temperature'] ) || ! ( self::is_temperature_rejection( $e ) || self::is_no_model_error( $e ) ) ) {
@@ -416,10 +410,11 @@ final class WpAiClientProvider extends AbstractProvider implements ContextAwareP
 			unset( $args['temperature'] );
 
 			try {
-				$result = $this->paced_call( $client, $prompt, $args, $breaker_key, $fast_fail );
-			} catch ( DeadlineReachedException $retry_error ) {
+				$result = $this->paced_call( $client, $prompt, $args, $breaker_key, $fast_fail, $chars );
+			} catch ( DeadlineReachedException | NotSentException $retry_error ) {
 				throw $retry_error;
 			} catch ( \Throwable $retry_error ) {
+				self::rethrow_withheld( $retry_error );
 				$this->fail( $retry_error, $breaker_key, self::$last_timeout );
 			}
 		}
@@ -464,6 +459,19 @@ final class WpAiClientProvider extends AbstractProvider implements ContextAwareP
 	}
 
 	/**
+	 * A send the send gate withheld (WITHHELD) passes on as it is: no provider fault, no breaker record.
+	 *
+	 * @param \Throwable $e What the call threw.
+	 * @return void
+	 * @throws \RuntimeException $e when withheld.
+	 */
+	private static function rethrow_withheld( \Throwable $e ): void {
+		if ( $e instanceof \RuntimeException && \PerfLocale\MachineTranslation\TranslationService::WITHHELD === $e->getCode() ) {
+			throw $e;
+		}
+	}
+
+	/**
 	 * Record a failed call on the breaker and throw the surfaced error.
 	 *
 	 * @param \Throwable $e           What the client threw.
@@ -501,6 +509,8 @@ final class WpAiClientProvider extends AbstractProvider implements ContextAwareP
 			$safe_message = self::shown_error( $reason, $code );
 		}
 
+		$status = self::status_of( $e, $reason, $timeout );
+
 		throw new \RuntimeException(
 			esc_html(
 				sprintf(
@@ -510,7 +520,8 @@ final class WpAiClientProvider extends AbstractProvider implements ContextAwareP
 					$safe_message
 				)
 			),
-			self::status_of( $e, $reason, $timeout ) // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- An int.
+			$status, // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- An int.
+			429 === $status ? self::own_wait( 1, $breaker_key ) : null // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- The previous exception is not output.
 		);
 	}
 
@@ -553,15 +564,16 @@ final class WpAiClientProvider extends AbstractProvider implements ContextAwareP
 	 * @param array<string, mixed> $args        Client args.
 	 * @param string               $breaker_key Breaker key.
 	 * @param bool                 $fast_fail   No retry.
+	 * @param int                  $chars       Characters each client call sends (text and context).
 	 * @return mixed
 	 * @throws DeadlineReachedException Paced, or when the call does not fit.
 	 * @throws \Throwable What the client threw otherwise.
 	 */
-	private function paced_call( callable $client, string $prompt, array $args, string $breaker_key, bool $fast_fail ): mixed {
+	private function paced_call( callable $client, string $prompt, array $args, string $breaker_key, bool $fast_fail, int $chars ): mixed {
 		$wait = null;
 
 		try {
-			return $this->invoke( $client, $prompt, $args, $wait );
+			return $this->invoke( $client, $prompt, $args, $wait, $chars );
 		} catch ( DeadlineReachedException $e ) {
 			throw $e;
 		} catch ( \Throwable $e ) {
@@ -577,7 +589,7 @@ final class WpAiClientProvider extends AbstractProvider implements ContextAwareP
 			$again = null;
 
 			try {
-				return $this->invoke( $client, $prompt, $args, $again );
+				return $this->invoke( $client, $prompt, $args, $again, $chars );
 			} catch ( DeadlineReachedException $e ) {
 				throw $e;
 			} catch ( \Throwable $e ) {
@@ -596,24 +608,20 @@ final class WpAiClientProvider extends AbstractProvider implements ContextAwareP
 	}
 
 	/**
-	 * One client call: a retry is reserved again (or not sent), and every invoked call counts as used whatever its
-	 * outcome (a success's own count clears it).
+	 * One client call: every call asks the send gate, then is counted under the monthly cap just before it goes out (a
+	 * retry is a new send).
 	 *
 	 * @param callable             $client Client callback.
 	 * @param string               $prompt Prompt.
 	 * @param array<string, mixed> $args   Client arguments.
 	 * @param int|null             $paced  Set to the provider's wait for a paced 429/503.
+	 * @param int                  $chars  Characters it sends.
 	 * @return mixed
 	 */
-	private function invoke( callable $client, string $prompt, array $args, ?int &$paced ): mixed {
-		if ( $this->tries++ > 0 && $this->call_chars > 0 ) {
-			self::reserve_send( $this->call_chars );
-		}
+	private function invoke( callable $client, string $prompt, array $args, ?int &$paced, int $chars ): mixed {
+		\PerfLocale\MachineTranslation\SendGate::ask( $this->get_id() );
 
-		// Counted before the call: a resolver may bill upstream and still throw any error.
-		self::bill_attempt( $this->call_chars );
-
-		return self::call_client( $client, $prompt, $args, $paced );
+		return self::call_client( $client, $prompt, $args, $paced, fn() => $this->admit( $chars ) );
 	}
 
 	/**
@@ -645,11 +653,12 @@ final class WpAiClientProvider extends AbstractProvider implements ContextAwareP
 	 * @param string               $prompt Prompt.
 	 * @param array<string, mixed> $args   Client args, after the wp_ai_client_args filter.
 	 * @param int|null             $paced  Set to the Retry-After seconds (at least 1), else null.
+	 * @param callable(): void     $admit  Counts the send under the monthly cap; runs after the deadline check.
 	 * @return mixed
 	 * @throws DeadlineReachedException When the call does not fit or the deadline cut it.
 	 * @throws \Throwable What the client threw otherwise.
 	 */
-	private static function call_client( callable $client, string $prompt, array $args, ?int &$paced = null ): mixed {
+	private static function call_client( callable $client, string $prompt, array $args, ?int &$paced, callable $admit ): mixed {
 		$requested = is_numeric( $args['timeout'] ?? null ) && (float) $args['timeout'] > 0 ? (float) $args['timeout'] : 60.0;
 		$timeout   = CallDeadline::timeout( $requested );
 		$paced     = null;
@@ -659,6 +668,8 @@ final class WpAiClientProvider extends AbstractProvider implements ContextAwareP
 		if ( $timeout < $requested ) {
 			$args['timeout'] = $timeout;
 		}
+
+		$admit();
 
 		// Core's client hides the response headers in its exception: the last 429 or 503 response of this call is read here.
 		$listen = static function ( $response ) use ( &$paced ): void {
@@ -755,7 +766,7 @@ final class WpAiClientProvider extends AbstractProvider implements ContextAwareP
 	 */
 	public function test_connection(): bool {
 		try {
-			$this->translate( 'Hello', 'en', 'es', true );
+			\PerfLocale\MachineTranslation\SendGate::within( \PerfLocale\MachineTranslation\SendOrigin::site( 'connection' ), fn() => $this->translate( 'Hello', 'en', 'es', true ) );
 
 			return true;
 		} catch ( \RuntimeException $e ) {
@@ -828,7 +839,7 @@ final class WpAiClientProvider extends AbstractProvider implements ContextAwareP
 	 * @param bool $fast_fail Whether to cap retries / timeout for synchronous callers.
 	 * @return array<string, mixed>
 	 */
-	private function client_args( bool $fast_fail ): array {
+	private static function client_args( bool $fast_fail ): array {
 		/**
 		 * Filter the capability tag passed to the WordPress AI Client.
 		 *
@@ -852,6 +863,7 @@ final class WpAiClientProvider extends AbstractProvider implements ContextAwareP
 		 *
 		 * Keys `model`, `provider`, `temperature` (0.2; null sends none, which a model without temperature support needs),
 		 * `max_tokens`, `system_instruction`, `timeout`: docs-ai/11-code-rationale.md, "WpAiClientProvider: client args".
+		 * It never changes which monthly limit a send counts against.
 		 *
 		 * @hook perflocale/mt/wp_ai_client_args
 		 *
@@ -1034,12 +1046,12 @@ final class WpAiClientProvider extends AbstractProvider implements ContextAwareP
 	 *
 	 * @return null|callable(string, array<string, mixed>): mixed
 	 */
-	private function custom_resolver(): ?callable {
+	private static function custom_resolver(): ?callable {
 		/**
 		 * Filter the callable that invokes the WordPress AI Client.
 		 *
 		 * Return a callable `(string $prompt, array $args)` that returns the model output (string, array or object),
-		 * for tests or custom routing.
+		 * for tests or custom routing. It never changes which monthly limit a send counts against.
 		 *
 		 * @hook perflocale/mt/wp_ai_client_resolver
 		 *
@@ -1053,18 +1065,21 @@ final class WpAiClientProvider extends AbstractProvider implements ContextAwareP
 	/**
 	 * The callable that drives this provider (a custom resolver, else core's wp_ai_client_prompt()), or null.
 	 *
-	 * It maps `temperature`, `max_tokens`, `provider`, `system_instruction`, `model` and `timeout` onto the builder's
-	 * using* methods; other keys, `capability` included, are ignored.
-	 *
 	 * @return null|callable(string, array<string, mixed>): mixed
 	 */
 	private function resolve_client_callback(): ?callable {
-		$custom = $this->custom_resolver();
+		return self::custom_resolver() ?? self::core_client();
+	}
 
-		if ( $custom !== null ) {
-			return $custom;
-		}
-
+	/**
+	 * Core's wp_ai_client_prompt() as the client callable, or null without it.
+	 *
+	 * It maps `temperature`, `max_tokens`, `provider`, `system_instruction`, `model` and `timeout` onto the builder's
+	 * using* methods; other keys, `capability` included, are ignored.
+	 *
+	 * @return null|callable(string, array<string, mixed>): string
+	 */
+	private static function core_client(): ?callable {
 		// wp_supports_ai() lets the host disable AI per request: respect it before building a prompt. Called by name
 		// because the AI Client exists on WP 7.0+ only; function_exists() is the real check.
 		$prompt_fn   = 'wp_ai_client_prompt';

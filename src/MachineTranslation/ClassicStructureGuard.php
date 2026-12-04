@@ -67,7 +67,17 @@ final class ClassicStructureGuard {
 	public static function mismatch( string $source, string $result ): string {
 		$detail = self::difference( $source, $result );
 
-		return '' === $detail ? '' : sprintf(
+		return '' === $detail ? '' : self::reason( $detail );
+	}
+
+	/**
+	 * The refusal sentence for a structure difference.
+	 *
+	 * @param string $detail What differs.
+	 * @return string
+	 */
+	public static function reason( string $detail ): string {
+		return sprintf(
 			/* translators: %s: what differs, for example "an HTML tag is cut off". */
 			__( 'The machine translation was not saved because it does not keep the HTML structure of the source: %s.', 'perflocale' ),
 			$detail
@@ -335,10 +345,43 @@ final class ClassicStructureGuard {
 		foreach ( $m as $a ) {
 			$value = $a[2] ?? '';
 			$value = '' !== $value && ( '"' === $value[0] || "'" === $value[0] ) ? substr( $value, 1, -1 ) : $value;
-			$out  .= ' ' . $a[1] . ( str_contains( self::TRANSLATED_ATTRIBUTES, ' ' . strtolower( $a[1] ) . ' ' ) ? '' : '="' . $value . '"' );
+			// A `"` from a single-quoted value is kept as a reference, so a value never ends early in the skeleton.
+			$out .= ' ' . $a[1] . ( str_contains( self::TRANSLATED_ATTRIBUTES, ' ' . strtolower( $a[1] ) . ' ' ) ? '' : '="' . str_replace( '"', '&quot;', $value ) . '"' );
 		}
 
 		return $out;
+	}
+
+	/**
+	 * Address and style attributes, as `name="value"` in the skeleton's form.
+	 */
+	private const ADDRESS_ATTRIBUTES = '/ (href|src|srcset|action|formaction|poster|cite|data|background|longdesc|xlink:href|style)="([^"]*)"/i';
+
+	/**
+	 * Whether $result holds an address or style attribute value $source does not hold as often (a changed or added
+	 * link, image source or inline style).
+	 *
+	 * @param string $source HTML sent.
+	 * @param string $result HTML returned.
+	 * @return bool
+	 */
+	public static function adds_address_or_style( string $source, string $result ): bool {
+		$count = static function ( string $html ): array {
+			preg_match_all( self::ADDRESS_ATTRIBUTES, self::skeleton( $html ), $m, PREG_SET_ORDER );
+
+			// Compared as a browser reads them: a re-encoded but equal value is no change.
+			return array_count_values( array_map( static fn( array $a ): string => strtolower( $a[1] ) . '=' . \PerfLocale\Resync\MarkupRemoval::decode( $a[2] ), $m ) );
+		};
+
+		$have = $count( $source );
+
+		foreach ( $count( $result ) as $pair => $times ) {
+			if ( $times > ( $have[ $pair ] ?? 0 ) ) {
+				return true;
+			}
+		}
+
+		return false;
 	}
 
 	/**

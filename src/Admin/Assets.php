@@ -40,6 +40,17 @@ final class Assets {
 	}
 
 	/**
+	 * JSON for an HTML attribute, printed through esc_attr(). The hex flags matter: esc_attr() keeps existing character
+	 * references, which the browser would decode before JSON.parse(); escaped here, the script reads the stored bytes.
+	 *
+	 * @param mixed $data Data.
+	 * @return string '' when it cannot be encoded.
+	 */
+	public static function attr_json( mixed $data ): string {
+		return (string) wp_json_encode( $data, JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT );
+	}
+
+	/**
 	 * One target language of a bulk machine-translation screen: its id and the Language object fields the screen's
 	 * JavaScript hooks pass ({ slug, locale, name, nativeName, isDefault }).
 	 *
@@ -223,9 +234,10 @@ final class Assets {
 			'toplevel_page_perflocale'                 => 'dashboard',
 			'perflocale_page_perflocale-languages'     => 'languages',
 			'perflocale_page_perflocale-settings'      => 'settings',
-			'perflocale_page_perflocale-addons'        => 'addons',
+			'perflocale_page_perflocale-integrations'  => 'addons',
 			'perflocale_page_perflocale-strings'       => 'strings',
 			'perflocale_page_perflocale-translations'  => 'translations',
+			'admin_page_perflocale-review-update'      => 'review',
 		];
 
 		if ( isset( $page_css[ $hook ] ) ) {
@@ -239,9 +251,9 @@ final class Assets {
 			);
 		}
 
-		// Addons screen: the tab strip scrolls sideways when narrow and this draws its scroll indicator (iOS and Android
+		// Integrations screen: the tab strip scrolls sideways when narrow and this draws its scroll indicator (iOS and Android
 		// show scrollbars only as overlays and iOS ignores ::-webkit-scrollbar).
-		if ( 'perflocale_page_perflocale-addons' === $hook ) {
+		if ( 'perflocale_page_perflocale-integrations' === $hook ) {
 			wp_enqueue_script(
 				'perflocale-addons-tabs-scroll',
 				PERFLOCALE_URL . 'assets/js/addons-tabs-scroll.js',
@@ -249,6 +261,10 @@ final class Assets {
 				PERFLOCALE_VERSION,
 				true
 			);
+
+			// Instant card search; the form still submits ?s= for the server-side search.
+			self::enqueue_script( 'perflocale-addons-search', 'addons-search.js', [ 'wp-i18n' ] );
+			wp_set_script_translations( 'perflocale-addons-search', 'perflocale' );
 		}
 
 		// A carrier handle with no file: holds the `perflocaleAdmin` payload and is a dependency of nearby admin scripts.
@@ -357,7 +373,7 @@ final class Assets {
 							'confirmEstimate'    => __( 'Machine-translate %1$s items (~%2$s characters; %3$s already translated will be skipped)?', 'perflocale' ),
 							'confirmPlain'       => __( 'Machine-translate the selected items? Existing translations are skipped.', 'perflocale' ),
 							/* translators: 1: estimated characters, 2: remaining monthly characters */
-							'overBudget'         => __( 'Needs ~%1$s characters but only %2$s remain in the monthly limit. Raise it under Settings → Addons → Machine Translation.', 'perflocale' ),
+							'overBudget'         => __( 'Needs ~%1$s characters but only %2$s remain in the monthly limit. Raise it under Settings → Integrations → Machine Translation.', 'perflocale' ),
 							/* translators: 1: item count, 2: character count, 3: skipped count */
 							'estimateResult'     => __( '%1$s items, ~%2$s characters (%3$s already translated will be skipped).', 'perflocale' ),
 							'estimating'         => __( 'Estimating…', 'perflocale' ),
@@ -393,7 +409,7 @@ final class Assets {
 			);
 		}
 
-		// Settings screen enhancements (switcher rows by display mode) and the import form's upload in pieces, in one file
+		// Settings screen enhancements (tab strip, dependent rows) and the import form's upload in pieces, in one file
 		// so a per-script cost other plugins add to each script tag is paid once.
 		if ( $hook === 'perflocale_page_perflocale-settings' ) {
 			wp_enqueue_script(
@@ -569,7 +585,7 @@ final class Assets {
 		wp_enqueue_script(
 			'perflocale-abilities-shim',
 			PERFLOCALE_URL . 'assets/js/abilities-shim.js',
-			[ 'wp-api-fetch' ],
+			[ 'wp-api-fetch', 'wp-url' ],
 			PERFLOCALE_VERSION,
 			true
 		);
@@ -663,7 +679,7 @@ final class Assets {
 			'perflocale_page_perflocale-languages',
 			'perflocale_page_perflocale-translations',
 			'perflocale_page_perflocale-strings',
-			'perflocale_page_perflocale-addons',
+			'perflocale_page_perflocale-integrations',
 			'perflocale_page_perflocale-settings',
 			'perflocale_page_perflocale-jobs',
 			'admin_page_perflocale-review-update',

@@ -64,6 +64,8 @@ final class ImportedOptionStrings {
 	 */
 	public static function save( string $option, string $raw, int $language_id, string $value, SourceType $source ): ?bool {
 		$value = sanitize_textarea_field( $value );
+		// Without unfiltered_html no raw `"` the original lacks (L-9224 stopgap; remove with MUST #10, L-9225).
+		$value = \PerfLocale\Strings\UntrustedTranslation::trusted() ? $value : \PerfLocale\Strings\UntrustedTranslation::quotes( $value, $raw );
 
 		if ( $value === '' || $language_id <= 0 ) {
 			return false;

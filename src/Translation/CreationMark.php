@@ -849,7 +849,7 @@ final class CreationMark {
 		$row = self::stored_row( $id );
 
 		return '' !== $insert && null !== $row && hash_equals( $insert, self::insert_fp( $row ) )
-			&& self::only_own_meta( $id ) && self::only_default_terms( $id, $row['post_type'] ?? '' );
+			&& self::only_own_meta( $id ) && self::only_default_terms( $id, $row['post_type'] ?? '', $row['post_status'] ?? '' );
 	}
 
 	/**
@@ -985,13 +985,14 @@ final class CreationMark {
 	}
 
 	/**
-	 * Whether a draft holds no term but its type's default ones (what wp_insert_post() assigns before the meta).
+	 * Whether a draft holds no term but the one wp_insert_post() gave it ({@see is_insert_default()}).
 	 *
-	 * @param int    $id   Draft.
-	 * @param string $type Its post type.
+	 * @param int    $id     Draft.
+	 * @param string $type   Its post type.
+	 * @param string $status Its post status.
 	 * @return bool
 	 */
-	private static function only_default_terms( int $id, string $type ): bool {
+	private static function only_default_terms( int $id, string $type, string $status ): bool {
 		global $wpdb;
 
 		if ( ! $wpdb instanceof \wpdb ) {
@@ -1006,16 +1007,34 @@ final class CreationMark {
 		}
 
 		foreach ( (array) $terms as $term ) {
-			$taxonomy = is_string( $term['taxonomy'] ?? null ) ? $term['taxonomy'] : '';
-			$term_id  = is_numeric( $term['term_id'] ?? null ) ? (int) $term['term_id'] : 0;
-			$default  = 'category' === $taxonomy ? get_option( 'default_category' ) : get_option( 'default_term_' . $taxonomy );
-
-			if ( '' === $taxonomy || ! is_object_in_taxonomy( $type, $taxonomy ) || ! is_numeric( $default ) || (int) $default !== $term_id ) {
+			if ( ! self::is_insert_default( $type, $status, is_string( $term['taxonomy'] ?? null ) ? $term['taxonomy'] : '', is_numeric( $term['term_id'] ?? null ) ? (int) $term['term_id'] : 0 ) ) {
 				return false;
 			}
 		}
 
 		return true;
+	}
+
+	/**
+	 * Whether wp_insert_post() gave a new post of $type and $status this term on its own: the default category, under
+	 * wp_set_post_categories()'s rule; an unknown (empty) type or status never. Never a custom taxonomy's default term:
+	 * core assigns it only when the inserting user may assign terms, which is not recorded.
+	 *
+	 * @param string $type     Post type (of the sealed insert row).
+	 * @param string $status   Post status (of the sealed insert row).
+	 * @param string $taxonomy Taxonomy.
+	 * @param int    $term_id  Term ID.
+	 * @return bool
+	 */
+	public static function is_insert_default( string $type, string $status, string $taxonomy, int $term_id ): bool {
+		if ( 'category' !== $taxonomy || '' === $type || '' === $status || 'auto-draft' === $status || ! is_object_in_taxonomy( $type, 'category' ) ) {
+			return false;
+		}
+
+		$default = get_option( 'default_category' );
+
+		// phpcs:ignore WordPress.NamingConventions.PrefixAllGlobals.NonPrefixedHooknameFound -- Core's filter, read as core reads it.
+		return is_numeric( $default ) && (int) $default === $term_id && in_array( $type, array_merge( (array) apply_filters( 'default_category_post_types', [] ), [ 'post' ] ), true );
 	}
 
 	/**

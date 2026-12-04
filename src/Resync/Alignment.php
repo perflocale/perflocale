@@ -79,6 +79,7 @@ final class Alignment {
 	 * @phpstan-param list<BlockNode> $removed
 	 * @phpstan-param list<BlockNode> $translation_only
 	 * @phpstan-param list<Unit> $unsure
+	 * @param array<string, true>                     $positional        Translation block path keys paired by position inside a group of one signature ({@see PersonBlocks::changed()}).
 	 * @phpstan-param list<BlockNode> $carried
 	 */
 	public function __construct(
@@ -91,7 +92,8 @@ final class Alignment {
 		public readonly array $base_flags,
 		public readonly array $translation_flags,
 		array $unsure = [],
-		array $carried = []
+		array $carried = [],
+		public readonly array $positional = []
 	) {
 		foreach ( $pairs as [ $b, $t ] ) {
 			$this->translation_of[ spl_object_id( $b ) ] = $t;

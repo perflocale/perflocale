@@ -42,18 +42,57 @@ final class BootstrapMaintenance {
 	private const SQLITE_GROUP_REPAIR_OPTION    = 'perflocale_sqlite_string_groups_repair_job';
 
 	/**
-	 * `admin_init`: TemplateRefsBackfillJob::maybe_dispatch(), unless the state option says done.
+	 * RefOutbox::NEXT, copied so an outbox with nothing due loads no class (TemplateRefsOutboxTest keeps them equal).
+	 */
+	private const TEMPLATE_REFS_OUTBOX_NEXT_OPTION = 'perflocale_template_refs_outbox_next';
+
+	/**
+	 * TemplateRefsFanoutJob's capability, copied so a viewer who may not run the sweep loads no class (a test keeps them equal).
+	 */
+	private const TEMPLATE_REFS_SWEEP_CAPABILITY = 'edit_theme_options';
+
+	/**
+	 * `admin_init`: the template references outbox sweep, then TemplateRefsBackfillJob::maybe_dispatch() unless the state
+	 * option says done.
 	 *
 	 * The done check reads the autoloaded option before any job class loads.
 	 *
 	 * @return void
 	 */
 	public static function maybe_dispatch_template_refs_backfill(): void {
+		self::maybe_sweep_template_refs_outbox();
+
 		if ( self::one_time_job_done( self::TEMPLATE_REFS_BACKFILL_OPTION ) ) {
 			return;
 		}
 
 		Background\Jobs\TemplateRefsBackfillJob::maybe_dispatch();
+	}
+
+	/**
+	 * Translation\TemplateRefs\RefOutbox::sweep() when its autoloaded marker says a task may be due, as core's
+	 * _maybe_update_core() decides from the autoloaded update_core, and only for a viewer who may run it (no class loads
+	 * for others). A missing or unreadable marker counts as due.
+	 *
+	 * Called by maybe_dispatch_template_refs_backfill(): its own admin_init hook would grow Bootstrap (GATE-LOAD).
+	 *
+	 * @since 1.0.8.1
+	 * @return void
+	 */
+	public static function maybe_sweep_template_refs_outbox(): void {
+		global $wp_version;
+
+		$next = get_option( self::TEMPLATE_REFS_OUTBOX_NEXT_OPTION, false );
+
+		if ( is_string( $next ) && 1 === preg_match( '/^(\d{1,19})\|(.+)$/D', $next, $m ) && $m[2] === $wp_version && time() < (int) $m[1] ) {
+			return;
+		}
+
+		if ( ! current_user_can( self::TEMPLATE_REFS_SWEEP_CAPABILITY ) ) {
+			return;
+		}
+
+		Translation\TemplateRefs\RefOutbox::sweep();
 	}
 
 	/**
@@ -357,6 +396,9 @@ final class BootstrapMaintenance {
 			}
 		);
 
+		// Unproven rewrite rules whose verify event was lost (failed schedules) get it back (WordPress 7.2+).
+		Background\JobState::run_recurring_for_blog( is_numeric( $blog_id ) ? (int) $blog_id : 0, [ Router\RuleProof::class, 'sweep' ] );
+
 		// Safety-net sweep for abandoned temp/export files (7+ days), for lost cleanup events.
 		Background\JobState::run_recurring_for_blog(
 			(int) $blog_id,
@@ -495,7 +537,7 @@ final class BootstrapMaintenance {
 		if ( ! empty( $estimate['would_exceed'] ) && (int) $estimate['chars'] > 0 ) {
 			return sprintf(
 				/* translators: 1: estimated characters, 2: remaining monthly characters, 3: monthly limit. */
-				__( 'This translation needs about %1$s characters but only %2$s of the monthly limit (%3$s) remain. Raise the limit under Settings → Addons → Machine Translation, or narrow the selection.', 'perflocale' ),
+				__( 'This translation needs about %1$s characters but only %2$s of the monthly limit (%3$s) remain. Raise the limit under Settings → Integrations → Machine Translation, or narrow the selection.', 'perflocale' ),
 				number_format_i18n( (int) $estimate['chars'] ),
 				number_format_i18n( (int) $estimate['monthly_remaining'] ),
 				number_format_i18n( (int) $estimate['monthly_limit'] )

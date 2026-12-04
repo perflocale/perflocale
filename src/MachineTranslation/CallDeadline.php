@@ -100,6 +100,42 @@ final class CallDeadline {
 	private static ?float $window = null;
 
 	/**
+	 * Whether the running job continues a paced stop at its time without a deadline (resumes()).
+	 *
+	 * @var bool
+	 */
+	private static bool $resumes = false;
+
+	/**
+	 * Longest wait slept in a web request of a job without a deadline; a longer one is a paced stop.
+	 */
+	public const WEB_SLEEP_MAX = 10;
+
+	/**
+	 * Mark the current work as a job slice that continues a paced stop at its time (a slice deadline implies it).
+	 *
+	 * @since 1.0.8.1
+	 * @param bool $on Whether it does.
+	 * @return bool Whether it did before.
+	 */
+	public static function resumes( bool $on ): bool {
+		$was           = self::$resumes;
+		self::$resumes = $on;
+
+		return $was;
+	}
+
+	/**
+	 * Whether a paced stop is continued by the running job: a slice deadline is set or resumes() is on.
+	 *
+	 * @since 1.0.8.1
+	 * @return bool
+	 */
+	public static function resumable(): bool {
+		return null !== self::$at || self::$resumes;
+	}
+
+	/**
 	 * Set or clear (null) the deadline.
 	 *
 	 * @param float|null $at     Unix time.
@@ -225,7 +261,10 @@ final class CallDeadline {
 		$room = self::room();
 		$need = max( self::MIN_CALL_SECONDS, self::expected() ?? 0.0 );
 
-		if ( ! $retry || $seconds > self::RETRY_AFTER_SLEEP_MAX || ( null !== $room && $seconds + $need > $room ) ) {
+		// A web slice without a deadline (resumes()) has the request's limit, not RETRY_AFTER_SLEEP_MAX.
+		$max = null === $room && self::$resumes && ! ( self::$cli ?? 'cli' === PHP_SAPI ) ? self::WEB_SLEEP_MAX : self::RETRY_AFTER_SLEEP_MAX;
+
+		if ( ! $retry || $seconds > $max || ( null !== $room && $seconds + $need > $room ) ) {
 			return false;
 		}
 
@@ -309,43 +348,36 @@ final class CallDeadline {
 	}
 
 	/**
-	 * A filtered number of seconds as a float; null when the filter returned no number.
-	 *
-	 * @param mixed $value Filter result.
-	 * @return float|null
-	 */
-	private static function seconds( mixed $value ): ?float {
-		return is_numeric( $value ) ? (float) $value : null;
-	}
-
-	/**
 	 * Seconds a web slice may run, the time its work must end by, and the window a slice that starts with its request has.
 	 *
-	 * @param float $job_seconds The job's slice budget (0 or less: none, the work still ends by the cap).
+	 * @param float $job_seconds The job's slice budget (0 or less: the cap).
+	 * @param bool  $in_request  Count from the request's start; false in a CLI process, which runs many actions.
 	 * @return array{0: float, 1: float, 2: float}
 	 */
-	public static function for_slice( float $job_seconds ): array {
+	public static function for_slice( float $job_seconds, bool $in_request = true ): array {
 		/**
 		 * Filter the longest a web slice of a background job sends provider calls, in seconds (10 to 90, default 60).
-		 * Also caps a raised or 0 slice_seconds budget; WP-CLI runs are not capped.
+		 * Also caps a raised or 0 slice_seconds budget; the foreground WP-CLI lane (`wp perflocale jobs run`) is not capped.
+		 * A value that is not a number of seconds above 0 keeps the default.
 		 *
 		 * @hook  perflocale/jobs/web_slice_max_seconds
 		 * @since 1.0.7.4
 		 *
 		 * @param float $seconds Default 60.
 		 */
-		$max = self::seconds( apply_filters( 'perflocale/jobs/web_slice_max_seconds', self::WEB_SLICE_MAX_SECONDS ) );
-		$max = null === $max ? self::WEB_SLICE_MAX_SECONDS : max( self::WEB_SLICE_MIN_SECONDS, min( self::WEB_SLICE_LIMIT_SECONDS, $max ) );
+		$max = \PerfLocale\Util\FilterCount::clamp_seconds( apply_filters( 'perflocale/jobs/web_slice_max_seconds', self::WEB_SLICE_MAX_SECONDS ), self::WEB_SLICE_MAX_SECONDS, false );
+		$max = max( self::WEB_SLICE_MIN_SECONDS, min( self::WEB_SLICE_LIMIT_SECONDS, $max ) );
 		$now = microtime( true );
 
+		// No job budget is the cap, never no limit: a loop of pairs that make no provider call must stop too.
 		if ( $job_seconds <= 0 ) {
-			return [ 0.0, $now + $max, $max ];
+			return [ $max, $now + $max, $max ];
 		}
 
 		$end   = $now + $job_seconds + self::MARGIN_SECONDS;
 		$start = $_SERVER['REQUEST_TIME_FLOAT'] ?? null; // phpcs:ignore WordPress.Security.ValidatedSanitizedInput -- A number set by PHP, read as one.
 
-		if ( is_numeric( $start ) ) {
+		if ( $in_request && is_numeric( $start ) ) {
 			// A budget raised past the default says the host allows longer requests.
 			$cap     = max( self::REQUEST_SECONDS - self::MARGIN_SECONDS, $job_seconds );
 			$elapsed = $now - (float) $start;

@@ -9,7 +9,12 @@ declare( strict_types=1 );
 
 namespace PerfLocale\Database\Repository;
 
+use PerfLocale\Database\CasOwner;
+use PerfLocale\Database\CasResult;
+use PerfLocale\Database\CasSeen;
+use PerfLocale\Database\CasTable;
 use PerfLocale\Database\ConnectionGuard;
+use PerfLocale\Database\RowCas;
 use PerfLocale\Database\Schema;
 
 if ( ! defined( 'ABSPATH' ) ) {
@@ -315,6 +320,23 @@ final class PendingChangeRepository {
 	}
 
 	/**
+	 * Decode a JSON column that proves something: '' is [], anything but a JSON object or array (a missing column, invalid
+	 * JSON, a scalar, null) is null, so the caller treats it as unknown.
+	 *
+	 * @param mixed $value Column value.
+	 * @return array<mixed>|null
+	 */
+	public static function decode_strict( mixed $value ): ?array {
+		if ( '' === $value ) {
+			return [];
+		}
+
+		$decoded = is_string( $value ) ? json_decode( $value, true ) : null;
+
+		return is_array( $decoded ) ? $decoded : null;
+	}
+
+	/**
 	 * Decode a JSON column into an array ([] for '' or invalid JSON).
 	 *
 	 * @param mixed $value Column value.
@@ -605,6 +627,81 @@ final class PendingChangeRepository {
 	 */
 	public function pending_for_objects( string $object_type, array $object_ids ): array {
 		return PendingChangeReads::for_objects( $object_type, $object_ids );
+	}
+
+	/**
+	 * A row as RowCas observed it (every column's fingerprint).
+	 *
+	 * @param int               $id  Row id.
+	 * @param list<string>|null $raw Columns whose values the caller decodes; null: all.
+	 * @return CasSeen|null|false Null: no row; false: not read (busy).
+	 */
+	public function observe_change( int $id, ?array $raw = null ): CasSeen|null|false {
+		return $id > 0 ? RowCas::observe( CasTable::pending(), [ 'id' => $id ], $raw ) : false;
+	}
+
+	/**
+	 * transition() through RowCas: the same column values, over the observed row while it is still `$from`.
+	 *
+	 * @param CasOwner             $owner  The target lock, renewed right before the statement.
+	 * @param CasSeen              $seen   The row as observed (its status fetched).
+	 * @param string               $from   Status the observed row must hold.
+	 * @param string               $to     New status.
+	 * @param array<string, mixed> $fields As transition().
+	 * @return CasResult `changed` with no statement when the observed row is not `$from`.
+	 */
+	public function cas_transition( CasOwner $owner, CasSeen $seen, string $from, string $to, array $fields = [] ): CasResult {
+		if ( $from !== $seen->value( 'status' ) ) {
+			return new CasResult( CasResult::CHANGED, '', $seen );
+		}
+
+		$set = [
+			'status'     => $to,
+			'decided_at' => self::now(),
+		];
+
+		foreach ( [ 'payload', 'reason', 'result_hash', 'result_status', 'result_modified', 'previous', 'decided_by', 'decision', 'base_hash', 'summary' ] as $column ) {
+			if ( ! array_key_exists( $column, $fields ) ) {
+				continue;
+			}
+
+			$value = $fields[ $column ];
+
+			if ( null !== $value && in_array( $column, [ 'payload', 'previous', 'summary' ], true ) ) {
+				$value = self::encode( $value );
+			}
+
+			$set[ $column ] = null === $value || is_int( $value ) ? $value : (string) ( is_scalar( $value ) ? $value : '' );
+		}
+
+		return RowCas::update( CasTable::pending(), $owner, $seen, $set );
+	}
+
+	/**
+	 * close_pending() of one observed row through RowCas, while it is still pending and undecided.
+	 *
+	 * @param CasOwner $owner  The target lock.
+	 * @param CasSeen  $seen   The row as observed (status and decided_at fetched).
+	 * @param string   $reason Why it closes.
+	 * @return CasResult `changed` with no statement when the observed row is not pending.
+	 */
+	public function cas_close( CasOwner $owner, CasSeen $seen, string $reason ): CasResult {
+		if ( self::STATUS_PENDING !== $seen->value( 'status' ) || null !== $seen->value( 'decided_at' ) ) {
+			return new CasResult( CasResult::CHANGED, '', $seen );
+		}
+
+		return RowCas::update(
+			CasTable::pending(),
+			$owner,
+			$seen,
+			[
+				'status'     => self::STATUS_SUPERSEDED,
+				'reason'     => $reason,
+				'payload'    => '',
+				'decided_at' => self::now(),
+				'decided_by' => 0,
+			]
+		);
 	}
 
 	/**
@@ -1300,12 +1397,11 @@ final class PendingChangeRepository {
 				"SELECT c.id FROM %i c LEFT JOIN %i s ON s.id = c.object_id WHERE c.status = %s AND c.decided_at IS NULL{$range} AND c.object_type = %s AND s.id IS NULL ORDER BY c.id LIMIT %d",
 				array_merge( [ $table, Schema::table( 'strings' ), self::STATUS_PENDING ], array_slice( $args, 0, -1 ), [ 'string', $batch ] )
 			),
+			// A trashed target or source keeps its rows (a restore needs them): only a missing post row counts.
 			$this->wpdb->prepare(
-				"SELECT c.id FROM %i c LEFT JOIN %i p ON p.ID = c.object_id AND p.post_status <> 'trash' WHERE c.status = %s AND c.decided_at IS NULL{$range} AND c.object_type = %s AND p.ID IS NULL ORDER BY c.id LIMIT %d",
+				"SELECT c.id FROM %i c LEFT JOIN %i p ON p.ID = c.object_id WHERE c.status = %s AND c.decided_at IS NULL{$range} AND c.object_type = %s AND p.ID IS NULL ORDER BY c.id LIMIT %d",
 				array_merge( [ $table, $this->wpdb->posts, self::STATUS_PENDING ], array_slice( $args, 0, -1 ), [ 'post', $batch ] )
 			),
-			// A trashed target counts as gone above; a trashed source keeps its rows until it is
-			// deleted, so only a missing source row counts here.
 			$this->wpdb->prepare(
 				"SELECT c.id FROM %i c LEFT JOIN %i p ON p.ID = c.source_id WHERE c.status = %s AND c.decided_at IS NULL{$range} AND c.object_type = %s AND p.ID IS NULL ORDER BY c.id LIMIT %d",
 				array_merge( [ $table, $this->wpdb->posts, self::STATUS_PENDING ], array_slice( $args, 0, -1 ), [ 'post', $batch ] )
@@ -1358,6 +1454,34 @@ final class PendingChangeRepository {
 		// phpcs:enable WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, PluginCheck.Security.DirectDB.UnescapedDBParameter, WordPress.DB.PreparedSQL.NotPrepared
 
 		return '' === $this->wpdb->last_error ? null !== $found : null;
+	}
+
+	/**
+	 * Close the pending post rows proposed for a translation being deleted, named by its id (KEY target).
+	 *
+	 * @param int $post_id Translation post id.
+	 * @return int Rows closed.
+	 */
+	public function close_pending_for_target( int $post_id ): int {
+		if ( $post_id <= 0 ) {
+			return 0;
+		}
+
+		// phpcs:disable WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, PluginCheck.Security.DirectDB.UnescapedDBParameter, WordPress.DB.PreparedSQL.NotPrepared
+		$result = $this->run(
+			$this->wpdb->prepare(
+				"UPDATE %i SET status = %s, reason = 'target_gone', payload = '', decided_at = %s, decided_by = 0 WHERE object_type = %s AND object_id = %d AND status = %s",
+				$this->table(),
+				self::STATUS_SUPERSEDED,
+				self::now(),
+				'post',
+				$post_id,
+				self::STATUS_PENDING
+			)
+		);
+		// phpcs:enable WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, PluginCheck.Security.DirectDB.UnescapedDBParameter, WordPress.DB.PreparedSQL.NotPrepared
+
+		return false === $result ? 0 : (int) $result;
 	}
 
 	/**

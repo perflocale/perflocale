@@ -24,6 +24,39 @@ final class AddonMigrationErrors {
 	public const OPTION = 'perflocale_addon_migration_errors';
 
 	/**
+	 * Record a boot failure; logged too when WP_DEBUG is on. The class and place, never the add-on's message (it can carry
+	 * data or credentials).
+	 *
+	 * @param string     $addon_id  Addon identifier.
+	 * @param int        $count     Consecutive failures.
+	 * @param int        $threshold Quarantine threshold.
+	 * @param \Throwable $e         The failure.
+	 * @return void
+	 */
+	public static function boot_failed( string $addon_id, int $count, int $threshold, \Throwable $e ): void {
+		$cause = \PerfLocale\Database\UpgradeRunner::describe( $e );
+
+		self::record( $addon_id, 'boot', $count, $cause );
+
+		if ( defined( 'WP_DEBUG' ) && WP_DEBUG ) {
+			error_log( sprintf( 'PerfLocale addon %s failed to boot (%d/%d): %s', $addon_id, $count, $threshold, $cause ) ); // phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log
+		}
+	}
+
+	/**
+	 * Log a perflocale/addon/activated listener that threw, when WP_DEBUG is on (not the add-on's failure: not recorded).
+	 *
+	 * @param string     $addon_id Addon identifier.
+	 * @param \Throwable $e        The failure.
+	 * @return void
+	 */
+	public static function listener_failed( string $addon_id, \Throwable $e ): void {
+		if ( defined( 'WP_DEBUG' ) && WP_DEBUG ) {
+			error_log( sprintf( 'PerfLocale: a perflocale/addon/activated listener for %s failed: %s', $addon_id, \PerfLocale\Database\UpgradeRunner::describe( $e ) ) ); // phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log
+		}
+	}
+
+	/**
 	 * Record an error.
 	 *
 	 * @param string     $addon_id Addon identifier.

@@ -51,6 +51,17 @@ final class ObjectPermission {
 	}
 
 	/**
+	 * Core's read_post and the host's answer, both: the host can refuse but not grant, as edit_narrowed().
+	 *
+	 * @since 1.0.8.1
+	 * @param int $post_id Post ID.
+	 * @return bool
+	 */
+	public static function read_narrowed( int $post_id ): bool {
+		return current_user_can( 'read_post', $post_id ) && self::host_answer( true, 'read', $post_id );
+	}
+
+	/**
 	 * The perflocale/object/user_can answer for the current user, given core's.
 	 *
 	 * @param bool   $can     Core's answer.

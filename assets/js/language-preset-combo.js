@@ -21,6 +21,9 @@
 ( function () {
 	'use strict';
 
+	// The slug this script last filled (a preset or the locale map); '' after the user types one.
+	var generatedSlug = '';
+
 	function init() {
 		var combo = document.querySelector( '[data-perflocale-combo]' );
 		if ( ! combo ) {
@@ -208,7 +211,7 @@
 		}
 
 		function selectPayload( p ) {
-			if ( fields.slug )   fields.slug.value   = p.slug;
+			if ( fields.slug )   fields.slug.value   = generatedSlug = p.slug;
 			if ( fields.locale ) fields.locale.value = p.rawLocale;
 			if ( fields.name )   fields.name.value   = p.rawName;
 			if ( fields.native ) fields.native.value = p.rawNative;
@@ -307,9 +310,41 @@
 		applyFilter( '' );
 	}
 
-	if ( document.readyState === 'loading' ) {
-		document.addEventListener( 'DOMContentLoaded', init );
-	} else {
+	// A typed locale fills the slug the server derived for it (data-perflocale-slug-map), while the slug is empty or
+	// still the last value filled here; a locale without one clears that filled slug. A typed slug is never replaced.
+	function initSlugFromLocale() {
+		var locale = document.getElementById( 'perflocale-locale' );
+		var slug   = document.getElementById( 'perflocale-slug' );
+		if ( ! locale || ! slug || ! locale.hasAttribute( 'data-perflocale-slug-map' ) ) {
+			return;
+		}
+		var map = {};
+		try {
+			map = JSON.parse( locale.getAttribute( 'data-perflocale-slug-map' ) ) || {};
+		} catch ( e ) {
+			return;
+		}
+		function fill() {
+			var derived = Object.prototype.hasOwnProperty.call( map, locale.value.trim() ) ? map[ locale.value.trim() ] : '';
+			var ours    = slug.value === '' || ( generatedSlug !== '' && slug.value === generatedSlug );
+			if ( ours && slug.value !== derived ) {
+				slug.value    = derived;
+				generatedSlug = derived;
+				slug.dispatchEvent( new Event( 'input', { bubbles: true } ) );
+			}
+		}
+		locale.addEventListener( 'change', fill );
+		locale.addEventListener( 'input', fill );
+	}
+
+	function boot() {
 		init();
+		initSlugFromLocale();
+	}
+
+	if ( document.readyState === 'loading' ) {
+		document.addEventListener( 'DOMContentLoaded', boot );
+	} else {
+		boot();
 	}
 } )();

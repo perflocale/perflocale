@@ -866,6 +866,55 @@ final class Keys {
 	}
 
 	/**
+	 * A unit's text identity for "did the person's text survive": the Matcher's identity plus its shown text with every
+	 * whitespace character (theme CSS may keep any). Escaped "&lt;b&gt;" and a <b> tag differ, attribute quoting does not.
+	 *
+	 * @param Unit $unit Unit.
+	 * @return string
+	 */
+	public static function same( Unit $unit ): string {
+		return $unit->key . "\0" . self::exact_unit( $unit ) . "\0" . self::shown( $unit );
+	}
+
+	/**
+	 * A unit's text as shown, whitespace kept and U+00A0 distinct: entities decoded, tags removed from html.
+	 *
+	 * @param Unit $unit Unit.
+	 * @return string
+	 */
+	private static function shown( Unit $unit ): string {
+		return self::entities( BlockAttributeSource::FORMAT_HTML === $unit->format ? (string) preg_replace( '/<[^>]*+>/', '', $unit->text ) : $unit->text );
+	}
+
+	/**
+	 * Entities decoded only (no whitespace change, U+00A0 kept).
+	 *
+	 * @param string $text Text.
+	 * @return string
+	 */
+	private static function entities( string $text ): string {
+		return html_entity_decode( $text, ENT_QUOTES | ENT_HTML5, 'UTF-8' );
+	}
+
+	/**
+	 * The byte-exact parts of a unit: its whole text for `<pre>`/`<textarea>` content or an EXACT_BLOCKS text range, else
+	 * Keys::exact() of its html; '' for text.
+	 *
+	 * @param Unit $unit Unit.
+	 * @return string
+	 */
+	public static function exact_unit( Unit $unit ): string {
+		$whole = in_array( $unit->tag, [ 'pre', 'textarea' ], true )
+			|| ( Unit::KIND_RANGE === $unit->kind && null !== $unit->node && in_array( (string) $unit->node->name, self::EXACT_BLOCKS, true ) );
+
+		if ( $whole ) {
+			return "whole\0" . $unit->text;
+		}
+
+		return BlockAttributeSource::FORMAT_HTML === $unit->format ? self::exact( $unit->text ) : '';
+	}
+
+	/**
 	 * Entities decoded, U+00A0 a space: on invalid UTF-8 the collapse is ASCII-only, so this is what makes a no-break
 	 * space a space.
 	 *

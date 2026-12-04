@@ -14,38 +14,56 @@ if ( ! defined( 'ABSPATH' ) ) {
 }
 
 /**
- * Takes names out of `notoptions` instead of dropping the whole list, which
- * with a persistent object cache makes the blog's next request re-read every
- * absent option it touches.
+ * The plugin's only writer of WordPress's `notoptions` list.
+ *
+ * Without a persistent cache the list is request-local and is edited per name. With one it is never written (the cache
+ * has no compare-and-set, so a written copy can restore a stale entry): unlist() only deletes it.
  */
 final class NotOptions {
 
 	/**
-	 * Remove $names from `notoptions`, as add_option() does for its option.
+	 * Take $names out of `notoptions`. With a persistent cache: delete the list when the shared read lists one of them
+	 * or is not a list (unknown is not absent).
 	 *
-	 * Edits the shared copy (force read), never this request's possibly older
-	 * copy, so options another process created since stay unlisted.
-	 *
+	 * @since 1.0.8.1 Never writes the list with a persistent cache.
 	 * @param string[] $names Option names.
 	 * @return void
 	 */
 	public static function unlist( array $names ): void {
-		$names  = array_fill_keys( $names, true );
-		$shared = wp_cache_get( 'notoptions', 'options', true );
+		$names = array_fill_keys( $names, true );
 
-		if ( is_array( $shared ) ) {
-			if ( [] !== array_intersect_key( $shared, $names ) ) {
-				wp_cache_set( 'notoptions', array_diff_key( $shared, $names ), 'options' );
+		if ( ! wp_using_ext_object_cache() ) {
+			$list = wp_cache_get( 'notoptions', 'options', true );
+
+			if ( is_array( $list ) && [] !== array_intersect_key( $list, $names ) ) {
+				wp_cache_set( 'notoptions', array_diff_key( $list, $names ), 'options' );
 			}
 
 			return;
 		}
 
-		// No shared copy (evicted, cache down): a forced miss leaves this request's copy in place.
-		$local = wp_cache_get( 'notoptions', 'options' );
+		$shared = wp_cache_get( 'notoptions', 'options', true );
 
-		if ( is_array( $local ) && [] !== array_intersect_key( $local, $names ) ) {
+		if ( ! is_array( $shared ) || [] !== array_intersect_key( $shared, $names ) ) {
 			wp_cache_delete( 'notoptions', 'options' );
 		}
+	}
+
+	/**
+	 * Add $names to this request's `notoptions`, as delete_option() does; nothing with a persistent cache (core lists
+	 * them on its next miss).
+	 *
+	 * @since 1.0.8.1
+	 * @param string[] $names Option names.
+	 * @return void
+	 */
+	public static function list_local( array $names ): void {
+		if ( wp_using_ext_object_cache() ) {
+			return;
+		}
+
+		$list = wp_cache_get( 'notoptions', 'options' );
+
+		wp_cache_set( 'notoptions', array_fill_keys( $names, true ) + ( is_array( $list ) ? $list : [] ), 'options' );
 	}
 }

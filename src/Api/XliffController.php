@@ -184,12 +184,27 @@ final class XliffController extends RestController {
 			return $this->error( 'export_failed', $e->getMessage(), 500 );
 		}
 
-		return $this->success(
-			[
-				'xliff'    => $xliff,
-				'filename' => sprintf( 'perflocale_%s_%s_%s.xliff', $source_lang, $target_lang, gmdate( 'Ymd' ) ),
-			]
-		);
+		$data = [
+			'xliff'    => $xliff,
+			'filename' => sprintf( 'perflocale_%s_%s_%s.xliff', $source_lang, $target_lang, gmdate( 'Ymd' ) ),
+		];
+
+		// Content left out for a page builder: one sentence per builder, the posts listed.
+		$by_builder = [];
+
+		foreach ( $exporter->builder_skipped() as $pid => $builder ) {
+			$by_builder[ $builder ][] = $pid;
+		}
+
+		foreach ( $by_builder as $builder => $pids ) {
+			$data['warnings'][]        = XliffExporter::builder_note( $builder );
+			$data['builder_skipped'][] = [
+				'builder'  => $builder,
+				'post_ids' => $pids,
+			];
+		}
+
+		return $this->success( $data );
 	}
 
 	/**
@@ -249,14 +264,27 @@ final class XliffController extends RestController {
 			// A full staging quota (429) or a busy staging lock (503) is retried later; anything else is the server's.
 			$status = in_array( $e->getCode(), [ 429, 503 ], true ) ? (int) $e->getCode() : 500;
 
-			return $this->error( 'import_failed', $e->getMessage(), $status );
+			if ( 429 !== $status ) {
+				return $this->error( 'import_failed', $e->getMessage(), $status );
+			}
+
+			// A staged file is freed when its import ends: at the earliest when a running one's slice does.
+			$data = [
+				'status'      => 429,
+				'retry_after' => XliffImportJob::SLICE_SECONDS,
+			];
+
+			return self::paced( new \WP_Error( 'import_failed', $e->getMessage(), $data ) );
 		}
 
 		$queued = Dispatcher::enqueue( new XliffImportJob(), [ 'file' => $file ] );
 		$job_id = is_string( $queued['job_id'] ?? null ) ? $queued['job_id'] : '';
 
 		if ( 'async' !== $queued['mode'] || '' === $job_id ) {
-			XliffImportJob::discard( $file );
+			// A job row that may exist keeps its file (the staged file's own cleanup removes it a day later if none).
+			if ( empty( $queued['unconfirmed'] ) ) {
+				XliffImportJob::discard( $file );
+			}
 
 			return $this->error( 'import_failed', is_string( $queued['error'] ?? null ) ? $queued['error'] : '', 'denied' === $queued['mode'] ? 403 : 500 );
 		}

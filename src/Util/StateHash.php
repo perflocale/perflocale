@@ -70,6 +70,19 @@ final class StateHash {
 	}
 
 	/**
+	 * The keyed form: HMAC-sha256 of the framed values, 64 hex characters (in memory or a short stored mark).
+	 *
+	 * @since 1.0.8.1
+	 *
+	 * @param string $key       HMAC key.
+	 * @param string ...$values The values, in their fixed order.
+	 * @return string 64 characters.
+	 */
+	public static function keyed( string $key, string ...$values ): string {
+		return hash_hmac( 'sha256', self::frame( ...$values ), $key );
+	}
+
+	/**
 	 * The sha256 of frame( ...$values ), hashed frame by frame so a large value is never copied.
 	 *
 	 * @param array<int|string, string> $values The values, in their fixed order.

@@ -88,24 +88,7 @@ final class LanguageRepository implements RepositoryInterface {
 		}
 
 		// Inactive languages or a bootstrap miss: the per-id cache (admin dropdowns list every language).
-		// phpcs:disable WordPress.DB.PreparedSQL.NotPrepared, WordPress.DB.PreparedSQLPlaceholders, PluginCheck.Security.DirectDB.UnescapedDBParameter
-		$cached = $this->cache->get(
-			"language_{$id}",
-			// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
-			fn() => $this->wpdb->get_row(
-				$this->wpdb->prepare(
-					'SELECT * FROM %i WHERE id = %d',
-					$this->table(),
-					$id
-				)
-			),
-			DAY_IN_SECONDS,
-			'perflocale_langs'
-		);
-		// phpcs:enable WordPress.DB.PreparedSQL.NotPrepared, WordPress.DB.PreparedSQLPlaceholders, PluginCheck.Security.DirectDB.UnescapedDBParameter
-
-		// A non-object payload from a corrupted persistent cache is a miss (see find_by_slug()).
-		return is_object( $cached ) ? $cached : null;
+		return $this->find_row( "language_{$id}", 'SELECT * FROM %i WHERE id = %d', $id );
 	}
 
 	/**
@@ -139,25 +122,7 @@ final class LanguageRepository implements RepositoryInterface {
 			}
 		}
 
-		// phpcs:disable WordPress.DB.PreparedSQL.NotPrepared, WordPress.DB.PreparedSQLPlaceholders, PluginCheck.Security.DirectDB.UnescapedDBParameter
-
-		$cached = $this->cache->get(
-			"language_slug_{$slug}",
-			// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
-			fn() => $this->wpdb->get_row(
-				$this->wpdb->prepare(
-					'SELECT * FROM %i WHERE slug = %s',
-					$this->table(),
-					$slug
-				)
-			),
-			DAY_IN_SECONDS,
-			'perflocale_langs'
-		);
-		// phpcs:enable WordPress.DB.PreparedSQL.NotPrepared, WordPress.DB.PreparedSQLPlaceholders, PluginCheck.Security.DirectDB.UnescapedDBParameter
-
-		// A non-object cached payload is corruption: null now, replaced on the next rename or language change.
-		return is_object( $cached ) ? $cached : null;
+		return $this->find_row( "language_slug_{$slug}", 'SELECT * FROM %i WHERE slug = %s', $slug );
 	}
 
 	/**
@@ -176,24 +141,31 @@ final class LanguageRepository implements RepositoryInterface {
 			}
 		}
 
-		// phpcs:disable WordPress.DB.PreparedSQL.NotPrepared, WordPress.DB.PreparedSQLPlaceholders, PluginCheck.Security.DirectDB.UnescapedDBParameter
+		return $this->find_row( "language_locale_{$locale}", 'SELECT * FROM %i WHERE locale = %s', $locale );
+	}
 
+	/**
+	 * One language row by a column, cached for a day; a failed read (no table, a lost connection) is never stored.
+	 *
+	 * @param string         $key   Cache key.
+	 * @param literal-string $sql   `SELECT * FROM %i WHERE <column> = %d|%s`.
+	 * @param int|string     $value The column's value.
+	 * @return object|null
+	 */
+	private function find_row( string $key, string $sql, int|string $value ): ?object {
 		$cached = $this->cache->get(
-			"language_locale_{$locale}",
-			// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
-			fn() => $this->wpdb->get_row(
-				$this->wpdb->prepare(
-					'SELECT * FROM %i WHERE locale = %s',
-					$this->table(),
-					$locale
-				)
-			),
+			$key,
+			function () use ( $sql, $value ) {
+				// phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared, WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, PluginCheck.Security.DirectDB.UnescapedDBParameter -- $sql is one of the literals above.
+				$row = $this->wpdb->get_row( $this->wpdb->prepare( $sql, $this->table(), $value ) );
+
+				return '' === $this->wpdb->last_error ? $row : CacheManager::SKIP_STORE;
+			},
 			DAY_IN_SECONDS,
 			'perflocale_langs'
 		);
-		// phpcs:enable WordPress.DB.PreparedSQL.NotPrepared, WordPress.DB.PreparedSQLPlaceholders, PluginCheck.Security.DirectDB.UnescapedDBParameter
 
-		// A non-object cached payload is a miss (see find_by_slug()).
+		// A non-object payload (a miss, or corruption from an older serialiser in a persistent cache) is null.
 		return is_object( $cached ) ? $cached : null;
 	}
 
@@ -204,11 +176,15 @@ final class LanguageRepository implements RepositoryInterface {
 	 * @return array{active: array<int, object>, default: ?object, slug_map: array<string, object>}
 	 */
 	private function get_bootstrap(): array {
-		$had_db_error = false;
+		$empty = [
+			'active'   => [],
+			'default'  => null,
+			'slug_map' => [],
+		];
 
 		$result = $this->cache->get(
 			'bootstrap',
-			function () use ( &$had_db_error ): array {
+			function () use ( $empty ) {
 				// phpcs:disable WordPress.DB.PreparedSQL.NotPrepared, WordPress.DB.PreparedSQL.InterpolatedNotPrepared, PluginCheck.Security.DirectDB.UnescapedDBParameter, WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
 
 				// Probe the table first: wp_initialize_site fires switch_blog before activation runs on a new blog.
@@ -217,23 +193,21 @@ final class LanguageRepository implements RepositoryInterface {
 					$this->wpdb->prepare( 'SHOW TABLES LIKE %s', $table_escaped )
 				);
 
-				// A failed probe (deadlock, "server gone away") also answers '': flag it so the empty bootstrap is not cached.
-				if ( $this->wpdb->last_error !== '' ) {
-					$had_db_error = true;
-				}
-
+				// No table (a blog without PerfLocale): kept for this request only, or that blog reads no language for a day
+				// after activation. A failed probe (deadlock, "server gone away") also answers '': not even that.
 				if ( $exists === '' ) {
-					return [
-						'active'   => [],
-						'default'  => null,
-						'slug_map' => [],
-					];
+					if ( $this->wpdb->last_error === '' ) {
+						$this->cache->set_static( 'bootstrap', $empty, 'perflocale_langs' );
+					}
+
+					return CacheManager::SKIP_STORE;
 				}
 
-				// One SELECT of the active languages for all three parts.
+				// One SELECT of the active languages for all three parts. slug and locale named: a lost column is an error
+				// (a failed read), never rows without it.
 				$rows = $this->wpdb->get_results(
 					$this->wpdb->prepare(
-						'SELECT * FROM %i WHERE is_active = 1 ORDER BY sort_order ASC, id ASC',
+						'SELECT *, slug, locale FROM %i WHERE is_active = 1 ORDER BY sort_order ASC, id ASC',
 						$this->table()
 					)
 				);
@@ -242,7 +216,7 @@ final class LanguageRepository implements RepositoryInterface {
 				// A query error is never cached, only a successful empty table; last_error decides (get_results() returns null or
 				// [] on error by driver).
 				if ( $this->wpdb->last_error !== '' ) {
-					$had_db_error = true;
+					return CacheManager::SKIP_STORE;
 				}
 
 				$rows = is_array( $rows ) ? $rows : [];
@@ -270,13 +244,8 @@ final class LanguageRepository implements RepositoryInterface {
 			'perflocale_langs'
 		);
 
-		// A cold-load error would persist an empty bootstrap for a day and make the site monolingual: drop it so the next
-		// request retries. A real empty table stays cached; nothing is announced (no data changed).
-		if ( $had_db_error ) {
-			$this->cache->evict( 'bootstrap', 'perflocale_langs' );
-		}
-
-		return $result;
+		// null: the loader stored nothing (SKIP_STORE).
+		return $result ?? $empty;
 	}
 
 	/**

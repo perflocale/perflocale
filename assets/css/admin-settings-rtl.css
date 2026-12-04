@@ -697,28 +697,22 @@
 	color: #50575e;
 }
 
-/* URL Bases: the old addresses "Stop these redirects" ends. */
+/* URL Bases: the folded list "Old addresses that still redirect"; its title reads like the tab's other headings. */
+.perflocale-ub-kept-list > summary {
+	margin: 1em 0;
+	font-size: 1.3em;
+	font-weight: 600;
+	color: #1d2327;
+	cursor: pointer;
+}
+
 .perflocale-ub-kept {
-	max-width: 760px;
+	max-width: 860px;
 	margin-bottom: 8px;
 }
 
-/* Select All in the header sits like the row checkboxes: core pads a header th check cell otherwise. */
-.perflocale-ub-kept > thead > tr > .check-column,
-.perflocale-ub-kept > tbody > tr > .check-column {
-	padding: 11px 3px 0 0;
-	vertical-align: top;
-}
-
-.perflocale-ub-kept .check-column input[type="checkbox"] {
-	margin: 0 8px 0 0;
-	vertical-align: text-top;
-}
-
-/* The header's label stays screen-reader only: core sizes check-column labels to cover the cell. */
-.perflocale-ub-kept .perflocale-ub-forget-all label {
-	width: 1px;
-	height: 1px;
+.perflocale-ub-kept .perflocale-ub-kept-action {
+	white-space: nowrap;
 }
 
 /* Positioned, or the absolutely placed screen-reader labels escape the scroll and widen the page. */
@@ -732,6 +726,51 @@
 	max-width: 100%;
 	min-width: 8em;
 	width: 100%;
+}
+
+/* URL Bases: while a field is empty its suggestion shows in the normal text colour on a light blue tint, with a "Suggested" label. */
+.perflocale-ub-table .perflocale-ub-suggested:placeholder-shown {
+	background-color: #f0f6fc;
+	border-color: #72aee6;
+}
+
+/* WP's focus border, which the rule above would otherwise outrank. */
+.perflocale-ub-table .perflocale-ub-suggested:placeholder-shown:focus {
+	border-color: #2271b1;
+}
+
+.perflocale-ub-table .perflocale-ub-suggested::placeholder {
+	color: #2c3338;
+	opacity: 1;
+}
+
+.perflocale-ub-suggest-mark {
+	display: none;
+	margin-top: 2px;
+	font-size: 12px;
+	font-weight: 600;
+	color: #2271b1;
+}
+
+.perflocale-ub-suggested:placeholder-shown + .perflocale-ub-suggest-mark {
+	display: block;
+}
+
+/* URL Bases: the Fill in suggestions button with its help text beside it; the text wraps under it on narrow screens. */
+.perflocale-ub-fill-row {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: center;
+	gap: 4px 12px;
+}
+
+/* URL Bases: "no <plugin> language pack" under a language's column name. */
+.perflocale-ub-nopack {
+	display: block;
+	font-size: 11px;
+	font-weight: 400;
+	color: #646970;
+	cursor: help;
 }
 
 /* Settings > Translation: the note beside Generate Missing Translations. */

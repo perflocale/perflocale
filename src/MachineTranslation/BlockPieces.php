@@ -612,15 +612,14 @@ final class BlockPieces {
 		}
 
 		foreach ( BlockStructureGuard::delimiters( $source ) ?? [] as $i => $t ) {
-			if ( 'end' === $t['kind'] || ! $t['attrs'] ) {
+			if ( 'end' === $t['kind'] || ! $t['attrs'] || null === $t['json'] ) {
 				continue;
 			}
 
-			$text  = substr( $source, $t['start'], $t['end'] - $t['start'] );
-			$open  = (int) strpos( $text, '{' );
-			$attrs = json_decode( substr( $text, $open, (int) strrpos( $text, '}' ) - $open + 1 ), true, 64 );
+			// As BlockDelimiterMask: only attributes the raw JSON decodes to exactly as core does.
+			$attrs = json_decode( substr( $source, $t['json'][0], $t['json'][1] - $t['json'][0] ), true, 64 );
 
-			if ( is_array( $attrs ) ) {
+			if ( is_array( $attrs ) && $attrs === $t['decoded'] ) {
 				$this->attrs[ $i ] = $attrs;
 			}
 		}

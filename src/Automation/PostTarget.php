@@ -944,6 +944,32 @@ final class PostTarget {
 	}
 
 	/**
+	 * Prime the meta of posts from the database; false when the read failed (their cache is dropped again).
+	 *
+	 * @param array<int, int> $ids Post ids.
+	 * @return bool
+	 */
+	public static function meta_primed( array $ids ): bool {
+		global $wpdb;
+
+		foreach ( $ids as $id ) {
+			wp_cache_delete( $id, 'post_meta' );
+		}
+
+		update_meta_cache( 'post', $ids );
+
+		if ( $wpdb instanceof \wpdb && '' !== $wpdb->last_error ) {
+			foreach ( $ids as $id ) {
+				wp_cache_delete( $id, 'post_meta' );
+			}
+
+			return false;
+		}
+
+		return true;
+	}
+
+	/**
 	 * Each listed key's value: the string of one string row, else null (no row, several rows or non-string: no unit).
 	 *
 	 * @param int                $post_id Post id.

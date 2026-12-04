@@ -247,6 +247,7 @@ final class TranslationsPanel {
 				'slug'            => (string) $lang->slug,
 				'badge'           => \PerfLocale\Helper::format_locale_as_bcp47( (string) $lang->slug ),
 				'native_name'     => (string) ( $lang->native_name ?: $lang->name ),
+				'label'           => LanguageLabel::get( $lang ),
 				'is_current'      => $is_current,
 				'has_translation' => $has_translation,
 				// Kept for `perflocale/panel/rows` listeners; always false: a hidden sibling's row is a missing one.
@@ -308,7 +309,7 @@ final class TranslationsPanel {
 		$html  = '<li class="' . esc_attr( $row_class ) . '">';
 		$html .= '<span class="perflocale-mb-left">';
 		$html .= '<span class="perflocale-mb-badge">' . esc_html( (string) ( $row['badge'] ?? '' ) ) . '</span>';
-		$html .= '<span class="perflocale-mb-native">' . esc_html( (string) ( $row['native_name'] ?? '' ) ) . '</span>';
+		$html .= '<span class="perflocale-mb-native">' . esc_html( (string) ( $row['label'] ?? $row['native_name'] ?? '' ) ) . '</span>';
 		$html .= '</span>';
 
 		$resync_url = self::row_text( $row, 'resync_url' );

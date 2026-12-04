@@ -16,7 +16,7 @@ if ( ! defined( 'ABSPATH' ) ) {
 }
 
 /**
- * Renders the Addons management page with categories and status detection.
+ * Renders the Integrations page (the add-on list) with categories and status detection.
  */
 final class AddonsPage {
 
@@ -32,7 +32,7 @@ final class AddonsPage {
 				'description'  => __( 'Translate content using DeepL, Google Translate, Microsoft Translator, or LibreTranslate. Includes auto-translate on publish/create, bulk translation and monthly usage limits. Disabled by default.', 'perflocale' ),
 				'category'     => 'feature',
 				'icon'         => 'dashicons-translation',
-				'requires'     => __( 'Enable and configure in Settings > Addons > Machine Translation', 'perflocale' ),
+				'requires'     => __( 'Enable and configure in Settings > Integrations > Machine Translation', 'perflocale' ),
 				'settings_tab' => 'machine-translation',
 				'check'        => fn() => (bool) \PerfLocale\Plugin::get_instance()->get( 'settings' )->mt_enabled(),
 			],
@@ -237,7 +237,7 @@ final class AddonsPage {
 		 * Filter the addon registry so external plugins can add their card.
 		 *
 		 * Each entry must have: name, description, category, icon, requires, check (callable returning bool).
-		 * Optional: settings_tab (slug for Settings > Addons subtab), plugin_file, theme_slug.
+		 * Optional: settings_tab (slug for Settings > Integrations subtab), plugin_file, theme_slug.
 		 *
 		 * @param array<string, array<string, mixed>> $addons Addon definitions.
 		 */
@@ -286,6 +286,12 @@ final class AddonsPage {
 			case 'unchanged':
 				/* translators: %s: add-on name */
 				return sprintf( __( 'Settings for %s not saved: a filter on the option perflocale_addon_settings kept the stored values. Check the plugins that filter it, then save again.', 'perflocale' ), $name );
+			case 'unreadable':
+				/* translators: %s: add-on name */
+				return sprintf( __( 'Settings for %s not saved: the stored add-on settings could not be read, so nothing was saved. Reload the page, then save again.', 'perflocale' ), $name );
+			case 'changed':
+				/* translators: %s: add-on name */
+				return sprintf( __( 'Settings for %s not saved: they were changed after this page was opened. This page now shows the current values. Check them, then save again.', 'perflocale' ), $name );
 		}
 
 		/* translators: %s: add-on name */
@@ -304,7 +310,52 @@ final class AddonsPage {
 	}
 
 	/**
-	 * Render the addons page.
+	 * Search folding, the same as fold() in addons-search.js: lowercase per code point, every sigma as σ, space, tab and
+	 * line-break runs as one space, trimmed.
+	 *
+	 * @param string $text Text.
+	 * @return string
+	 */
+	public static function search_fold( string $text ): string {
+		return trim( (string) preg_replace( '/[\t\n\r ]+/', ' ', strtr( \PerfLocale\Util\Utf8::lower( $text ), [ "\u{3C2}" => "\u{3C3}" ] ) ), ' ' );
+	}
+
+	/**
+	 * Whether the folded term is a plain substring of one of the folded texts (a term never spans two texts).
+	 *
+	 * @param string       $search Term; '' matches everything.
+	 * @param list<string> $texts  Name, description and category.
+	 * @return bool
+	 */
+	public static function search_matches( string $search, array $texts ): bool {
+		$search = self::search_fold( $search );
+
+		if ( '' === $search ) {
+			return true;
+		}
+
+		foreach ( $texts as $text ) {
+			if ( str_contains( self::search_fold( $text ), $search ) ) {
+				return true;
+			}
+		}
+
+		return false;
+	}
+
+	/**
+	 * "3 integrations shown", for the search's live line.
+	 *
+	 * @param int $count Cards shown.
+	 * @return string
+	 */
+	public static function shown_text( int $count ): string {
+		/* translators: %d: number of integrations shown */
+		return sprintf( _n( '%d integration shown', '%d integrations shown', $count, 'perflocale' ), $count );
+	}
+
+	/**
+	 * Render the Integrations page.
 	 *
 	 * @return void
 	 */
@@ -356,13 +407,17 @@ final class AddonsPage {
 		// phpcs:disable WordPress.Security.NonceVerification.Recommended
 		$active_cat    = isset( $_GET['category'] ) ? sanitize_key( $_GET['category'] ) : 'all';
 		$status_filter = isset( $_GET['status'] ) ? sanitize_key( $_GET['status'] ) : 'all';
+		// The no-JS search; the page's own capability, as the menu checks it.
+		$search = isset( $_GET['s'] ) && is_string( $_GET['s'] ) && current_user_can( 'perflocale_manage_addons' )
+			? mb_substr( trim( sanitize_text_field( wp_unslash( $_GET['s'] ) ) ), 0, 100 )
+			: '';
 		// phpcs:enable WordPress.Security.NonceVerification.Recommended
 
 		if ( ! isset( $categories[ $active_cat ] ) ) {
 			$active_cat = 'all';
 		}
 
-		if ( ! in_array( $status_filter, [ 'all', 'active', 'inactive', 'installed', 'not_installed' ], true ) ) {
+		if ( ! in_array( $status_filter, [ 'all', 'active', 'inactive' ], true ) ) {
 			$status_filter = 'all';
 		}
 
@@ -372,10 +427,7 @@ final class AddonsPage {
 		// Status per addon: active, disabled (operator off), blocked (host present, registry did not
 		// boot it), installed (host on disk, not booted) or not_installed. Disabled wins over a loaded
 		// host; only a filter-booted addon reads active despite the list.
-		$addon_statuses  = [];
-		$active_count    = 0;
-		$disabled_count  = 0;
-		$installed_count = 0;
+		$addon_statuses = [];
 
 		foreach ( $addons as $addon_id => $addon ) {
 			// The operator's Disable beats host detection.
@@ -389,13 +441,11 @@ final class AddonsPage {
 			// while its switch still shows the stored choice.
 			if ( $is_disabled && $registry instanceof \PerfLocale\Addon\AddonRegistry && $registry->is_booted( $addon_id ) ) {
 				$addon_statuses[ $addon_id ] = 'active';
-				++$active_count;
 				continue;
 			}
 
 			if ( $is_disabled ) {
 				$addon_statuses[ $addon_id ] = 'disabled';
-				++$disabled_count;
 				continue;
 			}
 
@@ -403,7 +453,7 @@ final class AddonsPage {
 			$is_active = is_callable( $check ) ? (bool) $check() : false;
 
 			// `check()` only finds the host plugin: a quarantined, version-gated, incompatible or
-			// filtered-off addon never badges Active and counts as installed.
+			// filtered-off addon never badges Active.
 			if (
 				in_array( $addon_id, (array) $quarantined_ids, true )
 				|| isset( $version_mismatches[ $addon_id ] )
@@ -411,20 +461,17 @@ final class AddonsPage {
 				|| isset( $filter_off_ids[ $addon_id ] )
 			) {
 				$addon_statuses[ $addon_id ] = 'blocked';
-				++$installed_count;
 				continue;
 			}
 
 			if ( $is_active ) {
 				$addon_statuses[ $addon_id ] = 'active';
-				++$active_count;
 				continue;
 			}
 
 			// Built-in feature with its flag off.
 			if ( $is_builtin ) {
 				$addon_statuses[ $addon_id ] = 'disabled';
-				++$disabled_count;
 				continue;
 			}
 
@@ -445,17 +492,14 @@ final class AddonsPage {
 
 			if ( $is_installed ) {
 				$addon_statuses[ $addon_id ] = 'installed';
-				++$installed_count;
 			} else {
 				$addon_statuses[ $addon_id ] = 'not_installed';
 			}
 		}
 
-		$not_installed_count = count( $addons ) - $active_count - $disabled_count - $installed_count;
-
 		?>
 		<div class="wrap perflocale-dashboard">
-			<h1 class="wp-heading-inline"><?php echo esc_html__( 'Addons', 'perflocale' ); ?></h1>
+			<h1 class="wp-heading-inline"><?php echo esc_html__( 'Integrations', 'perflocale' ); ?></h1>
 			<hr class="wp-header-end">
 
 			<?php
@@ -549,101 +593,84 @@ final class AddonsPage {
 
 			<?php \PerfLocale\Admin\PluginNav::render(); ?>
 
-			<!-- Summary -->
-			<div class="perflocale-dash-stats" style="grid-template-columns: repeat(3, 1fr); margin-top: 20px;">
-				<div class="perflocale-dash-stat">
-					<span class="perflocale-dash-stat__number"><?php echo esc_html( (string) count( $addons ) ); ?></span>
-					<span class="perflocale-dash-stat__label"><?php echo esc_html__( 'Available', 'perflocale' ); ?></span>
-				</div>
-				<div class="perflocale-dash-stat">
-					<span class="perflocale-dash-stat__number" style="color: var(--perflocale-green-text);"><?php echo esc_html( (string) $active_count ); ?></span>
-					<span class="perflocale-dash-stat__label"><?php echo esc_html__( 'Active', 'perflocale' ); ?></span>
-				</div>
-				<div class="perflocale-dash-stat">
-					<span class="perflocale-dash-stat__number" style="color: var(--perflocale-gray-text);"><?php echo esc_html( (string) ( count( $addons ) - $active_count ) ); ?></span>
-					<span class="perflocale-dash-stat__label"><?php echo esc_html__( 'Inactive', 'perflocale' ); ?></span>
-				</div>
-			</div>
-
 			<p class="description" style="margin-bottom: 6px;">
-				<?php echo esc_html__( 'Addons activate automatically when their required plugin or theme is detected. No manual installation needed.', 'perflocale' ); ?>
+				<?php echo esc_html__( 'Integrations activate automatically when their required plugin or theme is detected. No manual installation needed.', 'perflocale' ); ?>
 			</p>
 
-			<!--
-				Category & Status Tabs.
+			<?php
+			// Status links and search above the category tabs, as on the Plugins screen; both filters combine, and the
+			// status counts follow the category as the category counts follow the status.
+			$cat_total    = 0;
+			$cat_active   = 0;
 
-				Two elements, on purpose. The OUTER div is the horizontal
-				scroller; the INNER div is the tab strip and carries the 2px
-				baseline that the selected tab's underline merges into. Putting
-				both jobs on one element cannot work: a visible scrollbar is
-				laid out inside the scroll container, so it would sit between
-				the tabs and their own baseline and break the join the design is
-				built on. Split this way the order is tabs -> baseline ->
-				scrollbar, which is what a scrolling tab strip should look like.
+			foreach ( $addons as $count_id => $addon ) {
+				if ( 'all' === $active_cat || $addon['category'] === $active_cat ) {
+					++$cat_total;
+					$cat_active += 'active' === ( $addon_statuses[ $count_id ] ?? '' ) ? 1 : 0;
+				}
+			}
+
+			$status_links = [
+				'all'      => [ __( 'All', 'perflocale' ), $cat_total ],
+				'active'   => [ __( 'Active', 'perflocale' ), $cat_active ],
+				'inactive' => [ __( 'Inactive', 'perflocale' ), $cat_total - $cat_active ],
+			];
+			$keep_args    = static function ( array $args ) use ( $search ): array {
+				$args = array_filter( $args, static fn( $v ) => 'all' !== $v );
+				return [ 'page' => 'perflocale-integrations' ] + $args + ( '' !== $search ? [ 's' => $search ] : [] );
+			};
+			$shows_status = static fn( string $status ): bool => 'all' === $status_filter || ( 'active' === $status_filter ) === ( 'active' === $status );
+			?>
+			<form method="get" class="perflocale-addons-filters">
+				<input type="hidden" name="page" value="perflocale-integrations">
+				<?php if ( 'all' !== $status_filter ) : ?>
+					<input type="hidden" name="status" value="<?php echo esc_attr( $status_filter ); ?>">
+				<?php endif; ?>
+				<?php if ( 'all' !== $active_cat ) : ?>
+					<input type="hidden" name="category" value="<?php echo esc_attr( $active_cat ); ?>">
+				<?php endif; ?>
+				<ul class="subsubsub">
+					<?php
+					$last = array_key_last( $status_links );
+					foreach ( $status_links as $status_key => [ $status_text, $status_count ] ) :
+						$is_current = $status_key === $status_filter;
+						?>
+						<li class="<?php echo esc_attr( $status_key ); ?>"><a href="<?php echo esc_url( add_query_arg( $keep_args( [ 'status' => $status_key, 'category' => $active_cat ] ), admin_url( 'admin.php' ) ) ); ?>"<?php echo $is_current ? ' class="current" aria-current="page"' : ''; ?>><?php echo esc_html( $status_text ); ?> <span class="count">(<?php echo esc_html( (string) $status_count ); ?>)</span></a><?php echo $status_key !== $last ? ' |' : ''; ?></li>
+					<?php endforeach; ?>
+				</ul>
+				<p class="search-box">
+					<label class="screen-reader-text" for="perflocale-addons-search-input"><?php echo esc_html__( 'Search integrations', 'perflocale' ); ?></label>
+					<input type="search" id="perflocale-addons-search-input" name="s" maxlength="100" value="<?php echo esc_attr( $search ); ?>">
+					<input type="submit" id="search-submit" class="button" value="<?php echo esc_attr__( 'Search Integrations', 'perflocale' ); ?>">
+				</p>
+			</form>
+
+			<!--
+				Category tabs. The OUTER div is the horizontal scroller; the INNER div is the tab strip and carries the
+				2px baseline the selected tab's underline merges into, so the scrollbar sits below that baseline.
 			-->
 			<div class="perflocale-addons-tabs-wrap">
 			<div class="perflocale-addons-tabs-scroll">
 			<div class="perflocale-addons-tabs">
 				<?php
-				// Category tabs - clicking a category clears the active filter.
+				// Category tabs keep the status; their counts follow it.
 				foreach ( $categories as $cat_key => $cat_label ) :
-					$url        = add_query_arg(
-						[
-							'page'     => 'perflocale-addons',
-							'category' => $cat_key,
-						],
-						admin_url( 'admin.php' )
-					);
-					$is_current = ( $cat_key === $active_cat && ! in_array( $status_filter, [ 'active', 'inactive' ], true ) );
+					$url        = add_query_arg( $keep_args( [ 'status' => $status_filter, 'category' => $cat_key ] ), admin_url( 'admin.php' ) );
+					$is_current = $cat_key === $active_cat;
 
 					$count = 0;
 
-					if ( $cat_key === 'all' ) {
-						$count = count( $addons );
-					} else {
-						foreach ( $addons as $addon ) {
-							if ( $addon['category'] === $cat_key ) {
-								++$count;
-							}
+					foreach ( $addons as $count_id => $addon ) {
+						if ( ( 'all' === $cat_key || $addon['category'] === $cat_key ) && $shows_status( $addon_statuses[ $count_id ] ?? 'not_installed' ) ) {
+							++$count;
 						}
 					}
 					?>
-					<a href="<?php echo esc_url( $url ); ?>" class="perflocale-addons-tab<?php echo $is_current ? ' perflocale-addons-tab--active' : ''; ?>">
+					<a href="<?php echo esc_url( $url ); ?>" class="perflocale-addons-tab<?php echo $is_current ? ' perflocale-addons-tab--active' : ''; ?>"<?php echo $is_current ? ' aria-current="page"' : ''; ?>>
 						<?php echo esc_html( $cat_label ); ?>
 						<span class="perflocale-addons-tab__count"><?php echo esc_html( (string) $count ); ?></span>
 					</a>
 				<?php endforeach; ?>
-
-				<?php
-				// "Active" tab - shows only active addons across all categories.
-				$active_url = add_query_arg(
-					[
-						'page'   => 'perflocale-addons',
-						'status' => 'active',
-					],
-					admin_url( 'admin.php' )
-				);
-				?>
-				<a href="<?php echo esc_url( $active_url ); ?>" class="perflocale-addons-tab<?php echo $status_filter === 'active' ? ' perflocale-addons-tab--active' : ''; ?>">
-					<?php echo esc_html__( 'Active', 'perflocale' ); ?>
-					<span class="perflocale-addons-tab__count"><?php echo esc_html( (string) $active_count ); ?></span>
-				</a>
-
-				<?php
-				// "Inactive" tab - everything not booted, whatever the reason; each card's badge names it.
-				$inactive_count = count( $addons ) - $active_count;
-				$inactive_url   = add_query_arg(
-					[
-						'page'   => 'perflocale-addons',
-						'status' => 'inactive',
-					],
-					admin_url( 'admin.php' )
-				);
-				?>
-				<a href="<?php echo esc_url( $inactive_url ); ?>" class="perflocale-addons-tab<?php echo $status_filter === 'inactive' ? ' perflocale-addons-tab--active' : ''; ?>">
-					<?php echo esc_html__( 'Inactive', 'perflocale' ); ?>
-					<span class="perflocale-addons-tab__count"><?php echo esc_html( (string) $inactive_count ); ?></span>
-				</a>
 			</div>
 			</div>
 				<?php
@@ -653,27 +680,30 @@ final class AddonsPage {
 				<div class="perflocale-addons-tabs-bar" aria-hidden="true"><span></span></div>
 			</div>
 
+			<?php
+			// Cards of the status and category; a search miss is rendered hidden so the browser search can show it again.
+			$card_matches = [];
+
+			foreach ( $addons as $addon_id => $addon ) {
+				if ( $shows_status( $addon_statuses[ $addon_id ] ?? 'not_installed' ) && ( 'all' === $active_cat || $addon['category'] === $active_cat ) ) {
+					$card_matches[ $addon_id ] = self::search_matches( $search, [ \PerfLocale\Util\Scalar::str( $addon['name'] ), \PerfLocale\Util\Scalar::str( $addon['description'] ), $categories[ \PerfLocale\Util\Scalar::str( $addon['category'] ) ] ?? '' ] );
+				}
+			}
+
+			$match_count = count( array_filter( $card_matches ) );
+			?>
+			<p id="perflocale-addons-search-count" class="perflocale-addons-search-count" aria-live="polite"><?php echo '' !== $search ? esc_html( self::shown_text( $match_count ) ) : ''; ?></p>
+			<p id="perflocale-addons-search-empty" class="perflocale-addons-search-empty"<?php echo '' === $search || $match_count > 0 ? ' hidden' : ''; ?>><?php echo esc_html__( 'No integrations match your search.', 'perflocale' ); ?></p>
+
 			<!-- Addon Cards -->
 			<div class="perflocale-addons-grid">
 				<?php
 				foreach ( $addons as $addon_id => $addon ) :
-					$addon_status = $addon_statuses[ $addon_id ] ?? 'not_installed';
-
-					// Active and Inactive filter by status; otherwise the category filter applies.
-					if ( $status_filter === 'active' ) {
-						if ( $addon_status !== 'active' ) {
-							continue;
-						}
-					} elseif ( $status_filter === 'inactive' ) {
-						if ( $addon_status === 'active' ) {
-							continue;
-						}
-					} else {
-						// Category filter.
-						if ( $active_cat !== 'all' && $addon['category'] !== $active_cat ) {
-							continue;
-						}
+					if ( ! isset( $card_matches[ $addon_id ] ) ) {
+						continue;
 					}
+
+					$addon_status = $addon_statuses[ $addon_id ] ?? 'not_installed';
 
 					// Card flags from the precomputed status, where disabled wins over a loaded host.
 					$is_active    = ( $addon_status === 'active' );
@@ -728,17 +758,17 @@ final class AddonsPage {
 					$last_error     = \PerfLocale\Addon\AddonMigrationErrors::last_for_addon( $addon_id );
 					$is_quarantined = in_array( $addon_id, $quarantined_ids, true );
 					?>
-					<div class="perflocale-addon-card<?php echo $is_active ? ' perflocale-addon-card--active' : ''; ?>">
+					<div class="perflocale-addon-card<?php echo $is_active ? ' perflocale-addon-card--active' : ''; ?>" data-perflocale-addon-card<?php echo $card_matches[ $addon_id ] ? '' : ' hidden'; ?>>
 						<div class="perflocale-addon-card__header">
 							<span class="dashicons <?php echo esc_attr( $addon['icon'] ); ?> perflocale-addon-card__icon"></span>
 							<div class="perflocale-addon-card__title">
-								<h3><?php echo esc_html( $addon['name'] ); ?></h3>
-								<span class="perflocale-addon-card__cat"><?php echo esc_html( $categories[ $addon['category'] ] ?? '' ); ?></span>
+								<h3 data-perflocale-search-text><?php echo esc_html( $addon['name'] ); ?></h3>
+								<span class="perflocale-addon-card__cat" data-perflocale-search-text><?php echo esc_html( $categories[ $addon['category'] ] ?? '' ); ?></span>
 							</div>
 							<span class="perflocale-addon-card__status <?php echo esc_attr( $status_class ); ?>"><?php echo esc_html( $status_label ); ?></span>
 						</div>
 						<div class="perflocale-addon-card__body">
-							<p><?php echo esc_html( $addon['description'] ); ?></p>
+							<p data-perflocale-search-text><?php echo esc_html( $addon['description'] ); ?></p>
 							<?php
 							if ( $last_error !== null ) :
 								// Truncated; `wp perflocale addon errors <id>` prints the full text.
@@ -815,7 +845,7 @@ final class AddonsPage {
 								$settings_tab = $addon_id;
 							}
 
-							$settings_url = $settings_tab !== '' ? admin_url( 'admin.php?page=perflocale-settings&tab=addons&subtab=' . $settings_tab ) : '';
+							$settings_url = $settings_tab !== '' ? admin_url( 'admin.php?page=perflocale-settings&tab=integrations&subtab=' . $settings_tab ) : '';
 
 							if ( $is_active && $settings_url !== '' ) :
 								?>

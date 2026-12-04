@@ -701,7 +701,7 @@
 						el(
 							'span',
 							{ className: 'perflocale-panel-name', key: 'name' },
-							row.native_name || row.name || row.slug
+							row.label || row.native_name || row.name || row.slug
 						),
 						el(
 							'span',
@@ -829,7 +829,7 @@
 						'The %s menu still has the original name. Rename it in its language: screen readers read the menu name aloud to visitors.'
 					: i18n.renamePattern ||
 						'The %s pattern still has the original name. Rename it in its language, so the pattern lists tell them apart.';
-			var hintName = hintRow ? hintRow.native_name || hintRow.name || hintRow.slug : renameHint.slug;
+			var hintName = hintRow ? hintRow.label || hintRow.native_name || hintRow.name || hintRow.slug : renameHint.slug;
 			var hintEdit = hintRow && hintRow.has_translation && hintRow.edit_url ? hintRow.edit_url : '';
 
 			hint = el(
@@ -970,7 +970,7 @@
 	}
 
 	function languageName( row ) {
-		return row ? row.native_name || row.name || row.slug : '';
+		return row ? row.label || row.native_name || row.name || row.slug : '';
 	}
 
 	function SharedNotice( props ) {

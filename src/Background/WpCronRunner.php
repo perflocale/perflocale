@@ -39,8 +39,8 @@ final class WpCronRunner implements JobRunnerInterface {
 	}
 
 	/**
-	 * Schedule one cron event and throw when scheduling fails, so Dispatcher::enqueue() removes the row instead of
-	 * leaving a job that never runs. A duplicate-event error counts as success (double resume, busy reschedule).
+	 * Schedule one cron event and throw when scheduling fails, so the caller logs it or fails the row (the event may
+	 * still be stored). A duplicate-event error counts as success (double resume, busy reschedule).
 	 *
 	 * @param int               $timestamp When to run.
 	 * @param string            $hook      Cron hook.
@@ -135,12 +135,32 @@ final class WpCronRunner implements JobRunnerInterface {
 
 	/**
 	 * {@inheritDoc}
+	 *
+	 * A failed row read or an unreadable cron option answers true: the caller leaves the job to the watchdog.
 	 */
 	public function is_scheduled( string $job_id ): bool {
 		$state = JobState::get( $job_id );
 
-		if ( ! $state || empty( $state['hook'] ) ) {
-			return false;
+		if ( ! is_array( $state ) ) {
+			return JobState::last_read_failed();
+		}
+
+		return false !== $this->probe( $job_id, $state );
+	}
+
+	/**
+	 * Whether the job has an event, from a row the caller read; null when the cron array gives no answer (empty: a
+	 * site always has core events).
+	 *
+	 * @param string               $job_id Job UUID.
+	 * @param array<string, mixed> $state  The job row.
+	 * @return bool|null
+	 */
+	public function probe( string $job_id, array $state ): ?bool {
+		$cron = _get_cron_array();
+
+		if ( empty( $state['hook'] ) || empty( $cron ) ) {
+			return null;
 		}
 
 		$hook      = (string) $state['hook'];

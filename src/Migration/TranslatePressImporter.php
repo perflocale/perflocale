@@ -10,6 +10,7 @@ declare( strict_types=1 );
 namespace PerfLocale\Migration;
 
 use PerfLocale\Cache\CacheManager;
+use PerfLocale\Database\ConnectionGuard;
 use PerfLocale\Database\Repository\LanguageRepository;
 use PerfLocale\Database\Repository\MigrationSourceMapRepository;
 use PerfLocale\Database\Repository\StringRepository;
@@ -173,6 +174,14 @@ final class TranslatePressImporter {
 	 * @var bool
 	 */
 	private bool $batch_lost = false;
+
+	/**
+	 * Fields of each post the current batch inserted, as read right after the insert: a failed batch deletes a row only
+	 * when it still matches them (a rolled-back id can be another writer's post on SQLite).
+	 *
+	 * @var array<int, array<string, string>>
+	 */
+	private array $batch_post_proofs = [];
 
 	/**
 	 * Language mapping: TRP locale => PerfLocale language ID.
@@ -406,6 +415,17 @@ final class TranslatePressImporter {
 	 */
 	private function mark_incomplete(): void {
 		$this->result['incomplete'] = true;
+	}
+
+	/**
+	 * A tag-free string translation as the importing user may store it (Strings\UntrustedTranslation::quotes()).
+	 *
+	 * @param string $value    Translation, tags already stripped.
+	 * @param string $original The string's original.
+	 * @return string
+	 */
+	private static function untrusted_quotes( string $value, string $original ): string {
+		return \PerfLocale\Strings\UntrustedTranslation::trusted() ? $value : \PerfLocale\Strings\UntrustedTranslation::quotes( $value, $original );
 	}
 
 	/**
@@ -999,8 +1019,9 @@ final class TranslatePressImporter {
 			$pre_batch_existing = [ $this->result['existing'], $this->result['existing_targets'] ];
 			$pre_batch_errors   = (array) ( $this->result['errors'] ?? [] );
 
-			// Posts this batch inserted; a failed batch deletes those its ROLLBACK did not remove.
-			$batch_new_posts = [];
+			// Posts this batch inserted; a failed batch deletes only those proven to be its own (delete_unlinked_batch_posts()).
+			$batch_new_posts         = [];
+			$this->batch_post_proofs = [];
 
 			$batch_failed = false;
 
@@ -1299,6 +1320,7 @@ final class TranslatePressImporter {
 
 						// Recorded before anything below can throw.
 						$batch_new_posts[] = (int) $new_post_id;
+						$this->record_batch_post( (int) $new_post_id );
 
 						// Into the translation group.
 						$language_set = $manager->set_post_language( $new_post_id, $pl_lang->slug );
@@ -1356,8 +1378,7 @@ final class TranslatePressImporter {
 
 				$this->stop_if_batch_broken( $in_tx, $batch_errors, false, 'finishing batch ' . (int) $batch_index );
 			} catch ( \Throwable $e ) {
-				// Any throw in the batch lands here: ROLLBACK undoes its transactional writes, the counters go back, and posts a
-				// non-transactional (MyISAM) wp_posts kept are deleted below.
+				// Any throw in the batch lands here: ROLLBACK undoes its transactional writes and the counters go back.
 				if ( $in_tx ) {
 					$this->wpdb->query( 'ROLLBACK' ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
 				}
@@ -1375,6 +1396,8 @@ final class TranslatePressImporter {
 					wp_cache_flush();
 					\PerfLocale\Database\Repository\TranslationGroupRepository::reset_static_caches();
 					$this->cache->reset_static();
+
+					// The transaction ended before the ROLLBACK: rows written after that point were committed.
 					$this->delete_unlinked_batch_posts( (int) $batch_index, $batch_new_posts );
 
 					$queue[ --$next ] = [ $batch_index, $batch, false ];
@@ -1401,7 +1424,8 @@ final class TranslatePressImporter {
 				$first_failed_floor = min( $first_failed_floor, (int) min( $batch ) );
 				wp_cache_flush();
 
-				// After the flush, so the delete hooks see committed state.
+				// After the flush, so the delete hooks see committed state. Rows left after a ROLLBACK are the batch's own only on
+				// MyISAM; on SQLite a rolled-back id can be another writer's post, which the proof keeps.
 				$this->delete_unlinked_batch_posts( (int) $batch_index, $batch_new_posts );
 
 				// One batch's bad data does not stop the rest of the migration.
@@ -1418,8 +1442,8 @@ final class TranslatePressImporter {
 				$this->groups->release_status_selectors();
 
 				if ( false === $committed ) {
-					// COMMIT failed (lock timeout, deadlock, lost connection): the server rolled back. Undo the bookkeeping, delete the
-					// posts a non-transactional wp_posts kept, and leave the checkpoint so a resume runs this batch again.
+					// COMMIT failed (lock timeout, deadlock, lost connection): the outcome is unclear. Undo the bookkeeping, delete the
+					// posts proven to be this batch's own, and leave the checkpoint so a resume runs this batch again.
 					$imported                 = $pre_batch_imported;
 					$this->result['skipped']  = $pre_batch_skipped;
 					$this->result['errors']   = $pre_batch_errors;
@@ -1489,20 +1513,61 @@ final class TranslatePressImporter {
 	}
 
 	/**
-	 * Delete the posts a failed batch inserted that are still in wp_posts: on MyISAM the ROLLBACK keeps them (published,
-	 * unlinked, inserted again next run); on InnoDB none are left and no delete hook fires.
+	 * Read back a post the batch just inserted and keep the fields that prove a later row is that post.
 	 *
-	 * @param int        $batch_index Batch number, for the error message.
+	 * @param int $post_id Post ID wp_insert_post() returned.
+	 * @return void
+	 */
+	private function record_batch_post( int $post_id ): void {
+		$post = get_post( $post_id );
+
+		if ( $post instanceof \WP_Post ) {
+			$this->batch_post_proofs[ $post_id ] = self::post_proof( $post );
+		}
+	}
+
+	/**
+	 * The proof that a row is a batch's own post: marker (title, slug, parent), type, author and creation dates.
+	 *
+	 * @param object $row A WP_Post or a wp_posts row.
+	 * @return array<string, string>
+	 */
+	private static function post_proof( object $row ): array {
+		$proof = [];
+
+		foreach ( [ 'post_title', 'post_name', 'post_parent', 'post_type', 'post_author', 'post_date', 'post_date_gmt' ] as $column ) {
+			$value            = $row->$column ?? null;
+			$proof[ $column ] = is_scalar( $value ) ? (string) $value : '';
+		}
+
+		return $proof;
+	}
+
+	/**
+	 * After a failed batch: delete its posts still in wp_posts that are proven to be its own, under the lock, and name
+	 * every id kept. A rolled-back id can be another writer's post on SQLite: the proof keeps it.
+	 *
+	 * @param int        $batch_index Batch number, for the messages.
 	 * @param array<int> $post_ids    Post IDs this batch's wp_insert_post() calls returned.
 	 * @return void
 	 */
 	private function delete_unlinked_batch_posts( int $batch_index, array $post_ids ): void {
-		// The batch transaction is over: the delete hooks' writes must not join it.
+		// The batch transaction is over: its writes and the cleanup's must not mix.
 		$this->groups->set_in_transaction( false );
 
 		if ( $post_ids === [] ) {
 			return;
 		}
+
+		// The proof read and the deletes hold the lock: the rows' locks on MySQL, the database write lock on SQLite.
+		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
+		if ( false === $this->wpdb->query( 'START TRANSACTION' ) ) {
+			$this->report_unchecked_batch_posts( $batch_index, $post_ids, $this->read_error() );
+			return;
+		}
+
+		// Delete hooks' link writes join this transaction instead of committing it.
+		$this->groups->set_in_transaction( true );
 
 		// phpcs:disable WordPress.DB.PreparedSQL.NotPrepared, WordPress.DB.PreparedSQL.InterpolatedNotPrepared, WordPress.DB.PreparedSQLPlaceholders.UnfinishedPrepare, PluginCheck.Security.DirectDB.UnescapedDBParameter
 
@@ -1510,10 +1575,10 @@ final class TranslatePressImporter {
 
 		// wp_posts itself: get_post() would still find the cached posts the ROLLBACK removed.
 		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
-		$remaining = $this->wpdb->get_col(
+		$rows = $this->wpdb->get_results(
 			// phpcs:ignore WordPress.DB.PreparedSQLPlaceholders.ReplacementsWrongNumber -- Replacements are unpacked, which WPCS cannot count; the %i table name leads, then one %d per id.
 			$this->wpdb->prepare(
-				"SELECT ID FROM %i WHERE ID IN ({$id_placeholders})",
+				"SELECT ID, post_title, post_name, post_parent, post_type, post_author, post_date, post_date_gmt FROM %i WHERE ID IN ({$id_placeholders})" . ConnectionGuard::lock_suffix(),
 				$this->wpdb->posts,
 				...$post_ids
 			)
@@ -1523,43 +1588,107 @@ final class TranslatePressImporter {
 
 		$read_error = $this->read_error();
 
-		if ( $read_error !== '' ) {
-			self::log_db_error( 'checking for leftover translation posts', $read_error );
-
-			$this->result['errors'][] = sprintf(
-				/* translators: 1: batch number, 2: comma-separated post IDs */
-				__( 'TranslatePress migration batch #%1$d: could not check for leftover translation posts %2$s.', 'perflocale' ),
-				$batch_index,
-				implode( ', ', $post_ids )
-			);
-			$this->mark_incomplete();
+		if ( $read_error !== '' || ! is_array( $rows ) ) {
+			$this->end_cleanup_transaction( false );
+			$this->report_unchecked_batch_posts( $batch_index, $post_ids, $read_error );
 			return;
 		}
 
+		$not_proven  = [];
+		$deleted     = [];
 		$not_deleted = [];
 
-		foreach ( array_map( 'intval', $remaining ) as $remaining_id ) {
+		foreach ( $rows as $row ) {
+			$row_id = isset( $row->ID ) && is_numeric( $row->ID ) ? (int) $row->ID : 0;
+
+			if ( $row_id <= 0 || ! isset( $this->batch_post_proofs[ $row_id ] ) || self::post_proof( $row ) !== $this->batch_post_proofs[ $row_id ] ) {
+				$not_proven[] = $row_id;
+				continue;
+			}
+
 			// Called from the batch's catch block: an exception here would escape import().
 			try {
-				$deleted = wp_delete_post( $remaining_id, true );
+				$result = wp_delete_post( $row_id, true );
 			} catch ( \Throwable $e ) {
-				$deleted = null;
+				$result = null;
 			}
 
-			if ( ! $deleted instanceof \WP_Post ) {
-				$not_deleted[] = $remaining_id;
+			if ( $result instanceof \WP_Post ) {
+				$deleted[] = $row_id;
+			} else {
+				$not_deleted[] = $row_id;
 			}
 		}
 
-		if ( $not_deleted !== [] ) {
-			$this->result['errors'][] = sprintf(
-				/* translators: 1: batch number, 2: comma-separated post IDs */
-				__( 'TranslatePress migration batch #%1$d: could not delete translation posts %2$s; delete them by hand.', 'perflocale' ),
-				$batch_index,
-				implode( ', ', $not_deleted )
-			);
-			$this->mark_incomplete();
+		if ( ! $this->end_cleanup_transaction( true ) ) {
+			$not_deleted = array_merge( $not_deleted, $deleted );
 		}
+
+		$this->report_batch_post_ids(
+			$not_proven,
+			/* translators: 1: batch number, 2: comma-separated post IDs */
+			__( 'TranslatePress migration batch #%1$d: posts %2$s were not deleted, as they could not be confirmed as posts this batch created; check them.', 'perflocale' ),
+			$batch_index
+		);
+		$this->report_batch_post_ids(
+			$not_deleted,
+			/* translators: 1: batch number, 2: comma-separated post IDs */
+			__( 'TranslatePress migration batch #%1$d: could not delete translation posts %2$s; delete them by hand.', 'perflocale' ),
+			$batch_index
+		);
+	}
+
+	/**
+	 * End the cleanup's lock transaction and let the link writes run on their own again.
+	 *
+	 * @param bool $commit COMMIT, else ROLLBACK.
+	 * @return bool False when the COMMIT or ROLLBACK failed.
+	 */
+	private function end_cleanup_transaction( bool $commit ): bool {
+		// phpcs:disable WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
+		$ended = false !== ( $commit ? $this->wpdb->query( 'COMMIT' ) : $this->wpdb->query( 'ROLLBACK' ) );
+		// phpcs:enable WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
+
+		$this->groups->set_in_transaction( false );
+		$this->groups->release_status_selectors();
+
+		return $ended;
+	}
+
+	/**
+	 * A failed batch's posts could not be checked: nothing is deleted, every id is named.
+	 *
+	 * @param int        $batch_index Batch number.
+	 * @param array<int> $post_ids    Post IDs the batch inserted.
+	 * @param string     $error       The database error, for the log.
+	 * @return void
+	 */
+	private function report_unchecked_batch_posts( int $batch_index, array $post_ids, string $error ): void {
+		self::log_db_error( 'checking for leftover translation posts', $error );
+
+		$this->report_batch_post_ids(
+			$post_ids,
+			/* translators: 1: batch number, 2: comma-separated post IDs */
+			__( 'TranslatePress migration batch #%1$d: could not check for leftover translation posts %2$s.', 'perflocale' ),
+			$batch_index
+		);
+	}
+
+	/**
+	 * One error line naming post ids, and the run is incomplete; nothing when there are none.
+	 *
+	 * @param array<int> $post_ids    Post IDs.
+	 * @param string     $message     Translated format: %1$d batch number, %2$s the ids.
+	 * @param int        $batch_index Batch number.
+	 * @return void
+	 */
+	private function report_batch_post_ids( array $post_ids, string $message, int $batch_index ): void {
+		if ( $post_ids === [] ) {
+			return;
+		}
+
+		$this->result['errors'][] = sprintf( $message, $batch_index, implode( ', ', $post_ids ) );
+		$this->mark_incomplete();
 	}
 
 	/**
@@ -1730,7 +1859,7 @@ final class TranslatePressImporter {
 								(int) $string_id,
 								(int) $pl_lang_id,
 								// Keeps newlines, as TranslatePress's own save (trp_sanitize_string) and PerfLocale's do.
-								sanitize_textarea_field( $row->translated )
+								self::untrusted_quotes( sanitize_textarea_field( $row->translated ), $original )
 							);
 
 							if ( $saved ) {
@@ -1809,7 +1938,7 @@ final class TranslatePressImporter {
 				$positional = [];
 
 				for ( $i = 0, $last = (int) max( array_keys( $forms ) ); $i <= $last; $i++ ) {
-					$positional[] = (string) ( $forms[ $i ] ?? '' );
+					$positional[] = self::untrusted_quotes( (string) ( $forms[ $i ] ?? '' ), $original );
 				}
 
 				if ( ! $string_translations->set_extra_forms( (int) $plural_row->id, (int) $pl_lang_id, $positional ) ) {

@@ -9,10 +9,8 @@ declare( strict_types=1 );
 
 namespace PerfLocale\Resync;
 
-use PerfLocale\Translation\BlockAttributeSource;
 use PerfLocale\Util\Lcs;
 use PerfLocale\Util\TextTokens;
-use PerfLocale\Util\WorkBudget;
 
 if ( ! defined( 'ABSPATH' ) ) {
 	exit;
@@ -51,8 +49,8 @@ final class Matcher {
 	/** Most cells a weighted table over text similarity may have (a gap of 200 blocks of one name against 200). */
 	private const SIMILARITY_CELL_BUDGET = 40000;
 
-	/** The lowest near-match threshold; a threshold under it is exact only. */
-	private const MIN_THRESHOLD = 80;
+	/** The lowest near-match threshold (perflocale/resync/match_threshold's floor); under it is exact only. */
+	private const MIN_THRESHOLD = 50;
 
 	/** Fewest tokens for a reused translation to count as same as source. */
 	private const MIN_SAME_TOKENS = 2;
@@ -97,11 +95,18 @@ final class Matcher {
 	private readonly Alignment $alignment;
 
 	/**
-	 * The near-match threshold, 80 to 100.
+	 * The near-match threshold, 50 to 100.
 	 *
 	 * @var int
 	 */
 	private readonly int $threshold;
+
+	/**
+	 * Thresholds of field units by role (`title`, `excerpt`); a role without one takes $threshold.
+	 *
+	 * @var array<string, int>
+	 */
+	private readonly array $role_thresholds;
 
 	/**
 	 * Whether a pass ran its over-budget fallback.
@@ -118,11 +123,11 @@ final class Matcher {
 	private bool $memory = false;
 
 	/**
-	 * The request's memory limit in bytes; null when unbounded.
+	 * The limit the memory guard counts against, in bytes ({@see Engine::work_limit()}).
 	 *
-	 * @var int|null
+	 * @var int
 	 */
-	private readonly ?int $limit;
+	private readonly int $limit;
 
 	/**
 	 * Canon hash per node id.
@@ -197,34 +202,47 @@ final class Matcher {
 	/**
 	 * Constructor.
 	 *
-	 * @param Segmentation $source    Source.
-	 * @param Segmentation $base      Base.
-	 * @param Alignment    $alignment Alignment.
-	 * @param int          $threshold Threshold.
+	 * @param Segmentation       $source          Source.
+	 * @param Segmentation       $base            Base.
+	 * @param Alignment          $alignment       Alignment.
+	 * @param int                $threshold       Threshold.
+	 * @param array<string, int> $role_thresholds Thresholds of field units by role.
 	 */
-	private function __construct( Segmentation $source, Segmentation $base, Alignment $alignment, int $threshold ) {
-		$this->source    = $source;
-		$this->base      = $base;
-		$this->alignment = $alignment;
-		$this->threshold = $threshold >= self::MIN_THRESHOLD && $threshold <= 100 ? $threshold : 100;
-		$this->limit     = WorkBudget::memory_limit();
+	private function __construct( Segmentation $source, Segmentation $base, Alignment $alignment, int $threshold, array $role_thresholds = [] ) {
+		$this->source          = $source;
+		$this->base            = $base;
+		$this->alignment       = $alignment;
+		$this->threshold       = self::usable( $threshold );
+		$this->role_thresholds = array_map( [ self::class, 'usable' ], $role_thresholds );
+		$this->limit           = Engine::work_limit();
+	}
+
+	/**
+	 * A threshold in MIN_THRESHOLD..100, else 100.
+	 *
+	 * @param int $threshold Threshold.
+	 * @return int
+	 */
+	private static function usable( int $threshold ): int {
+		return $threshold >= self::MIN_THRESHOLD && $threshold <= 100 ? $threshold : 100;
 	}
 
 	/**
 	 * Match a new source with its base.
 	 *
-	 * @param Segmentation     $source        The new source, segmented.
-	 * @param Segmentation     $base          The base, segmented.
-	 * @param Alignment        $alignment     The base-to-translation alignment.
-	 * @param int              $threshold     `resync_match_threshold`: 100 = exact matches only; 80 to 99 keeps near matches as `fuzzy`; any other value is exact only.
-	 * @param array<int, Unit> $source_fields The source's title, excerpt and field units.
-	 * @param array<int, Unit> $base_fields   The base's title, excerpt and field units.
+	 * @param Segmentation       $source          The new source, segmented.
+	 * @param Segmentation       $base            The base, segmented.
+	 * @param Alignment          $alignment       The base-to-translation alignment.
+	 * @param int                $threshold       `resync_match_threshold`: 100 = exact matches only; 50 to 99 keeps near matches as `fuzzy`; any other value is exact only.
+	 * @param array<int, Unit>   $source_fields   The source's title, excerpt and field units.
+	 * @param array<int, Unit>   $base_fields     The base's title, excerpt and field units.
+	 * @param array<string, int> $role_thresholds Thresholds of field units by role; a role without one takes $threshold.
 	 * @return Matching
 	 * @phpstan-param list<Unit> $source_fields
 	 * @phpstan-param list<Unit> $base_fields
 	 */
-	public static function match( Segmentation $source, Segmentation $base, Alignment $alignment, int $threshold = 100, array $source_fields = [], array $base_fields = [] ): Matching {
-		$run = new self( $source, $base, $alignment, $threshold );
+	public static function match( Segmentation $source, Segmentation $base, Alignment $alignment, int $threshold = 100, array $source_fields = [], array $base_fields = [], array $role_thresholds = [] ): Matching {
+		$run = new self( $source, $base, $alignment, $threshold, $role_thresholds );
 
 		foreach ( $source->tree->nodes as $node ) {
 			$run->hash( $node, $source );
@@ -347,13 +365,13 @@ final class Matcher {
 
 	/**
 	 * Whether a token step's projected peak on top of the memory in use leaves the engine's reserve under the limit (what
-	 * earlier steps hold is counted as it is); else the matching stops ({@see Matching::$memory}). Always when unbounded.
+	 * earlier steps hold is counted as it is); else the matching stops ({@see Matching::$memory}).
 	 *
 	 * @param int $peak The step's projected peak, in bytes.
 	 * @return bool
 	 */
 	private function fits( int $peak ): bool {
-		if ( null === $this->limit || memory_get_usage() + $peak + Engine::reserve() <= $this->limit ) {
+		if ( memory_get_usage() + $peak + Engine::reserve() <= $this->limit ) {
 			return true;
 		}
 
@@ -785,7 +803,8 @@ final class Matcher {
 			$taken[ spl_object_id( $partner ) ] = true;
 
 			$similarity = TextTokens::similarity( $unit->text, $partner->text );
-			$status     = $this->threshold < 100 && $similarity >= $this->threshold ? self::STATUS_FUZZY : self::STATUS_CHANGED;
+			$threshold  = Unit::KIND_FIELD === $unit->kind ? ( $this->role_thresholds[ $unit->role ] ?? $this->threshold ) : $this->threshold;
+			$status     = $threshold < 100 && $similarity >= $threshold ? self::STATUS_FUZZY : self::STATUS_CHANGED;
 
 			$matches[] = new UnitMatch( $unit, $status, $partner, $this->alignment->translation_unit_of( $partner ), $similarity, false );
 		}
@@ -802,8 +821,7 @@ final class Matcher {
 	}
 
 	/**
-	 * The byte-exact parts of a unit: its whole text for `<pre>`/`<textarea>` content or an EXACT_BLOCKS text range, else
-	 * Keys::exact() of its html; '' for text. Two units with one key are the same only when these are equal too.
+	 * Keys::exact_unit(), cached per unit. Two units with one key are the same only when these are equal too.
 	 *
 	 * @param Unit $unit Unit.
 	 * @return string
@@ -811,16 +829,7 @@ final class Matcher {
 	private function exact_unit( Unit $unit ): string {
 		$id = spl_object_id( $unit );
 
-		if ( ! isset( $this->unit_exact[ $id ] ) ) {
-			$whole = in_array( $unit->tag, [ 'pre', 'textarea' ], true )
-				|| ( Unit::KIND_RANGE === $unit->kind && null !== $unit->node && in_array( (string) $unit->node->name, Keys::EXACT_BLOCKS, true ) );
-
-			if ( $whole ) {
-				$this->unit_exact[ $id ] = "whole\0" . $unit->text;
-			} else {
-				$this->unit_exact[ $id ] = BlockAttributeSource::FORMAT_HTML === $unit->format ? Keys::exact( $unit->text ) : '';
-			}
-		}
+		$this->unit_exact[ $id ] ??= Keys::exact_unit( $unit );
 
 		return $this->unit_exact[ $id ];
 	}

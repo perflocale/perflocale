@@ -146,7 +146,7 @@ final class StockAlignJob extends AbstractJob {
 		$engine = $site->engine();
 		$result = self::resume( $args );
 		$began  = microtime( true );
-		$sliced = is_array( $args['__perflocale_slice'] ?? null ) && 'cli' !== PHP_SAPI;
+		$sliced = is_array( $args['__perflocale_slice'] ?? null ) && empty( $args['__perflocale_slice']['foreground'] );
 		$from   = $site->reference( 'default' );
 
 		if ( 0 === $result['total'] ) {

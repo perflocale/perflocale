@@ -136,38 +136,17 @@ final class PerfLocalePods implements \PerfLocale\Addon\AddonInterface {
 	/**
 	 * `perflocale/translation/excluded_meta_keys`: keep the source's Pods password field values out of a new translation.
 	 *
-	 * A password is known by its field type, not its name, so the credential-name patterns miss it.
+	 * Copy path only, so the code is loaded on use.
 	 *
 	 * @param array<int, string> $excluded  Meta keys that are not copied.
 	 * @param int                $source_id Post the translation is copied from.
 	 * @return array<int, string>
+	 * @throws \RuntimeException When Pods is loaded but its field settings cannot be read.
 	 */
 	public function exclude_password_fields( array $excluded, int $source_id ): array {
-		$post_type = $source_id > 0 ? get_post_type( $source_id ) : false;
+		require_once __DIR__ . '/PerfLocalePodsPasswords.php';
 
-		if ( ! is_string( $post_type ) || ! function_exists( 'pods_api' ) ) {
-			return $excluded;
-		}
-
-		$pod = $this->get_pod_config( $post_type );
-
-		if ( ! $pod || ! in_array( $pod->get_arg( 'type' ), self::SUPPORTED_POD_TYPES, true ) ) {
-			return $excluded;
-		}
-
-		foreach ( (array) $pod->get_fields() as $field ) {
-			if ( ! is_object( $field ) || ! method_exists( $field, 'get_arg' ) ) {
-				continue;
-			}
-
-			$name = (string) $field->get_arg( 'name' );
-
-			if ( '' !== $name && 'password' === (string) $field->get_arg( 'type' ) ) {
-				$excluded[] = $name;
-			}
-		}
-
-		return $excluded;
+		return \PerfLocalePodsPasswords::exclude( $excluded, $source_id, $this->get_pod_config( ... ), self::SUPPORTED_POD_TYPES );
 	}
 
 	/**

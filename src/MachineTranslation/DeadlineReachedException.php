@@ -47,19 +47,32 @@ final class DeadlineReachedException extends \RuntimeException {
 	private ?int $asked;
 
 	/**
+	 * PerfLocale's own characters-per-minute pacing, not the provider's: never counted as a provider wait.
+	 *
+	 * @var bool
+	 */
+	private bool $pacing;
+
+	/**
 	 * A stop that continues at once or at $retry_at, or ends the job when $job_stop is given.
 	 *
 	 * @param int      $retry_at Unix time to continue at; 0 for at once.
 	 * @param bool     $paced    A rate-limit wait (Retry-After, PerfLocale's backoff after a 429, or its breaker's cooldown).
 	 * @param string   $job_stop Why the job stops, shown as is (escaped by the caller); '' for none.
 	 * @param int|null $asked    Seconds the provider asked for, when they may differ from the wait; null: the same.
+	 * @param bool     $pacing   The site's characters-per-minute pacing ({@see ProviderPace}); implies $paced.
 	 */
-	public function __construct( int $retry_at = 0, bool $paced = false, string $job_stop = '', ?int $asked = null ) {
-		$wait = max( 1, $retry_at - time() );
+	public function __construct( int $retry_at = 0, bool $paced = false, string $job_stop = '', ?int $asked = null, bool $pacing = false ) {
+		$paced = $paced || $pacing;
+		$wait  = max( 1, $retry_at - time() );
 
 		parent::__construct(
 			match ( true ) {
 				'' !== $job_stop => $job_stop,
+				$pacing          => esc_html(
+					/* translators: %d: seconds */
+					sprintf( _n( 'Waiting %d second before the next request, to stay under the characters per minute set for the provider.', 'Waiting %d seconds before the next request, to stay under the characters per minute set for the provider.', $wait, 'perflocale' ), $wait )
+				),
 				$paced           => esc_html( self::wait_text( $wait, $asked ) ),
 				default          => esc_html__( 'The translation provider did not answer in time. The job continues in its next run.', 'perflocale' ),
 			}
@@ -69,6 +82,7 @@ final class DeadlineReachedException extends \RuntimeException {
 		$this->paced    = $paced;
 		$this->job_stop = $job_stop;
 		$this->asked    = $asked;
+		$this->pacing   = $pacing;
 	}
 
 	/**
@@ -143,6 +157,16 @@ final class DeadlineReachedException extends \RuntimeException {
 	 */
 	public function paced(): bool {
 		return $this->paced;
+	}
+
+	/**
+	 * Whether the wait is the site's own pacing, not the provider's.
+	 *
+	 * @since 1.0.8.1
+	 * @return bool
+	 */
+	public function pacing(): bool {
+		return $this->pacing;
 	}
 
 	/**

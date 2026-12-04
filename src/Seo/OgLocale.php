@@ -160,7 +160,14 @@ final class OgLocale {
 			return;
 		}
 
-		foreach ( self::alternate_locales() as $locale ) {
+		$locales = self::alternate_locales();
+
+		if ( has_filter( 'perflocale/seo/og_locale_alternates' ) ) {
+			require_once __DIR__ . '/LangFilters.php';
+			$locales = LangFilters::og_alternates( $locales );
+		}
+
+		foreach ( $locales as $locale ) {
 			printf(
 				'<meta property="og:locale:alternate" content="%s" />' . "\n",
 				esc_attr( $locale )

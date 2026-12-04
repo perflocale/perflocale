@@ -15,11 +15,16 @@ if ( ! defined( 'ABSPATH' ) ) {
 
 /**
  * Binds the order's rate to each coupon object recalculate_coupons() applies; MultiCurrency reads it first.
- * Loaded only by woocommerce_order_recalculate_coupons_coupon_object.
+ * Loaded only by woocommerce_order_recalculate_coupons_coupon_object and the checkout hooks that stamp the order's rate.
  *
  * @internal
  */
 final class OrderCouponRate {
+
+	/**
+	 * Order meta: the currency, rate and base that priced the order at checkout, as JSON.
+	 */
+	public const STAMP = '_perflocale_order_rate';
 
 	/**
 	 * Rate and order-currency decimals by the coupon object WooCommerce applies to the order.
@@ -83,6 +88,68 @@ final class OrderCouponRate {
 	}
 
 	/**
+	 * Drop the order's stamp before checkout writes the cart's pricing into it; stamp() writes it last.
+	 * A callback that throws in between then leaves no stamp beside repriced lines (the Store API saves in its catch).
+	 *
+	 * @param mixed $order Order checkout is filling.
+	 * @return void
+	 */
+	public static function unstamp( $order ): void {
+		$order = self::wc_object( $order, 'WC_Abstract_Order' );
+
+		if ( null !== $order && method_exists( $order, 'delete_meta_data' ) ) {
+			$order->delete_meta_data( self::STAMP );
+		}
+	}
+
+	/**
+	 * Stamp the currency and rate that priced the order at checkout, when the order is in PerfLocale's currency.
+	 * Runs after unstamp() on the same hook; WooCommerce saves the order after both checkout hooks.
+	 *
+	 * @param mixed         $order Order checkout is filling.
+	 * @param MultiCurrency $mc    The hooked instance that priced the cart.
+	 * @return void
+	 */
+	public static function stamp( $order, MultiCurrency $mc ): void {
+		$order = self::wc_object( $order, 'WC_Abstract_Order' );
+
+		if ( null === $order || ! method_exists( $order, 'get_currency' ) || ! method_exists( $order, 'update_meta_data' ) ) {
+			return;
+		}
+
+		// Inside a pay frame filter_currency() answers with the order's currency, not the one the rate belongs to.
+		if ( [] !== MultiCurrency::$pay_frames ) {
+			return;
+		}
+
+		try {
+			$base     = self::currency_code( get_option( 'woocommerce_currency', '' ) );
+			$priced   = self::currency_code( $mc->filter_currency( $base ) );
+			$rate     = MultiCurrency::usable_rate( $mc->get_exchange_rate() );
+			$currency = self::currency_code( $order->get_currency( 'edit' ) );
+		} catch ( \Throwable $e ) {
+			return;
+		}
+
+		// The priced currency is never empty with a base, so an empty order currency never matches it.
+		if ( '' === $base || $currency !== $priced || null === $rate || ( $currency === $base && 1.0 !== $rate ) ) {
+			return;
+		}
+
+		$json = wp_json_encode(
+			[
+				'currency' => $currency,
+				'rate'     => $rate,
+				'base'     => $base,
+			]
+		);
+
+		if ( is_string( $json ) ) {
+			$order->update_meta_data( self::STAMP, $json );
+		}
+	}
+
+	/**
 	 * The rate and order-currency decimals bound to a coupon object, if any.
 	 *
 	 * @param object $coupon WC_Coupon.
@@ -93,9 +160,9 @@ final class OrderCouponRate {
 	}
 
 	/**
-	 * The order currency's rate: its language's row, else the one rate every row with it agrees on.
-	 * 1.0 for the base, an order PerfLocale did not price in a currency no stored row names (WooCommerce's own amount)
-	 * and an amount taken from the item's discount.
+	 * The order currency's rate: the checkout stamp when the order has one; else its language's row, else the one rate
+	 * every row with it agrees on. 1.0 for the base, an order PerfLocale did not price in a currency no stored row names
+	 * (WooCommerce's own amount) and an amount taken from the item's discount.
 	 *
 	 * @param mixed $order Order.
 	 * @param mixed $code  Coupon code.
@@ -110,13 +177,21 @@ final class OrderCouponRate {
 			return null;
 		}
 
-		$currency = $order->get_currency( 'edit' );
-		$currency = is_string( $currency ) ? $currency : '';
+		$currency = self::currency_code( $order->get_currency( 'edit' ) );
 		$places   = get_option( 'woocommerce_price_num_decimals', 2 );
 		$decimals = MultiCurrency::is_zero_decimal_currency( $currency ) ? 0 : ( is_numeric( $places ) ? absint( $places ) : 2 );
-		$base     = get_option( 'woocommerce_currency', '' );
 
-		if ( self::from_item_discount( $code, $item ) || ( is_string( $base ) ? $base : '' ) === $currency ) {
+		$stamp = $order->get_meta( self::STAMP, true );
+
+		if ( '' !== $stamp ) {
+			return self::stamped_rate( $stamp, $currency, $decimals, $code, $item );
+		}
+
+		if ( '' === $currency ) {
+			return self::is_perflocale_priced( $order ) ? null : [ 1.0, $decimals ];
+		}
+
+		if ( self::from_item_discount( $code, $item ) || self::currency_code( get_option( 'woocommerce_currency', '' ) ) === $currency ) {
 			return [ 1.0, $decimals ];
 		}
 
@@ -132,7 +207,7 @@ final class OrderCouponRate {
 
 		foreach ( $stored as $row ) {
 			$code_raw = is_array( $row ) ? ( $row['currency_code'] ?? '' ) : '';
-			$named    = $named || ( is_string( $code_raw ) && strtoupper( trim( $code_raw ) ) === $currency );
+			$named    = $named || self::currency_code( $code_raw ) === $currency;
 		}
 
 		if ( ! $named ) {
@@ -143,14 +218,14 @@ final class OrderCouponRate {
 		$lang = $order->get_meta( '_perflocale_language', true );
 		$lang = is_string( $lang ) ? sanitize_key( $lang ) : '';
 
-		if ( isset( $rows[ $lang ] ) && strtoupper( $rows[ $lang ]['currency_code'] ) === $currency ) {
+		if ( isset( $rows[ $lang ] ) && self::currency_code( $rows[ $lang ]['currency_code'] ) === $currency ) {
 			return [ $rows[ $lang ]['exchange_rate'], $decimals ];
 		}
 
 		$rates = [];
 
 		foreach ( $rows as $row ) {
-			if ( strtoupper( $row['currency_code'] ) === $currency ) {
+			if ( self::currency_code( $row['currency_code'] ) === $currency ) {
 				$rates[ (string) $row['exchange_rate'] ] = $row['exchange_rate'];
 			}
 		}
@@ -159,22 +234,74 @@ final class OrderCouponRate {
 	}
 
 	/**
-	 * Whether PerfLocale priced the order: a `_perflocale_language` stamp and a currency other than the store base.
+	 * The stamped rate, or null (refuse) when the stamp is broken, names another currency than the order's, or the store
+	 * base changed since (the coupon's stored amount now means another currency).
+	 *
+	 * @param mixed  $stamp    Stored stamp.
+	 * @param string $currency Order currency, normalized.
+	 * @param int    $decimals Order-currency decimals.
+	 * @param mixed  $code     Coupon code.
+	 * @param mixed  $item     Coupon order item.
+	 * @return array{0: float, 1: int}|null
+	 */
+	private static function stamped_rate( $stamp, string $currency, int $decimals, $code, $item ): ?array {
+		$data = is_string( $stamp ) ? json_decode( $stamp, true, 2 ) : null;
+
+		if ( ! is_array( $data ) ) {
+			return null;
+		}
+
+		$stamped = self::currency_code( $data['currency'] ?? '' );
+		$base    = self::currency_code( $data['base'] ?? '' );
+		$rate    = MultiCurrency::usable_rate( $data['rate'] ?? null );
+
+		if ( '' === $stamped || '' === $base || null === $rate || ( $stamped === $base && 1.0 !== $rate ) || $stamped !== $currency ) {
+			return null;
+		}
+
+		// Already in the order currency, whatever the base is now.
+		if ( self::from_item_discount( $code, $item ) ) {
+			return [ 1.0, $decimals ];
+		}
+
+		return self::currency_code( get_option( 'woocommerce_currency', '' ) ) === $base ? [ $rate, $decimals ] : null;
+	}
+
+	/**
+	 * Whether callers refuse a rate-less order: stamped `_perflocale_language` with an empty or non-base currency, or
+	 * unreadable (a failed read never grants). Unstamped orders keep WooCommerce's amount. Shared with PayPalShippingWindow.
 	 *
 	 * @param object $order WC_Abstract_Order.
 	 * @return bool
 	 */
 	public static function is_perflocale_priced( object $order ): bool {
 		if ( ! method_exists( $order, 'get_currency' ) || ! method_exists( $order, 'get_meta' ) ) {
-			return false;
+			return true;
 		}
 
-		$currency = $order->get_currency( 'edit' );
-		$base     = get_option( 'woocommerce_currency', '' );
-		$lang     = $order->get_meta( '_perflocale_language', true );
+		try {
+			$lang = $order->get_meta( '_perflocale_language', true );
 
-		return is_string( $currency ) && '' !== $currency && ( is_string( $base ) ? $base : '' ) !== $currency
-			&& is_string( $lang ) && '' !== sanitize_key( $lang );
+			if ( ! is_string( $lang ) || '' === sanitize_key( $lang ) ) {
+				return false;
+			}
+
+			$currency = self::currency_code( $order->get_currency( 'edit' ) );
+		} catch ( \Throwable $e ) {
+			return true;
+		}
+
+		return '' === $currency || self::currency_code( get_option( 'woocommerce_currency', '' ) ) !== $currency;
+	}
+
+	/**
+	 * A currency code as compared: trimmed, upper-case; '' for a non-string.
+	 *
+	 * @param mixed $code Code.
+	 * @return string
+	 */
+	public static function currency_code( $code ): string {
+		return is_string( $code ) ? strtoupper( trim( $code ) ) : '';
 	}
 
 	/**

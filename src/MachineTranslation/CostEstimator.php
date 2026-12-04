@@ -156,16 +156,17 @@ final class CostEstimator {
 	}
 
 	/**
-	 * The characters machine translation sends per post: title, content and excerpt, plus with $include_meta the
-	 * values MetaTranslator sends for the registry's keys; a missing post counts nothing.
+	 * The characters machine translation sends per post: title, content (not a page builder's copy) and excerpt, plus
+	 * with $include_meta the values MetaTranslator sends for the registry's keys; a missing post counts nothing.
 	 *
 	 * @since 1.0.8
 	 *
-	 * @param int[] $post_ids     Post IDs (positive, unique).
-	 * @param bool  $include_meta Include MT-able meta characters.
+	 * @param int[] $post_ids      Post IDs (positive, unique).
+	 * @param bool  $include_meta  Include MT-able meta characters.
+	 * @param int[] $copy_not_sent Posts whose content is not sent either (their translation's builder holds the layout).
 	 * @return array<int, int> Characters by post ID.
 	 */
-	public function chars_by_post( array $post_ids, bool $include_meta = false ): array {
+	public function chars_by_post( array $post_ids, bool $include_meta = false, array $copy_not_sent = [] ): array {
 		global $wpdb;
 
 		if ( $post_ids === [] ) {
@@ -179,7 +180,8 @@ final class CostEstimator {
 		$rows = $wpdb->get_results(
 			$wpdb->prepare(
 				"SELECT ID, post_type,
-				        ( CHAR_LENGTH(post_title) + CHAR_LENGTH(post_content) + CHAR_LENGTH(post_excerpt) ) AS chars
+				        ( CHAR_LENGTH(post_title) + CHAR_LENGTH(post_content) + CHAR_LENGTH(post_excerpt) ) AS chars,
+				        CHAR_LENGTH(post_content) AS content_chars
 				 FROM {$wpdb->posts}
 				 WHERE ID IN ({$ph})",
 				$post_ids
@@ -192,6 +194,15 @@ final class CostEstimator {
 		foreach ( (array) $rows as $r ) {
 			$chars_by_post[ (int) $r['ID'] ] = (int) $r['chars'];
 			$type_by_post[ (int) $r['ID'] ]  = (string) $r['post_type'];
+		}
+
+		// A page builder's copy in post_content is not sent (translate_post()).
+		$content = [] === $chars_by_post ? [] : array_column( array_filter( (array) $rows, 'is_array' ), 'content_chars', 'ID' );
+
+		foreach ( [] === $content ? [] : BuilderLayout::owners_by_post( array_values( $post_ids ) ) + array_fill_keys( $copy_not_sent, '' ) as $post_id => $builder ) {
+			if ( isset( $chars_by_post[ $post_id ] ) ) {
+				$chars_by_post[ $post_id ] -= \PerfLocale\Util\Scalar::int( $content[ $post_id ] ?? 0 );
+			}
 		}
 
 		// Meta as MetaTranslator sends it: its own key resolution, once per post type (per-post registry expansions are
@@ -593,8 +604,9 @@ final class CostEstimator {
 	 * @return array{chars:int, items:int, skipped_existing:int, monthly_used:int, monthly_limit:int, monthly_remaining:int, would_exceed:bool}
 	 */
 	public function summarize( int $chars, int $items, int $skipped ): array {
-		$limit = (int) $this->settings->get( 'mt_monthly_char_limit', 500000 );
-		$used  = (int) get_option( 'perflocale_mt_usage_' . gmdate( 'Y_m' ), 0 );
+		$budget = MtBudget::of( $this->settings );
+		$limit  = $budget->limit;
+		$used   = $budget->used() ?? $limit;
 
 		return [
 			'chars'             => $chars,

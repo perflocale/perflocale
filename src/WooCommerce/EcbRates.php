@@ -16,7 +16,7 @@ if ( ! defined( 'ABSPATH' ) ) {
 /**
  * The built-in `ecb` exchange-rate source: one fixed HTTPS file, EUR based, crossed to the store currency.
  *
- * Loaded only inside a rate sync (ExchangeRateSync::fetch_rates()).
+ * Loaded inside a rate sync (ExchangeRateSync::fetch_rates()) and by the WooCommerce settings tab (CURRENCIES).
  */
 final class EcbRates {
 
@@ -24,6 +24,11 @@ final class EcbRates {
 	 * The ECB's daily reference-rate file.
 	 */
 	public const URL = 'https://www.ecb.europa.eu/stats/eurofxref/eurofxref-daily.xml';
+
+	/**
+	 * The codes in the daily file (read 2026-11-17), plus EUR: the settings table warns on a currency outside it.
+	 */
+	public const CURRENCIES = [ 'EUR', 'USD', 'JPY', 'CZK', 'DKK', 'GBP', 'HUF', 'PLN', 'RON', 'SEK', 'CHF', 'ISK', 'NOK', 'TRY', 'AUD', 'BRL', 'CAD', 'CNY', 'HKD', 'IDR', 'ILS', 'INR', 'KRW', 'MXN', 'MYR', 'NZD', 'PHP', 'SGD', 'THB', 'ZAR' ];
 
 	/**
 	 * Response cap; the file is about 1.5 KB, so a body this long is not it.

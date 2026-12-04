@@ -59,6 +59,46 @@ final class TermAssignmentFilter {
 	 */
 	public function register_hooks(): void {
 		add_action( 'set_object_terms', [ $this, 'normalize_assignment' ], 10, 6 );
+
+		// WooCommerce's opt-in catalog sync: wired here, on writes only, so a page view pays nothing for it. In a write
+		// context this service boots before the add-ons (Bootstrap order), so it waits for them.
+		if ( (bool) $this->settings->get( 'wc_sync_catalog_terms', false ) ) {
+			if ( did_action( 'perflocale/addons/loaded' ) ) {
+				$this->wire_catalog_sync();
+			} else {
+				add_action( 'perflocale/addons/loaded', [ $this, 'wire_catalog_sync' ] );
+			}
+		}
+	}
+
+	/**
+	 * Hooks the catalog sync, and the product's "Independent across languages" box while Inventory Sync (which shows it
+	 * otherwise) is off.
+	 *
+	 * @return void
+	 */
+	public function wire_catalog_sync(): void {
+		$registry = \PerfLocale\Plugin::get_instance()->addon_registry();
+
+		if ( ! $registry->is_booted( 'woocommerce' ) ) {
+			return;
+		}
+
+		add_action( 'set_object_terms', [ \PerfLocale\WooCommerce\CatalogTermSync::class, 'on_set_object_terms' ], 10, 6 );
+
+		if ( ! is_admin() || (bool) $this->settings->get( 'wc_sync_stock', true ) ) {
+			return;
+		}
+
+		$addon  = $registry->get_loaded_addons()['woocommerce'] ?? null;
+		$render = [ $addon, 'render_sync_optout_field' ];
+		$save   = [ $addon, 'save_sync_optout_field' ];
+
+		if ( is_callable( $render ) && is_callable( $save ) ) {
+			add_action( 'woocommerce_product_options_advanced', $render );
+			// Priority 5: before WooCommerce's own save (10) writes the terms, so the save that ticks the box is honoured.
+			add_action( 'woocommerce_process_product_meta', $save, 5, 1 );
+		}
 	}
 
 	/**

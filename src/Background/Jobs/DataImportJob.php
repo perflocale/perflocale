@@ -85,10 +85,15 @@ final class DataImportJob extends AbstractJob {
 			return 0;
 		}
 
-		$bytes = (int) filesize( $file );
+		// False or negative (32-bit PHP past 2 GB, a stream wrapper): an unread size, never 0 bytes.
+		$bytes = \PerfLocale\Util\Scalar::parse_int( \PerfLocale\Util\Scalar::str( filesize( $file ) ) );
+
+		if ( null === $bytes || $bytes < 0 ) {
+			return self::SIZE_UNKNOWN;
+		}
 
 		// About 200 bytes per JSON row in a typical translation export.
-		return intdiv( max( 0, $bytes ), 200 );
+		return intdiv( $bytes, 200 );
 	}
 
 	/**

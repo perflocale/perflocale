@@ -223,10 +223,18 @@ final class MarkupRemoval {
 	 * @return string
 	 */
 	public static function scheme( string $raw ): string {
-		$url = str_replace( [ "\t", "\n", "\r" ], '', self::decode( $raw ) );
-		$url = ltrim( $url, "\x00..\x20" );
+		return 1 === preg_match( '/^([A-Za-z][A-Za-z0-9+.\-]*):/', self::url_target( $raw ), $m ) ? strtolower( $m[1] ) : '';
+	}
 
-		return 1 === preg_match( '/^([A-Za-z][A-Za-z0-9+.\-]*):/', $url, $m ) ? strtolower( $m[1] ) : '';
+	/**
+	 * A URL attribute's raw value as a browser reads the target: references decoded, tabs and newlines removed, C0 controls
+	 * and spaces trimmed.
+	 *
+	 * @param string $raw The attribute's raw value.
+	 * @return string
+	 */
+	public static function url_target( string $raw ): string {
+		return trim( str_replace( [ "\t", "\n", "\r" ], '', self::decode( $raw ) ), "\x00..\x20" );
 	}
 
 	/**
@@ -236,7 +244,7 @@ final class MarkupRemoval {
 	 * @param string $raw The raw value.
 	 * @return string
 	 */
-	private static function decode( string $raw ): string {
+	public static function decode( string $raw ): string {
 		if ( ! str_contains( $raw, '&' ) ) {
 			return $raw;
 		}
@@ -286,7 +294,8 @@ final class MarkupRemoval {
 
 		$is = self::block_attributes( $after );
 
-		if ( count( $is ) < count( $was ) ) {
+		// A text not read to the end (PCRE failure) is a loss: its attributes are unknown.
+		if ( null === $was || null === $is || count( $is ) < count( $was ) ) {
 			return true;
 		}
 
@@ -300,26 +309,26 @@ final class MarkupRemoval {
 	}
 
 	/**
-	 * The attributes of each block opener and void block, in order (null when absent or not a JSON object).
+	 * The attributes of each block opener and void block, in order (null when absent or not a JSON object); null when
+	 * the text could not be read (PCRE failure).
 	 *
 	 * @param string $html The text.
-	 * @return list<array<mixed>|null>
+	 * @return list<array<mixed>|null>|null
 	 */
-	private static function block_attributes( string $html ): array {
-		if ( ! preg_match_all( BlockScanner::DELIMITER_PATTERN, $html, $matches, PREG_SET_ORDER ) ) {
-			return [];
+	private static function block_attributes( string $html ): ?array {
+		$tokens = \PerfLocale\Util\BlockGrammar::tokens( $html );
+
+		if ( null === $tokens ) {
+			return null;
 		}
 
 		$out = [];
 
-		foreach ( $matches as $match ) {
-			if ( '' !== $match['closer'] ) {
-				continue;
+		// A delimiter with the closing flag is skipped, also when void ("<!-- /wp:x {...} /-->").
+		foreach ( $tokens as $t ) {
+			if ( ! $t['closer'] ) {
+				$out[] = null === $t['json'] ? null : $t['attrs'];
 			}
-
-			$json  = $match['attrs'] ?? '';
-			$attrs = '' === $json ? null : json_decode( $json, true );
-			$out[] = is_array( $attrs ) ? $attrs : null;
 		}
 
 		return $out;

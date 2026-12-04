@@ -153,6 +153,11 @@ final class PerfLocaleAioseoSitemap {
 		// Active languages only: find_by_slug() also resolves deactivated languages.
 		$slug_map = $this->lang_repo()->get_slug_map();
 
+		// Protected and noindex siblings stay out, as in AIOSEO's own sitemap.
+		$skip = $object_type === \PerfLocale\Enum\ObjectType::Post
+			? \PerfLocale\Seo\IndexableSibling::sitemap_skips( $links, $this->noindex_rule( $links ) )
+			: [];
+
 		$languages = [];
 
 		foreach ( $links as $link ) {
@@ -164,7 +169,7 @@ final class PerfLocaleAioseoSitemap {
 				continue;
 			}
 
-			if ( $object_type === \PerfLocale\Enum\ObjectType::Post && \PerfLocale\Helper::is_seo_excluded( (int) $link->object_id ) ) {
+			if ( isset( $skip[ (int) $link->object_id ] ) || ( $object_type === \PerfLocale\Enum\ObjectType::Post && \PerfLocale\Helper::is_seo_excluded( (int) $link->object_id ) ) ) {
 				continue;
 			}
 
@@ -193,6 +198,47 @@ final class PerfLocaleAioseoSitemap {
 		}
 
 		return $entry;
+	}
+
+	/**
+	 * AIOSEO's sitemap robots rule (Sitemap\Query) for the siblings, from one aioseo_posts read; a failed read skips all.
+	 *
+	 * @param object[] $links Translation links.
+	 * @return \Closure(int): bool
+	 */
+	private function noindex_rule( array $links ): \Closure {
+		global $wpdb;
+
+		$ids = array_map( static fn( object $link ): int => (int) $link->object_id, $links );
+		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- AIOSEO's own table, no API for it; one read per sitemap batch.
+		$rows = $wpdb->get_results(
+			$wpdb->prepare(
+				'SELECT post_id, robots_default, robots_noindex FROM %i WHERE post_id IN (' . implode( ',', array_fill( 0, count( $ids ), '%d' ) ) . ')', // phpcs:ignore WordPress.DB.PreparedSQLPlaceholders.UnfinishedPrepare -- Placeholders built from the list.
+				...array_merge( [ $wpdb->prefix . 'aioseo_posts' ], $ids )
+			),
+			OBJECT_K
+		); // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- One read per sitemap entry.
+
+		if ( ! is_array( $rows ) || '' !== $wpdb->last_error ) {
+			return static fn( int $id ): bool => true;
+		}
+
+		$home    = function_exists( 'aioseo' ) ? (int) aioseo()->helpers->getHomePageId() : 0;
+		$helpers = function_exists( 'aioseo' ) ? aioseo()->sitemap->helpers : null;
+
+		return static function ( int $id ) use ( $rows, $home, $helpers ): bool {
+			if ( $id === $home ) {
+				return false;
+			}
+
+			$row      = $rows[ $id ] ?? null;
+			$noindex  = null !== $row && null !== $row->robots_noindex ? (int) $row->robots_noindex : null;
+			$default  = null !== $row && null !== $row->robots_default ? (int) $row->robots_default : null;
+			$type_off = is_object( $helpers ) && method_exists( $helpers, 'isPostTypeEffectivelyNoindexed' ) && $helpers->isPostTypeEffectivelyNoindexed( (string) get_post_type( $id ) );
+
+			// A noindex type lists only posts set to index explicitly; other types drop only an explicit noindex.
+			return $type_off ? ! ( 0 === $default && 0 === $noindex ) : ( null !== $noindex && 0 !== $noindex && 1 !== $default );
+		};
 	}
 
 	/**

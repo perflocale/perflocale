@@ -122,8 +122,15 @@ final class QuarantineNotice {
 
 		$registry = $this->registry();
 
-		if ( $registry !== null ) {
-			$registry->reset_quarantine( $id );
+		if ( $registry !== null && ! $registry->reset_quarantine( $id ) ) {
+			wp_die(
+				esc_html__( 'The add-on was not retried: another request is changing the add-on boot records, or they could not be read. Nothing was changed; go back and try again.', 'perflocale' ),
+				'',
+				[
+					'response'  => 409,
+					'back_link' => true,
+				]
+			);
 		}
 
 		// Redirect to the current URL without the retry arguments.

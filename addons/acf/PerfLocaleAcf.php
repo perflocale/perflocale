@@ -665,7 +665,7 @@ final class PerfLocaleAcf implements \PerfLocale\Addon\AddonInterface {
 	}
 
 	/**
-	 * Whether a translated post may be shown to the current visitor.
+	 * Whether a translated post may stand in for its source: publicly viewable and not password-protected.
 	 *
 	 * Core's visibility rule (WP 5.7+) with a status fallback for older cores.
 	 *
@@ -674,6 +674,13 @@ final class PerfLocaleAcf implements \PerfLocale\Addon\AddonInterface {
 	 */
 	private function is_publicly_viewable_translation( int $post_id ): bool {
 		if ( $post_id <= 0 ) {
+			return false;
+		}
+
+		// A protected sibling keeps the source: mapped output is cached for every visitor and a template may print raw content.
+		$post = get_post( $post_id );
+
+		if ( ! $post instanceof \WP_Post || '' !== $post->post_password ) {
 			return false;
 		}
 

@@ -133,6 +133,12 @@ final class StringsController extends RestController {
 			);
 		}
 
+		$provider_id = $this->requested_provider( $request, 'provider_id' );
+
+		if ( $provider_id instanceof \WP_Error ) {
+			return $provider_id;
+		}
+
 		$mode = sanitize_key( (string) $request->get_param( 'mode' ) );
 		if ( ! in_array( $mode, [ 'ids', 'filter', 'all' ], true ) ) {
 			return new \WP_Error(
@@ -156,7 +162,7 @@ final class StringsController extends RestController {
 		$args = [
 			'mode'            => $mode,
 			'target_lang_ids' => $target_lang_ids,
-			'provider_id'     => sanitize_key( (string) ( $request->get_param( 'provider_id' ) ?? '' ) ),
+			'provider_id'     => $provider_id,
 			'skip_existing'   => ! ( $request->get_param( 'overwrite' ) === '1' || $request->get_param( 'overwrite' ) === true ),
 			// Domains the dispatching user may not send to a provider; the job honours the list in every selection mode.
 			'exclude_domains' => \PerfLocale\Strings\Domains::restricted_for_current_user(),

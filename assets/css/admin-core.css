@@ -663,9 +663,8 @@ a.perflocale-mb__status:hover {
 
 .perflocale-th-lang__name {
 	max-width: 100%;
-	overflow: hidden;
-	text-overflow: ellipsis;
-	white-space: nowrap;
+	white-space: normal;
+	overflow-wrap: anywhere;
 	font-size: 13px;
 	color: #1d2327;
 	min-width: 0;
@@ -1147,8 +1146,11 @@ a.perflocale-status-badge--needs-update:focus { background: #f8d4d4; }
 
 .perflocale-status-badge--update-waiting { background: #fcf3d9; color: #7a5b00; }
 
+/* Own colours on hover and focus; core's blue link colour and focus ring do not apply. */
 a.perflocale-status-badge--update-waiting:hover,
-a.perflocale-status-badge--update-waiting:focus { background: #f8e9b8; }
+a.perflocale-status-badge--update-waiting:focus { background: #f8e9b8; color: #5c4400; text-decoration: none; }
+
+a.perflocale-status-badge--update-waiting:focus { box-shadow: inset 0 0 0 1px currentColor; outline: none; }
 
 /* Per-translation "Review update" screen. */
 .perflocale-review .notice.inline { margin: 12px 0; }
@@ -1173,6 +1175,9 @@ a.perflocale-status-badge--update-waiting:focus { background: #f8e9b8; }
 .perflocale-review__actions { display: flex; flex-wrap: wrap; gap: 12px; align-items: center; margin: 16px 0 20px; }
 
 .perflocale-review__form { display: inline-block; }
+
+/* Each help line on its own row below the buttons. */
+.perflocale-review__help { flex-basis: 100%; margin: 0; }
 
 /* Empty-state row of the admin list tables (Translations). */
 .perflocale-empty-row {
@@ -1301,8 +1306,8 @@ a.perflocale-status-badge--update-waiting:focus { background: #f8e9b8; }
 	margin: 16px 0 24px;
 }
 
-/* Settings tab strip: sticky under the admin bar. Without settings-tabs.js the tabs wrap to a second row; with it,
- * settings-tabs.js keeps one row and moves the tabs that do not fit into "More". */
+/* Settings tab strip: sticky under the admin bar. Without admin-actions.js the tabs wrap to a second row; with it,
+ * admin-actions.js keeps one row and moves the tabs that do not fit into "More". */
 .perflocale-settings .perflocale-settings-tabs {
 	position: sticky;
 	top: 32px;
@@ -1320,7 +1325,7 @@ a.perflocale-status-badge--update-waiting:focus { background: #f8e9b8; }
 	min-width: 0;
 }
 
-/* One row once settings-tabs.js has built the "More" menu; clipped only until it has measured the tabs. */
+/* One row once admin-actions.js has built the "More" menu; clipped only until it has measured the tabs. */
 .perflocale-settings .nav-tab-wrapper.perflocale-settings-tabs.has-more-menu .perflocale-settings-tabs__items {
 	flex-wrap: nowrap;
 }
@@ -1335,12 +1340,14 @@ a.perflocale-status-badge--update-waiting:focus { background: #f8e9b8; }
 	margin-inline-end: 0;
 }
 
-.perflocale-settings .perflocale-settings-tabs__more {
+.perflocale-settings .perflocale-settings-tabs__more,
+.perflocale-nav-tabs__more {
 	position: relative;
 	flex-shrink: 0;
 }
 
-.perflocale-settings .nav-tab-wrapper .perflocale-settings-tabs__more-button {
+.perflocale-settings .nav-tab-wrapper .perflocale-settings-tabs__more-button,
+.perflocale-nav-tabs .perflocale-nav-tabs__more-button {
 	display: inline-flex;
 	align-items: center;
 	gap: 2px;
@@ -1348,18 +1355,21 @@ a.perflocale-status-badge--update-waiting:focus { background: #f8e9b8; }
 	cursor: pointer;
 }
 
-.perflocale-settings .perflocale-settings-tabs__more-button .dashicons {
+.perflocale-settings .perflocale-settings-tabs__more-button .dashicons,
+.perflocale-nav-tabs__more-button .dashicons {
 	width: 16px;
 	height: 16px;
 	font-size: 16px;
 }
 
-.perflocale-settings .nav-tab-wrapper .perflocale-settings-tabs__more-button[aria-expanded="true"] {
+.perflocale-settings .nav-tab-wrapper .perflocale-settings-tabs__more-button[aria-expanded="true"],
+.perflocale-nav-tabs .perflocale-nav-tabs__more-button[aria-expanded="true"] {
 	color: #1d2327;
 	border-bottom-color: #c3c4c7;
 }
 
-.perflocale-settings .perflocale-settings-tabs__menu {
+.perflocale-settings .perflocale-settings-tabs__menu,
+.perflocale-nav-tabs__menu {
 	position: absolute;
 	top: 100%;
 	inset-inline-end: 0;
@@ -1373,11 +1383,20 @@ a.perflocale-status-badge--update-waiting:focus { background: #f8e9b8; }
 	box-shadow: 0 3px 8px rgba( 0, 0, 0, 0.12 );
 }
 
-.perflocale-settings .perflocale-settings-tabs__menu[hidden] {
+/* admin-actions.js: hung from the button's start edge when its end edge leaves too little room. */
+.perflocale-settings .perflocale-settings-tabs__menu.is-start,
+.perflocale-nav-tabs__menu.is-start {
+	inset-inline-start: 0;
+	inset-inline-end: auto;
+}
+
+.perflocale-settings .perflocale-settings-tabs__menu[hidden],
+.perflocale-nav-tabs__menu[hidden] {
 	display: none;
 }
 
-.perflocale-settings .nav-tab-wrapper .perflocale-settings-tabs__menu .nav-tab {
+.perflocale-settings .nav-tab-wrapper .perflocale-settings-tabs__menu .nav-tab,
+.perflocale-nav-tabs .perflocale-nav-tabs__menu .nav-tab {
 	display: block;
 	float: none;
 	margin: 0;
@@ -1387,7 +1406,9 @@ a.perflocale-status-badge--update-waiting:focus { background: #f8e9b8; }
 }
 
 .perflocale-settings .nav-tab-wrapper .perflocale-settings-tabs__menu .nav-tab:hover,
-.perflocale-settings .nav-tab-wrapper .perflocale-settings-tabs__menu .nav-tab:focus {
+.perflocale-settings .nav-tab-wrapper .perflocale-settings-tabs__menu .nav-tab:focus,
+.perflocale-nav-tabs .perflocale-nav-tabs__menu .nav-tab:hover,
+.perflocale-nav-tabs .perflocale-nav-tabs__menu .nav-tab:focus {
 	background: #f0f0f1;
 	border: 0;
 }
@@ -1752,9 +1773,9 @@ a.perflocale-status-badge--update-waiting:focus { background: #f8e9b8; }
  Shared PerfLocale admin nav strip (.perflocale-nav-tabs)
  Rendered by Admin\PluginNav on every plugin page except Settings (which
  keeps its own per-section strip; those rules live above, scoped to
- .perflocale-settings). Same underline treatment, but this strip stays
- visible on mobile - wrapping down to 481px, scrolling below that - so
- its sticky offset tracks the admin bar: 32px desktop, 46px <=782px, 0
+ .perflocale-settings). Same underline treatment and "More" menu, but this
+ strip stays visible on mobile (without admin-actions.js it wraps down to
+ 481px and scrolls below that), so its sticky offset tracks the admin bar: 32px desktop, 46px <=782px, 0
  below 600px where core un-fixes the bar.
  ========================================================================== */
 .perflocale-nav-tabs {
@@ -1789,6 +1810,16 @@ details[data-perflocale-popover][open] {
 	display: flex;
 	align-items: flex-end;
 	flex-wrap: wrap;
+}
+
+/* One row once admin-actions.js has built the "More" menu; clipped only until it has measured the tabs. */
+.perflocale-nav-tabs.has-more-menu .perflocale-nav-tabs__items {
+	flex-wrap: nowrap;
+	min-width: 0;
+}
+
+.perflocale-nav-tabs.has-more-menu:not(.is-ready) .perflocale-nav-tabs__items {
+	overflow: hidden;
 }
 
 .perflocale-nav-tabs .nav-tab {
@@ -1863,6 +1894,11 @@ details[data-perflocale-popover][open] {
 
 	.perflocale-nav-tabs::-webkit-scrollbar {
 			display: none;
+		}
+
+	/* With the "More" menu (admin-actions.js) the row fits: no scrolling, which would clip the menu. */
+	.perflocale-nav-tabs.has-more-menu {
+			overflow: visible;
 		}
 
 	.perflocale-nav-tabs__items {
@@ -1951,4 +1987,37 @@ details[data-perflocale-popover][open] {
 	display: flex;
 	gap: 8px;
 	flex-wrap: wrap;
+}
+
+/* ---- Number fields: wide enough for the widest allowed value plus the spinner ---- */
+input[type="number"].perflocale-number {
+	width: calc(var(--perflocale-digits, 6) * 1ch + 3.5em);
+	max-width: 100%;
+}
+
+input[type="number"].perflocale-number--4 {
+	--perflocale-digits: 4;
+}
+
+input[type="number"].perflocale-number--6 {
+	--perflocale-digits: 6;
+}
+
+input[type="number"].perflocale-number--8 {
+	--perflocale-digits: 8;
+}
+
+input[type="number"].perflocale-number--10 {
+	--perflocale-digits: 10;
+}
+
+/* In a group of regular-text fields: their width, so the column lines up. */
+input[type="number"].perflocale-number--group {
+	width: 25em;
+}
+
+@media screen and (max-width: 782px) {
+	.form-table input[type="number"].perflocale-number--group {
+		width: 100%;
+	}
 }

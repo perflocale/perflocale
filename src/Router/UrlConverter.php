@@ -54,6 +54,13 @@ final class UrlConverter {
 	private bool $filtering = false;
 
 	/**
+	 * Set once a rule generation started in this request (RuleGeneration): home_url() then looks for its frame.
+	 *
+	 * @var bool
+	 */
+	public static bool $generation_seen = false;
+
+	/**
 	 * See requested_term_slug().
 	 *
 	 * @var string|null
@@ -208,20 +215,19 @@ final class UrlConverter {
 			return self::$skip_url_modification_memo;
 		}
 
-		// Subdomain and domain modes always rewrite the host.
+		// Switched to a blog without PerfLocale tables (core's My Sites menu): its URLs are not ours; not memoized.
+		// The global, as ms_is_switched() exists on multisite only.
+		if ( ! empty( $GLOBALS['_wp_switched_stack'] ) && ! \PerfLocale\Database\Schema::tables_exist() ) {
+			return true;
+		}
+
+		// Subdomain and domain modes always rewrite the host, a shown default prefix and another language the path.
 		$skip_mode = $this->settings->get_url_mode();
 
-		if ( $skip_mode !== 'subdirectory' && $skip_mode !== 'query' ) {
-			self::$skip_url_modification_memo = false;
-			return self::$skip_url_modification_memo;
-		}
-
-		if ( $skip_mode === 'subdirectory' && ! $this->settings->hide_default_prefix() ) {
-			self::$skip_url_modification_memo = false;
-			return self::$skip_url_modification_memo;
-		}
-
-		if ( ! $this->router->is_default_language() ) {
+		if (
+			( 'query' !== $skip_mode && ( 'subdirectory' !== $skip_mode || ! $this->settings->hide_default_prefix() ) )
+			|| ! $this->router->is_default_language()
+		) {
 			self::$skip_url_modification_memo = false;
 			return self::$skip_url_modification_memo;
 		}
@@ -448,6 +454,7 @@ final class UrlConverter {
 		// current-language sibling's permalink.
 		add_filter( 'render_block_core/navigation-link', [ $this, 'localize_navigation_link_block' ], 10, 2 );
 		add_filter( 'render_block_core/navigation-submenu', [ $this, 'localize_navigation_link_block' ], 10, 2 );
+		add_filter( 'block_core_navigation_render_inner_blocks', [ $this, 'localize_navigation_labels' ] );
 
 		// REST Link headers use the unprefixed rest_url() base: re-insert the entry prefix, keyed on how the
 		// request came in. The third arg (blog id) leaves a sibling blog's REST base alone on multisite.
@@ -932,6 +939,11 @@ final class UrlConverter {
 			return $url;
 		}
 
+		// Rules are built from the site's home URL; the stack proves the frame, so nothing outlives a generation.
+		if ( self::$generation_seen && RuleGeneration::in_generation() ) {
+			return $url;
+		}
+
 		// Another blog's home URL is not ours: get_home_url() restores the calling blog before this filter
 		// fires, so every memo, language and home host here belongs to the caller. is_numeric() rejects null
 		// ("current blog") and arrays; single-site core ignores $blog_id.
@@ -999,6 +1011,7 @@ final class UrlConverter {
 	 * Keep rest_url() output on the language-prefixed REST base the request entered through.
 	 *
 	 * Only during a REST request that entered via /<lang>/wp-json; wp-admin's unprefixed base passes through.
+	 * Host modes outside a REST request: the page's language host (RestHost).
 	 *
 	 * @param mixed $url     REST URL being built.
 	 * @param mixed $path    REST route being built. Unused.
@@ -1007,7 +1020,14 @@ final class UrlConverter {
 	 */
 	public function preserve_rest_language_prefix( $url, $path = '', $blog_id = null ) {
 		if ( ! defined( 'REST_REQUEST' ) || ! REST_REQUEST || ! is_string( $url ) ) {
-			return $url;
+			if ( ! in_array( $this->url_config()['url_mode'], [ 'subdomain', 'domain' ], true ) ) {
+				return $url;
+			}
+
+			// Host modes: a page's REST base goes on its language host.
+			require_once __DIR__ . '/RestHost.php';
+
+			return RestHost::url( $this, $url, $blog_id );
 		}
 
 		// A sibling blog's REST base carries no language of ours: on a subdomain network every home path is
@@ -1375,7 +1395,7 @@ final class UrlConverter {
 			return $cached_by_blog[ $blog_key ][1];
 		}
 
-		$languages = $this->router->get_active_languages();
+		$languages = $this->router->get_routable_languages();
 		$urls      = [];
 
 		// For singular posts/pages, only return URLs for languages with actual translations.
@@ -1825,7 +1845,7 @@ final class UrlConverter {
 	 *
 	 * @return string Authority such as `example.com` or `example.com:8443`, or '' when home has no host.
 	 */
-	private function home_authority(): string {
+	public function home_authority(): string {
 		if ( self::$home_authority === null ) {
 			$this->filtering = true;
 			try {
@@ -2262,6 +2282,35 @@ final class UrlConverter {
 	}
 
 	/**
+	 * Unlabelled navigation-link and navigation-submenu items show the current language's sibling title.
+	 *
+	 * Runs once per Navigation block, before its items render; the body is cold (NavigationLabels).
+	 *
+	 * @param mixed $inner_blocks The Navigation block's items (WP_Block_List).
+	 * @return mixed
+	 */
+	public function localize_navigation_labels( mixed $inner_blocks ): mixed {
+		if ( ! $inner_blocks instanceof \WP_Block_List || is_admin() ) {
+			return $inner_blocks;
+		}
+
+		$current_slug = $this->router->get_current_slug();
+
+		if ( $current_slug !== '' ) {
+			// Every item collect() relabels is a top-level link/submenu with an id or sits under a block with inner blocks.
+			foreach ( $inner_blocks as $block ) {
+				if ( $block instanceof \WP_Block && ( count( $block->inner_blocks ) > 0 || ( ( $block->name === 'core/navigation-link' || $block->name === 'core/navigation-submenu' ) && is_numeric( $block->attributes['id'] ?? null ) ) ) ) {
+					require_once __DIR__ . '/../Translation/NavigationLabels.php';
+					\PerfLocale\Translation\NavigationLabels::apply( $inner_blocks, $current_slug );
+					break;
+				}
+			}
+		}
+
+		return $inner_blocks;
+	}
+
+	/**
 	 * Resolve a URL WordPress could not resolve to its post ID for oEmbed.
 	 *
 	 * url_to_postid() is scoped to the request language, so retry with scoping suspended (removed in finally,
@@ -2460,16 +2509,18 @@ final class UrlConverter {
 		}
 
 		if ( $cfg['url_mode'] === 'domain' ) {
-			foreach ( $this->settings->get_language_domains() as $slug => $domain ) {
-				$domain      = (string) $domain;
-				$domain_port = preg_match( '/:(\d+)$/', $domain, $m ) ? (int) $m[1] : null;
+			// The host map request detection reads picks the language; the port must be the one it is served on.
+			require_once __DIR__ . '/HostMap.php';
+			$slug = HostMap::hosts()[ $host ] ?? '';
 
-				if ( isset( $languages[ $slug ] ) && LanguageRouter::normalize_host( $domain ) === $host && $domain_port === $port ) {
-					return (string) $slug;
-				}
+			if ( ! isset( $languages[ $slug ] ) ) {
+				return null;
 			}
 
-			return $host === $home_host && $port === $home_port ? $default : null;
+			$domain = $this->settings->get_language_domain( $slug );
+			$want   = LanguageRouter::normalize_host( $domain ) === $host ? ( preg_match( '/:(\d+)$/', $domain, $m ) ? (int) $m[1] : null ) : $home_port;
+
+			return $port === $want ? $slug : null;
 		}
 
 		return null;

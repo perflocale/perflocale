@@ -89,6 +89,11 @@
 	background: #fcf3d9;
 	color: #7a5b00 !important;
 }
+.perflocale-mb-pill--update:hover,
+.perflocale-mb-pill--update:focus {
+	background: #f8e9b8;
+	color: #5c4400 !important;
+}
 .perflocale-mb-pill--update:hover {
 	background: #f8e9b8;
 	color: #7a5b00 !important;

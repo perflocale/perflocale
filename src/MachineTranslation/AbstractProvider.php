@@ -16,6 +16,8 @@ if ( ! defined( 'ABSPATH' ) ) {
 	exit;
 }
 
+require_once __DIR__ . '/SendGate.php';
+
 /**
  * Base of the machine translation providers: guarded requests, retries with backoff, the circuit breaker and usage
  * counting.
@@ -42,16 +44,6 @@ abstract class AbstractProvider implements ProviderInterface {
 	 * @var string
 	 */
 	private string $pending_success_key = '';
-
-	/**
-	 * Characters reserved under the monthly cap and not yet counted (reserve_usage()), with the month row they sit in.
-	 *
-	 * @var array{key: string, chars: int}
-	 */
-	private static array $reserved = [
-		'key'   => '',
-		'chars' => 0,
-	];
 
 	/**
 	 * Constructor.
@@ -200,11 +192,13 @@ abstract class AbstractProvider implements ProviderInterface {
 	}
 
 	/**
-	 * Make an HTTP request with retry logic, SSL enforcement, and SSRF protection.
+	 * Make an HTTP request with retry logic, SSL enforcement, and SSRF protection. Each attempt is counted under the
+	 * monthly cap on its whole body ({@see sized_request()}).
 	 *
 	 * @param string               $url API URL.
 	 * @param array<string, mixed> $args Request arguments for wp_remote_request().
 	 * @param int                  $retries Number of retries on failure.
+	 * @param bool                 $fast_fail Cap retries and timeout.
 	 * @return array<string, mixed> Response array with 'code' and 'body'.
 	 *
 	 * @throws \RuntimeException If all retries fail or URL is blocked.
@@ -212,6 +206,70 @@ abstract class AbstractProvider implements ProviderInterface {
 	 * @throws DeadlineReachedException When a call or wait does not fit before a slice's deadline ({@see CallDeadline}).
 	 */
 	protected function make_request( string $url, array $args, int $retries = 3, bool $fast_fail = false ): array {
+		return $this->sized_request( $url, $args, $retries, $fast_fail );
+	}
+
+	/**
+	 * A text-free request (a connection probe): make_request() without the send gate; any body is refused.
+	 *
+	 * @param string               $url     API URL.
+	 * @param array<string, mixed> $args    Request arguments for wp_remote_request(); no body.
+	 * @param int                  $retries Number of retries on failure.
+	 * @param bool                 $fast_fail Short timeout, one try.
+	 * @return array<string, mixed> Response array with 'code' and 'body'.
+	 * @throws \RuntimeException When a body is given or the request fails.
+	 */
+	protected function poll_request( string $url, array $args, int $retries = 3, bool $fast_fail = false ): array {
+		return $this->request( $url, $args, $retries, $fast_fail, false, 0, '' );
+	}
+
+	/**
+	 * Send as make_request() does, with the size the caller encoded.
+	 *
+	 * @since 1.0.8.1
+	 * @param string               $url       API URL.
+	 * @param array<string, mixed> $args      Request arguments for wp_remote_request().
+	 * @param int                  $retries   Number of retries on failure.
+	 * @param bool                 $fast_fail Cap retries and timeout.
+	 * @param int|null             $chars     Characters of billed text this request sends (0 for a poll); null = the
+	 *                                        whole body ({@see body_chars()}). Each attempt is counted under the monthly cap.
+	 * @param string               $billed    Body key holding the text the provider bills ('' = the whole body): what
+	 *                                        request_args adds there is charged, whatever it moved from elsewhere.
+	 * @return array<string, mixed> Response array with 'code' and 'body'.
+	 *
+	 * @throws \RuntimeException If all retries fail, the URL is blocked or the send is withheld.
+	 * @throws \PerfLocale\Concurrency\BreakerOpenException When the circuit breaker for this provider is open.
+	 * @throws DeadlineReachedException When a call or wait does not fit before a slice's deadline ({@see CallDeadline}).
+	 */
+	final protected function sized_request( string $url, array $args, int $retries = 3, bool $fast_fail = false, ?int $chars = null, string $billed = '' ): array {
+		return $this->request( $url, $args, $retries, $fast_fail, true, $chars, $billed );
+	}
+
+	/**
+	 * The request behind make_request(), sized_request() and poll_request().
+	 *
+	 * @param string               $url       API URL.
+	 * @param array<string, mixed> $args      Request arguments.
+	 * @param int                  $retries   Number of retries on failure.
+	 * @param bool                 $fast_fail Short timeout, one try.
+	 * @param bool                 $asks      Ask the send gate before each attempt.
+	 * @param int|null             $chars     As sized_request().
+	 * @param string               $billed    As sized_request().
+	 * @return array<string, mixed>
+	 * @throws \RuntimeException If all retries fail, the URL is blocked or the send is withheld.
+	 * @throws \PerfLocale\Concurrency\BreakerOpenException When the circuit breaker for this provider is open.
+	 * @throws DeadlineReachedException When a call or wait does not fit before a slice's deadline.
+	 */
+	private function request( string $url, array $args, int $retries, bool $fast_fail, bool $asks, ?int $chars, string $billed ): array {
+		$before = self::sizes( $args, $billed );
+		if ( is_multisite() ) {
+			$refusal = MtAddressMark::refusal( $this->settings, $this->get_id(), $this->get_name() );
+
+			if ( '' !== $refusal ) {
+				throw new \RuntimeException( esc_html( $refusal ) );
+			}
+		}
+
 		// SSRF check; for a host name each attempt connects to the address it judged (Helper::remote_request_pinned()).
 		// Docs: docs-ai/11-code-rationale.md, "AbstractProvider: request guards".
 		$pinned_ip = $this->validate_url( $url );
@@ -226,10 +284,6 @@ abstract class AbstractProvider implements ProviderInterface {
 
 		// Drop a success armed by an earlier call whose caller never confirmed it.
 		$this->pending_success_key = '';
-
-		// The send guard_send() admitted is this request's; a later request (a poll) sends no text.
-		$sending       = $this->sending;
-		$this->sending = 0;
 
 		if ( \PerfLocale\Concurrency\Breaker::is_open( $breaker_key ) ) {
 			$status = \PerfLocale\Concurrency\Breaker::status( $breaker_key );
@@ -258,10 +312,8 @@ abstract class AbstractProvider implements ProviderInterface {
 		}
 
 		// No redirects: a validated public host could redirect into an internal one. Not reject_unsafe_urls (it refuses
-		// ports like a self-hosted LibreTranslate's :5000). Set only when absent, so request_args can change it.
-		if ( ! isset( $args['redirection'] ) ) {
-			$args['redirection'] = 0;
-		}
+		// ports like a self-hosted LibreTranslate's :5000). The pinned request keeps 0 whatever request_args returns.
+		$args['redirection'] = 0;
 
 		// Cap the buffered response body at 8 x the payload + 16 KB (at least 64 KB): a runaway reply would be a fatal.
 		// Over the cap the body is cut silently and fails as a JSON parse error; set only when absent.
@@ -280,7 +332,9 @@ abstract class AbstractProvider implements ProviderInterface {
 
 		/**
 		 * Filter the wp_remote_request() arguments sent to a machine-translation provider (proxies, longer timeouts,
-		 * tracing headers). sslverify stays on unless set to false.
+		 * tracing headers). sslverify stays on unless set to false. Since 1.0.8.1 what it adds to the body, or moves into
+		 * the text the provider bills, counts toward the monthly character limit; removing body text does not lower the count.
+		 * Redirects cannot be enabled: `redirection` is always sent as 0.
 		 *
 		 * @hook perflocale/mt/request_args
 		 *
@@ -290,6 +344,16 @@ abstract class AbstractProvider implements ProviderInterface {
 		 */
 		$args = (array) apply_filters( 'perflocale/mt/request_args', $args, $url, $this->get_id() );
 
+		// A text-free request is not asked: judged after the filter, which may add a body.
+		$body = $args['body'] ?? null;
+
+		if ( ! $asks && null !== $body && '' !== $body && [] !== $body ) {
+			throw new \RuntimeException( esc_html__( 'Machine translation refused: a text-free request carried a body.', 'perflocale' ) );
+		}
+
+		// What the filter added to the body or moved into the billed text is charged too; what it removed is not taken off.
+		$after   = self::sizes( $args, $billed );
+		$sending = max( 0, $chars ?? $before[0] ) + max( 0, $after[0] - $before[0], $after[1] - $before[1] );
 		// WordPress's default when nothing sets one.
 		$requested = is_numeric( $args['timeout'] ?? null ) ? (float) $args['timeout'] : 5.0;
 		$started   = microtime( true );
@@ -299,15 +363,37 @@ abstract class AbstractProvider implements ProviderInterface {
 
 		$last_code      = 0;
 
+		// Characters of an admitted attempt proven never sent, which the retry reuses instead of a second admission.
+		$credit = 0;
+
+		// This provider's characters per minute (0: off); a poll sends no text and is not paced.
+		$pace_raw = $sending > 0 ? $this->settings->get( $this->pace_key(), 0 ) : 0;
+		$pace     = 0;
+
+		if ( is_numeric( $pace_raw ) && (float) $pace_raw >= 1 ) {
+			self::pace_class();
+			$pace = ProviderPace::value( $pace_raw );
+		}
+
 		for ( $attempt = 1; $attempt <= $retries; $attempt++ ) {
 			// A retry judges the host again (after a transport error the cached DNS answers are dropped below).
 			if ( $attempt > 1 ) {
 				$pinned_ip = $this->validate_url( $url );
 			}
 
-			// A retry is a new send: covered again under the monthly cap (a refusal ends the call here).
-			if ( $attempt > 1 && $sending > 0 ) {
-				self::reserve_send( $sending );
+			// Every attempt asks the send gate, text or not (a text-free call is poll_request()). A refusal ends the call here.
+			if ( $asks ) {
+				SendGate::ask( $this->get_id() );
+			}
+			// A pacing wait does not count toward the call's window. After a wait the gate is asked again: the post may
+			// have been withheld meanwhile (the gate reads its row, past every cache).
+			if ( $pace > 0 ) {
+				$slept    = $this->pace( $sending, $pace, $fast_fail );
+				$started += $slept;
+
+				if ( $asks && $slept > 0 ) {
+					SendGate::ask( $this->get_id() );
+				}
 			}
 
 			// Clamped after the filter, so no filtered timeout outlasts a slice or an interactive request.
@@ -318,6 +404,17 @@ abstract class AbstractProvider implements ProviderInterface {
 				$call_args['timeout'] = $timeout;
 			}
 
+			// Every attempt is counted under the monthly cap just before it goes out, after every refusal above.
+			if ( $sending > 0 && $credit < $sending ) {
+				$this->admit( $sending );
+			}
+
+			// Only an admitted send goes into the pacing minute: a refusal above sends nothing.
+			if ( $pace > 0 ) {
+				ProviderPace::sent( $this->get_id(), $sending, microtime( true ) );
+			}
+
+			$credit   = 0;
 			$response = Helper::remote_request_pinned( $url, $call_args, $pinned_ip );
 
 			if ( is_wp_error( $response ) ) {
@@ -326,8 +423,8 @@ abstract class AbstractProvider implements ProviderInterface {
 
 				// Only a failure to reach the host proves nothing was sent (resolve, connect, TLS handshake); any other
 				// transport error may have been received and billed.
-				if ( 1 !== preg_match( '/cURL error (6|7|35|51|58|60)\b/', $raw ) ) {
-					self::bill_attempt( $sending );
+				if ( 1 === preg_match( '/cURL error (6|7|35|51|58|60)\b/', $raw ) ) {
+					$credit = $sending;
 				}
 
 				// Cut by an interactive request's clamp: the post goes to a job (or fails named), the provider is not at fault.
@@ -363,11 +460,6 @@ abstract class AbstractProvider implements ProviderInterface {
 			$code      = (int) wp_remote_retrieve_response_code( $response );
 			$last_code = $code;
 
-			// Received: a 2xx (usable or not) and a 5xx may be billed; a 4xx or 429 refusal is not.
-			if ( ( $code >= 200 && $code < 300 ) || $code >= 500 ) {
-				self::bill_attempt( $sending );
-			}
-
 			// 429 or 503 with a usable Retry-After: slept when it fits (at most 60 s), else a paced stop at the provider's
 			// time, never a failure of the item and never a breaker record (a provider pacing us is working).
 			if ( 429 === $code || 503 === $code ) {
@@ -391,9 +483,15 @@ abstract class AbstractProvider implements ProviderInterface {
 
 			// 429 without a usable Retry-After: today's backoff, counted on the breaker when it cannot be slept.
 			if ( 429 === $code && $attempt < $retries ) {
-				$wait = min( (int) pow( 2, $attempt ), self::retry_after_max() );
+				$wait = self::backoff( $attempt );
 
 				if ( ! CallDeadline::wait( $wait ) ) {
+					$job_wait = CallDeadline::resumable() ? $this->rate_wait( $breaker_key, $wait ) : null;
+
+					if ( null !== $job_wait ) {
+						throw $job_wait;
+					}
+
 					\PerfLocale\Concurrency\Breaker::record_failure( $breaker_key, 'rate_limit' );
 
 					throw new DeadlineReachedException( time() + $wait, true, '', 0 ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Ints; the message is escaped in the class.
@@ -408,6 +506,12 @@ abstract class AbstractProvider implements ProviderInterface {
 				// 200 is not yet success: an unusable body must count as a failure, so parse_json_response() settles it.
 				// Docs: docs-ai/11-code-rationale.md, "AbstractProvider: breaker accounting".
 				$this->pending_success_key = $breaker_key;
+
+				// An answer ends a job's run of 429s.
+				if ( CallDeadline::resumable() ) {
+					self::pace_class();
+					ProviderPace::answered( $this->get_id(), microtime( true ) );
+				}
 
 				$body = wp_remote_retrieve_body( $response );
 
@@ -449,6 +553,13 @@ abstract class AbstractProvider implements ProviderInterface {
 			}
 		}
 
+		// A job that the provider still refuses with 429 (no usable Retry-After) waits and sends the item again.
+		$job_wait = 429 === $last_code && 'rate_limit' === $failure_reason && CallDeadline::resumable() ? $this->rate_wait( $breaker_key, 0 ) : null;
+
+		if ( null !== $job_wait ) {
+			throw $job_wait;
+		}
+
 		// Only provider-health failures count toward the breaker (auth, rate_limit, transient); a per-request 4xx such as
 		// an unsupported language pair does not, or one bad batch would take the provider offline.
 		if ( in_array( $failure_reason, [ 'auth', 'rate_limit', 'transient' ], true ) ) {
@@ -466,8 +577,81 @@ abstract class AbstractProvider implements ProviderInterface {
 					$last_error ?? __( 'Unknown error', 'perflocale' )
 				)
 			),
-			$last_code // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- An int: the provider's HTTP status (504: timed out), read by REST callers.
+			$last_code, // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- An int: the provider's HTTP status (504: timed out), read by REST callers.
+			429 === $last_code ? self::own_wait( $retries, $breaker_key ) : null // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- The previous exception is not output.
 		);
+	}
+
+	/**
+	 * Load ProviderPace: a cold class outside the classmap (owner 10-31), used only when pacing or after a 429 in a job.
+	 *
+	 * @return void
+	 */
+	private static function pace_class(): void {
+		require_once __DIR__ . '/ProviderPace.php';
+	}
+
+	/**
+	 * This provider's characters-per-minute setting key (owner L-7868: one value per provider).
+	 *
+	 * @since 1.0.8.1
+	 * @return string
+	 */
+	protected function pace_key(): string {
+		return 'mt_' . $this->get_id() . '_chars_per_minute';
+	}
+
+	/**
+	 * Wait for the site's characters per minute before a send: slept when it fits, a paced stop in a job that
+	 * continues one, else sent at once (an interactive request never waits). The caller records the send once admitted.
+	 *
+	 * @param int  $chars     Characters of this send.
+	 * @param int  $limit     Characters per minute.
+	 * @param bool $fast_fail A quick call: never slept.
+	 * @return int Seconds slept.
+	 * @throws DeadlineReachedException A pacing stop, before anything is sent.
+	 */
+	private function pace( int $chars, int $limit, bool $fast_fail ): int {
+		self::pace_class();
+
+		$id    = $this->get_id();
+		$wait  = (int) ceil( ProviderPace::wait( $id, $chars, $limit, microtime( true ) ) );
+		$slept = 0;
+
+		if ( $wait > 0 && ProviderPace::waits() ) {
+			$cli = CallDeadline::$cli ?? 'cli' === PHP_SAPI;
+			$max = $cli || null !== CallDeadline::room() ? PHP_INT_MAX : CallDeadline::WEB_SLEEP_MAX;
+
+			if ( ! $fast_fail && $wait <= $max && CallDeadline::wait( $wait ) ) {
+				$slept = $wait;
+			} elseif ( CallDeadline::resumable() ) {
+				throw new DeadlineReachedException( time() + $wait, true, '', null, true ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Ints; the message is escaped in the class.
+			}
+		}
+
+		return $slept;
+	}
+
+	/**
+	 * A job's wait after a 429 without a usable Retry-After, growing with each one in a row; null once
+	 * ProviderPace::MAX_STRIKES came (the caller then fails it as before, counted on the breaker).
+	 *
+	 * @param string $breaker_key Breaker key.
+	 * @param int    $least       Shortest wait in seconds.
+	 * @return DeadlineReachedException|null
+	 */
+	private function rate_wait( string $breaker_key, int $least ): ?DeadlineReachedException {
+		self::pace_class();
+
+		$wait = ProviderPace::strike( $this->get_id(), self::retry_after_max(), microtime( true ) );
+
+		if ( null === $wait ) {
+			return null;
+		}
+
+		\PerfLocale\Concurrency\Breaker::record_paced( $breaker_key );
+
+		return new DeadlineReachedException( time() + max( $least, $wait ), true, '', 0 );
 	}
 
 	/**
@@ -494,6 +678,57 @@ abstract class AbstractProvider implements ProviderInterface {
 	}
 
 	/**
+	 * Seconds a REST 429 asks the caller to wait (Retry-After): the wait the failure carries (a paced stop, a hand-off
+	 * that could not queue, own_wait()), else the backoff after one try.
+	 *
+	 * @since 1.0.8.1
+	 * @param \Throwable $e A failure rest_status() maps to 429.
+	 * @return int At least 1.
+	 */
+	public static function rest_wait( \Throwable $e ): int {
+		for ( $depth = 0; null !== $e && $depth < 8; $depth++, $e = $e->getPrevious() ) {
+			if ( $e instanceof DeadlineReachedException && $e->paced() ) {
+				return $e->wait();
+			}
+
+			if ( $e instanceof PiecesHandOff && 'wait' === $e->reason ) {
+				return max( 1, $e->wait );
+			}
+		}
+
+		return self::backoff( 1 );
+	}
+
+	/**
+	 * PerfLocale's wait before its next send after a 429 without a usable Retry-After, as the paced stop rest_wait()
+	 * reads: the backoff after $tries tries, or the breaker's cool-down while the failure left it open.
+	 *
+	 * @param int    $tries       Tries made.
+	 * @param string $breaker_key Breaker key.
+	 * @return DeadlineReachedException
+	 */
+	protected static function own_wait( int $tries, string $breaker_key ): DeadlineReachedException {
+		$breaker = \PerfLocale\Concurrency\Breaker::status( $breaker_key );
+		$wait    = self::backoff( $tries );
+
+		if ( 'open' === ( $breaker['state'] ?? null ) && is_int( $breaker['cooldown_remaining'] ?? null ) ) {
+			$wait = max( $wait, $breaker['cooldown_remaining'] );
+		}
+
+		return new DeadlineReachedException( time() + $wait, true, '', 0 );
+	}
+
+	/**
+	 * Backoff after $tries 429s without a usable Retry-After, in seconds.
+	 *
+	 * @param int $tries Tries made.
+	 * @return int
+	 */
+	private static function backoff( int $tries ): int {
+		return min( (int) pow( 2, $tries ), self::retry_after_max() );
+	}
+
+	/**
 	 * The longest wait a provider's Retry-After is honoured for, in seconds (a job continues then).
 	 *
 	 * @return int 1 to 3600.
@@ -502,11 +737,12 @@ abstract class AbstractProvider implements ProviderInterface {
 		/**
 		 * Filter the longest provider wait (Retry-After) honoured, in seconds: a background job continues after it. At
 		 * most 60 s are slept inside one request; a longer wait stops the job until then or hands the post to a job.
+		 * A value that is not a number of seconds above 0 keeps the default.
 		 *
 		 * @hook perflocale/mt/retry_after_max_seconds
-		 * @param int $max_seconds Default 300; clamped to 1-3600.
+		 * @param float $max_seconds Default 300; clamped to 1-3600.
 		 */
-		return self::clamp_wait( apply_filters( 'perflocale/mt/retry_after_max_seconds', 300 ) );
+		return self::clamp_wait( \PerfLocale\Util\FilterCount::clamp_seconds( apply_filters( 'perflocale/mt/retry_after_max_seconds', 300.0 ), 300.0, false ) );
 	}
 
 	/**
@@ -953,30 +1189,32 @@ abstract class AbstractProvider implements ProviderInterface {
 	}
 
 	/**
-	 * Weekly `perflocale_mt_usage_gc` handler: delete `perflocale_mt_usage_YYYY_MM` options older than the current
-	 * month and the 12 before it (all MtUsageView reads). Idempotent.
+	 * Weekly `perflocale_mt_usage_gc` handler: delete the site's and (on the main site) the network's monthly counters
+	 * older than the current month and the 12 before it (all MtUsageView reads). Idempotent.
 	 *
 	 * @return int Number of options deleted.
 	 */
 	public static function gc_old_usage_counters(): int {
-		global $wpdb;
+		$wpdb = \PerfLocale\Admin\Typed::wpdb();
 
 		// Keep this month and the 12 before it.
-		$cutoff = gmdate( 'Y_m', strtotime( '-12 months' ) );
+		$cutoff  = gmdate( 'Y_m', strtotime( '-12 months' ) );
+		$deleted = 0;
 
 		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
 		$names = (array) $wpdb->get_col(
 			$wpdb->prepare(
-				"SELECT option_name FROM {$wpdb->options} WHERE option_name LIKE %s",
-				$wpdb->esc_like( 'perflocale_mt_usage_' ) . '%'
+				'SELECT option_name FROM %i WHERE option_name LIKE %s OR option_name LIKE %s',
+				$wpdb->options,
+				$wpdb->esc_like( MtBudget::SITE_PREFIX ) . '%',
+				$wpdb->esc_like( MtBudget::NETWORK_PREFIX ) . '%'
 			)
 		);
 
-		$deleted = 0;
 		foreach ( $names as $name ) {
 			$name = (string) $name;
-			// The YYYY_MM suffix of "perflocale_mt_usage_YYYY_MM".
-			$suffix = substr( $name, strlen( 'perflocale_mt_usage_' ) );
+			// The YYYY_MM suffix.
+			$suffix = substr( $name, strlen( str_starts_with( $name, MtBudget::NETWORK_PREFIX ) ? MtBudget::NETWORK_PREFIX : MtBudget::SITE_PREFIX ) );
 			if ( $suffix !== '' && strcmp( $suffix, $cutoff ) < 0 ) {
 				delete_option( $name );
 				++$deleted;
@@ -997,60 +1235,15 @@ abstract class AbstractProvider implements ProviderInterface {
 	}
 
 	/**
-	 * Add a batch's characters to the month's counter in one write.
+	 * Record a success's characters for get_usage(); the monthly counter already holds every admission.
 	 *
 	 * @param int $chars Total characters translated.
 	 * @return void
 	 */
 	protected function track_usage_chars( int $chars ): void {
-		if ( $chars <= 0 ) {
-			return;
+		if ( $chars > 0 ) {
+			$this->session_usage += $chars;
 		}
-		$this->session_usage += $chars;
-
-		// The success counts its own send, which bill_attempt() had marked.
-		self::$billed -= min( $chars, self::$billed );
-
-		self::count_chars( $chars );
-	}
-
-	/**
-	 * Add characters to the month's counter: from this call's reservation first, the rest in one atomic write.
-	 *
-	 * @param int $chars Characters.
-	 * @return void
-	 */
-	private static function count_chars( int $chars ): void {
-		$month_key = 'perflocale_mt_usage_' . gmdate( 'Y_m' );
-
-		// Characters reserved for this call are in the counter already.
-		if ( $month_key === self::$reserved['key'] ) {
-			$counted                  = min( $chars, self::$reserved['chars'] );
-			self::$reserved['chars'] -= $counted;
-			$chars                   -= $counted;
-
-			if ( 0 === $chars ) {
-				return;
-			}
-		}
-
-		global $wpdb;
-
-		// One atomic upsert at the database: a get_option() read-modify-write undercounts under parallel runs and the cap
-		// never engages; not add_option(), whose upsert resets a row another worker incremented.
-		// Docs: docs-ai/11-code-rationale.md, "AbstractProvider: atomic usage counter".
-		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- Atomic counter upsert; the whole point is to bypass the object-cache RMW.
-		$wpdb->query(
-			$wpdb->prepare(
-				"INSERT INTO {$wpdb->options} (option_name, option_value, autoload) VALUES (%s, %d, 'no')
-				ON DUPLICATE KEY UPDATE option_value = option_value + %d",
-				$month_key,
-				$chars,
-				$chars
-			)
-		);
-
-		self::forget_usage_cache( $month_key );
 	}
 
 	/**
@@ -1061,38 +1254,47 @@ abstract class AbstractProvider implements ProviderInterface {
 	 */
 	private static array $send = [ 0, 0 ];
 
-	/**
-	 * Characters guard_send() reserved beyond the caller's reservation, returned by the next release_usage().
-	 */
-	private static int $guarded = 0;
 
 	/**
-	 * Characters of sends that reached the provider and may be billed but were not counted by a success; counted as used
-	 * when the capped service call closes.
-	 */
-	private static int $billed = 0;
-
-	/**
-	 * Characters of this provider's current send (guard_send()), for its attempts.
-	 */
-	protected int $sending = 0;
-
-	/**
-	 * Monthly caps of the TranslationService calls in flight, innermost last (0 = no cap); empty outside one.
+	 * Characters the service admitted for this instance's current call ({@see prepaid()}), which admit() draws first.
 	 *
-	 * @var list<int>
+	 * @var int
 	 */
-	private static array $caps = [];
+	private int $prepaid = 0;
 
 	/**
-	 * Open a service call under the monthly cap $limit (TranslationService::reserve_cap()); release_usage( ..., true )
-	 * closes it.
+	 * The counter row the prepayment was admitted on (MtBudget::row()); another row draws nothing from it.
 	 *
-	 * @param int $limit Monthly cap, 0 for none.
-	 * @return void
+	 * @var string
 	 */
-	public static function open_cap( int $limit ): void {
-		self::$caps[] = max( 0, $limit );
+	private string $prepaid_row = '';
+
+	/**
+	 * Admit $chars under $budget, then run $fn with them as $provider's prepayment; the previous one is restored after.
+	 *
+	 * @internal TranslationService (MtAdmission) for a provider that is not built in.
+	 * @template T
+	 * @param AbstractProvider $provider Provider called.
+	 * @param MtBudget         $budget   Budget of the call.
+	 * @param int              $chars    Characters handed to it (> 0).
+	 * @param callable(): T    $call     The provider call.
+	 * @return T What $call returns.
+	 * @throws NotSentException When the cap would be passed or could not be read or counted.
+	 * @throws \RuntimeException What $call throws.
+	 */
+	final public static function prepaid( AbstractProvider $provider, MtBudget $budget, int $chars, callable $call ): mixed {
+		$was = [ $provider->prepaid, $provider->prepaid_row ];
+
+		self::admit_in( $budget, $chars );
+
+		try {
+			$provider->prepaid     = $chars;
+			$provider->prepaid_row = $budget->row();
+
+			return $call();
+		} finally {
+			[ $provider->prepaid, $provider->prepaid_row ] = $was;
+		}
 	}
 
 	/**
@@ -1115,15 +1317,51 @@ abstract class AbstractProvider implements ProviderInterface {
 	}
 
 	/**
-	 * Before a provider call, on the text it sends (after shortcode placeholders and text_before_send): refuse when it
-	 * passes the request's cap or, for the part the caller did not reserve, the monthly cap. Nothing is sent then.
+	 * Refuse a send the send gate does not admit now (SendGate::ask()).
+	 *
+	 * @return void
+	 * @throws \RuntimeException When withheld (code TranslationService::WITHHELD).
+	 */
+	public static function ask_send_gate(): void {
+		SendGate::ask();
+	}
+
+	/**
+	 * A text after `perflocale/machine_translation/text_before_send`; on a cleaned send a change adding markup cleaning
+	 * would alter is refused (SendGate::check_before_send()).
+	 *
+	 * @param string $text     Text to send.
+	 * @param string $provider Provider ID.
+	 * @param string $lang     Target language.
+	 * @return mixed What the filter returned.
+	 * @throws \RuntimeException When refused (code TranslationService::WITHHELD).
+	 */
+	protected function before_send( string $text, string $provider, string $lang ): mixed {
+		/**
+		 * Filter text before sending to machine translation (after shortcode placeholders). The text returned is what
+		 * counts toward the monthly character limit. On text from an untrusted source a change adding markup is refused.
+		 *
+		 * @param string $text     Text to translate.
+		 * @param string $provider Provider ID.
+		 * @param string $lang     Target language.
+		 */
+		$out = apply_filters( 'perflocale/machine_translation/text_before_send', $text, $provider, $lang );
+
+		SendGate::check_before_send( $text, $out );
+
+		return $out;
+	}
+
+	/**
+	 * Before a provider call, on the text it sends (after shortcode placeholders and text_before_send): refuse when the
+	 * send gate withholds it or it passes the request's cap. The monthly cap is admit()'s.
 	 *
 	 * @param int $chars Characters the call sends, counted as track_usage() counts them.
 	 * @return void
-	 * @throws \RuntimeException When a cap would be passed.
+	 * @throws \RuntimeException When withheld (code TranslationService::WITHHELD) or the request's cap would be passed.
 	 */
 	protected function guard_send( int $chars ): void {
-		$this->sending = $chars;
+		SendGate::ask( $this->get_id() );
 
 		if ( self::$send[0] > 0 ) {
 			if ( $chars > self::$send[1] ) {
@@ -1141,151 +1379,180 @@ abstract class AbstractProvider implements ProviderInterface {
 
 			self::$send[1] -= $chars;
 		}
-
-		self::reserve_send( $chars );
 	}
 
 	/**
-	 * A send reached the provider: inside a service call it counts as used unless a success counts it.
+	 * Count one send attempt of $chars under the monthly cap of the budget read now, right before it goes out; a
+	 * provider that sends without make_request() calls it before each attempt. Draws this call's prepayment first (same
+	 * counter row only), then admits the rest. Never refunded.
 	 *
-	 * @param int $chars Characters of the send.
+	 * @since 1.0.8.1
+	 * @param int $chars Characters the attempt sends.
 	 * @return void
+	 * @throws NotSentException When the cap would be passed or could not be read or counted; nothing may be sent then.
 	 */
-	protected static function bill_attempt( int $chars ): void {
-		if ( [] !== self::$caps ) {
-			self::$billed += max( 0, $chars );
-		}
-	}
-
-	/**
-	 * Inside a capped service call, cover $chars more (plus the attempts already billed) from the reservation while it
-	 * lasts, then by a new one; refuse when the monthly cap would be passed. A direct call (a connection test) has none.
-	 *
-	 * @param int $chars Characters about to be sent.
-	 * @return void
-	 * @throws \RuntimeException When the monthly cap would be passed.
-	 */
-	protected static function reserve_send( int $chars ): void {
-		$limit = [] === self::$caps ? 0 : (int) end( self::$caps );
-		$extra = $chars + self::$billed - ( 'perflocale_mt_usage_' . gmdate( 'Y_m' ) === self::$reserved['key'] ? self::$reserved['chars'] : 0 );
-
-		if ( $limit <= 0 || $extra <= 0 ) {
+	protected function admit( int $chars ): void {
+		if ( $chars <= 0 ) {
 			return;
 		}
 
-		if ( ! self::reserve_usage( $extra, $limit ) ) {
-			throw new \RuntimeException(
-				esc_html(
-					sprintf(
-						/* translators: %1$s: Characters required, %2$s: Monthly limit */
-						__( 'Monthly character limit would be exceeded (~%1$s characters required, limit %2$s). Translation blocked to prevent overage charges.', 'perflocale' ),
-						number_format_i18n( $chars ),
-						number_format_i18n( $limit )
-					)
-				)
-			);
+		$budget = MtBudget::of( $this->settings, $this->get_id() );
+
+		self::refuse_unread( $budget );
+
+		$draw = $budget->row() === $this->prepaid_row ? min( $this->prepaid, $chars ) : 0;
+
+		if ( $chars > $draw ) {
+			self::admit_in( $budget, $chars - $draw );
 		}
 
-		self::$guarded += $extra;
+		$this->prepaid -= $draw;
 	}
 
 	/**
-	 * Reserve characters under the monthly cap before a provider call: one conditional UPDATE, so parallel runs cannot
-	 * pass the cap together. The call's own count consumes the reservation; release_usage() returns the rest.
+	 * Characters of a request's whole body and of its billed text (the strings under $key; the whole body without it),
+	 * as {@see body_chars()} counts them.
 	 *
-	 * @param int $chars Characters about to be sent.
-	 * @param int $limit The monthly cap (> 0).
-	 * @return bool False when the cap would be passed or a statement failed (nothing reserved).
+	 * @param array<mixed> $args Request arguments.
+	 * @param string       $key  Billed body key; '' = the whole body.
+	 * @return array{0: int, 1: int}
 	 */
-	public static function reserve_usage( int $chars, int $limit ): bool {
-		if ( $chars <= 0 ) {
-			return true;
-		}
+	private static function sizes( array $args, string $key ): array {
+		$body = $args['body'] ?? null;
 
-		$wpdb      = \PerfLocale\Admin\Typed::wpdb();
-		$month_key = 'perflocale_mt_usage_' . gmdate( 'Y_m' );
+		if ( is_string( $body ) ) {
+			$type = strtolower( trim( explode( ';', self::content_type( $args['headers'] ?? null ) )[0] ) );
 
-		// phpcs:disable WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.NotPrepared -- The counter row, as track_usage_chars(); prepared just before.
-		$row = $wpdb->prepare( "INSERT INTO %i (option_name, option_value, autoload) VALUES (%s, 0, 'no') ON DUPLICATE KEY UPDATE option_value = option_value + 0", $wpdb->options, $month_key );
-		// phpcs:ignore PluginCheck.Security.DirectDB.UnescapedDBParameter -- $row is the prepare() result just above.
-		$row = null === $row ? false : $wpdb->query( $row );
-		$won = $wpdb->prepare( 'UPDATE %i SET option_value = option_value + %d WHERE option_name = %s AND option_value + %d <= %d', $wpdb->options, $chars, $month_key, $chars, $limit );
-		// phpcs:ignore PluginCheck.Security.DirectDB.UnescapedDBParameter -- $won is the prepare() result just above.
-		$won = false === $row || null === $won ? false : $wpdb->query( $won );
-		// phpcs:enable WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.NotPrepared
-
-		self::forget_usage_cache( $month_key );
-
-		if ( 1 !== $won ) {
-			return false;
-		}
-
-		if ( $month_key !== self::$reserved['key'] ) {
-			self::release_usage( PHP_INT_MAX );
-			self::$reserved['key'] = $month_key;
-		}
-
-		self::$reserved['chars'] += $chars;
-
-		return true;
-	}
-
-	/**
-	 * Return the part of a reservation the provider call did not count (a failed call returns all of it).
-	 *
-	 * @param int  $chars The reservation's size.
-	 * @param bool $close Also close the service call open_cap() opened.
-	 * @return void
-	 */
-	public static function release_usage( int $chars, bool $close = false ): void {
-		if ( $close ) {
-			array_pop( self::$caps );
-
-			// Sends that reached the provider without a success count as used, retries included.
-			if ( self::$billed > 0 ) {
-				$billed       = self::$billed;
-				self::$billed = 0;
-				self::count_chars( $billed );
+			if ( str_ends_with( $type, '/json' ) || str_ends_with( $type, '+json' ) ) {
+				$decoded = json_decode( $body, true, 16 );
+				$body    = is_array( $decoded ) ? $decoded : $body;
+			} elseif ( 'application/x-www-form-urlencoded' === $type ) {
+				$body = array_map( [ self::class, 'form_value' ], explode( '&', $body ) );
 			}
 		}
 
-		// guard_send()'s extra reservations go too: a successful call has counted them already.
-		$want          = max( 0, $chars );
-		$left          = min( $want > PHP_INT_MAX - self::$guarded ? PHP_INT_MAX : $want + self::$guarded, self::$reserved['chars'] );
-		self::$guarded = 0;
+		$whole = self::body_chars( $body );
 
-		if ( $left <= 0 ) {
-			return;
-		}
-
-		self::$reserved['chars'] -= $left;
-
-		$wpdb = \PerfLocale\Admin\Typed::wpdb();
-
-		$sql = $wpdb->prepare( 'UPDATE %i SET option_value = option_value - %d WHERE option_name = %s', $wpdb->options, $left, self::$reserved['key'] );
-
-		if ( null !== $sql ) {
-			// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.NotPrepared -- The counter row, as track_usage_chars(); prepared above.
-			$wpdb->query( $sql );
-		}
-
-		self::forget_usage_cache( self::$reserved['key'] );
+		return [ $whole, '' !== $key && is_array( $body ) && array_key_exists( $key, $body ) ? self::body_chars( $body[ $key ] ) : $whole ];
 	}
 
 	/**
-	 * As add_option() does: drop the counter from core's `notoptions` (else every get_option() answers 0 and the cap is
-	 * off) and its cached value, so the cap check reads the committed total.
+	 * A form pair's decoded value, or its key when the value is empty ('text' or 'text=' carries its text in the key).
 	 *
-	 * @param string $month_key The month's counter option.
-	 * @return void
+	 * @param string $pair One name=value pair.
+	 * @return string
 	 */
-	private static function forget_usage_cache( string $month_key ): void {
-		$notoptions = wp_cache_get( 'notoptions', 'options' );
-		if ( is_array( $notoptions ) && isset( $notoptions[ $month_key ] ) ) {
-			unset( $notoptions[ $month_key ] );
-			wp_cache_set( 'notoptions', $notoptions, 'options' );
+	private static function form_value( string $pair ): string {
+		[ $key, $value ] = explode( '=', $pair, 2 ) + [ 1 => '' ];
+
+		return urldecode( '' !== $value ? $value : $key );
+	}
+
+	/**
+	 * The one Content-Type of request headers (an array or "Name: value" lines); '' when absent or several.
+	 *
+	 * @param mixed $headers Headers.
+	 * @return string
+	 */
+	private static function content_type( mixed $headers ): string {
+		if ( is_string( $headers ) ) {
+			return 1 === preg_match_all( '/^[ \t]*content-type[ \t]*:[ \t]*([^\r\n]*)/im', $headers, $m ) ? trim( $m[1][0] ) : '';
 		}
-		wp_cache_delete( $month_key, 'options' );
+
+		$types = [];
+
+		foreach ( is_array( $headers ) ? $headers : [] as $name => $value ) {
+			if ( is_string( $name ) && 0 === strcasecmp( trim( $name ), 'content-type' ) ) {
+				$types[] = is_string( $value ) ? trim( $value ) : '';
+			}
+		}
+
+		return 1 === count( $types ) ? $types[0] : '';
+	}
+
+	/**
+	 * Characters of a body part: a string's length (a raw body: all of it), an array's string values. Below depth 16 a
+	 * part counts as its JSON length.
+	 *
+	 * @param mixed $body  Body part.
+	 * @param int   $depth Nesting depth.
+	 * @return int
+	 */
+	private static function body_chars( mixed $body, int $depth = 0 ): int {
+		if ( is_string( $body ) ) {
+			return \PerfLocale\Util\Utf8::length( $body );
+		}
+
+		if ( ! is_array( $body ) ) {
+			return 0;
+		}
+
+		if ( $depth > 16 ) {
+			$json = wp_json_encode( $body );
+
+			return is_string( $json ) ? \PerfLocale\Util\Utf8::length( $json ) : 0;
+		}
+
+		$chars = 0;
+
+		foreach ( $body as $value ) {
+			$chars += self::body_chars( $value, $depth + 1 );
+		}
+
+		return $chars;
+	}
+
+	/**
+	 * Count $chars under a budget's cap with its one conditional write, or refuse.
+	 *
+	 * @param MtBudget $budget Budget.
+	 * @param int      $chars  Characters (> 0).
+	 * @return void
+	 * @throws NotSentException When the cap would be passed or could not be read or counted.
+	 */
+	public static function admit_in( MtBudget $budget, int $chars ): void {
+		self::refuse_unread( $budget );
+
+		$admitted = $budget->admit( $chars );
+
+		if ( null === $admitted ) {
+			throw new NotSentException( esc_html__( 'Machine translation refused: the monthly character count could not be updated, so nothing was sent. Try again.', 'perflocale' ) );
+		}
+
+		if ( ! $admitted ) {
+			$budget->limit_reached();
+
+			throw new NotSentException( esc_html( self::over_cap( $chars, $budget->limit ) ) );
+		}
+	}
+
+	/**
+	 * Refuse a budget whose cap could not be read.
+	 *
+	 * @param MtBudget $budget Budget.
+	 * @return void
+	 * @throws NotSentException When it could not be read.
+	 */
+	public static function refuse_unread( MtBudget $budget ): void {
+		if ( $budget->unread ) {
+			throw new NotSentException( $budget->network ? esc_html__( 'The network limit could not be read; nothing was sent. Try again.', 'perflocale' ) : esc_html__( 'The monthly character limit could not be read; nothing was sent. Try again.', 'perflocale' ) );
+		}
+	}
+
+	/**
+	 * The refusal of a send that would pass the monthly cap.
+	 *
+	 * @param int $chars Characters required.
+	 * @param int $limit Monthly limit.
+	 * @return string
+	 */
+	public static function over_cap( int $chars, int $limit ): string {
+		return sprintf(
+			/* translators: %1$s: Characters required, %2$s: Monthly limit */
+			__( 'Monthly character limit would be exceeded (~%1$s characters required, limit %2$s). Translation blocked to prevent overage charges.', 'perflocale' ),
+			number_format_i18n( $chars ),
+			number_format_i18n( $limit )
+		);
 	}
 
 	/**

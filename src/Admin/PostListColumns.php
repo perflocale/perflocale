@@ -166,12 +166,11 @@ final class PostListColumns {
 			],
 		];
 		foreach ( $languages as $lang ) {
-			$flag = \PerfLocale\Helper::get_flag_emoji( $lang );
 			echo wp_kses(
 				'<option value="' . esc_attr( $lang->slug ) . '"' . selected( $current, $lang->slug, false ) . '>',
 				$option_allowed
 			);
-			echo esc_html( $flag . ' ' . $lang->name );
+			echo esc_html( LanguageLabel::flagged( $lang ) );
 			echo '</option>';
 		}
 
@@ -383,13 +382,11 @@ final class PostListColumns {
 			// data-perflocale-taken: JSON array of language slugs used by siblings.
 			echo '<div class="perflocale-lang-cell"'
 				. ' data-perflocale-lang="' . esc_attr( $lang_slug ) . '"'
-				. ' data-perflocale-taken="' . esc_attr( wp_json_encode( array_values( $taken ) ) ) . '"'
+				. ' data-perflocale-taken="' . esc_attr( Assets::attr_json( array_values( $taken ) ) ) . '"'
 				. '>';
 
 			if ( $post_lang ) {
-				$flag = \PerfLocale\Helper::get_flag_emoji( $post_lang );
-				$flag = $flag !== '' ? $flag . ' ' : '';
-				echo '<span class="perflocale-badge perflocale-badge--green">' . esc_html( $flag . \PerfLocale\Helper::format_locale_as_bcp47( $post_lang->slug ) ) . '</span>';
+				echo LanguageLabel::badge_html( $post_lang ); // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped -- escaped inside.
 			} else {
 				echo '<span class="perflocale-badge perflocale-badge--none">-</span>';
 			}
@@ -413,8 +410,6 @@ final class PostListColumns {
 		echo '<div class="perflocale-lang-badges">';
 
 		foreach ( $languages as $lang ) {
-			$slug_upper = \PerfLocale\Helper::format_locale_as_bcp47( $lang->slug );
-
 			// Skip the current post's own language - that's shown in the Language column.
 			if ( $post_lang && $post_lang->slug === $lang->slug ) {
 				continue;
@@ -427,27 +422,10 @@ final class PostListColumns {
 				$translated_id = null;
 			}
 
-			if ( $translated_id ) {
-				$edit_url = \PerfLocale\Admin\ObjectLinks::edit_url( (int) $translated_id );
+			// Translated but no editor to link to: a chip without a link, so it does not look untranslated.
+			$edit_url = $translated_id ? \PerfLocale\Admin\ObjectLinks::edit_url( (int) $translated_id ) : '';
 
-				if ( $edit_url !== '' ) {
-					/* translators: %s: language name */
-					echo '<a href="' . esc_url( $edit_url ) . '" class="perflocale-badge perflocale-badge--green" title="' . esc_attr( sprintf( __( 'Edit %s translation', 'perflocale' ), $lang->name ) ) . '">';
-					echo esc_html( $slug_upper );
-					echo '</a>';
-				} else {
-					// Translated but no editor to link to: the badge without a link, so it does not look untranslated.
-					/* translators: %s: language name */
-					echo '<span class="perflocale-badge perflocale-badge--green" title="' . esc_attr( sprintf( __( '%s: translated', 'perflocale' ), $lang->name ) ) . '">';
-					echo esc_html( $slug_upper );
-					echo '</span>';
-				}
-			} else {
-				/* translators: %s: Language name */
-				echo '<span class="perflocale-badge perflocale-badge--none" title="' . esc_attr( sprintf( __( '%s: Not translated', 'perflocale' ), $lang->name ) ) . '">';
-				echo esc_html( $slug_upper );
-				echo '</span>';
-			}
+			echo LanguageLabel::chip_html( $lang, (bool) $translated_id, $edit_url ); // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped -- escaped inside.
 		}
 
 		echo '</div>';
@@ -508,7 +486,7 @@ final class PostListColumns {
 						<option value=""><?php echo esc_html__( '- No Change -', 'perflocale' ); ?></option>
 						<?php foreach ( $languages as $lang ) : ?>
 							<option value="<?php echo esc_attr( $lang->slug ); ?>">
-								<?php echo esc_html( \PerfLocale\Helper::get_flag_emoji( $lang ) . ' ' . $lang->name ); ?>
+								<?php echo esc_html( LanguageLabel::flagged( $lang ) ); ?>
 							</option>
 						<?php endforeach; ?>
 					</select>

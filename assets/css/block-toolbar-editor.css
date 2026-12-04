@@ -1,8 +1,8 @@
 /**
  * PerfLocale - Block editor canvas styles for the block-toolbar extension.
  *
- * Loaded in the editor via enqueue_block_editor_assets. Only styles
- * the "do not translate" skip marker and the TM-suggestions list.
+ * Loaded on enqueue_block_assets in admin, so it reaches the iframed canvas.
+ * Styles the "do not translate" skip marker.
  */
 
 /* -------- Skip marker on the block canvas --------

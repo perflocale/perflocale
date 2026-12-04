@@ -25,17 +25,18 @@ final class Activator {
 	 * The activation hook: this site, or every site of the network on a network activation (chunked; refused when one
 	 * site could not be set up).
 	 *
+	 * @param mixed $network_wide The hook's argument; core passes true on every network activation path.
 	 * @return void
 	 */
-	public static function on_activation(): void {
+	public static function on_activation( $network_wide = false ): void {
 		if ( is_multisite() ) {
 			// A resume marker belongs to the uninstall that wrote it: activation ends that
 			// uninstall, and honouring it on the next one would skip every blog below it.
 			\PerfLocale\Database\SiteCleanup::forget_uninstall_progress();
 		}
 
-		// phpcs:ignore WordPress.Security.NonceVerification.Recommended
-		if ( is_multisite() && ! empty( $_GET['networkwide'] ) ) {
+		// The hook argument only: the query string is request input.
+		if ( true === $network_wide && is_multisite() ) {
 			// Network activation: walk sites in chunks to keep memory flat on large networks.
 			/**
 			 * @hook perflocale/activation/chunk_size
@@ -303,13 +304,11 @@ final class Activator {
 		ob_end_clean();
 
 		// dbDelta() can fail silently for some tables: every Schema table is checked.
-		global $wpdb;
-
 		foreach ( Schema::REQUIRED_TABLES as $table_name ) {
 			$full_name = Schema::table( $table_name );
-			$exists    = $wpdb->get_var( $wpdb->prepare( 'SHOW TABLES LIKE %s', $full_name ) ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
 
-			if ( ! $exists ) {
+			// A failed probe counts as missing.
+			if ( true !== Database\SchemaWrites::probe_tables( $full_name ) ) {
 				if ( $fatal_on_missing_table ) {
 					wp_die(
 						sprintf(
@@ -371,15 +370,7 @@ final class Activator {
 		// The GC protection of the option-text and label domains.
 		\PerfLocale\Strings\Domains::ensure_site_options();
 
-		// Options read on most requests are autoloaded (webhooks: seed_request_options()).
-		// add_option() seeds missing rows, with no insert-only guarantee under a concurrent insert;
-		// set_autoload() repairs a row an earlier activation created with the wrong flag.
-		$settings = new Settings();
-		add_option( 'perflocale_settings', $settings->get_defaults(), '', true );
-		add_option( 'perflocale_addon_failures', [], '', true );
-		// Seeded, or get_disabled() misses the options table on every request without a persistent cache.
-		add_option( 'perflocale_disabled_addons', [], '', true );
-		add_option( 'perflocale_flush_rules', 1, '', true );
+		self::seed_options();
 		// Before any import: the scope edits' import fence locks this row.
 		\PerfLocale\Admin\ImportLock::ensure_generation();
 		// Retire the stored variation maps and copy maps a persistent object
@@ -420,6 +411,23 @@ final class Activator {
 		do_action( 'perflocale/activated', PERFLOCALE_VERSION );
 
 		return $seeded;
+	}
+
+	/**
+	 * Seed the settings, add-on rows and flush flag a site needs; options read on most requests are autoloaded.
+	 *
+	 * @return void
+	 */
+	private static function seed_options(): void {
+		// Insert-only: add_option() overwrites a row a stale `notoptions` hides (the whole settings row).
+		// set_autoload() repairs a row an earlier activation created with the wrong flag.
+		$settings = new Settings();
+		\PerfLocale\Database\OptionWriter::compare_and_set( 'perflocale_settings', $settings->get_defaults(), false, null, true );
+		\PerfLocale\Database\OptionWriter::compare_and_set( 'perflocale_addon_failures', [], false, null, true );
+		// Seeded, or get_disabled() misses the options table on every request without a persistent cache.
+		\PerfLocale\Database\OptionWriter::compare_and_set( 'perflocale_disabled_addons', [], false, null, true );
+		// Overwriting this flag only asks for one more rewrite flush.
+		add_option( 'perflocale_flush_rules', 1, '', true );
 	}
 
 	/**

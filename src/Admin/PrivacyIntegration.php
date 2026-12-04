@@ -216,7 +216,7 @@ final class PrivacyIntegration {
 	}
 
 	/**
-	 * Erase the user's PerfLocale data: delete the preference user-meta and anonymise their background jobs.
+	 * Erase the user's PerfLocale data: delete its user-meta (preferences, notice state) and anonymise its background jobs.
 	 *
 	 * @param string $email_address Subject's email.
 	 * @param int    $page          Pagination cursor (single-batch flow; ignored).
@@ -240,14 +240,22 @@ final class PrivacyIntegration {
 		$jobs_failed     = null === $jobs_result;
 		$jobs_anonymised = (int) $jobs_result;
 
-		// Runs even when the job update failed.
-		$meta_deleted = 0;
+		// Runs even when the job update failed. Only names in PerfLocale's own namespace: an extension entry cannot hand
+		// the eraser a WordPress or foreign key.
+		$owned    = static fn( string $name ): bool => str_starts_with( ltrim( $name, '_' ), 'perflocale_' );
+		$fixed    = array_values( array_filter( DataRegistry::user_meta_keys(), $owned ) );
+		$patterns = [];
 
-		foreach ( DataRegistry::user_meta_keys() as $meta_key ) {
-			if ( delete_user_meta( (int) $user->ID, $meta_key ) ) {
-				++$meta_deleted;
+		// The user's other own rows (per-blog and per-post notice state): a key goes only when its whole name matches an entry.
+		foreach ( DataRegistry::entries_of_kind( 'user_meta' ) as $entry ) {
+			$name = is_string( $entry['name'] ?? null ) ? $entry['name'] : '';
+
+			if ( in_array( $entry['class'] ?? '', [ 'USER', 'STATE' ], true ) && ! in_array( $name, $fixed, true ) && $owned( $name ) ) {
+				$patterns[] = DataRegistry::to_regex( $name );
 			}
 		}
+
+		[ $meta_deleted, $meta_retained ] = self::erase_own_rows( (int) $user->ID, $fixed, $patterns );
 
 		$messages = [];
 
@@ -281,14 +289,89 @@ final class PrivacyIntegration {
 			);
 		}
 
-		// A failed job UPDATE counts as one retained item. `done` stays true: privacy-tools.js requests the next
+		// A failed job UPDATE counts as one retained item, as does each row still there. `done` stays true: privacy-tools.js requests the next
 		// page at once and without limit, so false would loop forever on a lasting failure.
 		return [
 			'items_removed'  => $meta_deleted + $jobs_anonymised,
-			'items_retained' => $jobs_failed ? 1 : 0,
+			'items_retained' => ( $jobs_failed ? 1 : 0 ) + $meta_retained,
 			'messages'       => $messages,
 			'done'           => true,
 		];
+	}
+
+	/**
+	 * Delete the user's rows whose key equals a fixed name or matches a pattern byte for byte, each by its row id.
+	 *
+	 * @param int                $user_id  User.
+	 * @param array<int, string> $fixed    Exact names.
+	 * @param array<int, string> $patterns Whole-name regexes.
+	 * @return array{0: int, 1: int} Rows gone, rows retained (an unread list counts one).
+	 */
+	private static function erase_own_rows( int $user_id, array $fixed, array $patterns ): array {
+		$targets = self::own_rows( $user_id, $fixed, $patterns );
+
+		if ( null === $targets ) {
+			return [ 0, 1 ];
+		}
+
+		foreach ( array_keys( $targets ) as $mid ) {
+			delete_metadata_by_mid( 'user', $mid );
+		}
+
+		// A delete's answer proves nothing (a lost reply): what is left is read back.
+		$left = [] === $targets ? [] : self::own_rows( $user_id, $fixed, $patterns );
+		$kept = null === $left ? count( $targets ) : count( array_intersect_key( $targets, $left ) );
+
+		return [ count( $targets ) - $kept, $kept ];
+	}
+
+	/**
+	 * The user's matching rows past every cache, umeta_id => key; null when the read failed.
+	 *
+	 * @param int                $user_id  User.
+	 * @param array<int, string> $fixed    Exact names.
+	 * @param array<int, string> $patterns Whole-name regexes.
+	 * @return array<int, string>|null
+	 */
+	private static function own_rows( int $user_id, array $fixed, array $patterns ): ?array {
+		global $wpdb;
+
+		if ( ! $wpdb instanceof \wpdb ) {
+			return null;
+		}
+
+		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- The table as it is now; a cached copy cannot tell a failed read.
+		$rows = $wpdb->get_results( $wpdb->prepare( 'SELECT umeta_id, meta_key FROM %i WHERE user_id = %d', $wpdb->usermeta, $user_id ), ARRAY_A );
+
+		if ( '' !== $wpdb->last_error || ! is_array( $rows ) ) {
+			return null;
+		}
+
+		$out = [];
+
+		foreach ( $rows as $row ) {
+			$key = is_string( $row['meta_key'] ?? null ) ? $row['meta_key'] : '';
+			$hit = '' !== $key && in_array( $key, $fixed, true );
+
+			foreach ( $hit || '' === $key ? [] : $patterns as $pattern ) {
+				$hit = $hit || 1 === preg_match( $pattern, $key );
+			}
+
+			if ( ! $hit ) {
+				continue;
+			}
+
+			$mid = $row['umeta_id'] ?? null;
+
+			// A matching row without a usable id cannot be deleted by id: the read proves nothing.
+			if ( ! is_numeric( $mid ) ) {
+				return null;
+			}
+
+			$out[ (int) $mid ] = $key;
+		}
+
+		return $out;
 	}
 
 	/**
@@ -359,14 +442,16 @@ final class PrivacyIntegration {
 	private static function another_user_has_display_name( string $value, int $exclude_user_id ): bool {
 		global $wpdb;
 
-		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, PluginCheck.Security.DirectDB.UnescapedDBParameter
-		return (int) $wpdb->get_var(
-			$wpdb->prepare(
-				"SELECT COUNT(*) FROM {$wpdb->users} WHERE display_name = %s AND ID != %d LIMIT 1",
-				$value,
-				$exclude_user_id
+		return self::shared(
+			// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, PluginCheck.Security.DirectDB.UnescapedDBParameter
+			$wpdb->get_var(
+				$wpdb->prepare(
+					"SELECT COUNT(*) FROM {$wpdb->users} WHERE display_name = %s AND ID != %d LIMIT 1",
+					$value,
+					$exclude_user_id
+				)
 			)
-		) > 0;
+		);
 	}
 
 	/**
@@ -378,15 +463,17 @@ final class PrivacyIntegration {
 	private static function another_user_has_meta( string $key, string $value, int $exclude_user_id ): bool {
 		global $wpdb;
 
-		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, PluginCheck.Security.DirectDB.UnescapedDBParameter, WordPress.DB.SlowDBQuery.slow_db_query_meta_key
-		return (int) $wpdb->get_var(
-			$wpdb->prepare(
-				"SELECT COUNT(*) FROM {$wpdb->usermeta} WHERE meta_key = %s AND meta_value = %s AND user_id != %d LIMIT 1",
-				$key,
-				$value,
-				$exclude_user_id
+		return self::shared(
+			// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, PluginCheck.Security.DirectDB.UnescapedDBParameter, WordPress.DB.SlowDBQuery.slow_db_query_meta_key
+			$wpdb->get_var(
+				$wpdb->prepare(
+					"SELECT COUNT(*) FROM {$wpdb->usermeta} WHERE meta_key = %s AND meta_value = %s AND user_id != %d LIMIT 1",
+					$key,
+					$value,
+					$exclude_user_id
+				)
 			)
-		) > 0;
+		);
 	}
 
 	/**
@@ -396,20 +483,39 @@ final class PrivacyIntegration {
 	private static function another_user_has_full_name( string $first, string $last, int $exclude_user_id ): bool {
 		global $wpdb;
 
-		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, PluginCheck.Security.DirectDB.UnescapedDBParameter, WordPress.DB.SlowDBQuery.slow_db_query_meta_key
-		return (int) $wpdb->get_var(
-			$wpdb->prepare(
-				"SELECT COUNT(DISTINCT u.ID)
+		return self::shared(
+			// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, PluginCheck.Security.DirectDB.UnescapedDBParameter, WordPress.DB.SlowDBQuery.slow_db_query_meta_key
+			$wpdb->get_var(
+				$wpdb->prepare(
+					"SELECT COUNT(DISTINCT u.ID)
 			 FROM {$wpdb->users} u
 			 INNER JOIN {$wpdb->usermeta} fm ON fm.user_id = u.ID AND fm.meta_key = 'first_name' AND fm.meta_value = %s
 			 INNER JOIN {$wpdb->usermeta} lm ON lm.user_id = u.ID AND lm.meta_key = 'last_name'  AND lm.meta_value = %s
 			 WHERE u.ID != %d
 			 LIMIT 1",
-				$first,
-				$last,
-				$exclude_user_id
+					$first,
+					$last,
+					$exclude_user_id
+				)
 			)
-		) > 0;
+		);
+	}
+
+	/**
+	 * Whether a COUNT read says another user shares the value; a failed read counts as shared, so the name is not scrubbed.
+	 *
+	 * @param mixed $count The COUNT(*) answer.
+	 * @return bool
+	 */
+	private static function shared( mixed $count ): bool {
+		/**
+		 * WordPress database.
+		 *
+		 * @var \wpdb $wpdb
+		 */
+		global $wpdb;
+
+		return ! is_numeric( $count ) || '' !== $wpdb->last_error || (int) $count > 0;
 	}
 
 	/**
@@ -506,6 +612,9 @@ final class PrivacyIntegration {
 		} elseif ( (bool) $this->settings->get( 'redirect_geo_enabled', false ) ) {
 			$provider = (string) $this->settings->get( 'geo_provider', '' );
 
+			// The database file provider, unless the site registered its own provider under that id.
+			$local_file = 'local_mmdb' === $provider && ! isset( \PerfLocale\Router\GeoRedirect::get_providers()['local_mmdb'] );
+
 			$provider_label = $provider !== ''
 				? $provider
 				: __( 'the geolocation provider configured by this site', 'perflocale' );
@@ -514,7 +623,7 @@ final class PrivacyIntegration {
 			$cache_hours = $this->settings->get( 'geo_cache_hours', 24 );
 			$cache_hours = is_scalar( $cache_hours ) ? (int) $cache_hours : 0;
 
-			$cache_sentence = $cache_hours > 0
+			$cache_sentence = $cache_hours > 0 && ! $local_file
 				? sprintf(
 					/* translators: %d: number of hours the resolved country code is cached (the GeoIP cache duration setting) */
 					_n(
@@ -528,11 +637,13 @@ final class PrivacyIntegration {
 				: __( 'The resolved country code is not cached, and neither the IP address nor any value reversible to it is stored.', 'perflocale' );
 
 			$sections[] = '<h3>' . esc_html__( 'Geolocation-based language detection', 'perflocale' ) . '</h3>'
-				. '<p>' . sprintf(
-					/* translators: %s: GeoIP provider name */
-					esc_html__( 'On a first visit, the visitor IP address is sent to %s to resolve a country code and suggest a language version.', 'perflocale' ),
-					'<strong>' . esc_html( $provider_label ) . '</strong>'
-				)
+				. '<p>' . ( $local_file
+					? esc_html__( 'On a first visit, the visitor IP address is looked up in a geolocation database file stored on this site\'s server to suggest a language version. The IP address is not sent anywhere.', 'perflocale' )
+					: sprintf(
+						/* translators: %s: GeoIP provider name */
+						esc_html__( 'On a first visit, the visitor IP address is sent to %s to resolve a country code and suggest a language version.', 'perflocale' ),
+						'<strong>' . esc_html( $provider_label ) . '</strong>'
+					) )
 				. ' ' . esc_html( $cache_sentence )
 				. ' ' . esc_html__( 'This feature can be disabled in PerfLocale settings.', 'perflocale' ) . '</p>';
 		}

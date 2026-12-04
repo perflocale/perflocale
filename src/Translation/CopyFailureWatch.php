@@ -71,8 +71,9 @@ final class CopyFailureWatch {
 		$labels = [];
 
 		foreach ( is_array( $errors ) ? $errors : [] as $err ) {
-			$step = is_array( $err ) && is_string( $err['step'] ?? null ) ? $err['step'] : '';
-			$keys = is_array( $err ) && 'post_meta' === $step && is_array( $err['rows'] ?? null ) ? array_keys( $err['rows'] ) : [];
+			$step  = is_array( $err ) && is_string( $err['step'] ?? null ) ? $err['step'] : '';
+			$keys  = is_array( $err ) && 'post_meta' === $step && is_array( $err['rows'] ?? null ) ? array_keys( $err['rows'] ) : [];
+			$named = is_array( $err ) && is_array( $err['keys'] ?? null ) ? implode( ', ', array_filter( $err['keys'], 'is_string' ) ) : '';
 
 			$labels[ $step ] = match ( $step ) {
 				/* translators: %s: comma-separated meta keys. */
@@ -80,6 +81,14 @@ final class CopyFailureWatch {
 				'featured_image'    => __( 'featured image', 'perflocale' ),
 				'taxonomy_terms'    => __( 'categories and tags', 'perflocale' ),
 				'unresolved_fields' => __( 'custom fields whose definition was not loaded', 'perflocale' ),
+				/* translators: %s: comma-separated meta keys. */
+				'cleaned_values'    => sprintf( __( 'scripts in custom fields that the author of the original may not save (%s)', 'perflocale' ), $named ),
+				/* translators: %s: comma-separated meta keys. */
+				'damaged_rows'      => sprintf( __( 'custom fields whose saved data is damaged (%s)', 'perflocale' ), $named ),
+				/* translators: %s: comma-separated meta keys. */
+				'unreadable_rows'   => sprintf( __( 'custom fields that hold data of a plugin that is not active (%s)', 'perflocale' ), $named ),
+				/* translators: %s: comma-separated meta keys. */
+				'switched'          => sprintf( __( 'custom fields that are not copied from another site of the network (%s)', 'perflocale' ), $named ),
 				default             => $step,
 			};
 		}

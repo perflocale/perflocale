@@ -11,6 +11,7 @@ namespace PerfLocale\Router\UrlBases;
 
 use PerfLocale\Admin\Typed;
 use PerfLocale\Contract\UrlBasesProvider;
+use PerfLocale\Contract\UrlBasesSuggestions;
 
 if ( ! defined( 'ABSPATH' ) ) {
 	exit;
@@ -22,7 +23,8 @@ if ( ! defined( 'ABSPATH' ) ) {
  *
  * @phpstan-type KeyDesc array{key: string, grp: string, role: string, label: string, object: string, slug: string, with_front: bool, qv: string|false, hierarchical: bool, declared: bool}
  * @phpstan-type Issue array{provider: string, code: string, detail: string}
- * @phpstan-type Decl array{class: string, grp: string, label: string, keys: array<mixed>, inputs: array<mixed>, shared: array<mixed>}
+ * @phpstan-type Decl array{class: string, grp: string, label: string, keys: array<mixed>, inputs: array<mixed>, shared: array<mixed>, sources?: array<mixed>, source_error?: string}
+ * @phpstan-type Source array{domain: string, text: string, context: string}
  *
  * @internal
  */
@@ -77,6 +79,13 @@ final class Registry {
 	 * @var list<string>
 	 */
 	private array $shared = [];
+
+	/**
+	 * Gettext sources of registered keys (UrlBasesSuggestions), by key.
+	 *
+	 * @var array<string, Source>
+	 */
+	private array $sources = [];
 
 	/**
 	 * Refused providers and keys.
@@ -198,13 +207,52 @@ final class Registry {
 	 * @return Decl
 	 */
 	private static function read_provider( UrlBasesProvider $provider ): array {
-		return [
+		$decl = [
 			'class'  => get_class( $provider ),
 			'grp'    => $provider->group(),
 			'label'  => $provider->label(),
 			'keys'   => Typed::arr( $provider->keys() ),
 			'inputs' => Typed::arr( $provider->inputs() ),
 			'shared' => Typed::arr( $provider->shared() ),
+		];
+
+		// Its own try: a sources() that throws loses only the suggestions, the keys still register.
+		if ( $provider instanceof UrlBasesSuggestions ) {
+			try {
+				$decl['sources'] = Typed::arr( $provider->sources() );
+			} catch ( \Throwable $e ) {
+				$decl['source_error'] = $e->getMessage();
+			}
+		}
+
+		return $decl;
+	}
+
+	/**
+	 * One declared source, or null when it breaks the contract.
+	 *
+	 * @param string       $key      Key.
+	 * @param mixed        $src      Declared source.
+	 * @param array<mixed> $declared The provider's keys().
+	 * @return Source|null
+	 */
+	private static function source( string $key, mixed $src, array $declared ): ?array {
+		if ( ! array_key_exists( $key, $declared ) || ! is_array( $src ) ) {
+			return null;
+		}
+
+		$domain  = $src['domain'] ?? null;
+		$text    = $src['text'] ?? null;
+		$context = $src['context'] ?? '';
+
+		if ( ! is_string( $domain ) || 1 !== preg_match( '/^[A-Za-z0-9_.-]{1,100}$/', $domain ) || ! is_string( $text ) || '' === $text || strlen( $text ) > 200 || ! is_string( $context ) || strlen( $context ) > 200 ) {
+			return null;
+		}
+
+		return [
+			'domain'  => $domain,
+			'text'    => $text,
+			'context' => $context,
 		];
 	}
 
@@ -265,6 +313,22 @@ final class Registry {
 			}
 		}
 
+		$sources = [];
+
+		if ( isset( $decl['source_error'] ) ) {
+			$issues[] = [ 'source_error', $decl['source_error'] ];
+		}
+
+		foreach ( $decl['sources'] ?? [] as $key => $src ) {
+			$src = self::source( (string) $key, $src, $decl['keys'] );
+
+			if ( null === $src ) {
+				$issues[] = [ 'bad_source', (string) $key ];
+			} elseif ( isset( $keys[ $key ] ) ) {
+				$sources[ (string) $key ] = $src;
+			}
+		}
+
 		if ( count( $inputs ) > self::PROVIDER_CAP ) {
 			$inputs   = array_slice( $inputs, 0, self::PROVIDER_CAP );
 			$issues[] = [ 'provider_cap', 'inputs' ];
@@ -279,6 +343,7 @@ final class Registry {
 		$this->groups[ $grp ] = $label;
 		$this->inputs         = array_merge( $this->inputs, $inputs );
 		$this->shared         = array_merge( $this->shared, $shared );
+		$this->sources        = array_merge( $this->sources, $sources );
 
 		foreach ( $issues as [ $code, $key ] ) {
 			$this->issue( $class, $code, $key );
@@ -415,6 +480,15 @@ final class Registry {
 	 */
 	public function shared(): array {
 		return array_values( array_unique( $this->shared ) );
+	}
+
+	/**
+	 * Gettext sources by key.
+	 *
+	 * @return array<string, Source>
+	 */
+	public function sources(): array {
+		return $this->sources;
 	}
 
 	/**

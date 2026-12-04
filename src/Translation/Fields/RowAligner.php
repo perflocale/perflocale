@@ -52,6 +52,27 @@ final class RowAligner {
 	private const MEMORY_CHECK_BYTES = 65536;
 
 	/**
+	 * Work done so far in this process: rows flattened, candidate checks, similarity cells, descriptors scanned.
+	 *
+	 * @var array{flattened: int, candidates: int, cells: int, scanned: int}
+	 */
+	private static array $work = [
+		'flattened'  => 0,
+		'candidates' => 0,
+		'cells'      => 0,
+		'scanned'    => 0,
+	];
+
+	/**
+	 * Work counted so far (engine-independent budget tests take the difference around a call).
+	 *
+	 * @return array{flattened: int, candidates: int, cells: int, scanned: int}
+	 */
+	public static function work(): array {
+		return self::$work;
+	}
+
+	/**
 	 * A text leaf.
 	 *
 	 * @param string $text   Text.
@@ -304,11 +325,13 @@ final class RowAligner {
 				}
 			}
 
-			// A candidate is supported by every leaf that names a row.
+			// A candidate is supported by every leaf that names a row; only named rows are checked (order unused).
 			$candidates = [];
 
-			for ( $j = 0; $j < $n; $j++ ) {
-				if ( $named > 0 && ( $supports[ $j ] ?? 0 ) === $named ) {
+			foreach ( $supports as $j => $support ) {
+				++self::$work['candidates'];
+
+				if ( $support === $named ) {
 					$candidates[] = $j;
 				}
 			}
@@ -520,6 +543,8 @@ final class RowAligner {
 		$seen = [];
 
 		foreach ( $map->descriptors() as $d ) {
+			++self::$work['scanned'];
+
 			if ( count( $d->chain ) !== $depth || ! str_starts_with( $d->template, $prefix ) ) {
 				continue;
 			}
@@ -684,6 +709,7 @@ final class RowAligner {
 		}
 
 		$weight = static function ( int $k, int $l ) use ( $gap_old, $gap_new, $text_old, $text_new, $layout_old, $layout_new ): float {
+			++self::$work['cells'];
 			$i = $gap_old[ $k ];
 			$j = $gap_new[ $l ];
 
@@ -879,6 +905,7 @@ final class RowAligner {
 	 * @return array<string, mixed>
 	 */
 	private static function flatten( array $row, string $prefix = '' ): array {
+		++self::$work['flattened'];
 		$out = '' === $prefix ? [ 'layout' => self::layout_of( $row ) ] : [];
 
 		foreach ( self::sig_of( $row ) as $p => $leaf ) {

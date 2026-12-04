@@ -342,3 +342,23 @@ a.perflocale-panel-status:hover {
 	font-size: 12px;
 	color: #50575e;
 }
+
+/* The bar's inline estimate: its text, then Start and Cancel. */
+.perflocale-panel-resync-estimate {
+	margin: -4px 0 10px;
+	font-size: 12px;
+}
+
+.perflocale-panel-resync-estimate p {
+	margin: 0 0 6px;
+}
+
+.perflocale-panel-resync-estimate-lines {
+	list-style: disc;
+	margin: 0 0 6px;
+	padding-left: 16px;
+}
+
+.perflocale-panel-resync-estimate-lines li {
+	margin: 0 0 2px;
+}

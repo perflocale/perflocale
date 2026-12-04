@@ -9,6 +9,9 @@ declare( strict_types=1 );
 
 namespace PerfLocale\Strings;
 
+use PerfLocale\Concurrency\Lock;
+use PerfLocale\Database\OptionRead;
+use PerfLocale\Database\OptionWriter;
 use PerfLocale\Util\Scalar;
 
 if ( ! defined( 'ABSPATH' ) ) {
@@ -59,6 +62,15 @@ final class Domains {
 		self::MB_FIELDS,
 		self::LABELS,
 	];
+
+	/** The option listing the domains the strings GC never deletes from. */
+	public const PROTECTED_OPTION = 'perflocale_gc_protected_domains';
+
+	/** Lock::with() name the protection writers and the strings GC share. */
+	public const GC_LOCK = 'strings_gc_protected';
+
+	/** Lease of a protection write, in seconds. */
+	private const PROTECT_LOCK_TTL = 30;
 
 	/**
 	 * Restricted-domain lists of this request, keyed by blog id and user id.
@@ -187,72 +199,108 @@ final class Domains {
 	/**
 	 * Add GC_PROTECTED to the stored protected-domains option; idempotent.
 	 *
-	 * Other writers (the WPML importer) share the row, so it only adds: a failed read writes nothing,
-	 * insert never overwrites, update is compare-and-set on the value read (up to three tries).
-	 *
 	 * @return bool Whether the row holds every GC_PROTECTED domain.
 	 */
 	public static function ensure_site_options(): bool {
-		$wpdb = $GLOBALS['wpdb'] ?? null;
+		return self::protect( self::GC_PROTECTED );
+	}
 
-		if ( ! $wpdb instanceof \wpdb ) {
-			return false;
-		}
+	/**
+	 * Add domains to the stored protected-domains option; never removes one (the strings GC skips what it lists).
+	 *
+	 * Under GC_LOCK (busy: false), compare-and-set on the bytes read, up to three tries; a failed or unreadable read
+	 * writes nothing.
+	 *
+	 * @param string[] $domains Domains to add.
+	 * @return bool Whether the row holds every domain.
+	 */
+	public static function protect( array $domains ): bool {
+		$add = array_values( array_filter( Scalar::strings( $domains ), static fn( string $d ): bool => '' !== $d ) );
 
-		$name = 'perflocale_gc_protected_domains';
+		return true === Lock::with( self::GC_LOCK, self::PROTECT_LOCK_TTL, static fn(): bool => self::add_protected( $add ) );
+	}
 
+	/**
+	 * The compare-and-set loop of protect(), under its lock; true only when a read-back holds the prior and new domains.
+	 *
+	 * @param list<string> $add Domains to add.
+	 * @return bool
+	 */
+	private static function add_protected( array $add ): bool {
 		for ( $attempt = 0; $attempt < 3; $attempt++ ) {
-			$row = self::option_row( $wpdb, $name );
+			$row     = OptionRead::of( self::PROTECTED_OPTION );
+			$current = self::decode_protected( $row );
 
-			if ( null === $row ) {
+			if ( null === $current ) {
 				return false;
 			}
 
-			$current = $row['exists'] ? array_values( array_filter( Scalar::strings( maybe_unserialize( $row['value'] ) ) ) ) : [];
-			$merged  = array_values( array_unique( array_merge( $current, self::GC_PROTECTED ) ) );
+			$merged = array_values( array_unique( array_merge( $current, $add ) ) );
 
 			if ( $merged === $current ) {
 				return true;
 			}
 
-			$value = maybe_serialize( $merged );
-			$sql   = $row['exists']
-				? $wpdb->prepare( 'UPDATE %i SET option_value = %s WHERE option_name = %s AND option_value = %s', $wpdb->options, $value, $name, $row['value'] )
-				: $wpdb->prepare( 'INSERT IGNORE INTO %i (option_name, option_value, autoload) VALUES (%s, %s, %s)', $wpdb->options, $name, $value, 'no' );
-			// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.NotPrepared -- Prepared above; the options caches are dropped below.
-			$written = is_string( $sql ) && '' !== $sql ? $wpdb->query( $sql ) : false;
+			$old     = null === $row->bytes ? false : maybe_unserialize( $row->bytes );
+			$written = OptionWriter::compare_and_set( self::PROTECTED_OPTION, $merged, $old, $row->bytes, false, true );
 
-			wp_cache_delete( $name, 'options' );
-			\PerfLocale\Database\NotOptions::unlist( [ $name ] );
-
-			// 0 rows: another writer changed the row in between, so read again.
-			if ( ! is_int( $written ) || $written > 0 ) {
-				return is_int( $written );
+			// Null: the row changed since the read (or the write failed), so read again.
+			if ( null === $written ) {
+				continue;
 			}
+
+			// A written row proves nothing by itself (a pre_update_option filter may rewrite it): read it back.
+			$now = $written ? self::decode_protected( OptionRead::of( self::PROTECTED_OPTION ) ) : null;
+
+			return null !== $now && [] === array_diff( $merged, $now );
 		}
 
 		return false;
 	}
 
 	/**
-	 * An option's row as the database holds it, read with a checked query.
+	 * The stored protected domains, read past every cache; null when the read failed or the row is unreadable.
 	 *
-	 * @param \wpdb  $wpdb Database.
-	 * @param string $name Option name.
-	 * @return array{exists: bool, value: string}|null Null when the read failed.
+	 * @return list<string>|null
 	 */
-	private static function option_row( \wpdb $wpdb, string $name ): ?array {
-		$sql = $wpdb->prepare( 'SELECT option_value FROM %i WHERE option_name = %s LIMIT 1', $wpdb->options, $name );
-		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.NotPrepared -- Prepared above; a checked read of the row, past the options caches.
-		$read = is_string( $sql ) && '' !== $sql ? $wpdb->query( $sql ) : false;
+	public static function stored_protected(): ?array {
+		return self::decode_protected( OptionRead::of( self::PROTECTED_OPTION ) );
+	}
 
-		if ( ! is_int( $read ) ) {
+	/**
+	 * The domains a read row lists: [] for no row; null for a failed read or anything but a serialized array of strings.
+	 *
+	 * @param OptionRead $row The read.
+	 * @return list<string>|null
+	 */
+	public static function decode_protected( OptionRead $row ): ?array {
+		if ( $row->failed ) {
 			return null;
 		}
 
-		return [
-			'exists' => $read > 0,
-			'value'  => $read > 0 ? Scalar::str( $wpdb->get_var() ) : '', // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- The result of the checked read above; no query runs here.
-		];
+		if ( null === $row->bytes ) {
+			return [];
+		}
+
+		// Truncated bytes come back from maybe_unserialize() as the raw string: corrupt, never a one-domain list.
+		$value = maybe_unserialize( $row->bytes );
+
+		if ( ! is_array( $value ) ) {
+			return null;
+		}
+
+		$domains = [];
+
+		foreach ( $value as $domain ) {
+			if ( ! is_string( $domain ) ) {
+				return null;
+			}
+
+			if ( '' !== $domain ) {
+				$domains[] = $domain;
+			}
+		}
+
+		return $domains;
 	}
 }

@@ -13,6 +13,13 @@ namespace PerfLocale\Translation;
 use PerfLocale\Cache\CacheManager;
 use PerfLocale\Database\Repository\LanguageRepository;
 use PerfLocale\Settings;
+use PerfLocale\Translation\TemplateRefs\RefCommit;
+use PerfLocale\Translation\TemplateRefs\RefOutbox;
+use PerfLocale\Translation\TemplateRefs\RefPageRead;
+use PerfLocale\Translation\TemplateRefs\RefPlan;
+use PerfLocale\Translation\TemplateRefs\RefRecord;
+use PerfLocale\Translation\TemplateRefs\RefRecordStore;
+use PerfLocale\Util\BlockGrammar;
 use WP_Post;
 
 if ( ! defined( 'ABSPATH' ) ) {
@@ -64,23 +71,23 @@ final class TemplateBlockRefs {
 	private const QUEUE_LIMIT = 500;
 
 	/**
-	 * Post meta of a removed menu or pattern translation: its source, the block
-	 * occurrences its removal pointed back per container, and `blocks`, which finds
-	 * them again after they moved. Its restore points exactly those again.
+	 * Post meta of a removed menu or pattern translation: its source and, per container,
+	 * the blocks its removal pointed back ({@see RefRecord}). Its restore points exactly those again.
 	 */
 	public const FALLBACK_META = '_perflocale_ref_fallback';
 
 	/**
-	 * Post meta of a container translation: block name => ( occurrence => [ source
-	 * member, id written ] ) for each occurrence these rules wrote. An occurrence
-	 * naming the source where its entry says another id was written was switched back.
+	 * Post meta of a container translation: the blocks these rules wrote ({@see RefRecord}).
+	 * A block naming the source where its entry says another id was written was switched back.
 	 */
 	public const REWRITTEN_META = '_perflocale_ref_rewritten';
 
 	/**
-	 * Most entries kept per block in REWRITTEN_META.
+	 * Statuses a back target may have at commit (any but trash, auto-draft, inherit).
+	 *
+	 * @var array<int, string>
 	 */
-	private const RECORD_LIMIT = 100;
+	private const LIVE = [ 'publish', 'draft', 'pending', 'private', 'future' ];
 
 	/**
 	 * Containers a menu or pattern event reads and rewrites in the request
@@ -89,14 +96,9 @@ final class TemplateBlockRefs {
 	private const SYNC_LIMIT = 20;
 
 	/**
-	 * Containers per page when a request rewrites the rest itself.
-	 */
-	private const PAGE = 50;
-
-	/**
 	 * Kinds of fan-out over one language's containers: `forward` (source to its
 	 * translation), `back` (removed translation to its source, recorded), `left`
-	 * (to the language's own member or the source), `restore` (the recorded ones again).
+	 * (to the language's own member), `restore` (the recorded ones again; never queued).
 	 *
 	 * @var array<int, string>
 	 */
@@ -111,9 +113,15 @@ final class TemplateBlockRefs {
 	private static bool $system = false;
 
 	/**
-	 * Why the last write_container() call that returned null failed:
-	 * 'database' (a read or the UPDATE failed) or 'conflict' (every
-	 * compare-and-set attempt lost to a concurrent edit); '' otherwise.
+	 * While a TemplateRefsFanoutJob page runs: the job's capability applies, not the user's edit_post.
+	 *
+	 * @var bool
+	 */
+	private static bool $job = false;
+
+	/**
+	 * Why the last localise_container() call that returned null failed: a write_container()
+	 * cause ('database', 'conflict', 'busy', 'grammar', 'parser', 'record', 'denied', ...); '' otherwise.
 	 *
 	 * @var string
 	 */
@@ -125,12 +133,6 @@ final class TemplateBlockRefs {
 	 * @var int
 	 */
 	private static int $rewritten = 0;
-
-	/**
-	 * The block comment tokenizer of core's block parser
-	 * (WP_Block_Parser::next_token()).
-	 */
-	private const DELIMITER = '/<!--\s+(?P<closer>\/)?wp:(?P<namespace>[a-z][a-z0-9_-]*\/)?(?P<name>[a-z][a-z0-9_-]*)\s+(?P<attrs>{(?:(?:[^}]+|}+(?=})|(?!}\s+\/?-->).)*+)?}\s+)?(?P<void>\/)?-->/s';
 
 	/**
 	 * Posts linked in this request and not processed yet, by blog.
@@ -261,7 +263,27 @@ final class TemplateBlockRefs {
 			return;
 		}
 
-		delete_post_meta( $post_id, self::REWRITTEN_META );
+		// The record goes by compare-and-set on the bytes read; a failed read or write keeps it, and so does a replay:
+		// a record of these very bytes was written by the first run's rewrite.
+		for ( $attempt = 0; $attempt < 3; $attempt++ ) {
+			$read = RefRecordStore::read( $post_id, self::REWRITTEN_META );
+			$rows = RefRecordStore::ROW === $read['state'] ? RefPageRead::page( [ $post_id ] ) : null;
+			$now  = null === $rows ? null : RefRecord::rewritten( RefRecordStore::decode( $read['raw'] ) );
+
+			if ( null === $rows || ( null !== $now && null === $now['pending'] && isset( $rows[ $post_id ] ) && $now['post'] === md5( $rows[ $post_id ]['content'] ) ) ) {
+				break;
+			}
+
+			$gone = RefRecordStore::delete( $read['meta_id'], $read['raw'] );
+
+			if ( true === $gone ) {
+				wp_cache_delete( $post_id, 'post_meta' );
+			}
+
+			if ( false !== $gone ) {
+				break;
+			}
+		}
 
 		$context = self::context();
 		$slug    = null === $context ? false : array_search( $post_id, $context['manager']->get_translations( $post_id ), true );
@@ -743,8 +765,7 @@ final class TemplateBlockRefs {
 	/**
 	 * Where the references to a menu or pattern that left a language point
 	 * in that language's containers: the language's own member of its group
-	 * when the editor opens it, otherwise the group's default-language member
-	 * when it is not in the trash; 0 when there is neither.
+	 * when the editor opens it, else 0 (never the default-language member).
 	 *
 	 * @param WP_Post                                                                                $post    Menu or pattern that left.
 	 * @param string                                                                                 $slug    The language it left.
@@ -756,14 +777,7 @@ final class TemplateBlockRefs {
 		$own          = (int) ( $translations[ $slug ] ?? 0 );
 		$own_post     = $own > 0 && $own !== $post->ID ? get_post( $own ) : null;
 
-		if ( $own_post instanceof WP_Post && self::is_openable( $own_post, $post->post_type ) ) {
-			return $own;
-		}
-
-		$source = (int) ( $translations[ $context['default'] ] ?? 0 );
-		$source = $source > 0 && $source !== $post->ID ? get_post( $source ) : null;
-
-		return $source instanceof WP_Post && $source->post_type === $post->post_type && 'trash' !== $source->post_status ? $source->ID : 0;
+		return $own_post instanceof WP_Post && self::is_openable( $own_post, $post->post_type ) ? $own : 0;
 	}
 
 	/**
@@ -857,97 +871,10 @@ final class TemplateBlockRefs {
 		self::fan_out( 'back', $member['language_id'], $post->post_type, $post->ID, $source->ID );
 	}
 
-	/**
-	 * Remember which occurrences a removal pointed back, those a user chose
-	 * included, merged into FALLBACK_META while it records the same source.
-	 *
-	 * @param int                                                       $translation The removed menu or pattern translation.
-	 * @param int                                                       $source      The source the occurrences point at now.
-	 * @param array<int, array<int, int>>                               $written     Container id => the occurrences pointed back.
-	 * @param array<int, array{sum: string, fp: array<int, string>}> $identity    Container id => its block identity as written.
-	 * @return void
-	 */
-	private static function record_fallback( int $translation, int $source, array $written, array $identity = [] ): void {
-		if ( [] === $written || ! get_post( $translation ) instanceof WP_Post ) {
-			return;
-		}
-
-		$recorded = self::fallback_record( $translation );
-		$same     = $recorded['source'] === $source;
-		$merged   = $same ? $recorded['containers'] : [];
-		$blocks   = $same ? $recorded['blocks'] : [];
-
-		foreach ( $written as $container => $at ) {
-			$merged[ $container ] = array_values( array_unique( array_merge( $merged[ $container ] ?? [], $at ) ) );
-
-			if ( isset( $identity[ $container ] ) ) {
-				$blocks[ $container ] = $identity[ $container ];
-			}
-		}
-
-		update_post_meta(
-			$translation,
-			self::FALLBACK_META,
-			[
-				'source'     => $source,
-				'containers' => $merged,
-				'blocks'     => $blocks,
-			]
-		);
-	}
 
 	/**
-	 * A removed translation's FALLBACK_META, read: its source (0 when it has
-	 * none) and container id => the occurrences pointed back.
-	 *
-	 * @param int $post_id Menu or pattern translation.
-	 * @return array{source: int, containers: array<int, array<int, int>>, blocks: array<int, array{sum: string, fp: array<int, string>}>}
-	 */
-	private static function fallback_record( int $post_id ): array {
-		$stored = get_post_meta( $post_id, self::FALLBACK_META, true );
-		$out    = [
-			'source'     => 0,
-			'containers' => [],
-			'blocks'     => [],
-		];
-
-		if ( ! is_array( $stored ) ) {
-			return $out;
-		}
-
-		$out['source'] = is_numeric( $stored['source'] ?? null ) ? (int) $stored['source'] : 0;
-
-		foreach ( is_array( $stored['containers'] ?? null ) ? $stored['containers'] : [] as $container => $at ) {
-			if ( is_int( $container ) && $container > 0 && is_array( $at ) ) {
-				$out['containers'][ $container ] = array_values( array_map( 'intval', array_filter( $at, 'is_numeric' ) ) );
-			}
-		}
-
-		foreach ( is_array( $stored['blocks'] ?? null ) ? $stored['blocks'] : [] as $container => $identity ) {
-			if ( ! is_int( $container ) || ! is_array( $identity ) || ! is_string( $identity['sum'] ?? null ) || ! is_array( $identity['fp'] ?? null ) ) {
-				continue;
-			}
-
-			$fp = [];
-
-			foreach ( $identity['fp'] as $occurrence => $value ) {
-				if ( is_int( $occurrence ) && is_string( $value ) ) {
-					$fp[ $occurrence ] = $value;
-				}
-			}
-
-			$out['blocks'][ $container ] = [
-				'sum' => $identity['sum'],
-				'fp'  => $fp,
-			];
-		}
-
-		return $out;
-	}
-
-	/**
-	 * A post came back from the trash (`untrashed_post`): forward rules, then the
-	 * occurrences its removal pointed back, while they still name the source.
+	 * A post came back from the trash (`untrashed_post`): forward rules. No restore is
+	 * queued: a translation's box stays as its removal wrote it.
 	 *
 	 * @param mixed $post_id Post id.
 	 * @return void
@@ -961,21 +888,82 @@ final class TemplateBlockRefs {
 
 		self::target_available( $post );
 
-		if ( ! metadata_exists( 'post', $post->ID, self::FALLBACK_META ) ) {
+		$read     = self::read_record( $post->ID, self::FALLBACK_META );
+		$recorded = null === $read || RefRecordStore::ABSENT === $read['state'] ? null : RefRecord::fallback( $read['value'] );
+
+		if ( null === $read || null === $recorded ) {
 			return;
 		}
 
-		$recorded = self::fallback_record( $post->ID );
-		$source   = $recorded['source'];
-		$member   = self::translation_member( $post->ID );
+		$member = self::translation_member( $post->ID );
 
-		if ( $source > 0 && null !== $member && self::is_openable( $post, $post->post_type ) ) {
-			self::fan_out( 'restore', $member['language_id'], $post->post_type, $source, $post->ID );
-
+		if ( $recorded['source'] > 0 && null !== $member && self::is_openable( $post, $post->post_type ) ) {
 			return;
 		}
 
-		delete_post_meta( $post->ID, self::FALLBACK_META );
+		// Deleted only on proof the post is no translation now, checked again in the DELETE; a failed read keeps it.
+		$original = self::is_original( $post->ID ) ? self::original_condition( $post->ID ) : '';
+
+		if ( '' !== $original && true === RefRecordStore::delete( $read['meta_id'], $read['raw'], $original ) ) {
+			wp_cache_delete( $post->ID, 'post_meta' );
+		}
+	}
+
+	/**
+	 * SQL true while a post is linked in the default language and in no other; '' when it cannot be built. The
+	 * language row is read in the statement too: a default changed after this read never passes.
+	 *
+	 * @param int $post_id Post id.
+	 * @return string
+	 */
+	private static function original_condition( int $post_id ): string {
+		global $wpdb;
+
+		$default = self::default_language_id();
+
+		if ( $default <= 0 || ! $wpdb instanceof \wpdb ) {
+			return '';
+		}
+
+		$links = \PerfLocale\Database\Schema::table( 'translation_links' );
+		$sql   = $wpdb->prepare(
+			'EXISTS (SELECT 1 FROM %i dl INNER JOIN %i dg ON dg.id = dl.language_id WHERE dl.object_id = %d AND dl.type = %s AND dl.language_id = %d AND dg.is_default = 1) AND NOT EXISTS (SELECT 1 FROM %i ol WHERE ol.object_id = %d AND ol.type = %s AND ol.language_id <> %d)',
+			$links,
+			\PerfLocale\Database\Schema::table( 'languages' ),
+			$post_id,
+			'post',
+			$default,
+			$links,
+			$post_id,
+			'post',
+			$default
+		);
+
+		return is_string( $sql ) ? $sql : '';
+	}
+
+	/**
+	 * The default language's id; 0 when it cannot be read.
+	 *
+	 * @return int
+	 */
+	private static function default_language_id(): int {
+		$context = self::context();
+		$default = null === $context ? null : $context['languages']->get_default();
+
+		return is_object( $default ) && isset( $default->id ) && is_numeric( $default->id ) ? (int) $default->id : 0;
+	}
+
+	/**
+	 * Whether a post is, as read now, its group's default-language member.
+	 *
+	 * @param int $post_id Post id.
+	 * @return bool
+	 */
+	private static function is_original( int $post_id ): bool {
+		$context = self::context();
+
+		return null !== $context && (int) ( $context['manager']->get_translations( $post_id )[ $context['default'] ] ?? 0 ) === $post_id;
 	}
 
 	/**
@@ -999,17 +987,19 @@ final class TemplateBlockRefs {
 		self::fan_out( 'forward', $member['language_id'], $target->post_type, $member['source'], $target->ID );
 	}
 
+
 	/**
 	 * Rewrite a container translation's references to source-language menus
 	 * and patterns that have a translation in its language.
 	 *
 	 * @param WP_Post $container Container translation.
 	 * @param string  $lang_slug Its language.
-	 * @return bool|null Whether the container was written; null when its
-	 *                   write failed ({@see self::write_container()}).
+	 * @return bool|null Whether the container was written; null when its write
+	 *                   failed (self::$write_failure says why).
 	 */
 	private static function localise_container( WP_Post $container, string $lang_slug ): ?bool {
-		$content = (string) $container->post_content;
+		self::$write_failure = '';
+		$content             = (string) $container->post_content;
 
 		if ( ! str_contains( $content, '"ref"' ) ) {
 			return false;
@@ -1022,12 +1012,20 @@ final class TemplateBlockRefs {
 		}
 
 		$original = self::original_content( $container->ID, $context );
-		$maps     = [];
+		$pairs    = [];
+		$tasks    = [];
 
 		foreach ( self::TARGETS as $type => $block ) {
-			$from_original = self::block_refs( $original, $block );
+			$from_original = self::named_refs( $original, $block );
+			$named         = self::named_refs( $content, $block );
 
-			foreach ( self::block_refs( $content, $block ) as $ref ) {
+			if ( null === $from_original || null === $named ) {
+				self::$write_failure = 'grammar';
+
+				return null;
+			}
+
+			foreach ( $named as $ref ) {
 				if ( ! in_array( $ref, $from_original, true ) || get_post_type( $ref ) !== $type ) {
 					continue;
 				}
@@ -1044,20 +1042,69 @@ final class TemplateBlockRefs {
 				$post   = $target > 0 && $target !== $ref ? get_post( $target ) : null;
 
 				if ( $post instanceof WP_Post && self::is_openable( $post, $type ) ) {
-					$maps[ $block ][ $ref ] = $target;
+					$pairs[] = [
+						'block' => $block,
+						'from'  => $ref,
+						'to'    => $target,
+					];
+					$tasks[] = [ $type, $ref, $target ];
 				}
 			}
 		}
 
-		$changed = [];
+		if ( [] === $pairs ) {
+			return false;
+		}
 
-		return [] === $maps ? false : self::write_container( $container->ID, $maps, self::not_switched_back( $container->ID, $content ), $changed, $content );
+		$language = $context['languages']->find_by_slug( $lang_slug );
+		$task     = [
+			'kind'     => 'forward',
+			'language' => is_object( $language ) && isset( $language->id ) && is_numeric( $language->id ) ? (int) $language->id : 0,
+			'type'     => '',
+			'from'     => 0,
+			'to'       => 0,
+		];
+		$result   = self::write_container(
+			$container->ID,
+			[
+				'kind'  => 'forward',
+				'pairs' => $pairs,
+			],
+			$task
+		);
+
+		if ( in_array( $result['outcome'], [ 'nothing', 'moved', 'gone' ], true ) ) {
+			return false;
+		}
+
+		if ( 'done' === $result['outcome'] ) {
+			return true;
+		}
+
+		// Held as the forward fan-out of each pair, which covers this container.
+		if ( ! self::$system && $task['language'] > 0 ) {
+			foreach ( $tasks as [ $type, $from, $to ] ) {
+				RefOutbox::put(
+					[
+						'type' => $type,
+						'from' => $from,
+						'to'   => $to,
+					] + $task,
+					$result['cause'],
+					$container->ID
+				);
+			}
+		}
+
+		self::$write_failure = $result['cause'];
+
+		return null;
 	}
 
 	/**
 	 * Apply a menu or pattern event to the containers of one language: the first
-	 * SYNC_LIMIT now, the rest (and any failed page) in a TemplateRefsFanoutJob, or
-	 * in this request when no job can be queued.
+	 * SYNC_LIMIT now, the rest (and a failed page) in a TemplateRefsFanoutJob.
+	 * Without a job the task waits in the outbox ({@see RefOutbox::sweep()}).
 	 *
 	 * @param string $kind        One of KINDS.
 	 * @param int    $language_id Language of the containers.
@@ -1075,40 +1122,39 @@ final class TemplateBlockRefs {
 			'to'       => $to,
 		];
 
-		$page = self::fan_out_page( $task, 0, self::SYNC_LIMIT );
+		// The request's own page runs as its user, even from inside a job's hook.
+		$job       = self::$job;
+		self::$job = false;
+
+		try {
+			$page = self::fan_out_page( $task, 0, self::SYNC_LIMIT );
+		} finally {
+			self::$job = $job;
+		}
 
 		if ( 0 === $page['next'] && ! $page['error'] ) {
-			return;
-		}
-
-		if ( self::defer( $task, $page['next'] ) ) {
-			return;
-		}
-
-		// No job: the rest now, page by page. A container whose write failed
-		// is passed over and every other container is still written; a
-		// restore keeps it in its record and stops there.
-		while ( true ) {
-			if ( $page['failed'] > 0 && 'restore' !== $kind ) {
-				$after = $page['failed'];
-			} elseif ( $page['error'] || 0 === $page['next'] ) {
-				return;
-			} else {
-				$after = $page['next'];
+			if ( '' === $page['held'] ) {
+				RefOutbox::done( $task );
 			}
 
-			$page = self::fan_out_page( $task, $after, self::PAGE );
+			return;
+		}
+
+		if ( ! self::defer( $task, $page['next'], $page['held'], $page['held_id'] ) ) {
+			RefOutbox::put( $task, 'enqueue', 0 );
 		}
 	}
 
 	/**
 	 * Queue the rest of a fan-out as a TemplateRefsFanoutJob.
 	 *
-	 * @param array{kind: string, language: int, type: string, from: int, to: int} $task  The fan-out.
-	 * @param int                                                                  $after Last container done (0: none).
+	 * @param array{kind: string, language: int, type: string, from: int, to: int} $task    The fan-out.
+	 * @param int                                                                  $after   Last container done (0: none).
+	 * @param string                                                               $held    Cause of a container the page held ('' none): the job then keeps the task in the outbox.
+	 * @param int                                                                  $held_id That container.
 	 * @return bool Whether a job holds it now.
 	 */
-	private static function defer( array $task, int $after ): bool {
+	private static function defer( array $task, int $after, string $held = '', int $held_id = 0 ): bool {
 		$job = new \PerfLocale\Background\Jobs\TemplateRefsFanoutJob();
 
 		if ( ! current_user_can( $job->get_required_capability() ) ) {
@@ -1118,8 +1164,10 @@ final class TemplateBlockRefs {
 		$queued = \PerfLocale\Background\Dispatcher::enqueue(
 			$job,
 			[
-				'task'  => $task,
-				'after' => $after,
+				'task'    => $task,
+				'after'   => $after,
+				'held'    => $held,
+				'held_id' => $held_id,
 			]
 		);
 
@@ -1151,109 +1199,21 @@ final class TemplateBlockRefs {
 		return $task['language'] > 0 && $task['from'] > 0 && $task['to'] > 0 && $task['from'] !== $task['to'] ? $task : null;
 	}
 
+
 	/**
 	 * One page of a queued fan-out, after a check that its event still stands
 	 * (self::standing_task()); an event that does not is done with nothing written.
-	 * Without a default language the page is an error with cause 'language'.
+	 * Runs under the job's capability, not the user's edit_post.
 	 *
 	 * @param array{kind: string, language: int, type: string, from: int, to: int} $task  The fan-out.
 	 * @param int                                                                  $after Last container done, 0 to start.
 	 * @param int                                                                  $limit Containers per page.
 	 * @param float|null                                                           $until A microtime( true ) deadline, checked after each container. Null: none.
-	 * @return array{next: int, read: int, updated: int, references: int, error: bool, failed: int, cause: string, stands: bool}
+	 * @param bool                                                                 $held  An earlier page of this run held a container: the task stays in the outbox.
+	 * @return array{next: int, read: int, updated: int, references: int, error: bool, failed: int, cause: string, held: string, held_id: int, stands: bool}
 	 *         As {@see self::fan_out_page()}; stands is false when the event does not stand (next is 0).
 	 */
-	public static function fan_out_job_page( array $task, int $after, int $limit, ?float $until = null ): array {
-		if ( 'back' !== $task['kind'] && null === self::context() ) {
-			return [
-				'next'       => $after,
-				'read'       => 0,
-				'updated'    => 0,
-				'references' => 0,
-				'error'      => true,
-				'failed'     => 0,
-				'cause'      => 'language',
-				'stands'     => true,
-			];
-		}
-
-		$task = self::standing_task( $task );
-
-		if ( null === $task ) {
-			return [
-				'next'       => 0,
-				'read'       => 0,
-				'updated'    => 0,
-				'references' => 0,
-				'error'      => false,
-				'failed'     => 0,
-				'cause'      => '',
-				'stands'     => false,
-			];
-		}
-
-		return self::fan_out_page( $task, $after, max( 1, $limit ), $until ) + [ 'stands' => true ];
-	}
-
-	/**
-	 * A queued fan-out as it applies now, or null when its event does not stand:
-	 * the target is not that source's openable translation, the removed one is back,
-	 * or the menu or pattern returned to the language it left.
-	 *
-	 * @param array{kind: string, language: int, type: string, from: int, to: int} $task The fan-out.
-	 * @return array{kind: string, language: int, type: string, from: int, to: int}|null
-	 */
-	private static function standing_task( array $task ): ?array {
-		$from = get_post( $task['from'] );
-		$to   = get_post( $task['to'] );
-
-		switch ( $task['kind'] ) {
-			case 'forward':
-			case 'restore':
-				$member = $to instanceof WP_Post && self::is_openable( $to, $task['type'] ) ? self::translation_member( $to->ID ) : null;
-
-				if ( null === $member || $member['language_id'] !== $task['language'] || $member['source'] !== $task['from'] ) {
-					return null;
-				}
-
-				return 'restore' !== $task['kind'] || self::fallback_record( $task['to'] )['source'] === $task['from'] ? $task : null;
-
-			case 'back':
-				$gone = ! $from instanceof WP_Post || 'trash' === $from->post_status;
-
-				return $gone && $to instanceof WP_Post && $to->post_type === $task['type'] && 'trash' !== $to->post_status ? $task : null;
-
-			case 'left':
-				$context  = self::context();
-				$language = null === $context ? null : $context['languages']->find( $task['language'] );
-				$slug     = is_object( $language ) && isset( $language->slug ) && is_string( $language->slug ) ? $language->slug : '';
-
-				if ( null === $context || ! $from instanceof WP_Post || $from->post_type !== $task['type'] || '' === $slug || $slug === $context['default'] || (int) ( $context['manager']->get_translations( $from->ID )[ $slug ] ?? 0 ) === $from->ID ) {
-					return null;
-				}
-
-				$task['to'] = self::left_target( $from, $slug, $context );
-
-				return $task['to'] > 0 ? $task : null;
-		}
-
-		return null;
-	}
-
-	/**
-	 * One page of a fan-out: the containers after one id, in id order, each rewritten by compare-and-set.
-	 *
-	 * A `restore` reads the translation's FALLBACK_META instead, which is its queue:
-	 * each container done leaves it, and $after is not used.
-	 *
-	 * @param array{kind: string, language: int, type: string, from: int, to: int} $task  The fan-out.
-	 * @param int                                                                  $after Last container done, 0 to start.
-	 * @param int                                                                  $limit Containers per page.
-	 * @param float|null                                                           $until A microtime( true ) deadline, checked after each container. Null: none.
-	 * @return array{next: int, read: int, updated: int, references: int, error: bool, failed: int, cause: string}
-	 *         next is 0 after the last page; cause 'database', 'conflict' or 'language' on an error.
-	 */
-	private static function fan_out_page( array $task, int $after, int $limit, ?float $until = null ): array {
+	public static function fan_out_job_page( array $task, int $after, int $limit, ?float $until = null, bool $held = false ): array {
 		$out = [
 			'next'       => 0,
 			'read'       => 0,
@@ -1262,7 +1222,165 @@ final class TemplateBlockRefs {
 			'error'      => false,
 			'failed'     => 0,
 			'cause'      => '',
+			'held'       => '',
+			'held_id'    => 0,
+			'stands'     => true,
 		];
+
+		if ( 'back' !== $task['kind'] && null === self::context() ) {
+			RefOutbox::put( $task, 'language', 0 );
+
+			return [
+				'next'  => $after,
+				'error' => true,
+				'cause' => 'language',
+			] + $out;
+		}
+
+		$standing = self::standing_task( $task );
+
+		if ( false === $standing ) {
+			RefOutbox::put( $task, 'database', 0 );
+
+			return [
+				'next'  => $after,
+				'error' => true,
+				'cause' => 'database',
+			] + $out;
+		}
+
+		if ( null === $standing ) {
+			RefOutbox::done( $task );
+
+			return [ 'stands' => false ] + $out;
+		}
+
+		self::$job = true;
+
+		try {
+			$page = self::fan_out_page( $standing, $after, max( 1, $limit ), $until, $task );
+		} finally {
+			self::$job = false;
+		}
+
+		if ( 0 === $page['next'] && ! $page['error'] && '' === $page['held'] && ! $held ) {
+			RefOutbox::done( $task );
+		}
+
+		return $page + [ 'stands' => true ];
+	}
+
+	/**
+	 * A queued fan-out as it applies now, from typed reads: null when its event does not stand (the target is not that
+	 * source's openable translation, the removed one is back, or the menu or pattern returned to the language it left),
+	 * false when that could not be read.
+	 *
+	 * @param array{kind: string, language: int, type: string, from: int, to: int} $task The fan-out.
+	 * @return array{kind: string, language: int, type: string, from: int, to: int}|false|null
+	 */
+	private static function standing_task( array $task ): array|false|null {
+		$rows = RefPageRead::page( [ $task['from'], $task['to'] ] );
+
+		if ( null === $rows ) {
+			return false;
+		}
+
+		$from = $rows[ $task['from'] ] ?? null;
+		$to   = $rows[ $task['to'] ] ?? null;
+
+		if ( 'back' === $task['kind'] ) {
+			$gone = null === $from || 'trash' === $from['status'];
+
+			return $gone && null !== $to && $to['type'] === $task['type'] && 'trash' !== $to['status'] ? $task : null;
+		}
+
+		$default = self::default_language_id();
+
+		if ( $default <= 0 ) {
+			return false;
+		}
+
+		if ( 'left' === $task['kind'] ) {
+			if ( null === $from || $from['type'] !== $task['type'] || $task['language'] === $default || $from['language_id'] === $task['language'] ) {
+				return null;
+			}
+
+			$task['to'] = self::left_target_read( $from, $task['language'] );
+
+			return false === $task['to'] ? false : ( $task['to'] > 0 ? $task : null );
+		}
+
+		if ( null === $to || null === $from || $to['type'] !== $task['type'] || ! in_array( $to['status'], self::OPENABLE[ $task['type'] ] ?? [], true ) || $to['language_id'] !== $task['language'] || null === $to['group_id'] || $from['group_id'] !== $to['group_id'] || $from['language_id'] !== $default ) {
+			return null;
+		}
+
+		if ( 'forward' === $task['kind'] ) {
+			return $task;
+		}
+
+		$read = self::read_record( $task['to'], self::FALLBACK_META );
+
+		// A failed read or an unreadable record stands: the page fails or holds it.
+		$recorded = null === $read ? null : RefRecord::fallback( $read['value'] );
+
+		return null === $recorded || $recorded['source'] === $task['from'] ? $task : null;
+	}
+
+	/**
+	 * The left_target() answer from typed reads: the group's member in the language left when openable, else 0; false
+	 * when that could not be read.
+	 *
+	 * @param array{id: int, type: string, status: string, content: string, language_id: int|null, group_id: int|null} $from     The menu or pattern that left.
+	 * @param int                                                                                                      $language The language it left.
+	 * @return int|false
+	 */
+	private static function left_target_read( array $from, int $language ): int|false {
+		if ( null === $from['group_id'] ) {
+			return 0;
+		}
+
+		$members = RefPageRead::members( $from['group_id'] );
+		$ids     = null === $members ? null : array_filter( [ $members[ $language ] ?? 0 ], static fn( int $id ): bool => $id > 0 && $id !== $from['id'] );
+		$rows    = null === $ids ? null : RefPageRead::page( $ids );
+
+		if ( null === $members || null === $rows ) {
+			return false;
+		}
+
+		$own = $rows[ $members[ $language ] ?? 0 ] ?? null;
+
+		return null !== $own && $own['id'] !== $from['id'] && $own['type'] === $from['type'] && in_array( $own['status'], self::OPENABLE[ $from['type'] ] ?? [], true ) ? $own['id'] : 0;
+	}
+
+	/**
+	 * One page of a fan-out: the containers after one id, in id order, each planned and committed
+	 * (self::write_container()). A `restore` reads its ids from the translation's FALLBACK_META and
+	 * drops each container done, moved or gone from it after the page.
+	 *
+	 * A container held (undecidable, denied) waits in the outbox and the page goes on; a failed read
+	 * or write stops the page there.
+	 *
+	 * @param array{kind: string, language: int, type: string, from: int, to: int}      $task   The fan-out.
+	 * @param int                                                                       $after  Last container done, 0 to start.
+	 * @param int                                                                       $limit  Containers per page.
+	 * @param float|null                                                                $until  A microtime( true ) deadline, checked after each container. Null: none.
+	 * @param array{kind: string, language: int, type: string, from: int, to: int}|null $origin The task as queued (its outbox key); null: $task.
+	 * @return array{next: int, read: int, updated: int, references: int, error: bool, failed: int, cause: string, held: string, held_id: int}
+	 *         next is 0 after the last page; held is the cause of the first container held ('' none).
+	 */
+	private static function fan_out_page( array $task, int $after, int $limit, ?float $until = null, ?array $origin = null ): array {
+		$out    = [
+			'next'       => 0,
+			'read'       => 0,
+			'updated'    => 0,
+			'references' => 0,
+			'error'      => false,
+			'failed'     => 0,
+			'cause'      => '',
+			'held'       => '',
+			'held_id'    => 0,
+		];
+		$origin = $origin ?? $task;
 
 		$block   = self::TARGETS[ $task['type'] ] ?? '';
 		$from    = $task['from'];
@@ -1274,85 +1392,120 @@ final class TemplateBlockRefs {
 			return $out;
 		}
 
-		$context = self::context();
-		$record  = $restore ? self::fallback_record( $to ) : null;
+		$context  = self::context();
+		$more     = false;
+		$recorded = null;
 
-		if ( null === $record ) {
-			$ids = self::containers_page( $task['language'], $from, $after, $limit );
+		if ( $restore ) {
+			$read     = self::read_record( $to, self::FALLBACK_META );
+			$recorded = null === $read ? null : RefRecord::fallback( $read['value'] );
+
+			if ( null === $read ) {
+				return self::page_failure( $out, $origin, 'database', 0, $after );
+			}
+
+			if ( null === $recorded ) {
+				RefOutbox::put( $origin, 'record', 0 );
+
+				$out['held'] = 'record';
+
+				return $out;
+			}
+
+			$all  = $recorded['source'] === $from ? array_values( array_filter( array_keys( $recorded['containers'] ), static fn( int $id ): bool => $id > $after ) ) : [];
+			$ids  = array_slice( $all, 0, $limit );
+			$more = count( $all ) > count( $ids );
 		} else {
-			$ids = array_keys( $record['containers'] );
-			sort( $ids );
-			$ids = array_slice( $ids, 0, $limit );
+			$ids = self::containers_page( $task['language'], $from, $after, $limit );
 		}
 
 		if ( null === $ids || ( $forward && null === $context ) ) {
-			$out['next']  = $after;
-			$out['error'] = true;
-			$out['cause'] = null === $ids ? 'database' : 'language';
-
-			return $out;
+			return self::page_failure( $out, $origin, null === $ids ? 'database' : 'language', 0, $after );
 		}
 
-		// A recorded container is replayed only while it is still a container of
-		// the language (never an original, never one that moved language).
-		$live = null === $record ? null : self::containers_page( $task['language'], $from, 0, max( 1, count( $ids ) ), $ids );
+		// Liveness by id, type, status and language: never a LIKE, so a container that names the ref in another form is still seen.
+		$rows = [] === $ids ? [] : RefPageRead::page( $ids );
 
-		if ( null !== $record && null === $live ) {
-			$out['error'] = true;
-			$out['cause'] = 'database';
-
-			return $out;
+		if ( null === $rows ) {
+			return self::page_failure( $out, $origin, 'database', 0, $after );
 		}
 
-		$live = null === $live ? null : array_flip( $live );
+		$originals = $forward ? $context : null;
 
-		self::prime_containers( $ids, $forward ? $context : null );
+		if ( null !== $originals ) {
+			self::prime_containers( $ids, $originals );
+		}
 
 		$before   = self::$rewritten;
 		$last     = $after;
-		$done     = [];
-		$written  = [];
-		$identity = [];
+		$consumed = [];
 		$stopped  = false;
+		$pair     = [
+			'block' => $block,
+			'from'  => $from,
+			'to'    => $to,
+		];
+
+		if ( 'back' === $task['kind'] ) {
+			$pair['src'] = $to;
+		}
 
 		foreach ( $ids as $id ) {
-			$post    = get_post( $id );
-			$content = $post instanceof WP_Post ? (string) $post->post_content : null;
-			$allow   = null;
+			$row   = $rows[ $id ] ?? null;
+			$named = null !== $originals ? self::named_refs( self::original_content( $id, $originals ), $block ) : [ $from ];
 
-			if ( null !== $record ) {
-				$at    = self::restore_allowed( $record, $id, (string) $content, $block );
-				$allow = static fn( string $name, int $occurrence ): bool => isset( $at[ $occurrence ] );
-			} elseif ( $forward ) {
-				$allow = self::not_switched_back( $id, (string) $content );
+			if ( null === $row ) {
+				$result = self::outcome( 'gone' );
+			} elseif ( ! in_array( $row['type'], self::CONTAINERS, true ) || in_array( $row['status'], [ 'trash', 'auto-draft', 'inherit' ], true ) || $row['language_id'] !== $task['language'] ) {
+				$result = self::outcome( 'moved' );
+			} elseif ( null === $named ) {
+				$result = self::outcome( 'undecidable', 'grammar' );
+			} elseif ( ! in_array( $from, $named, true ) ) {
+				$result = self::outcome( 'nothing' );
+			} else {
+				$result = self::write_container(
+					$id,
+					[
+						'kind'  => $task['kind'],
+						'pairs' => [ $pair ],
+					],
+					$task,
+					$row
+				);
 			}
 
-			$skip = null === $content
-				|| ( null !== $live && ! isset( $live[ $id ] ) )
-				|| ( $forward && ! in_array( $from, self::block_refs( self::original_content( $id, $context ), $block ), true ) );
+			if ( 'error' === $result['outcome'] ) {
+				$out['references'] = self::$rewritten - $before;
+				$page              = self::page_failure( $out, $origin, $result['cause'], $id, $last );
 
-			$changed = [];
-			$stored  = '';
-			$result  = $skip ? false : self::write_container( $id, [ $block => [ $from => $to ] ], $allow, $changed, $content, $stored );
-
-			if ( null === $result ) {
-				$out['failed'] = $id;
-				$out['cause']  = self::$write_failure;
-				break;
-			}
-
-			if ( true === $result ) {
-				++$out['updated'];
-				$written[ $id ] = $changed[ $block ] ?? [];
-
-				if ( 'back' === $task['kind'] ) {
-					$identity[ $id ] = self::block_identity( $stored, $block, $written[ $id ] );
+				if ( $restore && ! self::consume( $to, $from, $consumed ) ) {
+					$page['cause'] = 'database';
 				}
+
+				return $page;
+			}
+
+			if ( in_array( $result['outcome'], [ 'undecidable', 'denied' ], true ) ) {
+				if ( ! RefOutbox::put( $origin, $result['cause'], $id ) ) {
+					return self::page_failure( $out, $origin, 'database', $id, $after );
+				}
+
+				if ( '' === $out['held'] ) {
+					$out['held']    = $result['cause'];
+					$out['held_id'] = $id;
+				}
+			} elseif ( $restore && 'veto' !== $result['cause'] && ! in_array( $result['cause'], [ 'target', 'target_status', 'target_language', 'target_group' ], true ) && 'done' !== $result['outcome'] && isset( $recorded['containers'][ $id ] ) ) {
+				// A veto keeps the entry: the filter narrows this run, not the record. So does a translation removed
+				// again before the write: the next restore needs it. A done restore dropped its own.
+				$consumed[ $id ] = RefRecord::box_stored( $recorded['containers'][ $id ] );
+			}
+
+			if ( 'done' === $result['outcome'] ) {
+				++$out['updated'];
 			}
 
 			++$out['read'];
-			$last   = $id;
-			$done[] = $id;
+			$last = $id;
 
 			if ( null !== $until && microtime( true ) >= $until && $out['read'] < count( $ids ) ) {
 				$stopped = true;
@@ -1362,80 +1515,119 @@ final class TemplateBlockRefs {
 
 		$out['references'] = self::$rewritten - $before;
 
-		if ( 'back' === $task['kind'] ) {
-			self::record_fallback( $from, $to, $written, $identity );
+		if ( $restore && ! self::consume( $to, $from, $consumed ) ) {
+			return self::page_failure( $out, $origin, 'database', 0, $after );
 		}
 
-		if ( null !== $record ) {
-			$left = self::take_from_record( $to, $done );
-
-			$out['next'] = $left > 0 ? max( 1, $last ) : 0;
+		if ( $restore ) {
+			$out['next'] = $stopped || $more ? $last : 0;
 		} else {
-			$out['next'] = $out['failed'] > 0 || $stopped ? $last : ( count( $ids ) < $limit ? 0 : (int) end( $ids ) );
-		}
-
-		if ( $out['failed'] > 0 ) {
-			$out['error'] = true;
+			$out['next'] = $stopped ? $last : ( count( $ids ) < $limit ? 0 : (int) end( $ids ) );
 		}
 
 		return $out;
 	}
 
 	/**
-	 * Drop the containers a restore did from a translation's FALLBACK_META, read
-	 * again first since a removal may have added to it; deleted once empty.
+	 * A failed page: the task waits in the outbox and the page is an error at $next.
 	 *
-	 * @param int             $translation The restored menu or pattern translation.
-	 * @param array<int, int> $done        Containers done.
-	 * @return int Containers left in the record.
+	 * @param array{next: int, read: int, updated: int, references: int, error: bool, failed: int, cause: string, held: string, held_id: int} $out    The page so far.
+	 * @param array{kind: string, language: int, type: string, from: int, to: int}                                                            $origin The task as queued.
+	 * @param string                                                                                                                          $cause  Cause.
+	 * @param int                                                                                                                             $id     Container that failed (0: the page's read).
+	 * @param int                                                                                                                             $next   Resume point.
+	 * @return array{next: int, read: int, updated: int, references: int, error: bool, failed: int, cause: string, held: string, held_id: int}
 	 */
-	private static function take_from_record( int $translation, array $done ): int {
-		$recorded = self::fallback_record( $translation );
+	private static function page_failure( array $out, array $origin, string $cause, int $id, int $next ): array {
+		RefOutbox::put( $origin, $cause, $id );
 
-		foreach ( $done as $container ) {
-			unset( $recorded['containers'][ $container ] );
-		}
+		$out['next']   = $next;
+		$out['error']  = true;
+		$out['failed'] = $id;
+		$out['cause']  = $cause;
 
-		if ( [] === $recorded['containers'] ) {
-			delete_post_meta( $translation, self::FALLBACK_META );
-
-			return 0;
-		}
-
-		if ( [] !== $done ) {
-			update_post_meta(
-				$translation,
-				self::FALLBACK_META,
-				[
-					'source'     => $recorded['source'],
-					'containers' => $recorded['containers'],
-					'blocks'     => $recorded['blocks'],
-				]
-			);
-		}
-
-		return count( $recorded['containers'] );
+		return $out;
 	}
 
 	/**
-	 * Read what a page of a fan-out reads, one batch per kind: posts and meta,
-	 * and for a forward rewrite their groups and originals.
+	 * Drop some containers from a translation's FALLBACK_META by compare-and-set, read again first since a removal may
+	 * have added to it: each only while its box is still the one the page read (a later back's stays). The row goes
+	 * once empty; a record this version cannot read, or of another source, is kept.
 	 *
-	 * @param array<int, int>                                                                             $ids     Container ids.
-	 * @param array{manager: PostTranslationManager, languages: LanguageRepository, default: string}|null $context Services, for a forward rewrite; null otherwise.
-	 * @return void
+	 * @param int                              $translation The restored menu or pattern translation.
+	 * @param int                              $source      The source the page restored.
+	 * @param array<int, array<string, mixed>> $done        Container done, moved or gone => its box as read (stored form).
+	 * @return bool False when the record could not be read or written.
 	 */
-	private static function prime_containers( array $ids, ?array $context ): void {
-		if ( [] === $ids ) {
-			return;
+	private static function consume( int $translation, int $source, array $done ): bool {
+		if ( [] === $done ) {
+			return true;
 		}
 
-		_prime_post_caches( $ids, false, false );
-		update_meta_cache( 'post', $ids );
+		for ( $attempt = 0; $attempt < 3; $attempt++ ) {
+			$read = self::read_record( $translation, self::FALLBACK_META );
 
-		$groups = null === $context ? null : \PerfLocale\Plugin::get_instance()->get( 'group_repo' );
+			if ( null === $read ) {
+				return false;
+			}
 
-		if ( null === $context || ! $groups instanceof \PerfLocale\Database\Repository\TranslationGroupRepository ) {
+			$record = RefRecordStore::ABSENT === $read['state'] ? null : RefRecord::fallback( $read['value'] );
+
+			if ( null === $record || $record['source'] !== $source ) {
+				return true;
+			}
+
+			$value = $read['value'];
+			$drop  = false;
+
+			foreach ( $done as $container => $box ) {
+				$now = $record['containers'][ $container ] ?? null;
+
+				if ( null === $now || RefRecord::box_stored( $now ) !== $box ) {
+					continue;
+				}
+
+				$value = RefRecord::fallback_without( $value, $container );
+				$drop  = true;
+
+				if ( ! is_array( $value ) ) {
+					break;
+				}
+			}
+
+			if ( ! $drop || false === $value ) {
+				return true;
+			}
+
+			$landed = null === $value
+				? RefRecordStore::delete( $read['meta_id'], $read['raw'] )
+				: RefRecordStore::replace( $read['meta_id'], $read['raw'], RefRecordStore::encode( $value ) );
+
+			if ( null === $landed ) {
+				return false;
+			}
+
+			if ( $landed ) {
+				wp_cache_delete( $translation, 'post_meta' );
+
+				return true;
+			}
+		}
+
+		return false;
+	}
+
+	/**
+	 * Read what a forward page reads, one batch per kind: the containers' groups and their originals.
+	 *
+	 * @param array<int, int>                                                                        $ids     Container ids.
+	 * @param array{manager: PostTranslationManager, languages: LanguageRepository, default: string} $context Services.
+	 * @return void
+	 */
+	private static function prime_containers( array $ids, array $context ): void {
+		$groups = \PerfLocale\Plugin::get_instance()->get( 'group_repo' );
+
+		if ( [] === $ids || ! $groups instanceof \PerfLocale\Database\Repository\TranslationGroupRepository ) {
 			return;
 		}
 
@@ -1457,18 +1649,16 @@ final class TemplateBlockRefs {
 	}
 
 	/**
-	 * The containers linked in a language, not trashed, whose content may
-	 * name an id: those after one id, in id order (keyset paging), or those
-	 * among some ids. Null when they could not be read.
+	 * The containers linked in a language, not trashed, whose content may name an id: those after
+	 * one id, in id order (keyset paging). Null when they could not be read.
 	 *
-	 * @param int                  $language_id Language of the containers.
-	 * @param int                  $ref         Menu or pattern id.
-	 * @param int                  $after       Last id read, 0 to start.
-	 * @param int                  $limit       Rows to read.
-	 * @param array<int, int>|null $among       Only these ids; null: any.
+	 * @param int $language_id Language of the containers.
+	 * @param int $ref         Menu or pattern id.
+	 * @param int $after       Last id read, 0 to start.
+	 * @param int $limit       Rows to read.
 	 * @return array<int, int>|null Container ids.
 	 */
-	private static function containers_page( int $language_id, int $ref, int $after, int $limit, ?array $among = null ): ?array {
+	private static function containers_page( int $language_id, int $ref, int $after, int $limit ): ?array {
 		/**
 		 * WordPress database.
 		 *
@@ -1476,24 +1666,9 @@ final class TemplateBlockRefs {
 		 */
 		global $wpdb;
 
-		if ( [] === $among ) {
-			return [];
-		}
-
-		// The LIKEs only narrow the rows (any `"ref"` form the parser reads); the
-		// rewrite matches the number exactly, so `"ref":7` never rewrites `"ref":70`.
-		$args = [ $wpdb->posts, $wpdb->prefix . 'perflocale_translation_links', $language_id, $after, self::CONTAINERS[0], self::CONTAINERS[1], '%' . $wpdb->esc_like( '"ref"' ) . '%', '%' . $wpdb->esc_like( (string) $ref ) . '%' ];
-
-		if ( null === $among ) {
-			// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQLPlaceholders.ReplacementsWrongNumber -- the arguments are spread.
-			$ids = $wpdb->get_col( $wpdb->prepare( "SELECT p.ID FROM %i p INNER JOIN %i l ON l.object_id = p.ID AND l.type = 'post' AND l.language_id = %d WHERE p.ID > %d AND p.post_type IN ( %s, %s ) AND p.post_status NOT IN ( 'trash', 'auto-draft', 'inherit' ) AND p.post_content LIKE %s AND p.post_content LIKE %s ORDER BY p.ID LIMIT %d", ...array_merge( $args, [ max( 1, $limit ) ] ) ) );
-		} else {
-			// Placeholders only: one %d per id.
-			$in_ids = implode( ',', array_fill( 0, count( $among ), '%d' ) );
-
-			// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.InterpolatedNotPrepared, WordPress.DB.PreparedSQLPlaceholders.ReplacementsWrongNumber -- built from placeholders only; the id list is spread.
-			$ids = $wpdb->get_col( $wpdb->prepare( "SELECT p.ID FROM %i p INNER JOIN %i l ON l.object_id = p.ID AND l.type = 'post' AND l.language_id = %d WHERE p.ID > %d AND p.post_type IN ( %s, %s ) AND p.post_status NOT IN ( 'trash', 'auto-draft', 'inherit' ) AND p.post_content LIKE %s AND p.post_content LIKE %s AND p.ID IN ({$in_ids}) ORDER BY p.ID LIMIT %d", ...array_merge( $args, array_map( 'intval', $among ), [ max( 1, $limit ) ] ) ) );
-		}
+		// Discovery only (accepted): a container naming the ref in an escaped form is missed, so never written or recorded.
+		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
+		$ids = $wpdb->get_col( $wpdb->prepare( "SELECT p.ID FROM %i p INNER JOIN %i l ON l.object_id = p.ID AND l.type = 'post' AND l.language_id = %d WHERE p.ID > %d AND p.post_type IN ( %s, %s ) AND p.post_status NOT IN ( 'trash', 'auto-draft', 'inherit' ) AND p.post_content LIKE %s AND p.post_content LIKE %s ORDER BY p.ID LIMIT %d", $wpdb->posts, $wpdb->prefix . 'perflocale_translation_links', $language_id, $after, self::CONTAINERS[0], self::CONTAINERS[1], '%' . $wpdb->esc_like( '"ref"' ) . '%', '%' . $wpdb->esc_like( (string) $ref ) . '%', max( 1, $limit ) ) );
 
 		if ( '' !== $wpdb->last_error ) {
 			return null;
@@ -1503,436 +1678,295 @@ final class TemplateBlockRefs {
 	}
 
 	/**
-	 * Store a container's content with its references mapped, compare-and-set on
-	 * the content the rewrite was computed from. Not wp_update_post(): it would run
+	 * Plan and commit one container's rewrite, both again on every attempt
+	 * ({@see RefPlan::make()}, {@see RefCommit::commit()}). Not wp_update_post(): it would run
 	 * kses for a user without `unfiltered_html` and add a revision the user did not make.
 	 *
-	 * @param int                                     $id      Container id.
-	 * @param array<string, array<int, int>>          $maps    Block name => ( post id => post id ).
-	 * @param (callable(string, int, int): bool)|null $allow   Whether an occurrence (block name, occurrence, id) may be rewritten; null: all.
-	 * @param array<string, array<int, int>>          $changed Set to block name => the occurrences the write changed.
-	 * @param string|null                             $known   Content the caller just read, the first comparison's base; null: read it.
-	 * @param string                                  $stored  Set to the content written.
-	 * @return bool|null Written, false when nothing to write, null on a failure (self::$write_failure says which).
+	 * @param int                                                                                                           $id     Container id.
+	 * @param array{kind: string, pairs: list<array{block: string, from: int, to: int, src?: int}>}                         $intent The rewrite (RefPlan intent without the container).
+	 * @param array{kind: string, language: int, type: string, from: int, to: int}                                          $task   The fan-out, for the hooks.
+	 * @param array{id: int, type: string, status: string, content: string, language_id: int|null, group_id: int|null}|null $row    The container as just read; null: read it.
+	 * @return array{outcome: string, cause: string} outcome done, nothing, moved, gone, undecidable, denied or error.
 	 */
-	private static function write_container( int $id, array $maps, ?callable $allow = null, array &$changed = [], ?string $known = null, string &$stored = '' ): ?bool {
-		$changed             = [];
-		self::$write_failure = '';
-
-		if ( ! self::$system && is_user_logged_in() && ! current_user_can( 'edit_post', $id ) ) {
-			return false;
+	private static function write_container( int $id, array $intent, array $task, ?array $row = null ): array {
+		if ( ! self::$system && ! self::$job && is_user_logged_in() && ! current_user_can( 'edit_post', $id ) ) {
+			return self::outcome( 'denied', 'denied' );
 		}
 
 		/**
-		 * WordPress database.
+		 * Filter whether PerfLocale may rewrite the menu and pattern references of one template or template part.
+		 * Only a strict false vetoes; it cannot add a rewrite.
 		 *
-		 * @var \wpdb $wpdb
+		 * @hook  perflocale/template_refs/rewrite_container
+		 * @since 1.0.8.1
+		 *
+		 * @param bool                 $allow        True.
+		 * @param int                  $container_id Template or template part id.
+		 * @param array<string, mixed> $task         {kind, language, type, from, to}; from and to are 0 for a container's own rewrite.
 		 */
-		global $wpdb;
+		if ( false === apply_filters( 'perflocale/template_refs/rewrite_container', true, $id, $task ) ) {
+			return self::outcome( 'nothing', 'veto' );
+		}
+
+		$intent['container'] = $id;
+		$single              = in_array( $intent['kind'], [ 'back', 'restore' ], true );
+		$first               = $intent['pairs'][0];
+		$owner               = $single ? ( 'back' === $intent['kind'] ? $first['from'] : $first['to'] ) : 0;
+		$planned             = null;
+		$why                 = '';
 
 		for ( $attempt = 0; $attempt < 3; $attempt++ ) {
-			if ( 0 === $attempt && null !== $known ) {
-				$current = $known;
+			if ( null === $row ) {
+				$rows = RefPageRead::page( [ $id ] );
+
+				if ( null === $rows ) {
+					return self::outcome( 'error', 'database' );
+				}
+
+				$row = $rows[ $id ] ?? null;
+
+				if ( null === $row ) {
+					return self::outcome( 'gone' );
+				}
+			}
+
+			if ( ! in_array( $row['type'], self::CONTAINERS, true ) || null === $row['language_id'] || null === $row['group_id'] ) {
+				return self::outcome( 'moved' );
+			}
+
+			// Every retry: still live, in the language and group of the first read (after a content conflict: 'conflict').
+			if ( null !== $planned && ( in_array( $row['status'], [ 'trash', 'auto-draft', 'inherit' ], true ) || $row['language_id'] !== $planned['language_id'] || $row['group_id'] !== $planned['group_id'] ) ) {
+				return 'status' === $why ? self::outcome( 'moved', 'status' ) : self::outcome( 'error', 'conflict' );
+			}
+
+			$planned ??= $row;
+
+			$rewritten = self::read_record( $id, self::REWRITTEN_META );
+			$fallback  = $single ? self::read_record( $owner, self::FALLBACK_META ) : null;
+
+			if ( null === $rewritten || ( $single && null === $fallback ) ) {
+				return self::outcome( 'error', 'database' );
+			}
+
+			$plan = RefPlan::make(
+				$row['content'],
+				$intent,
+				[
+					'rewritten' => $rewritten['value'],
+					'fallback'  => null === $fallback ? null : $fallback['value'],
+				]
+			);
+
+			if ( RefPlan::CHANGED !== $plan['outcome'] || ! is_array( $plan['rewritten'] ) ) {
+				return RefPlan::UNDECIDABLE === $plan['outcome'] ? self::outcome( 'undecidable', $plan['cause'] ) : self::outcome( 'nothing' );
+			}
+
+			$records = [ self::record_write( $id, self::REWRITTEN_META, $rewritten, $plan['rewritten'] ) ];
+			$confirm = [ self::confirm_write( $records[0], RefRecord::confirm_rewritten( $plan['rewritten'] ) ) ];
+
+			if ( 'back' === $intent['kind'] && null !== $fallback ) {
+				$staged = is_array( $plan['fallback'] ) ? RefRecord::fallback_with( $fallback['value'], $first['to'], $id, $plan['fallback'] ) : null;
+
+				if ( null === $staged ) {
+					return self::outcome( 'undecidable', 'record' );
+				}
+
+				$records[] = self::record_write( $owner, self::FALLBACK_META, $fallback, $staged );
+				$confirm[] = self::confirm_write( $records[1], RefRecord::confirm_fallback( $staged, $id ) );
+			}
+
+			// A restore drops its own box with the content, under the same compare-and-set: never a later back's.
+			if ( 'restore' === $intent['kind'] && null !== $fallback && RefRecordStore::ROW === $fallback['state'] ) {
+				$left = RefRecord::fallback_without( $fallback['value'], $id );
+
+				if ( false !== $left ) {
+					$confirm[] = [
+						'op'      => null === $left ? 'delete' : 'replace',
+						'post_id' => $owner,
+						'key'     => self::FALLBACK_META,
+						'meta_id' => $fallback['meta_id'],
+						'old'     => $fallback['raw'],
+						'new'     => null === $left ? '' : RefRecordStore::encode( $left ),
+					];
+				}
+			}
+
+			$targets = [];
+
+			foreach ( $intent['pairs'] as $pair ) {
+				$type  = 'navigation' === $pair['block'] ? 'wp_navigation' : 'wp_block';
+				$plain = 'back' === $intent['kind'];
+				// A left's replacement is an openable member of the moved post's group in the container's language.
+				$targets[] = [
+					'id'          => $pair['to'],
+					'type'        => $type,
+					'statuses'    => $plain ? self::LIVE : self::OPENABLE[ $type ],
+					'language_id' => $plain ? null : $row['language_id'],
+					'source'      => 'back' === $intent['kind'] ? null : $pair['from'],
+				];
+			}
+
+			$result = RefCommit::commit(
+				[
+					'id'          => $id,
+					'type'        => $row['type'],
+					'status'      => $row['status'],
+					// The first read's language and group; the UPDATE also needs a live status, on every attempt.
+					'language_id' => $planned['language_id'],
+					'group_id'    => $planned['group_id'],
+					'old'         => $row['content'],
+					'new'         => $plan['bytes'],
+					'targets'     => $targets,
+					'records'     => $records,
+					'confirm'     => $confirm,
+					// A queued back writes only while the removed post is still gone (the request's own page runs before it is).
+					'gone'        => 'back' === $intent['kind'] && self::$job ? $first['from'] : 0,
+					// A left writes only while the post that left is still out of this language.
+					'left'        => 'left' === $intent['kind'] ? $first['from'] : 0,
+				]
+			);
+
+			if ( RefCommit::DONE === $result['outcome'] ) {
+				self::$rewritten += $plan['references'];
+
+				/**
+				 * Fires after PerfLocale rewrote the menu and pattern references of one template or template part.
+				 *
+				 * @hook  perflocale/template_refs/container_rewritten
+				 * @since 1.0.8.1
+				 *
+				 * @param int                  $container_id Template or template part id.
+				 * @param array<string, mixed> $task         As perflocale/template_refs/rewrite_container.
+				 * @param int                  $references   References no longer named.
+				 */
+				do_action( 'perflocale/template_refs/container_rewritten', $id, $task, $plan['references'] );
+
+				return self::outcome( 'done' );
+			}
+
+			if ( RefCommit::MOVED === $result['outcome'] && 'status' !== $result['cause'] ) {
+				return self::outcome( 'moved', $result['cause'] );
+			}
+
+			if ( RefCommit::MOVED === $result['outcome'] ) {
+				// Published or drafted between the plan and the UPDATE: planned again on the row as it is now.
+				$why = 'status';
+			} elseif ( RefCommit::REPLAN !== $result['outcome'] ) {
+				return self::outcome( 'error', '' === $result['cause'] ? 'database' : $result['cause'] );
 			} else {
-				// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
-				$current = $wpdb->get_var( $wpdb->prepare( 'SELECT post_content FROM %i WHERE ID = %d', $wpdb->posts, $id ) );
-
-				if ( '' !== $wpdb->last_error ) {
-					self::$write_failure = 'database';
-					return null;
-				}
+				$why = 'content';
 			}
 
-			if ( ! is_string( $current ) ) {
-				return false;
-			}
-
-			$rewritten = self::rewrite_refs( $current, $maps, $allow );
-
-			if ( $rewritten === $current ) {
-				return false;
-			}
-
-			// MD5 of the stored bytes: the column's collation would also match
-			// content that differs only in case.
-			$sql = $wpdb->prepare( 'UPDATE %i SET post_content = %s WHERE ID = %d AND MD5(post_content) = %s', $wpdb->posts, $rewritten, $id, md5( $current ) );
-
-			if ( ! is_string( $sql ) ) {
-				self::$write_failure = 'database';
-				return null;
-			}
-
-			// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.NotPrepared -- prepared above.
-			$rows = $wpdb->query( $sql );
-
-			if ( 1 === $rows ) {
-				$stored           = $rewritten;
-				self::$rewritten += self::changed_refs( $current, $rewritten );
-				// The record first, while the post and its meta are still cached.
-				$changed = self::record_rewrite( $id, $current, $rewritten );
-				clean_post_cache( $id );
-				return true;
-			}
-
-			if ( false === $rows ) {
-				self::$write_failure = 'database';
-				return null;
-			}
+			$row = null;
 		}
 
-		self::$write_failure = 'conflict';
-
-		return null;
+		return self::outcome( 'error', 'conflict' );
 	}
 
 	/**
-	 * The forward rewrites' filter for one container: skips an occurrence its user
-	 * switched back, and one without an entry naming a source another occurrence
-	 * was switched back to (a block its user added).
+	 * A write_container() answer.
 	 *
-	 * @param int    $container Container id.
-	 * @param string $content   Its content, as the rewrite reads it.
-	 * @return callable(string, int, int): bool
+	 * @param string $outcome Outcome.
+	 * @param string $cause   Cause ('' for done, nothing, moved, gone).
+	 * @return array{outcome: string, cause: string}
 	 */
-	private static function not_switched_back( int $container, string $content ): callable {
-		$record = self::rewritten_record( $container );
-		$back   = [];
-
-		foreach ( self::TARGETS as $block ) {
-			$names            = self::occurrences( $content, $block );
-			$record[ $block ] = self::matched( $record[ $block ] ?? [], $names );
-
-			foreach ( $record[ $block ] as $occurrence => $entry ) {
-				if ( self::switched_back( $record, $block, $occurrence, $names[ $occurrence ] ?? 0 ) ) {
-					$back[ $block ][ $entry[0] ] = true;
-				}
-			}
-		}
-
-		return static fn( string $block, int $occurrence, int $ref ): bool => isset( $record[ $block ][ $occurrence ] )
-			? ! self::switched_back( $record, $block, $occurrence, $ref )
-			: ! isset( $back[ $block ][ $ref ] );
-	}
-
-	/**
-	 * The entries of one block name matched to the content, since blocks added or
-	 * removed before an occurrence shift its position: see
-	 * docs-ai/11-code-rationale.md, "TemplateBlockRefs: rewrite and fallback records".
-	 *
-	 * @param array<int, array{0: int, 1: int}> $entries Occurrence => [ source, written ].
-	 * @param array<int, int>                   $names   Occurrence => the id it names.
-	 * @return array<int, array{0: int, 1: int}>
-	 */
-	private static function matched( array $entries, array $names ): array {
-		$kept  = [];
-		$moved = [];
-
-		foreach ( $entries as $occurrence => $entry ) {
-			$named = $names[ $occurrence ] ?? 0;
-
-			if ( $named === $entry[0] || $named === $entry[1] ) {
-				$kept[ $occurrence ] = $entry;
-			} else {
-				$moved[] = $entry;
-			}
-		}
-
-		foreach ( $moved as $entry ) {
-			foreach ( $names as $occurrence => $named ) {
-				if ( ! isset( $kept[ $occurrence ] ) && ( $named === $entry[0] || $named === $entry[1] ) ) {
-					$kept[ $occurrence ] = $entry;
-					break;
-				}
-			}
-		}
-
-		// The user may have switched a block back and added one naming the written
-		// id: the entry moves to the occurrence naming the source.
-		foreach ( $kept as $occurrence => $entry ) {
-			if ( $entry[0] === $entry[1] || ( $names[ $occurrence ] ?? 0 ) !== $entry[1] ) {
-				continue;
-			}
-
-			foreach ( $names as $other => $named ) {
-				if ( $named === $entry[0] && ! isset( $kept[ $other ] ) ) {
-					unset( $kept[ $occurrence ] );
-					$kept[ $other ] = $entry;
-					break;
-				}
-			}
-		}
-
-		ksort( $kept );
-
-		return $kept;
-	}
-
-	/**
-	 * Whether a container's user switched an occurrence back to the source:
-	 * it names $source while its record says these rules wrote another id
-	 * there.
-	 *
-	 * @param array<string, array<int, array{0: int, 1: int}>> $record     The container's REWRITTEN_META, read.
-	 * @param string                                           $block      Block name without namespace.
-	 * @param int                                              $occurrence Occurrence.
-	 * @param int                                              $source     Source-language menu or pattern it names.
-	 * @return bool
-	 */
-	private static function switched_back( array $record, string $block, int $occurrence, int $source ): bool {
-		$entry = $record[ $block ][ $occurrence ] ?? null;
-
-		return null !== $entry && $entry[0] === $source && $entry[1] !== $source;
-	}
-
-	/**
-	 * A container's REWRITTEN_META, read: block name => ( occurrence =>
-	 * [ source, written ] ). Anything else stored is left out.
-	 *
-	 * @param int $id Container id.
-	 * @return array<string, array<int, array{0: int, 1: int}>>
-	 */
-	private static function rewritten_record( int $id ): array {
-		$stored = get_post_meta( $id, self::REWRITTEN_META, true );
-		$out    = [];
-
-		foreach ( self::TARGETS as $block ) {
-			$entries = is_array( $stored ) && is_array( $stored[ $block ] ?? null ) ? $stored[ $block ] : [];
-
-			foreach ( $entries as $occurrence => $entry ) {
-				if ( is_int( $occurrence ) && $occurrence >= 0 && is_array( $entry ) && is_numeric( $entry[0] ?? null ) && is_numeric( $entry[1] ?? null ) ) {
-					$out[ $block ][ $occurrence ] = [ (int) $entry[0], (int) $entry[1] ];
-				}
-			}
-		}
-
-		return $out;
-	}
-
-	/**
-	 * Note what a write put in each occurrence it changed: [ the group's
-	 * source-language member, the id written ]. An entry whose occurrence names
-	 * neither is dropped.
-	 *
-	 * @param int    $id     Container id.
-	 * @param string $before The content the write replaced.
-	 * @param string $after  The content written.
-	 * @return array<string, array<int, int>> Block name => the occurrences the write changed.
-	 */
-	private static function record_rewrite( int $id, string $before, string $after ): array {
-		$context = self::context();
-		$stored  = metadata_exists( 'post', $id, self::REWRITTEN_META );
-		$record  = self::rewritten_record( $id );
-		$read    = $record;
-		$changed = [];
-
-		foreach ( self::TARGETS as $block ) {
-			$was = self::occurrences( $before, $block );
-			$now = self::occurrences( $after, $block );
-
-			$record[ $block ] = self::matched( $record[ $block ] ?? [], $was );
-
-			foreach ( $now as $occurrence => $to ) {
-				$from = $was[ $occurrence ] ?? $to;
-
-				if ( $from === $to ) {
-					continue;
-				}
-
-				$changed[ $block ][] = $occurrence;
-				$source              = null === $context ? 0 : (int) ( $context['manager']->get_translations( $to )[ $context['default'] ] ?? 0 );
-
-				$record[ $block ][ $occurrence ] = [ $source > 0 ? $source : $from, $to ];
-			}
-
-			$kept = [];
-
-			foreach ( $record[ $block ] as $occurrence => $entry ) {
-				$named = $now[ $occurrence ] ?? 0;
-
-				if ( $named === $entry[0] || $named === $entry[1] ) {
-					$kept[ $occurrence ] = $entry;
-				}
-			}
-
-			ksort( $kept );
-			$kept = array_slice( $kept, 0, self::RECORD_LIMIT, true );
-
-			if ( [] === $kept ) {
-				unset( $record[ $block ] );
-			} else {
-				$record[ $block ] = $kept;
-			}
-		}
-
-		if ( $record === $read && ( [] !== $record || ! $stored ) ) {
-			return $changed;
-		}
-
-		if ( [] === $record ) {
-			delete_post_meta( $id, self::REWRITTEN_META );
-		} elseif ( $stored ) {
-			update_post_meta( $id, self::REWRITTEN_META, $record );
-		} else {
-			// No row yet (read above): one INSERT, without update_post_meta()'s lookup.
-			add_post_meta( $id, self::REWRITTEN_META, $record );
-		}
-
-		return $changed;
-	}
-
-	/**
-	 * How many references differ between two versions of a container.
-	 *
-	 * @param string $before Content before.
-	 * @param string $after  Content after.
-	 * @return int
-	 */
-	private static function changed_refs( string $before, string $after ): int {
-		$changed = 0;
-
-		foreach ( self::TARGETS as $block ) {
-			$changed += count( array_diff( self::block_refs( $before, $block ), self::block_refs( $after, $block ) ) );
-		}
-
-		return $changed;
-	}
-
-	/**
-	 * What finds a container's pointed-back blocks again: the md5 of its content
-	 * with reference numbers masked, and per occurrence the md5 of the block's
-	 * attributes, '' when another block of that name has the same.
-	 *
-	 * @param string          $content     Container content as written.
-	 * @param string          $block       Block name without namespace.
-	 * @param array<int, int> $occurrences Occurrences pointed back.
-	 * @return array{sum: string, fp: array<int, string>}
-	 */
-	private static function block_identity( string $content, string $block, array $occurrences ): array {
-		$fps    = self::fingerprints( $content, $block );
-		$counts = array_count_values( $fps );
-		$out    = [];
-
-		foreach ( $occurrences as $occurrence ) {
-			$fp                 = $fps[ $occurrence ] ?? '';
-			$out[ $occurrence ] = '' !== $fp && 1 === $counts[ $fp ] ? $fp : '';
-		}
-
+	private static function outcome( string $outcome, string $cause = '' ): array {
 		return [
-			'sum' => self::masked_sum( $content ),
-			'fp'  => $out,
+			'outcome' => $outcome,
+			'cause'   => $cause,
 		];
 	}
 
 	/**
-	 * The occurrences a restore may point at the translation again: the recorded
-	 * ones while the content is as the removal left it (reference numbers aside),
-	 * else each recorded block that exactly one block matches by attributes.
+	 * A record row read straight from the database: value null for no row, the decoded array, or
+	 * false for bytes that do not decode (undecidable). Null when the read failed.
 	 *
-	 * @param array{source?: int, containers: array<int, array<int, int>>, blocks?: array<int, array{sum: string, fp: array<int, string>}>} $record The translation's FALLBACK_META, read.
-	 * @param int                                                                                                               $container Container id.
-	 * @param string                                                                                                            $content   Its content now.
-	 * @param string                                                                                                            $block     Block name without namespace.
-	 * @return array<int, true>
+	 * @param int    $post_id Post id.
+	 * @param string $key     Meta key.
+	 * @return array{state: string, meta_id: int, raw: string, value: array<mixed>|false|null}|null
 	 */
-	private static function restore_allowed( array $record, int $container, string $content, string $block ): array {
-		$at       = $record['containers'][ $container ] ?? [];
-		$identity = $record['blocks'][ $container ] ?? null;
+	private static function read_record( int $post_id, string $key ): ?array {
+		$read = RefRecordStore::read( $post_id, $key );
 
-		// A record without an identity: by position, only while exactly the recorded blocks name the source.
-		if ( null === $identity ) {
-			$naming = array_keys( self::occurrences( $content, $block ), $record['source'] ?? 0, true );
-			$want   = array_values( array_unique( $at ) );
-			sort( $want );
-
-			return $want === $naming ? array_fill_keys( $want, true ) : [];
+		if ( RefRecordStore::ERROR === $read['state'] ) {
+			return null;
 		}
 
-		if ( $identity['sum'] === self::masked_sum( $content ) ) {
-			return array_fill_keys( $at, true );
-		}
+		$read['value'] = RefRecordStore::ROW === $read['state'] ? ( RefRecordStore::decode( $read['raw'] ) ?? false ) : null;
 
-		$now     = self::fingerprints( $content, $block );
-		$allowed = [];
-
-		foreach ( $at as $occurrence ) {
-			$fp    = $identity['fp'][ $occurrence ] ?? '';
-			$found = '' === $fp ? [] : array_keys( $now, $fp, true );
-
-			if ( 1 === count( $found ) ) {
-				$allowed[ $found[0] ] = true;
-			}
-		}
-
-		return $allowed;
+		return $read;
 	}
 
 	/**
-	 * Block markup's md5 with the `ref` number of every menu and pattern block masked.
+	 * The record write that stores a staged value: an insert while no row exists, else a replace of the row read.
 	 *
-	 * @param string $content Block markup.
-	 * @return string
+	 * @param int                                                           $post_id Post id.
+	 * @param string                                                        $key     Meta key.
+	 * @param array{state: string, meta_id: int, raw: string, value: mixed} $read    The row as read.
+	 * @param array<mixed>                                                  $value   Staged value.
+	 * @return array{op: string, post_id: int, key: string, meta_id: int, old: string, new: string}
 	 */
-	private static function masked_sum( string $content ): string {
-		$masked = preg_replace_callback(
-			self::DELIMITER,
-			static function ( array $token ): string {
-				foreach ( self::TARGETS as $block ) {
-					if ( self::token_ref( $token, $block ) > 0 ) {
-						return (string) preg_replace( '/("ref"\s*:\s*)"?[0-9]+"?/', '${1}0', $token[0] );
-					}
-				}
+	private static function record_write( int $post_id, string $key, array $read, array $value ): array {
+		$absent = RefRecordStore::ABSENT === $read['state'];
 
-				return $token[0];
-			},
-			$content
-		);
-
-		return md5( is_string( $masked ) ? $masked : $content );
+		return [
+			'op'      => $absent ? 'insert' : 'replace',
+			'post_id' => $post_id,
+			'key'     => $key,
+			'meta_id' => $absent ? 0 : $read['meta_id'],
+			'old'     => $absent ? '' : $read['raw'],
+			'new'     => RefRecordStore::encode( $value ),
+		];
 	}
 
 	/**
-	 * Per occurrence of one block name, the md5 of its attributes (a pointed-back
-	 * block names the source both when recorded and when restored).
+	 * The write that drops a staged record's pending once the content landed (meta_id 0: the row the insert made).
 	 *
-	 * @param string $content Block markup.
-	 * @param string $block   Block name without namespace.
-	 * @return array<int, string>
+	 * @param array{op: string, post_id: int, key: string, meta_id: int, old: string, new: string} $staged    The staging write.
+	 * @param array<mixed>                                                                         $confirmed Value without pending.
+	 * @return array{op: string, post_id: int, key: string, meta_id: int, old: string, new: string}
 	 */
-	private static function fingerprints( string $content, string $block ): array {
-		$out = [];
-
-		if ( ! str_contains( $content, '"ref"' ) || ! preg_match_all( self::DELIMITER, $content, $matches, PREG_SET_ORDER ) ) {
-			return $out;
-		}
-
-		foreach ( $matches as $token ) {
-			if ( self::token_ref( $token, $block ) <= 0 ) {
-				continue;
-			}
-
-			$out[] = md5( (string) wp_json_encode( json_decode( (string) ( $token['attrs'] ?? '' ), true ) ) );
-		}
-
-		return $out;
+	private static function confirm_write( array $staged, array $confirmed ): array {
+		return [
+			'op'      => 'replace',
+			'post_id' => $staged['post_id'],
+			'key'     => $staged['key'],
+			'meta_id' => $staged['meta_id'],
+			'old'     => $staged['new'],
+			'new'     => RefRecordStore::encode( $confirmed ),
+		];
 	}
 
 	/**
 	 * The ids named by the `ref` of the core blocks of one name in some block
-	 * markup.
+	 * markup, each once; none when the markup cannot be read as blocks.
 	 *
 	 * @param string $content Block markup.
 	 * @param string $block   Block name without namespace: navigation or block.
 	 * @return array<int, int>
 	 */
 	public static function block_refs( string $content, string $block ): array {
-		$refs = [];
+		return self::named_refs( $content, $block ) ?? [];
+	}
 
-		if ( ! str_contains( $content, '"ref"' ) || ! preg_match_all( self::DELIMITER, $content, $matches, PREG_SET_ORDER ) ) {
-			return $refs;
+	/**
+	 * As block_refs(), null when the markup cannot be read as blocks (core's grammar unknown, a PCRE failure).
+	 *
+	 * @param string $content Block markup.
+	 * @param string $block   Block name without namespace.
+	 * @return array<int, int>|null
+	 */
+	private static function named_refs( string $content, string $block ): ?array {
+		$tokens = str_contains( $content, '"ref"' ) ? BlockGrammar::tokens( $content ) : [];
+
+		if ( null === $tokens ) {
+			return null;
 		}
 
-		foreach ( $matches as $token ) {
-			$ref = self::token_ref( $token, $block );
+		$refs = [];
+
+		foreach ( $tokens as $token ) {
+			$ref = $token['consumed'] ? RefPlan::token_ref( $token, $block ) : 0;
 
 			if ( $ref > 0 ) {
 				$refs[ $ref ] = $ref;
@@ -1943,104 +1977,37 @@ final class TemplateBlockRefs {
 	}
 
 	/**
-	 * The id named by each `ref` of the core blocks of one name in some block
-	 * markup, in document order: occurrence (0, 1, ...) => id.
+	 * Block markup with the `ref` of each core block that names a key of its map replaced by the
+	 * value, as a forward rewrite without a record plans it ({@see RefPlan::make()}). Every other byte is kept;
+	 * markup that cannot be read as blocks comes back unchanged.
 	 *
-	 * @param string $content Block markup.
-	 * @param string $block   Block name without namespace: navigation or block.
-	 * @return array<int, int>
+	 * @param string                         $content Block markup.
+	 * @param array<string, array<int, int>> $maps    Block name => ( post id => post id ).
+	 * @return string
 	 */
-	private static function occurrences( string $content, string $block ): array {
-		$refs = [];
+	public static function rewrite_refs( string $content, array $maps ): string {
+		$pairs = [];
 
-		if ( ! str_contains( $content, '"ref"' ) || ! preg_match_all( self::DELIMITER, $content, $matches, PREG_SET_ORDER ) ) {
-			return $refs;
-		}
-
-		foreach ( $matches as $token ) {
-			$ref = self::token_ref( $token, $block );
-
-			if ( $ref > 0 ) {
-				$refs[] = $ref;
+		foreach ( $maps as $block => $map ) {
+			foreach ( $map as $from => $to ) {
+				$pairs[] = [
+					'block' => (string) $block,
+					'from'  => (int) $from,
+					'to'    => (int) $to,
+				];
 			}
 		}
 
-		return $refs;
-	}
-
-	/**
-	 * Block markup with the `ref` of each core block that names a key of its
-	 * map replaced by the value. Every other byte is kept.
-	 *
-	 * A block holding "ref" more than once is left as it is: the top-level one
-	 * cannot be told apart without re-encoding the attributes.
-	 *
-	 * @param string                                  $content Block markup.
-	 * @param array<string, array<int, int>>          $maps    Block name => ( post id => post id ).
-	 * @param (callable(string, int, int): bool)|null $allow   Whether an occurrence (block name, occurrence, id) may be rewritten; null: all.
-	 * @return string
-	 */
-	public static function rewrite_refs( string $content, array $maps, ?callable $allow = null ): string {
-		if ( [] === $maps || ! str_contains( $content, '"ref"' ) ) {
-			return $content;
-		}
-
-		$seen = [];
-		$out  = preg_replace_callback(
-			self::DELIMITER,
-			static function ( array $token ) use ( $maps, $allow, &$seen ): string {
-				$found = (string) ( $token['attrs'] ?? '' );
-
-				foreach ( $maps as $block => $map ) {
-					$ref = self::token_ref( $token, (string) $block );
-
-					if ( $ref <= 0 ) {
-						continue;
-					}
-
-					$occurrence     = $seen[ $block ] ?? 0;
-					$seen[ $block ] = $occurrence + 1;
-
-					if ( ! isset( $map[ $ref ] ) || substr_count( $found, '"ref"' ) !== 1 || ( null !== $allow && ! $allow( (string) $block, $occurrence, $ref ) ) ) {
-						continue;
-					}
-
-					$attrs = (string) preg_replace( '/("ref"\s*:\s*)("?)' . $ref . '\2(?![0-9])/', '${1}' . (int) $map[ $ref ], $found, 1 );
-
-					return str_replace( $found, $attrs, $token[0] );
-				}
-
-				return $token[0];
-			},
-			$content
+		$plan = [] === $pairs ? null : RefPlan::make(
+			$content,
+			[
+				'kind'  => 'forward',
+				'pairs' => $pairs,
+			],
+			[ 'rewritten' => null ]
 		);
 
-		return is_string( $out ) ? $out : $content;
-	}
-
-	/**
-	 * The `ref` of one block delimiter match, or 0 when it is not an opening
-	 * delimiter of that core block with a numeric top-level `ref`.
-	 *
-	 * @param array<int|string, string> $token Delimiter match.
-	 * @param string                    $block Block name without namespace.
-	 * @return int
-	 */
-	private static function token_ref( array $token, string $block ): int {
-		if ( '' !== ( $token['closer'] ?? '' ) || $block !== ( $token['name'] ?? '' ) ) {
-			return 0;
-		}
-
-		$namespace = (string) ( $token['namespace'] ?? '' );
-
-		if ( '' !== $namespace && 'core/' !== $namespace ) {
-			return 0;
-		}
-
-		$attrs = json_decode( (string) ( $token['attrs'] ?? '' ), true );
-		$ref   = is_array( $attrs ) ? ( $attrs['ref'] ?? null ) : null;
-
-		return is_int( $ref ) || ( is_string( $ref ) && \PerfLocale\Helper::is_ascii_digits( $ref ) ) ? (int) $ref : 0;
+		return null !== $plan && RefPlan::CHANGED === $plan['outcome'] ? $plan['bytes'] : $content;
 	}
 
 	/**
