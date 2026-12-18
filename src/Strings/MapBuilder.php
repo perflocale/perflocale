@@ -17,7 +17,8 @@ defined( 'ABSPATH' ) || exit;
  * Builds a language's hash => translation map for StringTranslation; loaded only on a cache miss (off the classmap).
  *
  * While the identity switch-over runs (state option not `done`), each row is keyed from its columns,
- * so a row still under its other-form hash is served by the key a lookup computes. Uses no Util class, to load one class.
+ * so a row still under its other-form hash is served by the key a lookup computes. Uses no Util class, to load one class
+ * (UntrustedTranslation only for a value with a raw `"`, Placeholders only for one with a `%`).
  */
 final class MapBuilder {
 
@@ -52,10 +53,14 @@ final class MapBuilder {
 
 		$bridge = self::bridging();
 		$tables = [ Schema::table( 'strings' ), Schema::table( 'translation_links' ), Schema::table( 'translation_groups' ), Schema::table( 'string_translations' ) ];
+		// p_text: any extra_forms row, as its JSON may escape `%` (\u0025); unsafe() checks the decoded forms.
 		$select = "SELECT s.original_hash, st.translation AS translated_text, st.extra_forms, s.domain,
 						CASE WHEN s.domain IN (%s, %s, %s, %s) THEN s.context END AS context,
 						CASE WHEN s.domain IN (%s, %s, %s, %s) THEN s.file_path END AS file_path,
-						CASE WHEN %d = 1 THEN s.context END AS b_ctx, CASE WHEN %d = 1 THEN s.original END AS b_text";
+						CASE WHEN %d = 1 THEN s.context END AS b_ctx, CASE WHEN %d = 1 THEN s.original END AS b_text,
+						CASE WHEN INSTR(s.original, '\"') > 0 THEN s.context END AS q_ctx,
+						CASE WHEN INSTR(s.original, '\"') > 0 THEN s.original END AS q_text,
+						CASE WHEN INSTR(st.translation, '%%') > 0 OR st.extra_forms IS NOT NULL THEN s.original END AS p_text";
 
 		// The current language is driven from string_translations, so its key narrows to this language before the other
 		// joins; a fallback language from strings. See docs-ai/11-code-rationale.md, "StringTranslation: preload query plan".
@@ -112,8 +117,18 @@ final class MapBuilder {
 					continue;
 				}
 
+				// Writer unknown, so served as the least trusted writer stores it (rule 23, L-10896).
+				$keep  = self::keeps_quotes( $row, $hash, $domain );
+				$value = self::served( self::as_string( $row->translated_text ?? null ), $keep );
+				$forms = self::served_forms( self::as_string( $row->extra_forms ?? null ), $keep );
+
+				// A row the caller's sprintf() would throw on is not served: the page prints the source (L-8970).
+				if ( isset( $row->p_text ) && self::unsafe( self::as_string( $row->p_text ), $value, $forms ) ) {
+					continue;
+				}
+
 				// The winner's value comes with its own plural forms only, never a replaced twin's.
-				$map[ $hash ] = self::as_string( $row->translated_text ?? null );
+				$map[ $hash ] = $value;
 				unset( $extra[ $hash ] );
 
 				if ( StringTranslation::is_lookup_only( $domain ) ) {
@@ -129,15 +144,8 @@ final class MapBuilder {
 					$gettext = true;
 				}
 
-				// Plural forms 2..N live in extra_forms JSON (NULL for 2-form languages).
-				$forms = self::as_string( $row->extra_forms ?? null );
-
-				if ( '' !== $forms ) {
-					$decoded = json_decode( $forms, true );
-
-					if ( is_array( $decoded ) && $decoded !== [] ) {
-						$extra[ $hash ] = self::as_strings( $decoded );
-					}
+				if ( [] !== $forms ) {
+					$extra[ $hash ] = $forms;
 				}
 			}
 
@@ -244,6 +252,61 @@ final class MapBuilder {
 		}
 
 		return '';
+	}
+
+	/**
+	 * Whether a row's value keeps its raw `"`: only when its original has one and the row is keyed by that original's
+	 * identity (row_key() already turned an other-form hash into it), so a row under another string's hash never does.
+	 *
+	 * @param \stdClass $row    Map row (q_ctx, q_text: set only when the original has a `"`).
+	 * @param string    $hash   The row's map key.
+	 * @param string    $domain The row's domain.
+	 * @return bool
+	 */
+	private static function keeps_quotes( \stdClass $row, string $hash, string $domain ): bool {
+		return isset( $row->q_text ) && StringTranslation::identity_hash( $domain, self::as_string( $row->q_ctx ?? null ), self::as_string( $row->q_text ) ) === $hash;
+	}
+
+	/**
+	 * A stored value as served: a raw `"` the original lacks becomes `&quot;`; UntrustedTranslation loads only then.
+	 *
+	 * @param string $value Stored translation or plural form.
+	 * @param bool   $keep  Whether the value keeps its raw `"` (keeps_quotes()).
+	 * @return string
+	 */
+	private static function served( string $value, bool $keep ): string {
+		return $keep || ! str_contains( $value, '"' ) ? $value : UntrustedTranslation::quotes( $value );
+	}
+
+	/**
+	 * Plural forms 2..N as served, from their extra_forms JSON (NULL for 2-form languages); [] when none.
+	 *
+	 * @param string $json Stored extra_forms.
+	 * @param bool   $keep Whether the values keep their raw `"` (keeps_quotes()).
+	 * @return list<string>
+	 */
+	private static function served_forms( string $json, bool $keep ): array {
+		$decoded = '' === $json ? null : json_decode( $json, true );
+
+		return is_array( $decoded ) ? array_map( static fn( string $form ): string => self::served( $form, $keep ), self::as_strings( $decoded ) ) : [];
+	}
+
+	/**
+	 * Whether a served value or form could make the caller's sprintf() throw; Placeholders loads only for one with a `%`.
+	 *
+	 * @param string       $original The row's original.
+	 * @param string       $value    Served form 1.
+	 * @param array<string> $forms    Served forms 2..N.
+	 * @return bool
+	 */
+	private static function unsafe( string $original, string $value, array $forms ): bool {
+		if ( ! str_contains( $value . implode( '', $forms ), '%' ) ) {
+			return false;
+		}
+
+		require_once __DIR__ . '/Placeholders.php';
+
+		return Placeholders::unsafe( $original, array_merge( [ $value ], $forms ) );
 	}
 
 	/**

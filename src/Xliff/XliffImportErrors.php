@@ -57,6 +57,15 @@ final class XliffImportErrors {
 	/** The unit is the content or excerpt of a form definition (HostDocuments). */
 	public const HOST_DOCUMENT = 'host_document';
 
+	/** The file's target language is the post's own language (detail: its slug). */
+	public const SOURCE_LANGUAGE = 'source_language';
+
+	/** An unstamped file would write the group's original through one of its translations (detail: the language slug). */
+	public const ORIGINAL_POST = 'original_post';
+
+	/** An unstamped file would write a post that existed before the import, and the site has no default language. */
+	public const NO_DEFAULT_LANGUAGE = 'no_default_language';
+
 	/** The translation was not created because another unit of the post was refused. */
 	public const NOT_CREATED = 'not_created';
 
@@ -175,7 +184,8 @@ final class XliffImportErrors {
 	 * @param string             $title    Title to show, or '' for none.
 	 * @param array<int, string> $units    Unit ids.
 	 * @param int                $other_id The translation or copy source, else 0.
-	 * @param string             $detail   What the cause names (RECOVERY_COPY_FAILED, RECOVERY_KEPT_SET: the items), else ''.
+	 * @param string             $detail   What the cause names (RECOVERY_COPY_FAILED, RECOVERY_KEPT_SET: the items; BUILDER_LAYOUT: the
+	 *                                     builder; SOURCE_LANGUAGE, ORIGINAL_POST: the language slug), else ''.
 	 * @return string
 	 */
 	public static function message( string $cause, int $post_id, string $title, array $units, int $other_id = 0, string $detail = '' ): string {
@@ -281,6 +291,18 @@ final class XliffImportErrors {
 			case self::HOST_DOCUMENT:
 				/* translators: %s: the post and its unit ids, for example: Post 42 (unit post-42-content). */
 				return sprintf( __( '%s: this is a form definition, not text, so this unit was not imported. Translate the form\'s texts in its own editor.', 'perflocale' ), $subject );
+
+			case self::SOURCE_LANGUAGE:
+				/* translators: 1: the post and its unit ids, for example: Post 42 (unit post-42-title). 2: language slug. */
+				return sprintf( __( '%1$s: "%2$s" is this post\'s own language, so this unit was not imported: it would overwrite this post\'s own text. Import a file exported from this post for another language.', 'perflocale' ), $subject, $detail );
+
+			case self::ORIGINAL_POST:
+				/* translators: 1: the post and its unit ids, for example: Post 42 (unit post-42-title). 2: language slug. */
+				return sprintf( __( '%1$s: this unit would overwrite the original post in %2$s, and the file does not say it was exported for %2$s, so it was not imported. To update the original, export the file for %2$s from this site again and import that file.', 'perflocale' ), $subject, $detail );
+
+			case self::NO_DEFAULT_LANGUAGE:
+				/* translators: %s: the post and its unit ids, for example: Post 42 (unit post-42-title). */
+				return sprintf( __( '%s: this site has no default language, so the import could not check that this unit leaves the original post unchanged, and it was not imported. Set a default language, or export the file again from this site, and import it again.', 'perflocale' ), $subject );
 
 			case self::NOT_CREATED:
 				/* translators: %s: the post and its unit ids, for example: Post 42 (unit post-42-title). */

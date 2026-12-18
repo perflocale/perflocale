@@ -22,8 +22,9 @@ if ( ! defined( 'ABSPATH' ) ) {
 }
 
 /**
- * Applies a staged XLIFF file (args: `file`, the key stage() returned) in slices of whole posts, resuming after a kill
- * from the post it stopped at. The result is the import report: imported, skipped, errors, errors_more, posts.
+ * Applies a staged XLIFF file (args: `file`, the key stage() returned; `target`, its language) in slices of whole
+ * posts, resuming after a kill from the post it stopped at. The result is the import report: imported, skipped, errors,
+ * errors_more, posts.
  */
 final class XliffImportJob extends AbstractJob {
 
@@ -423,7 +424,8 @@ final class XliffImportJob extends AbstractJob {
 	 * Applies whole posts until the slice budget runs out (none in the foreground WP-CLI lane); deletes the file once the result is
 	 * stored, refused or canceled.
 	 *
-	 * @param array<string, mixed> $args     `file`, and the worker's slice.
+	 * @param array<string, mixed> $args     `file`, `target` (the slug the upload resolved to; absent in older jobs), and the
+	 *                                       worker's slice.
 	 * @param callable             $progress `function(int, int, array): void`, before each post with its checkpoint.
 	 * @return array<string, mixed>
 	 */
@@ -460,6 +462,14 @@ final class XliffImportJob extends AbstractJob {
 		} catch ( \RuntimeException $e ) {
 			// The server's fault (languages unread, a missing PHP extension): the file is not proven bad.
 			return self::kept( $from, $e->getMessage() );
+		}
+
+		// The language the upload resolved to; a language edit since then must not move the rest of the file elsewhere.
+		$pinned = is_string( $args['target'] ?? null ) ? $args['target'] : '';
+
+		if ( '' !== $pinned && $pinned !== $target_slug ) {
+			/* translators: 1: language slug the import was started for, 2: language slug the file matches now. */
+			return self::kept( $from, sprintf( __( 'This import was started for the language %1$s, but the site\'s languages changed and the file now matches %2$s, so nothing more was imported. Change the languages back and retry this job, or import the file again.', 'perflocale' ), $pinned, $target_slug ) );
 		}
 
 		$web   = null !== $slice && empty( $slice['foreground'] );

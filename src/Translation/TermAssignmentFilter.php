@@ -35,7 +35,7 @@ final class TermAssignmentFilter {
 	private readonly Settings $settings;
 
 	/**
-	 * Posts whose terms this class is rewriting, so its own wp_set_object_terms() does not re-enter.
+	 * Posts whose terms this class is rewriting, so its own wp_add_object_terms() does not re-enter.
 	 *
 	 * @var array<int, true>
 	 */
@@ -212,44 +212,72 @@ final class TermAssignmentFilter {
 	private function normalize_taxonomy( int $object_id, string $taxonomy, array $current_ids, string $post_lang_slug ): void {
 		$term_manager = new TermTranslationManager( $this->cache );
 
-		$corrected = [];
-		$changed   = false;
+		// Wrong-language term id => its sibling in the post's language. A term without a language (shared on purpose)
+		// or without a sibling stays.
+		$swap = [];
 
 		foreach ( $current_ids as $term_id ) {
 			$term_id   = (int) $term_id;
 			$term_lang = $term_manager->detect_term_language( $term_id );
 
-			// A term without a language may be shared across languages on purpose.
-			if ( ! $term_lang || ! isset( $term_lang->slug ) ) {
-				$corrected[] = $term_id;
-				continue;
-			}
-
-			if ( (string) $term_lang->slug === $post_lang_slug ) {
-				$corrected[] = $term_id;
+			if ( ! $term_lang || ! isset( $term_lang->slug ) || (string) $term_lang->slug === $post_lang_slug ) {
 				continue;
 			}
 
 			$sibling_id = $term_manager->get_translation_id( $term_id, $post_lang_slug );
 
 			if ( $sibling_id && $sibling_id !== $term_id ) {
-				$corrected[] = (int) $sibling_id;
-				$changed     = true;
-				continue;
+				$swap[ $term_id ] = (int) $sibling_id;
 			}
-
-			// No sibling: keep the term rather than silently drop it.
-			$corrected[] = $term_id;
 		}
 
-		if ( ! $changed ) {
+		if ( [] === $swap ) {
 			return;
 		}
 
-		$corrected = array_values( array_unique( $corrected ) );
+		$siblings = array_values( array_unique( $swap ) );
 
 		$this->in_progress[ $object_id ] = true;
-		wp_set_object_terms( $object_id, $corrected, $taxonomy, false );
-		unset( $this->in_progress[ $object_id ] );
+
+		try {
+			// Core ignores a failed relationship INSERT and still returns its ids, so only a read proves a sibling is held.
+			$held = is_wp_error( wp_add_object_terms( $object_id, $siblings, $taxonomy ) ) ? null : self::held( $object_id, $taxonomy, $siblings );
+
+			if ( null === $held ) {
+				return;
+			}
+
+			$remove = array_keys( array_intersect( $swap, $held ) );
+
+			if ( [] !== $remove ) {
+				wp_remove_object_terms( $object_id, $remove, $taxonomy );
+			}
+		} finally {
+			unset( $this->in_progress[ $object_id ] );
+		}
+	}
+
+	/**
+	 * Which of $term_ids the post holds in $taxonomy, read past the caches; null when the read failed.
+	 *
+	 * @param int             $object_id Post ID.
+	 * @param string          $taxonomy  Taxonomy slug.
+	 * @param array<int, int> $term_ids  Term IDs to look for.
+	 * @return array<int, int>|null
+	 */
+	private static function held( int $object_id, string $taxonomy, array $term_ids ): ?array {
+		global $wpdb;
+
+		if ( ! $wpdb instanceof \wpdb ) {
+			return null;
+		}
+
+		$in = implode( ',', array_fill( 0, count( $term_ids ), '%d' ) );
+
+		// phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared, WordPress.DB.PreparedSQLPlaceholders.UnfinishedPrepare, WordPress.DB.PreparedSQLPlaceholders.ReplacementsWrongNumber -- Placeholders built above; ...$term_ids fills them.
+		$sql  = $wpdb->prepare( "SELECT tt.term_id FROM %i tr INNER JOIN %i tt ON tt.term_taxonomy_id = tr.term_taxonomy_id WHERE tr.object_id = %d AND tt.taxonomy = %s AND tt.term_id IN ($in)", $wpdb->term_relationships, $wpdb->term_taxonomy, $object_id, $taxonomy, ...$term_ids );
+		$rows = \PerfLocale\Database\Readback::select( $wpdb, is_string( $sql ) ? $sql : null );
+
+		return null === $rows ? null : array_map( static fn( array $row ): int => \PerfLocale\Util\Scalar::int( $row['term_id'] ?? null ), $rows );
 	}
 }

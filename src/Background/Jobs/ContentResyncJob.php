@@ -14,6 +14,7 @@ use PerfLocale\Background\Dispatcher;
 use PerfLocale\Background\JobCanceledException;
 use PerfLocale\Background\JobState;
 use PerfLocale\Background\MigrationCacheHelper;
+use PerfLocale\Database\Readback;
 use PerfLocale\Database\Repository\TranslationGroupRepository;
 use PerfLocale\Database\Schema;
 use PerfLocale\Resync\Engine;
@@ -833,6 +834,7 @@ final class ContentResyncJob extends AbstractJob {
 		$this->progress = $progress;
 		$this->job_id   = null !== $slice && class_exists( \PerfLocale\Background\WorkerRunner::class, false ) ? \PerfLocale\Background\WorkerRunner::current_job_id( self::TYPE ) : '';
 		$this->result   = self::empty_result();
+		$this->prior    = [];
 		$this->began    = microtime( true );
 		$this->ticked   = 0.0;
 
@@ -1350,7 +1352,13 @@ final class ContentResyncJob extends AbstractJob {
 				return false;
 			}
 
-			if ( self::UNREAD === $outcome->status ) {
+			// A pair whose group or builder ownership was not read stops the run, as any failed read.
+			if ( self::UNREAD === $outcome->status || ( 'busy' === $outcome->status && \PerfLocale\Resync\PairRunner::READ_UNREAD === $outcome->reason ) ) {
+				return $this->read_failed( $source_id );
+			}
+
+			// An estimate is not complete while a pair's size, row or import fence (unread, or an import runs) is unknown.
+			if ( $this->args['dry_run'] && 'busy' === $outcome->status && in_array( $outcome->reason, [ Filler::CHARS_UNREAD, \PerfLocale\Automation\PostTarget::ROW_UNREADABLE, 'import' ], true ) ) {
 				return $this->read_failed( $source_id );
 			}
 
@@ -1366,8 +1374,7 @@ final class ContentResyncJob extends AbstractJob {
 					$this->result['deferred'] = Scalar::int( $this->result['deferred'] ) + 1;
 				}
 
-				$this->result['mt_chars']    = Scalar::int( $this->result['mt_chars'] ) + $outcome->mt_chars;
-				$this->result['mt_requests'] = Scalar::int( $this->result['mt_requests'] ) + $outcome->mt_requests;
+				$this->count_spend( $outcome );
 
 				$canceled = $this->canceled;
 
@@ -1413,6 +1420,11 @@ final class ContentResyncJob extends AbstractJob {
 					? sprintf( __( 'Translation %d was not updated: an import ran during this run. Run Update translations again.', 'perflocale' ), $outcome->translation_id )
 					/* translators: %d: source post id */
 					: sprintf( __( 'The translation of post %d was not written: an import ran during this run. Run Update translations again.', 'perflocale' ), $source_id );
+			}
+
+			if ( 'busy' === $outcome->status && Filler::CHARS_UNREAD === $outcome->reason && '' === Scalar::str( $this->result['first_error'] ) ) {
+				/* translators: %d: source post id */
+				$this->result['first_error'] = sprintf( __( 'The translation of post %d was not filled: its size could not be read, so nothing was sent. Run Update translations again.', 'perflocale' ), $source_id );
 			}
 
 			// Nothing of the pair was written: its revision history could not be read.
@@ -1578,14 +1590,15 @@ final class ContentResyncJob extends AbstractJob {
 				$outcome = null === $source ? new Outcome( 'no_source', 'source' ) : Filler::fill( $source, $language_id, $this->args['fill'], $options );
 
 				if ( 'linked' === $outcome->status ) {
-					$outcome = PairRunner::run( $source_id, $language_id, $options );
+					$this->count_spend( $outcome );
+					$outcome = PairRunner::run( $source_id, $language_id, $this->pair_options() );
 				}
 			} else {
 				$outcome = PairRunner::run( $source_id, $language_id, $options );
 
 				if ( 'stale' === $outcome->status ) {
-					$first   = $outcome;
-					$outcome = self::with_spend( PairRunner::run( $source_id, $language_id, $options ), $first );
+					$this->count_spend( $outcome );
+					$outcome = PairRunner::run( $source_id, $language_id, $this->pair_options() );
 				}
 
 				if ( 'stale' === $outcome->status ) {
@@ -1843,29 +1856,13 @@ final class ContentResyncJob extends AbstractJob {
 	}
 
 	/**
-	 * An outcome with an earlier run's MT spend added (a re-run after a stale read already paid for its requests).
+	 * Count requests already sent before a continuation or a retry.
 	 *
-	 * @param Outcome $outcome The outcome.
-	 * @param Outcome $earlier The earlier run's outcome.
-	 * @return Outcome
+	 * @param Outcome $outcome Earlier attempt.
 	 */
-	private static function with_spend( Outcome $outcome, Outcome $earlier ): Outcome {
-		if ( 0 === $earlier->mt_chars && 0 === $earlier->mt_requests ) {
-			return $outcome;
-		}
-
-		return new Outcome(
-			$outcome->status,
-			$outcome->reason,
-			$outcome->translation_id,
-			$outcome->change_id,
-			$outcome->decision,
-			$outcome->counts,
-			$outcome->flags,
-			$outcome->mt_chars + $earlier->mt_chars,
-			$outcome->mt_requests + $earlier->mt_requests,
-			$outcome->mt_unavailable
-		);
+	private function count_spend( Outcome $outcome ): void {
+		$this->result['mt_chars']    = Scalar::int( $this->result['mt_chars'] ) + $outcome->mt_chars;
+		$this->result['mt_requests'] = Scalar::int( $this->result['mt_requests'] ) + $outcome->mt_requests;
 	}
 
 	/**
@@ -1894,7 +1891,13 @@ final class ContentResyncJob extends AbstractJob {
 			return true;
 		};
 
-		$o = $this->options;
+		$o         = $this->options;
+		$remaining = null;
+
+		if ( null !== $o['mt_budget'] ) {
+			$spent     = Scalar::int( $this->prior['mt_chars'] ?? 0 ) + Scalar::int( $this->result['mt_chars'] );
+			$remaining = max( 0, Scalar::int( $o['mt_budget'] ) - $spent );
+		}
 
 		return new RunOptions(
 			machine: (bool) $o['machine'],
@@ -1905,7 +1908,7 @@ final class ContentResyncJob extends AbstractJob {
 			ignore_own_lock: Scalar::int( $o['own_lock'] ),
 			trigger: Scalar::str( $o['trigger'] ),
 			job_id: Scalar::str( $o['job_id'] ),
-			mt_budget: null === $o['mt_budget'] ? null : Scalar::int( $o['mt_budget'] ),
+			mt_budget: $remaining,
 			dry_run: (bool) $o['dry_run'],
 			before_request: $clock,
 			post_bound: $this->page_bound,
@@ -2817,33 +2820,13 @@ final class ContentResyncJob extends AbstractJob {
 	}
 
 	/**
-	 * The rows of a read through query(), or null when it failed. get_results() answers [] for a failed read too;
-	 * query() returns an int only on success, with the rows in last_result.
+	 * The rows of exactly this read, or null when it failed, was cancelled or rewritten (never a complete empty page).
 	 *
 	 * @param string|null $sql The prepare() result.
 	 * @return list<array<string, mixed>>|null
 	 */
 	private static function read_rows( ?string $sql ): ?array {
-		$wpdb = self::db();
-
-		if ( ! is_string( $sql ) || '' === $sql ) {
-			return null;
-		}
-
-		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.NotPrepared, PluginCheck.Security.DirectDB.UnescapedDBParameter -- $sql is the prepare() result.
-		$read = $wpdb->query( $sql );
-
-		if ( ! is_int( $read ) ) {
-			return null;
-		}
-
-		$rows = [];
-
-		foreach ( (array) $wpdb->last_result as $row ) {
-			$rows[] = self::string_keyed( (array) $row );
-		}
-
-		return $rows;
+		return Readback::select( self::db(), $sql );
 	}
 
 	/**

@@ -75,6 +75,18 @@ final class RuleProof {
 			return self::pass( $blog, $value );
 		}
 
+		// A blog PerfLocale never ran on (7.2's wp_initialize_site() flush) gets no proof data; a failed read writes nothing.
+		// A generation on an unresolved base is still refused there: its word is the 'random' fallback.
+		$set_up = OptionRead::of( 'perflocale_db_version' );
+
+		if ( $set_up->failed || null === $set_up->bytes ) {
+			if ( null !== RuleGeneration::refused( $blog ) || 'failed' === $base['kind'] ) {
+				return $old;
+			}
+
+			return $set_up->failed ? $value : self::pass( $blog, $value );
+		}
+
 		$why  = RuleGeneration::refused( $blog ) ?? ( 'failed' === $base['kind'] ? $base['value'] : null );
 		$rw   = $wp_rewrite instanceof \WP_Rewrite ? $wp_rewrite : null;
 		$prop = null !== $rw && property_exists( $rw, 'random_base' ) ? $rw->random_base : null;

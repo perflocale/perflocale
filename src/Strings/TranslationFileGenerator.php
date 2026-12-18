@@ -13,6 +13,8 @@ use PerfLocale\Background\BackgroundEvents;
 use PerfLocale\Bootstrap;
 use PerfLocale\Cache\CacheManager;
 use PerfLocale\Concurrency\Lock;
+use PerfLocale\Database\OptionRead;
+use PerfLocale\Database\Readback;
 use PerfLocale\Database\Schema;
 use PerfLocale\Util\Scalar;
 
@@ -42,6 +44,14 @@ final class TranslationFileGenerator {
 	 * @var string
 	 */
 	public const TOO_LARGE_OPTION = 'perflocale_l10n_too_large';
+
+	/**
+	 * Time of the last bulk data change (forget_too_large()): TOO_LARGE_OPTION entries made at or before it are ignored.
+	 * Its own option, so a run that read the record earlier cannot write the change away.
+	 *
+	 * @var string
+	 */
+	public const TOO_LARGE_RESET_OPTION = 'perflocale_l10n_too_large_reset';
 
 	/**
 	 * Lock serializing runs, so a 'running' entry another run finds is one that died, never one still building.
@@ -142,12 +152,14 @@ final class TranslationFileGenerator {
 	 *
 	 * @param int[]|null $only_language_ids Regenerate only these languages (fetch, repair and manifest scoped to them;
 	 *                                      other files untouched), as a single-string save does; null: full run.
+	 * @param bool       $retry_too_large   False: skip languages recorded before the last forget_too_large() too (an import's
+	 *                                      own run must not die on one; the background run retries them).
 	 * @return int Number of per-domain files that were actually written to
 	 *             disk on this run. Excludes files skipped because their
 	 *             content was already current, and excludes writes that
 	 *             failed - see write_l10n_file().
 	 */
-	public function generate_all( ?array $only_language_ids = null ): int {
+	public function generate_all( ?array $only_language_ids = null, bool $retry_too_large = true ): int {
 		$this->read_failed_locales = [];
 		$this->skipped_locales     = [];
 		$this->repaired_count      = 0;
@@ -165,7 +177,7 @@ final class TranslationFileGenerator {
 		}
 
 		try {
-			return $this->generate_locked( $only_language_ids );
+			return $this->generate_locked( $only_language_ids, $retry_too_large );
 		} catch ( \UnderflowException $lost ) {
 			// The lock expired and another run took it over: that run owns the markers and the manifest now.
 			return 0;
@@ -178,19 +190,16 @@ final class TranslationFileGenerator {
 	 * generate_all() under the lock.
 	 *
 	 * @param int[]|null $only_language_ids See generate_all().
+	 * @param bool       $retry_too_large   See generate_all().
 	 * @return int
 	 *
 	 * @throws \UnderflowException When the lock was lost (keep_lock()).
 	 */
-	private function generate_locked( ?array $only_language_ids ): int {
+	private function generate_locked( ?array $only_language_ids, bool $retry_too_large ): int {
 		$this->ensure_directory();
 
 		$lang_repo = \PerfLocale\Plugin::get_instance()->get( 'lang_repo' );
 		$languages = $lang_repo->get_active();
-
-		if ( empty( $languages ) ) {
-			return 0;
-		}
 
 		if ( $only_language_ids !== null ) {
 			$only      = array_map( 'intval', $only_language_ids );
@@ -200,10 +209,6 @@ final class TranslationFileGenerator {
 					static fn( $lang ): bool => is_object( $lang ) && in_array( (int) $lang->id, $only, true )
 				)
 			);
-
-			if ( empty( $languages ) ) {
-				return 0;
-			}
 		}
 
 		// The default language serves source strings and the loader never loads its bundle: no files (step 3 removes old ones).
@@ -214,7 +219,8 @@ final class TranslationFileGenerator {
 			)
 		);
 
-		if ( empty( $languages ) ) {
+		// A full run without targets retires every file, only once a direct read confirms it: an unread list is not empty.
+		if ( [] === $languages && ( null !== $only_language_ids || ! $this->no_target_confirmed() ) ) {
 			return 0;
 		}
 
@@ -227,6 +233,19 @@ final class TranslationFileGenerator {
 		$sizes = $this->language_sizes();
 		usort( $languages, static fn( $a, $b ): int => ( $sizes[ Scalar::int( Scalar::prop( $a, 'id' ) ) ] ?? 0 ) <=> ( $sizes[ Scalar::int( Scalar::prop( $b, 'id' ) ) ] ?? 0 ) );
 
+		// A cold get_option() can return its default on a failed read. Only a proven first full run starts empty.
+		$published = get_option( self::MANIFEST_OPTION, null );
+
+		if ( null === $published && null === $only_language_ids ) {
+			$row = OptionRead::of( self::MANIFEST_OPTION );
+
+			if ( ! $row->failed ) {
+				$published = null === $row->bytes ? [] : maybe_unserialize( $row->bytes );
+			}
+		}
+
+		$published = is_array( $published ) ? array_values( array_filter( $published, 'is_string' ) ) : null;
+
 		// One language at a time (read in id ranges, written, then freed), so memory holds the largest language, not all.
 		$target          = [];
 		$combined_target = [];
@@ -237,12 +256,14 @@ final class TranslationFileGenerator {
 		// is skipped while its row count and memory_limit are unchanged; its files stay, as on a failed read.
 		$limit = (string) ini_get( 'memory_limit' );
 		$state = (array) get_option( self::TOO_LARGE_OPTION, [] );
-		$big   = (array) ( $state['too_large'] ?? [] );
+		$reset = $retry_too_large ? Scalar::int( get_option( self::TOO_LARGE_RESET_OPTION, 0 ) ) : 0;
+		$big   = array_filter( (array) ( $state['too_large'] ?? [] ), static fn( $seen ): bool => 0 === $reset || ( is_array( $seen ) && Scalar::int( $seen[2] ?? 0 ) > $reset ) );
 
 		// Under the lock, a 'running' entry is a run that died.
-		if ( is_array( $state['running'] ?? null ) ) {
+		if ( is_array( $state['running'] ?? null ) && ( 0 === $reset || Scalar::int( $state['running'][3] ?? 0 ) > $reset ) ) {
+			// Dated by its start, so a later forget_too_large() still retries a crash from before it.
 			$run                                 = $state['running'];
-			$big[ Scalar::str( $run[0] ?? '' ) ] = [ Scalar::int( $run[1] ?? 0 ), Scalar::str( $run[2] ?? '' ), time() ];
+			$big[ Scalar::str( $run[0] ?? '' ) ] = [ Scalar::int( $run[1] ?? 0 ), Scalar::str( $run[2] ?? '' ), Scalar::int( $run[3] ?? 0 ) ];
 		}
 
 		foreach ( $languages as $language ) {
@@ -280,7 +301,10 @@ final class TranslationFileGenerator {
 
 			if ( '' !== $locale ) {
 				$count += $this->write_language( $locale, $messages, $target, $combined_target );
-				$this->list_language( $locale, array_keys( $target + $combined_target ) );
+
+				if ( null !== $published ) {
+					$published = $this->list_language( $locale, array_keys( $target + $combined_target ), $published );
+				}
 			}
 
 			unset( $messages );
@@ -310,24 +334,36 @@ final class TranslationFileGenerator {
 			);
 		}
 
-		$dir  = $this->get_translations_dir();
-		$kept = [];
-
-		foreach ( (array) glob( $dir . '/*.l10n.php' ) as $existing ) {
-			if ( $subset_suffixes !== null ) {
-				$in_subset = false;
-
-				foreach ( $subset_suffixes as $suffix ) {
-					if ( str_ends_with( $existing, $suffix ) ) {
-						$in_subset = true;
-						break;
-					}
+		$dir       = $this->get_translations_dir();
+		$kept      = [];
+		$in_subset = static function ( string $name ) use ( $subset_suffixes ): bool {
+			foreach ( (array) $subset_suffixes as $suffix ) {
+				if ( str_ends_with( $name, $suffix ) ) {
+					return true;
 				}
+			}
 
-				if ( ! $in_subset ) {
-					$kept[] = $existing; // Another language's file.
-					continue;
+			return false;
+		};
+
+		// Without a reliable list, leave publication and cleanup to the next full run.
+		if ( null === $published ) {
+			return $count;
+		}
+
+		// Other languages stay listed from the previous manifest (a trust list), never from the folder listing.
+		if ( $subset_suffixes !== null ) {
+			foreach ( $published as $name ) {
+				if ( '' !== $name && basename( $name ) === $name && ! $in_subset( $name ) ) {
+					$kept[] = $dir . '/' . $name;
 				}
+			}
+		}
+
+		// The listing only finds stale files to delete: glob() false (an error, or no match on some systems) deletes nothing.
+		foreach ( glob( $dir . '/*.l10n.php' ) ?: [] as $existing ) {
+			if ( $subset_suffixes !== null && ! $in_subset( $existing ) ) {
+				continue; // Another language's file.
 			}
 
 			if ( ! isset( $target[ $existing ] ) && ! isset( $combined_target[ $existing ] ) ) {
@@ -438,6 +474,25 @@ final class TranslationFileGenerator {
 	}
 
 	/**
+	 * Whether a direct read confirms no active non-default language (a failed read answers false).
+	 *
+	 * @return bool
+	 */
+	private function no_target_confirmed(): bool {
+		global $wpdb;
+
+		if ( ! $wpdb instanceof \wpdb ) {
+			return false;
+		}
+
+		// Fresh read before deleting every file; locale named so a lost column fails. Readback: a cancelled or unready query
+		// leaves the previous statement's result, which get_var() would return.
+		$rows = Readback::select( $wpdb, $wpdb->prepare( 'SELECT COUNT(locale) AS n FROM %i WHERE is_active = 1 AND is_default = 0', Schema::table( 'languages' ) ) );
+
+		return null !== $rows && 1 === count( $rows ) && is_scalar( $rows[0]['n'] ?? null ) && '0' === (string) $rows[0]['n'];
+	}
+
+	/**
 	 * Translated rows per language id, for the write order; [] when the read fails (the active order then).
 	 *
 	 * @return array<int, int>
@@ -460,13 +515,14 @@ final class TranslationFileGenerator {
 	 * List the files written so far in the manifest at once (the written language's earlier entries replaced); the run's
 	 * end writes the full manifest.
 	 *
-	 * @param string   $locale Locale.
-	 * @param string[] $paths  Paths this run wrote or kept so far.
-	 * @return void
+	 * @param string   $locale    Locale.
+	 * @param string[] $paths     Paths this run wrote or kept so far.
+	 * @param string[] $published The manifest this run read or wrote last.
+	 * @return string[] The manifest written.
 	 */
-	private function list_language( string $locale, array $paths ): void {
+	private function list_language( string $locale, array $paths, array $published ): array {
 		$suffix   = '-' . sanitize_file_name( $locale ) . '.l10n.php';
-		$manifest = array_filter( (array) get_option( self::MANIFEST_OPTION, [] ), static fn( $name ): bool => is_string( $name ) && ! str_ends_with( $name, $suffix ) );
+		$manifest = array_filter( $published, static fn( $name ): bool => ! str_ends_with( $name, $suffix ) );
 
 		clearstatcache();
 
@@ -479,6 +535,8 @@ final class TranslationFileGenerator {
 		$manifest = array_values( array_unique( $manifest ) );
 		sort( $manifest );
 		update_option( self::MANIFEST_OPTION, $manifest, true );
+
+		return $manifest;
 	}
 
 	/**
@@ -492,6 +550,16 @@ final class TranslationFileGenerator {
 		if ( ! Lock::renew( self::LOCK, self::LOCK_TTL ) ) {
 			throw new \UnderflowException( 'lock lost' );
 		}
+	}
+
+	/**
+	 * Retry every language skipped as too large, or left by a run that died: a bulk restore or migration breaks the
+	 * record's "same data" premise. Applied by the next run under the lock that retries (generate_all() $retry_too_large).
+	 *
+	 * @return void
+	 */
+	public static function forget_too_large(): void {
+		update_option( self::TOO_LARGE_RESET_OPTION, time(), false );
 	}
 
 	/**
@@ -772,8 +840,8 @@ final class TranslationFileGenerator {
 				if ( isset( $linked[ $slot ] ) ) {
 					continue;
 				}
-				// `type` is the group's type: this repair links string groups only.
-				$value = $wpdb->prepare( '(%d, %d, %d, %s, %s, %s)', $group_id, $string_id, $language_id, 'string', 'published', 'manual' );
+				// `type` is the group's type: this repair links string groups only. It knows no review state: never published.
+				$value = $wpdb->prepare( '(%d, %d, %d, %s, %s, %s)', $group_id, $string_id, $language_id, 'string', 'needs_update', 'manual' );
 				if ( ! is_string( $value ) ) {
 					continue;
 				}
@@ -939,16 +1007,32 @@ final class TranslationFileGenerator {
 				}
 
 				// A plural row with extra forms is stored NUL-joined (form1\0form2...), which the loader splits per CLDR form.
-				$extra = $extra_map[ $string_ids[ $i ] ] ?? null;
+				$extra    = $extra_map[ $string_ids[ $i ] ] ?? null;
+				$forms    = is_array( $extra ) ? array_values( $extra ) : [];
+				$original = Scalar::str( Scalar::prop( $row, 'original' ) );
 
-				if ( is_array( $extra ) && $extra !== [] ) {
-					$value = $value . "\0" . implode( "\0", $extra );
+				// Writer unknown, so written as the least trusted writer stores it (L-10896).
+				if ( ! str_contains( $original, '"' ) ) {
+					$value = UntrustedTranslation::quotes( $value );
+					$forms = array_map( static fn( string $form ): string => UntrustedTranslation::quotes( $form ), $forms );
+				}
+
+				// A row the caller's sprintf() would throw on is not written: the page prints the source (L-8970).
+				if ( str_contains( $value . implode( '', $forms ), '%' ) ) {
+					require_once __DIR__ . '/Placeholders.php';
+
+					if ( Placeholders::unsafe( $original, array_merge( [ $value ], $forms ) ) ) {
+						continue;
+					}
+				}
+
+				if ( $forms !== [] ) {
+					$value = $value . "\0" . implode( "\0", $forms );
 				}
 
 				// `context\x04original` for a string with context.
-				$context  = Scalar::str( Scalar::prop( $row, 'context' ) );
-				$original = Scalar::str( Scalar::prop( $row, 'original' ) );
-				$key      = ! empty( $context ) ? $context . "\x04" . $original : $original;
+				$context = Scalar::str( Scalar::prop( $row, 'context' ) );
+				$key     = ! empty( $context ) ? $context . "\x04" . $original : $original;
 
 				$result[ $domain ?: 'default' ][ $key ] = $value;
 			}

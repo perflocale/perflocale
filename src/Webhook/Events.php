@@ -42,14 +42,15 @@ final class Events {
 		// No webhooks, no listeners. Single site only: on multisite this blog's option says nothing about blogs
 		// the request may switch into, so Dispatcher::fire() decides per blog.
 		if ( ! is_multisite() ) {
-			$webhooks = get_option( self::OPTION_KEY, [] );
+			$webhooks = self::stored();
 
-			if ( empty( $webhooks ) || ! is_array( $webhooks ) ) {
+			// Unread: listened to, so an event waits for the list (Dispatcher::fire()) instead of being lost.
+			if ( [] === $webhooks ) {
 				return;
 			}
 
 			// Secrets stay out of alloptions; a writer that keeps the autoload (WP-CLI, a row restore) leaves them in.
-			if ( isset( wp_load_alloptions()[ self::OPTION_KEY ] ) ) {
+			if ( null !== $webhooks && isset( wp_load_alloptions()[ self::OPTION_KEY ] ) ) {
 				\PerfLocale\Activator::seed_webhooks_row();
 			}
 		} else {
@@ -60,6 +61,25 @@ final class Events {
 		add_action( 'perflocale/translation/linked', [ self::class, 'translation_linked' ], 10, 3 );
 		add_action( 'perflocale/translation/status_changed', [ self::class, 'status_changed' ], 10, 3 );
 		add_action( 'perflocale/content/changed', [ self::class, 'content_changed' ], 10, 3 );
+	}
+
+	/**
+	 * Single site, a list outside alloptions that get_option() answered empty: webhooks, an empty or absent row, or a
+	 * failed read core cached as absent. The row past the caches decides.
+	 *
+	 * @return void
+	 */
+	public static function register_unlisted(): void {
+		$row = is_array( get_option( self::OPTION_KEY, false ) ) ? null : \PerfLocale\Database\OptionRead::of( self::OPTION_KEY );
+
+		// Empty, absent or blank: an empty list outside alloptions is a query per request, so autoload it.
+		if ( null === $row || $row->absent() || '' === $row->bytes ) {
+			\PerfLocale\Activator::seed_webhooks_row( $row );
+
+			return;
+		}
+
+		self::register();
 	}
 
 	/**
@@ -163,23 +183,45 @@ final class Events {
 	}
 
 	/**
-	 * The stored webhooks of the current blog.
+	 * The stored webhooks of the current blog; null when the list could not be read or is damaged.
 	 *
-	 * @return array<string, array{id: string, url: string, events: array<int, string>, secret: string, created_at: string}>
+	 * Core's get_option() answers a failed read, and an absence it cached (notoptions), with the default.
+	 *
+	 * @return array<mixed>|null
 	 */
-	public static function stored(): array {
-		$webhooks = get_option( self::OPTION_KEY, [] );
+	public static function stored(): ?array {
+		$webhooks = get_option( self::OPTION_KEY, false );
 
 		// A switched blog's list is moved out of alloptions when its event fires (get_option() loaded them).
 		if ( is_multisite() ) {
 			self::move_autoloaded_list_out();
 		}
 
-		if ( ! is_array( $webhooks ) ) {
+		if ( is_array( $webhooks ) ) {
+			return $webhooks;
+		}
+
+		$row = \PerfLocale\Database\OptionRead::of( self::OPTION_KEY );
+
+		if ( $row->failed ) {
+			return null;
+		}
+
+		if ( null === $row->bytes || '' === $row->bytes ) {
 			return [];
 		}
 
-		return $webhooks;
+		$list = maybe_unserialize( $row->bytes );
+
+		if ( ! is_array( $list ) ) {
+			return null;
+		}
+
+		// A row the cache listed as absent: this request's later reads find it.
+		\PerfLocale\Database\NotOptions::unlist( [ self::OPTION_KEY ] );
+		wp_cache_delete( self::OPTION_KEY, 'options' );
+
+		return $list;
 	}
 
 	/**

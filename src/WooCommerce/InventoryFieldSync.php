@@ -149,10 +149,9 @@ final class InventoryFieldSync {
 	}
 
 	/**
-	 * Shared keys a WooCommerce save changed, waiting for it (or its flow, when `waiting`) to end; blog id => product id.
-	 * `users`: whose rights bound the saves, taken at save time (gate_users()); empty = ungated.
+	 * Pending saves by blog and product. Each field belongs to its last saver (0 for an ungated save).
 	 *
-	 * @var array<int, array<int, array{keys: array<int, string>, variation: bool, parent: int, users: list<int>, waiting?: bool}>>
+	 * @var array<int, array<int, array{savers: array<string, int>, variation: bool, parent: int, waiting?: bool}>>
 	 */
 	private array $crud_pending = [];
 
@@ -275,16 +274,19 @@ final class InventoryFieldSync {
 		}
 
 		$blog      = get_current_blog_id();
-		$previous  = $this->crud_pending[ $blog ][ $product_id ] ?? [ 'keys' => [], 'users' => [] ];
 		$variation = $product instanceof \WC_Product_Variation;
 		$parent    = (int) $product->get_parent_id();
+		$saver     = self::gate_user( $variation ? $parent : $product_id );
+		$savers    = $this->crud_pending[ $blog ][ $product_id ]['savers'] ?? [];
+
+		foreach ( $keys as $key => $_ ) {
+			$savers[ $key ] = $saver;
+		}
 
 		$this->crud_pending[ $blog ][ $product_id ] = [
-			'keys'      => array_values( array_unique( array_merge( $previous['keys'], array_keys( $keys ) ) ) ),
+			'savers'    => $savers,
 			'variation' => $variation,
 			'parent'    => $parent,
-			// The saver now, not whoever is current when a flow flushes the record.
-			'users'     => array_values( array_unique( array_merge( $previous['users'], self::gate_users( $variation ? $parent : $product_id ) ) ) ),
 		];
 	}
 
@@ -332,8 +334,8 @@ final class InventoryFieldSync {
 	/**
 	 * Copy what one finished save recorded to the translation siblings.
 	 *
-	 * @param int                  $product_id Saved product or variation ID.
-	 * @param array<string, mixed> $pending    Its record (see $crud_pending).
+	 * @param int                                                                             $product_id Saved product or variation ID.
+	 * @param array{savers: array<string, int>, variation: bool, parent: int, waiting?: bool} $pending    Its record.
 	 * @return void
 	 */
 	private function apply_crud_record( int $product_id, array $pending ): void {
@@ -341,7 +343,7 @@ final class InventoryFieldSync {
 			return;
 		}
 
-		$keys = $pending['keys'];
+		$keys = array_keys( $pending['savers'] );
 
 		// Both checks run before sync_*_fields() takes its first lock.
 		if ( ! $this->prices_synced() ) {
@@ -359,15 +361,13 @@ final class InventoryFieldSync {
 			return;
 		}
 
-		$users = array_values( array_map( [ \PerfLocale\Util\Scalar::class, 'int' ], (array) ( $pending['users'] ?? [] ) ) );
-
 		if ( ! $pending['variation'] ) {
-			$this->sync_product_fields( $product_id, $keys, $users );
+			$this->sync_product_fields( $product_id, $keys, $pending['savers'] );
 
 			return;
 		}
 
-		$touched = $this->sync_variation_fields( $product_id, false, $keys, $users );
+		$touched = $this->sync_variation_fields( $product_id, false, $keys, $pending['savers'] );
 
 		if ( [] !== $touched ) {
 			$this->queue_sibling_rollups( array_keys( $touched ) );
@@ -599,8 +599,9 @@ final class InventoryFieldSync {
 	 * cache: after a failed SELECT core caches no meta for the post (meta.php update_meta_cache()), which reads as ''.
 	 * Null when the read failed.
 	 *
-	 * @param int          $post_id Post ID.
-	 * @param list<string> $keys    Meta keys (at least one).
+	 * @param int      $post_id Post ID.
+	 * @param string[] $keys    Meta keys (at least one).
+	 * @phpstan-param list<string> $keys
 	 * @return array<string, mixed>|null Key => value, in $keys order.
 	 */
 	private static function stored_meta( int $post_id, array $keys ): ?array {
@@ -718,32 +719,51 @@ final class InventoryFieldSync {
 	}
 
 	/**
-	 * The users whose rights bound a save of $product_id: the saver when rights_gate() gates the save, else none.
+	 * The saver whose rights apply, or zero for an ungated save.
 	 *
 	 * @param int $product_id Saved product (a variation's parent).
-	 * @return list<int>
+	 * @return int
 	 */
-	private static function gate_users( int $product_id ): array {
+	private static function gate_user( int $product_id ): int {
 		[ $gated, $user ] = self::rights_gate( $product_id );
 
-		return $gated ? [ $user ] : [];
+		return $gated ? $user : 0;
 	}
 
 	/**
-	 * Whether any of the save's users may not edit the copy.
+	 * Check a differing field under the copy lock. Only the affected saver can receive a notice.
 	 *
-	 * @param list<int> $users      gate_users().
-	 * @param int       $product_id The copy's product (a variation's parent).
+	 * @param string             $field         Meta key.
+	 * @param array<string, int> $savers        Last saver per key.
+	 * @param int                $target_parent Copy product or variation parent.
+	 * @param bool               $skipped       Whether this user's change was held on this copy.
+	 * @param array<int, bool>   $rights        Saver => may edit, for this locked pass only (each ask switches user).
 	 * @return bool
 	 */
-	private static function held_for( array $users, int $product_id ): bool {
-		foreach ( $users as $user ) {
-			if ( ! \PerfLocale\Helper::user_can_edit_object( $product_id, $user ) ) {
-				return true;
-			}
+	private static function held_for( string $field, array $savers, int $target_parent, bool &$skipped, array &$rights ): bool {
+		if ( in_array( $field, self::STOCK_KEYS, true ) ) {
+			return false;
 		}
 
-		return false;
+		$user = $savers[ $field ] ?? null;
+
+		if ( null === $user ) {
+			return true;
+		}
+
+		if ( 0 === $user ) {
+			return false;
+		}
+
+		$rights[ $user ] ??= \PerfLocale\Helper::user_can_edit_object( $target_parent, $user );
+
+		if ( $rights[ $user ] ) {
+			return false;
+		}
+
+		$skipped = $skipped || get_current_user_id() === $user;
+
+		return true;
 	}
 
 	/**
@@ -762,45 +782,14 @@ final class InventoryFieldSync {
 	}
 
 	/**
-	 * The fields a copy the saver may not edit does not take: every non-stock field. The copy is counted for the save
-	 * notice when a value would change and the current user, a saver, may see the copy.
-	 *
-	 * @param array<string, mixed> $values        Source values (read_source_values()).
-	 * @param int                  $target_id     Copy.
-	 * @param int                  $saved_parent  Saved product (a variation's parent).
-	 * @param int                  $target_parent The copy's product (a variation's parent).
-	 * @param list<int>            $users         gate_users() of the save.
-	 * @return array<string, true>
-	 */
-	private static function rights_held( array $values, int $target_id, int $saved_parent, int $target_parent, array $users ): array {
-		$held   = [];
-		$differ = false;
-
-		foreach ( $values as $field => $value ) {
-			$field = (string) $field;
-
-			if ( ! in_array( $field, self::STOCK_KEYS, true ) ) {
-				$held[ $field ] = true;
-				$differ         = $differ || self::differs( get_post_meta( $target_id, $field, true ), $value );
-			}
-		}
-
-		if ( $differ && in_array( get_current_user_id(), $users, true ) && \PerfLocale\Helper::user_can_view_object( $target_parent ) ) {
-			\PerfLocale\Translation\ContentSync::note_rights_skip( $saved_parent, $target_parent );
-		}
-
-		return $held;
-	}
-
-	/**
 	 * Copy shared physical fields to all language variants of a product.
 	 *
 	 * @param int                     $product_id Post ID of the saved product.
 	 * @param array<int, string>|null $only_keys  Copy only these synced fields (a code save passes its changed keys); null: all.
-	 * @param list<int>|null          $users      gate_users() taken at save time (a deferred save); null: now.
+	 * @param array<string, int>|null $savers     Last saver per key, or null for a direct sync.
 	 * @return void
 	 */
-	public function sync_product_fields( int $product_id, ?array $only_keys = null, ?array $users = null ): void {
+	public function sync_product_fields( int $product_id, ?array $only_keys = null, ?array $savers = null ): void {
 		// A full copy covers whatever a save of this product recorded.
 		if ( null === $only_keys ) {
 			$this->forget_record( get_current_blog_id(), $product_id );
@@ -834,7 +823,11 @@ final class InventoryFieldSync {
 				$base_fields = array_diff( $base_fields, $price_keys );
 			}
 
-			/** @hook perflocale/woocommerce/synced_product_fields Filter which meta keys are synced. */
+			/**
+			 * Filter which meta keys are synced.
+			 *
+			 * @hook perflocale/woocommerce/synced_product_fields
+			 */
 			$fields = (array) apply_filters( 'perflocale/woocommerce/synced_product_fields', $base_fields, $product_id );
 
 			if ( null !== $only_keys ) {
@@ -875,7 +868,7 @@ final class InventoryFieldSync {
 			}
 
 			$synced_ids = [];
-			$users      = $users ?? self::gate_users( $product_id );
+			$savers   ??= array_fill_keys( array_keys( $values ), self::gate_user( $product_id ) );
 
 			foreach ( $translations as $link ) {
 				$sibling_id = (int) $link->object_id;
@@ -902,16 +895,16 @@ final class InventoryFieldSync {
 					$rederive       = null !== $only_keys;
 					$stock_written  = false;
 					$manage_written = false;
-					// Asked under the sibling lock, right before the writes.
-					$held = self::held_for( $users, $sibling_id ) ? self::rights_held( $values, $sibling_id, $product_id, $sibling_id, $users ) : [];
+					$skipped        = false;
+					$rights         = [];
 
 					foreach ( $values as $field => $value ) {
-						if ( ( $owned && '_stock' === $field ) || isset( $held[ $field ] ) || self::ownership_unknown( $manages, (string) $field, $sibling_id ) ) {
+						if ( ( $owned && '_stock' === $field ) || self::ownership_unknown( $manages, (string) $field, $sibling_id ) ) {
 							continue;
 						}
 
-						// Skip equal values: update_post_meta() returns false for them too, so the log keeps real failures only.
-						if ( (string) get_post_meta( $sibling_id, $field, true ) === (string) $value ) {
+						if ( ! self::differs( get_post_meta( $sibling_id, $field, true ), $value )
+							|| self::held_for( (string) $field, $savers, $sibling_id, $skipped, $rights ) ) {
 							continue;
 						}
 
@@ -937,6 +930,10 @@ final class InventoryFieldSync {
 						if ( $result === false && defined( 'WP_DEBUG' ) && WP_DEBUG ) {
 							error_log( sprintf( 'PerfLocale InventorySync: update_post_meta failed for sibling %d field %s', $sibling_id, $field ) ); // phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log
 						}
+					}
+
+					if ( $skipped && \PerfLocale\Helper::user_can_view_object( $sibling_id ) ) {
+						\PerfLocale\Translation\ContentSync::note_rights_skip( $product_id, $sibling_id );
 					}
 
 					if ( $derive && $rederive && $this->sync->refresh_derived_stock_status( $sibling_id ) ) {
@@ -965,7 +962,11 @@ final class InventoryFieldSync {
 			}
 
 			if ( ! empty( $synced_ids ) ) {
-				/** @hook perflocale/woocommerce/inventory_synced Fires after inventory sync completes. */
+				/**
+				 * Fires after inventory sync completes.
+				 *
+				 * @hook perflocale/woocommerce/inventory_synced
+				 */
 				do_action( 'perflocale/woocommerce/inventory_synced', $product_id, $synced_ids, $fields );
 			}
 		} finally {
@@ -1094,7 +1095,11 @@ final class InventoryFieldSync {
 
 		unset( $this->flow_claims[ $product ] );
 
-		/** @hook perflocale/woocommerce/sync_on_import Return false to skip sibling sync during CSV imports. */
+		/**
+		 * Return false to skip sibling sync during CSV imports.
+		 *
+		 * @hook perflocale/woocommerce/sync_on_import
+		 */
 		if ( ! (bool) apply_filters( 'perflocale/woocommerce/sync_on_import', true, $product ) ) {
 			return;
 		}
@@ -1116,10 +1121,10 @@ final class InventoryFieldSync {
 	 * @param int                     $variation_id   Saved variation ID.
 	 * @param bool                    $rollup_parents Roll touched sibling parents up inline (bulk edit passes false, rolls up once).
 	 * @param array<int, string>|null $only_keys      Copy only these synced fields (a code save passes its changed keys); null: all.
-	 * @param list<int>|null          $users          gate_users() taken at save time (a deferred save); null: now.
+	 * @param array<string, int>|null $savers         Last saver per key, or null for a direct sync.
 	 * @return array<int, true> Touched sibling parent IDs (keys).
 	 */
-	public function sync_variation_fields( int $variation_id, bool $rollup_parents = true, ?array $only_keys = null, ?array $users = null ): array {
+	public function sync_variation_fields( int $variation_id, bool $rollup_parents = true, ?array $only_keys = null, ?array $savers = null ): array {
 		// A full copy covers whatever a save of this variation recorded.
 		if ( null === $only_keys ) {
 			$this->forget_record( get_current_blog_id(), $variation_id );
@@ -1159,7 +1164,11 @@ final class InventoryFieldSync {
 				$fields = array_diff( $fields, self::PRICE_KEYS );
 			}
 
-			/** @hook perflocale/woocommerce/synced_variation_fields Filter which variation meta keys are synced. */
+			/**
+			 * Filter which variation meta keys are synced.
+			 *
+			 * @hook perflocale/woocommerce/synced_variation_fields
+			 */
 			$fields = (array) apply_filters( 'perflocale/woocommerce/synced_variation_fields', $fields, $variation_id );
 
 			if ( null !== $only_keys ) {
@@ -1213,7 +1222,7 @@ final class InventoryFieldSync {
 
 			// A variation is edited through its product: the rights are the copy product's (as WooCommerce's screen).
 			$saved_parent = \PerfLocale\Util\Scalar::int( $parent_id );
-			$users        = $users ?? self::gate_users( $saved_parent );
+			$savers     ??= array_fill_keys( array_keys( $values ), self::gate_user( $saved_parent ) );
 
 			foreach ( $matched as $sib_parent_id => $sib_variation_id ) {
 				if ( $sib_variation_id <= 0 || $sib_variation_id === $variation_id || $this->sync->is_sync_opted_out( $sib_parent_id, 0, $stored ) || $this->sync->is_sync_opted_out( $sib_variation_id, $sib_parent_id, $stored ) ) {
@@ -1236,15 +1245,16 @@ final class InventoryFieldSync {
 					$rederive       = null !== $only_keys;
 					$stock_written  = false;
 					$manage_written = false;
-					$held           = self::held_for( $users, $sib_parent_id ) ? self::rights_held( $values, $sib_variation_id, $saved_parent, $sib_parent_id, $users ) : [];
+					$skipped        = false;
+					$rights         = [];
 
 					foreach ( $values as $field => $value ) {
-						if ( ( $owned && '_stock' === $field ) || isset( $held[ $field ] ) || self::ownership_unknown( $manages, (string) $field, $sib_variation_id ) ) {
+						if ( ( $owned && '_stock' === $field ) || self::ownership_unknown( $manages, (string) $field, $sib_variation_id ) ) {
 							continue;
 						}
 
-						// Skip equal values: update_post_meta() returns false for them too.
-						if ( (string) get_post_meta( $sib_variation_id, $field, true ) === (string) $value ) {
+						if ( ! self::differs( get_post_meta( $sib_variation_id, $field, true ), $value )
+							|| self::held_for( (string) $field, $savers, $sib_parent_id, $skipped, $rights ) ) {
 							continue;
 						}
 
@@ -1270,6 +1280,10 @@ final class InventoryFieldSync {
 						if ( $result === false && defined( 'WP_DEBUG' ) && WP_DEBUG ) {
 							error_log( sprintf( 'PerfLocale InventorySync: variation field sync failed for sibling %d field %s', $sib_variation_id, $field ) ); // phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log
 						}
+					}
+
+					if ( $skipped && \PerfLocale\Helper::user_can_view_object( $sib_parent_id ) ) {
+						\PerfLocale\Translation\ContentSync::note_rights_skip( $saved_parent, $sib_parent_id );
 					}
 
 					if ( $derive && $rederive && $this->sync->refresh_derived_stock_status( $sib_variation_id ) ) {
@@ -1299,7 +1313,11 @@ final class InventoryFieldSync {
 			}
 
 			if ( ! empty( $synced_ids ) ) {
-				/** @hook perflocale/woocommerce/inventory_synced Fires after inventory sync completes. */
+				/**
+				 * Fires after inventory sync completes.
+				 *
+				 * @hook perflocale/woocommerce/inventory_synced
+				 */
 				do_action( 'perflocale/woocommerce/inventory_synced', $variation_id, $synced_ids, $fields );
 			}
 

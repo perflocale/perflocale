@@ -123,20 +123,21 @@ final class SourceBoundWrite {
 	/**
 	 * Constructor.
 	 *
-	 * @param string      $column    post_content or post_excerpt.
-	 * @param int         $post_id   Post the save updates; 0 for a save that inserts.
-	 * @param string      $kept      Value to write (unslashed).
-	 * @param string|null $plain     Value written without keeping (unslashed); null keeps the stored column value, and the write is not sent after another query carried the token.
-	 * @param string      $condition SQL condition from self::source_holds().
-	 * @param int         $log_post  Post a write that keeps nothing is logged for; 0 logs nothing.
+	 * @param string        $column    post_content or post_excerpt.
+	 * @param int           $post_id   Post the save updates; 0 for a save that inserts.
+	 * @param string        $kept      Value to write (unslashed).
+	 * @param string|null   $plain     Value written without keeping (unslashed); null keeps the stored column value, and the write is not sent after another query carried the token.
+	 * @param string        $condition SQL condition from self::source_holds().
+	 * @param SourceVerdict $verdict   Verdict on the kept bytes' source; its writers are bound too (holds()).
+	 * @param int           $log_post  Post a write that keeps nothing is logged for; 0 logs nothing.
 	 */
-	public function __construct( string $column, int $post_id, string $kept, ?string $plain, string $condition, int $log_post = 0 ) {
+	public function __construct( string $column, int $post_id, string $kept, ?string $plain, string $condition, SourceVerdict $verdict, int $log_post = 0 ) {
 		$this->token     = 'pfl-c12-write-' . wp_generate_uuid4();
 		$this->column    = 'post_excerpt' === $column ? 'post_excerpt' : 'post_content';
 		$this->post_id   = max( 0, $post_id );
 		$this->kept      = $kept;
 		$this->plain     = $plain;
-		$this->condition = $condition;
+		$this->condition = '' === $verdict->holds() ? $condition : $condition . ' AND ' . $verdict->holds();
 		$this->log_post  = $log_post;
 	}
 

@@ -201,8 +201,7 @@ final class PermalinkLoopPrimer {
 		$all = array_merge( $ids, $targets );
 		_prime_post_caches( $all, false, false );
 
-		// The setting gates the batched slug read as it gates SlugManager's the_posts filter.
-		if ( $plugin->has( Plugin::SERVICE_SLUG_MGR ) && $plugin->settings()->get( 'cache_preload_slugs', true ) ) {
+		if ( $plugin->has( Plugin::SERVICE_SLUG_MGR ) ) {
 			$posts = array_filter( array_map( 'get_post', $all ), static fn( $p ): bool => $p instanceof \WP_Post );
 			$plugin->slug_manager()->preload_slugs( array_values( $posts ), $query );
 		}

@@ -192,9 +192,9 @@ final class ImportReader {
 
 	/**
 	 * Members of `data` in file order: a file row list has `offset` (of its `[` or `{`) and `count`,
-	 * a scalar member has `value`, a member held in memory has `rows`.
+	 * a scalar member has `value`, a member held in memory has `rows`; `type` keeps only rows of that type (keep_type()).
 	 *
-	 * @var array<array-key, array{offset?: int, count?: int, value?: mixed, rows?: array<array-key, mixed>}>
+	 * @var array<array-key, array{offset?: int, count?: int, value?: mixed, rows?: array<array-key, mixed>, type?: string, filed?: int}>
 	 */
 	private array $tables = [];
 
@@ -569,6 +569,55 @@ final class ImportReader {
 	}
 
 	/**
+	 * Keep only the rows of one `type` in a row list: every later count() and rows() sees that slice alone. A row that is
+	 * not an object stays, for the quality checks to name.
+	 *
+	 * @param int|string $table         Member name.
+	 * @param string     $type          The type kept.
+	 * @param int        $max_row_bytes Largest row read, in bytes.
+	 * @return int Rows left out.
+	 * @throws \UnexpectedValueException On invalid JSON, a row over the limit, or a read error.
+	 */
+	public function keep_type( $table, string $type, int $max_row_bytes ): int {
+		if ( ! $this->is_row_list( $table ) ) {
+			return 0;
+		}
+
+		$kept = 0;
+		$out  = 0;
+
+		foreach ( $this->rows( $table, $max_row_bytes ) as $row ) {
+			if ( self::in_type( $row, $type ) ) {
+				++$kept;
+			} else {
+				++$out;
+			}
+		}
+
+		$this->tables[ $table ]['type']  = $type;
+		$this->tables[ $table ]['filed'] = $kept + $out;
+
+		if ( isset( $this->tables[ $table ]['rows'] ) ) {
+			$this->tables[ $table ]['rows'] = array_filter( $this->tables[ $table ]['rows'], static fn( $row ): bool => self::in_type( $row, $type ) );
+		} else {
+			$this->tables[ $table ]['count'] = $kept;
+		}
+
+		return $out;
+	}
+
+	/**
+	 * Whether a row belongs to a `type` slice (a row that is not an object does).
+	 *
+	 * @param mixed  $row  Decoded row.
+	 * @param string $type Type.
+	 * @return bool
+	 */
+	private static function in_type( $row, string $type ): bool {
+		return ! is_array( $row ) || $type === ( $row['type'] ?? null );
+	}
+
+	/**
 	 * Whether a member of `data` is a row list (or object of rows).
 	 *
 	 * @param int|string $table Member name.
@@ -596,6 +645,16 @@ final class ImportReader {
 		}
 
 		return (int) ( $entry['count'] ?? 0 );
+	}
+
+	/**
+	 * Rows the file holds in a row list, a keep_type() slice's left-out rows included (the row limit counts them).
+	 *
+	 * @param int|string $table Member name.
+	 * @return int
+	 */
+	public function filed_count( $table ): int {
+		return (int) ( $this->tables[ $table ]['filed'] ?? $this->count( $table ) );
 	}
 
 	/**
@@ -655,7 +714,9 @@ final class ImportReader {
 
 				$row = self::decode( (string) $cursor->value( $max_row_bytes ) );
 
-				yield $key => $row;
+				if ( ! isset( $entry['type'] ) || self::in_type( $row, $entry['type'] ) ) {
+					yield $key => $row;
+				}
 
 				++$i;
 

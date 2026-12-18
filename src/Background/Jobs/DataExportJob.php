@@ -68,18 +68,31 @@ final class DataExportJob extends AbstractJob {
 	/**
 	 * {@inheritDoc}
 	 *
-	 * @throws \RuntimeException When the export path is outside wp-content/uploads/.
+	 * @throws \RuntimeException When the export path is outside wp-content/uploads/, or this blog's state was not read.
 	 */
 	public function execute( array $args, callable $progress ): array {
 		$sections = isset( $args['sections'] ) && is_array( $args['sections'] ) ? $args['sections'] : [];
 		$groups   = isset( $args['addon_groups'] ) && is_array( $args['addon_groups'] ) ? \PerfLocale\Admin\Typed::strs( $args['addon_groups'] ) : null;
 		$path     = isset( $args['path'] ) ? (string) $args['path'] : '';
+		$exporter = new DataExporter();
+
+		// A worker may run after a switch whose reads did not run: the destination is decided on this blog's checked state.
+		self::read(
+			'autoloaded options or user roles',
+			static function () use ( $exporter ): void {
+				$exporter->begin_site();
+			}
+		);
 
 		if ( $path === '' ) {
-			$path = self::default_export_path();
+			$path = self::read( 'upload folder setting', static fn(): string => self::default_export_path() );
+
+			if ( $path === '' ) {
+				throw new \RuntimeException( esc_html( 'Export not written: the folder uploads/perflocale/exports could not be made or used. Check that folder\'s permissions and that umask() is not in PHP\'s disable_functions, then export again.' ) );
+			}
 		}
 
-		if ( ! self::is_safe_upload_path( $path, true ) ) {
+		if ( ! self::read( 'upload folder setting', static fn(): bool => self::is_safe_upload_path( $path, true ) ) ) {
 			throw new \RuntimeException(
 				esc_html( sprintf( 'Export path is not inside wp-content/uploads/: %s', $path ) )
 			);
@@ -87,11 +100,12 @@ final class DataExportJob extends AbstractJob {
 
 		$progress( 0, 1 );
 
-		$exporter = new DataExporter();
-		$bytes    = $exporter->write_to_file( $path, $sections, $groups );
+		$bytes = $exporter->write_to_file( $path, $sections, $groups );
 
 		if ( $bytes === false ) {
-			throw new \RuntimeException( esc_html( sprintf( 'Failed to write export to: %s', $path ) ) );
+			$cause = DataExporter::refusal( DataExporter::REFUSED_NEXT_STEP );
+
+			throw new \RuntimeException( esc_html( sprintf( 'Failed to write export to: %s', $path ) . ( '' === $cause ? '' : '. ' . $cause ) ) );
 		}
 
 		$progress( 1, 1 );
@@ -103,7 +117,8 @@ final class DataExportJob extends AbstractJob {
 		 * @hook  perflocale/export/written
 		 * @since 1.0.0
 		 *
-		 * @param string             $path     Absolute path to the written export file (inside uploads/).
+		 * @param string             $path     Absolute path to the written export file (inside uploads/), readable by
+		 *                                     this PHP account only.
 		 * @param int                $bytes    Size of the written file.
 		 * @param array<int,string>  $sections Exported section keys (DataExporter::sections()); empty: a full export.
 		 */
@@ -144,18 +159,36 @@ final class DataExportJob extends AbstractJob {
 	}
 
 	/**
-	 * A default export path inside the uploads exports dir.
+	 * Run a read; its failure is logged and stored as a fixed text: the database's error may name folders or tables.
+	 *
+	 * @template T
+	 * @param string        $what This site's read, for the stored text.
+	 * @param callable(): T $read The read.
+	 * @return T What $read returns.
+	 * @throws \RuntimeException When the read failed.
+	 */
+	private static function read( string $what, callable $read ): mixed {
+		try {
+			return $read();
+		} catch ( \RuntimeException $e ) {
+			// phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log
+			error_log( 'PerfLocale DataExportJob: ' . $e->getMessage() );
+
+			throw new \RuntimeException( esc_html( sprintf( 'Export not written: reading this site\'s %s failed. The error log has the database error.', $what ) ) );
+		}
+	}
+
+	/**
+	 * A default export path inside the uploads exports dir; '' when that folder cannot be made or used.
 	 *
 	 * @return string
 	 */
 	private static function default_export_path(): string {
-		$dir = \PerfLocale\Helper::uploads_exports_dir();
+		$dir = DataExporter::exports_dir();
 
-		if ( ! is_dir( $dir ) ) {
-			wp_mkdir_p( $dir );
+		if ( $dir === '' ) {
+			return '';
 		}
-
-		\PerfLocale\Helper::harden_directory( $dir );
 
 		// 32 random characters: two exports in one second never share a file, and the name is the secret (uploads is
 		// web-served and not every server honours harden_directory()'s .htaccess), as for WP core's privacy exports.
@@ -173,6 +206,7 @@ final class DataExportJob extends AbstractJob {
 	 * @param string $file
 	 * @param bool   $for_write Set true to allow not-yet-existing paths.
 	 * @return bool
+	 * @throws \RuntimeException When the uploads path option could not be read.
 	 */
 	private static function is_safe_upload_path( string $file, bool $for_write = false ): bool {
 		$check = $for_write ? dirname( $file ) : $file;
@@ -182,14 +216,14 @@ final class DataExportJob extends AbstractJob {
 			return false;
 		}
 
-		$upload = wp_upload_dir();
+		$basedir = DataExporter::uploads_basedir();
 
-		if ( empty( $upload['basedir'] ) ) {
+		if ( '' === $basedir ) {
 			return false;
 		}
 
 		// Any path inside the uploads tree, not only `uploads/perflocale/`; the realpath check below confines it.
-		$uploads = realpath( (string) $upload['basedir'] );
+		$uploads = realpath( $basedir );
 
 		if ( $uploads === false ) {
 			return false;

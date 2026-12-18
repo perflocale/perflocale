@@ -148,8 +148,7 @@ final class StringsController extends RestController {
 			);
 		}
 
-		$target_lang_ids = (array) $request->get_param( 'target_lang_ids' );
-		$target_lang_ids = array_values( array_filter( array_map( 'intval', $target_lang_ids ), static fn( int $id ): bool => $id > 0 ) );
+		$target_lang_ids = \PerfLocale\Background\Jobs\BulkStringTranslateJob::target_ids( (array) $request->get_param( 'target_lang_ids' ) );
 
 		if ( $target_lang_ids === [] ) {
 			return new \WP_Error(
@@ -214,7 +213,10 @@ final class StringsController extends RestController {
 		// The HTTP status reflects a denied or failed dispatch, so the UI does not show it as an empty success.
 		$mode = (string) $result['mode'];
 
-		if ( 'denied' === $mode ) {
+		// The budget gate's veto for a size not read is temporary: 503, not a permission answer.
+		if ( 'denied' === $mode && \PerfLocale\MachineTranslation\CostEstimator::chars_unread_text() === ( $result['error'] ?? '' ) ) {
+			$response->set_status( 503 );
+		} elseif ( 'denied' === $mode ) {
 			$response->set_status( rest_authorization_required_code() );
 		} elseif ( ! empty( $result['busy'] ) ) {
 			$response->set_status( 409 );

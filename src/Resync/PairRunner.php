@@ -50,6 +50,9 @@ final class PairRunner {
 	/** Joins a keyword-list field key and a keyword's position in a request index. */
 	private const LIST_PIECE = "\x1F";
 
+	/** Busy reason: the pair's group or builder ownership could not be read. */
+	public const READ_UNREAD = 'pair_read';
+
 	/**
 	 * Resync one pair; its kept machine outputs are settled once the outcome no longer needs them.
 	 *
@@ -63,7 +66,11 @@ final class PairRunner {
 			'key'    => '',
 			'chunks' => 0,
 		];
-		$outcome = self::pair( $source_id, $language_id, $o, $kept );
+		$sent    = [
+			'chars'    => 0,
+			'requests' => 0,
+		];
+		$outcome = self::pair( $source_id, $language_id, $o, $kept, $sent )->with_spend( $sent['chars'], $sent['requests'] );
 
 		UnitTranslator::settle( $kept, $outcome->status, $outcome->reason );
 
@@ -164,9 +171,11 @@ final class PairRunner {
 	 * @param RunOptions $o           The run's options.
 	 * @param array      $kept        Set to the pair's kept machine outputs, when any.
 	 * @phpstan-param array{key: string, chunks: int} $kept
+	 * @param array      $sent        Set to the spend of the provider calls made (UnitTranslator::$sent).
+	 * @phpstan-param array{chars: int, requests: int} $sent
 	 * @return Outcome
 	 */
-	private static function pair( int $source_id, int $language_id, RunOptions $o, array &$kept ): Outcome {
+	private static function pair( int $source_id, int $language_id, RunOptions $o, array &$kept, array &$sent ): Outcome {
 		if ( ! Store::available() || ! ChangeService::available() ) {
 			return new Outcome( 'unavailable' );
 		}
@@ -196,7 +205,11 @@ final class PairRunner {
 			return new Outcome( 'no_source', 'source' );
 		}
 
-		$translations = GroupLinks::of( $source_id );
+		$translations = GroupLinks::read_of( $source_id );
+
+		if ( null === $translations ) {
+			return new Outcome( 'busy', self::READ_UNREAD );
+		}
 
 		if ( ( $translations[ $default_slug ] ?? 0 ) !== $source_id ) {
 			return new Outcome( 'no_source', 'not_default' );
@@ -292,8 +305,13 @@ final class PairRunner {
 		}
 
 		// A page builder's copy in post_content is not resynced: the layout is updated in the builder.
-		$builder = BuilderLayout::owner( $source_id );
-		$builder = '' === $builder ? BuilderLayout::owner( $translation_id ) : $builder;
+		$builder = BuilderLayout::read_owner( $source_id );
+		$builder = '' === $builder ? BuilderLayout::read_owner( $translation_id ) : $builder;
+
+		// Unread ownership is neither "a builder's" nor "free": retried, never reported as unsupported.
+		if ( null === $builder ) {
+			return new Outcome( 'busy', self::READ_UNREAD, $translation_id );
+		}
 
 		if ( '' !== $builder ) {
 			return new Outcome( 'unsupported', BuilderLayout::RESYNC_REASON . $builder, $translation_id );
@@ -671,7 +689,12 @@ final class PairRunner {
 						return new Outcome( 'needs_estimate', '', $translation_id, 0, '', [], [], $chars );
 					}
 
-					if ( $service->would_exceed_limit( $chars ) ) {
+					$usage_unread = false;
+					if ( $service->would_exceed_limit( $chars, '', $usage_unread ) ) {
+						if ( $usage_unread ) {
+							return new Outcome( 'busy', Filler::CHARS_UNREAD, $translation_id );
+						}
+
 						return new Outcome( 'limit', '', $translation_id, 0, '', [], [], $chars );
 					}
 
@@ -682,8 +705,10 @@ final class PairRunner {
 						// Every request asks the password policy again: a source protected meanwhile sends no more.
 						$ungate = \PerfLocale\MachineTranslation\SendGate::open( \PerfLocale\MachineTranslation\SendOrigin::post( (int) $source->ID, 'resync' ) );
 
+						$translator = new UnitTranslator();
+
 						try {
-							$result = ( new UnitTranslator() )->translate( $service, $reuse['pending'], $default_slug, $target_slug, $o->before_request, UnitTranslator::checkpoint( $store_key, $version, $requests, $reuse, $kept ) );
+							$result = $translator->translate( $service, $reuse['pending'], $default_slug, $target_slug, $o->before_request, UnitTranslator::checkpoint( $store_key, $version, $requests, $reuse, $kept ) );
 						} catch ( \PerfLocale\Concurrency\BreakerOpenException $e ) {
 							ChangeService::log( sprintf( 'machine translation of translation %d stopped: the provider is unavailable (%s)', $translation_id, $e->getMessage() ) );
 
@@ -705,9 +730,10 @@ final class PairRunner {
 
 							ChangeService::log( sprintf( 'machine translation of translation %d failed: %s', $translation_id, $e->getMessage() ) );
 
-							return new Outcome( 'failed', 'provider', $translation_id, 0, '', [], [], $chars );
+							return new Outcome( 'failed', 'provider', $translation_id );
 						} finally {
 							$ungate();
+							$sent = $translator->sent;
 						}
 
 						$outputs     = $outputs + $result['texts'];

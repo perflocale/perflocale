@@ -496,7 +496,7 @@ final class PerfLocaleCommand {
 
 		// One post (--meta-only takes the bulk path below).
 		if ( ! empty( $args[0] ) && ! $meta_only ) {
-			$this->translate_single( absint( $args[0] ), $target_lang, $provider, $settings, $cache, $include_meta );
+			$this->translate_single( absint( $args[0] ), $target_lang, $provider, $settings, $cache, $include_meta, isset( $assoc_args['skip-existing'] ) );
 			return;
 		}
 
@@ -508,7 +508,7 @@ final class PerfLocaleCommand {
 			$pages = [ [ absint( $args[0] ) ] ];
 			$total = 1;
 		} elseif ( isset( $assoc_args['post-ids'] ) ) {
-			$pages = array_chunk( array_values( array_filter( array_map( 'absint', explode( ',', $assoc_args['post-ids'] ) ) ) ), 500 );
+			$pages = array_chunk( self::post_id_list( (string) $assoc_args['post-ids'] ), 500 );
 			$total = array_sum( array_map( 'count', $pages ) );
 		} elseif ( isset( $assoc_args['all'] ) ) {
 			$types = (string) ( $assoc_args['post-type'] ?? 'post' );
@@ -750,6 +750,16 @@ final class PerfLocaleCommand {
 	 * @return void
 	 */
 	/**
+	 * The --post-ids list: positive, unique, in the given order, so the estimate, the cap and the sends see one list.
+	 *
+	 * @param string $raw Comma-separated ids.
+	 * @return list<int>
+	 */
+	private static function post_id_list( string $raw ): array {
+		return array_values( array_unique( array_filter( array_map( 'absint', explode( ',', $raw ) ) ) ) );
+	}
+
+	/**
 	 * `translate --dry-run`: estimate characters and cost of the selection without dispatching or spending.
 	 *
 	 * @param array<int, string>    $args        Positional args.
@@ -771,7 +781,7 @@ final class PerfLocaleCommand {
 		if ( ! empty( $args[0] ) ) {
 			$post_ids = [ absint( $args[0] ) ];
 		} elseif ( isset( $assoc_args['post-ids'] ) ) {
-			$post_ids = array_filter( array_map( 'absint', explode( ',', (string) $assoc_args['post-ids'] ) ) );
+			$post_ids = self::post_id_list( (string) $assoc_args['post-ids'] );
 		} elseif ( isset( $assoc_args['all'] ) ) {
 			global $wpdb;
 			$post_type = sanitize_key( $assoc_args['post-type'] ?? 'post' );
@@ -790,9 +800,8 @@ final class PerfLocaleCommand {
 		}
 
 		// Named posts may be translations (--all reads sources only); the run refuses those.
-		$post_ids = array_values( $post_ids );
-		$named    = ! empty( $args[0] ) || isset( $assoc_args['post-ids'] );
-		$refusal  = $named ? $this->not_a_source( $post_ids ) : [];
+		$named   = ! empty( $args[0] ) || isset( $assoc_args['post-ids'] );
+		$refusal = $named ? $this->not_a_source( $post_ids ) : [];
 
 		if ( null === $refusal ) {
 			\WP_CLI::error( 'The translations of the selected posts could not be read, so nothing was estimated. Try again.' );
@@ -904,7 +913,12 @@ final class PerfLocaleCommand {
 				$existing[ \PerfLocale\Util\Scalar::int( $row['source_id'] ?? 0 ) ] = \PerfLocale\Util\Scalar::str( $row['status'] ?? '' );
 			}
 
-			$chars    = $estimator->chars_by_post( $chunk, $include_meta );
+			$chars = $estimator->chars_by_post( $chunk, $include_meta );
+
+			if ( null === $chars ) {
+				return null;
+			}
+
 			$builders = \PerfLocale\MachineTranslation\BuilderLayout::names_by_post( array_keys( $chars ) );
 
 			_prime_post_caches( $chunk, false, false );
@@ -1000,7 +1014,7 @@ final class PerfLocaleCommand {
 		return $out;
 	}
 
-	private function translate_single( int $post_id, string $target_lang, string $provider, $settings, CacheManager $cache, bool $include_meta = false ): void {
+	private function translate_single( int $post_id, string $target_lang, string $provider, $settings, CacheManager $cache, bool $include_meta = false, bool $skip_existing = false ): void {
 		if ( $post_id === 0 ) {
 			\WP_CLI::error( 'Invalid post ID.' );
 		}
@@ -1013,6 +1027,27 @@ final class PerfLocaleCommand {
 
 		if ( isset( $refusal[ $post_id ] ) ) {
 			\WP_CLI::error( $refusal[ $post_id ] );
+		}
+
+		// --skip-existing: a linked translation is never sent or overwritten; read past the caches, a failed read refuses.
+		if ( $skip_existing ) {
+			$lang_repo = $this->plugin->get( 'lang_repo' );
+			$groups    = $this->plugin->get( 'group_repo' );
+			$lang_id   = $lang_repo instanceof LanguageRepository ? \PerfLocale\MachineTranslation\TargetLanguageGuard::id_of( $lang_repo->find_by_slug( sanitize_key( $target_lang ) ) ) : 0;
+			$linked    = $lang_id > 0 && $groups instanceof \PerfLocale\Database\Repository\TranslationGroupRepository ? $groups->find_translation_link_uncached( $post_id, \PerfLocale\Enum\ObjectType::Post, $lang_id ) : false;
+
+			if ( $lang_id <= 0 ) {
+				\WP_CLI::error( "Unknown target language: {$target_lang}" );
+			}
+
+			if ( false === $linked ) {
+				\WP_CLI::error( "Post {$post_id}: its translations could not be read, so nothing was translated. Try again." );
+			}
+
+			if ( is_array( $linked ) ) {
+				\WP_CLI::success( "Skipped: post {$post_id} already has a {$target_lang} translation (post {$linked['object_id']})." );
+				return;
+			}
 		}
 
 		$source = get_post( $post_id );
@@ -1814,7 +1849,9 @@ final class PerfLocaleCommand {
 	 * ## OPTIONS
 	 *
 	 * <file>
-	 * : Output file path (e.g. backup.json).
+	 * : Output file path (e.g. backup.json). Only this account can read the file,
+	 *   unless its folder has a default ACL or its disk sets one mode for every
+	 *   file (a fixed-mode mount): then a warning says so.
 	 *
 	 * ## EXAMPLES
 	 *
@@ -1842,10 +1879,22 @@ final class PerfLocaleCommand {
 		$exporter = new \PerfLocale\Admin\DataExporter();
 
 		// Straight to disk with write_to_file() (download() exits); [] means every section this build knows.
-		$bytes = $exporter->write_to_file( $file, [] );
+		// The operator's folder: a file its ACL or disk gives to others is written with a warning, as core writes there.
+		$bytes = $exporter->write_to_file( $file, [], null, shared_ok: true );
 
 		if ( $bytes === false || $bytes === 0 ) {
-			\WP_CLI::error( "Failed to write to: {$file}" );
+			$cause = \PerfLocale\Admin\DataExporter::refusal();
+			\WP_CLI::error( "Failed to write to: {$file}" . ( '' === $cause ? '' : ". {$cause}" ) );
+		}
+
+		$shared = \PerfLocale\Admin\DataExporter::shared_mode();
+
+		if ( -1 === $shared ) {
+			\WP_CLI::warning( "{$file} was written, but its permissions could not be read. Check that only this account can read it." );
+		} elseif ( null !== $shared ) {
+			// Others' bits, else the owner lacks read or write (a 0400 or 0200 file).
+			$what = 0 !== ( $shared & 0077 ) ? 'other accounts on this server have access to it' : 'this account cannot both read and write it';
+			\WP_CLI::warning( sprintf( '%1$s was written, but %2$s (mode %3$o). Either its folder has a default ACL, or its disk sets one mode for every file (for example a CIFS, WSL or Docker Desktop mount). Choose a folder on a disk that keeps file permissions, or remove that folder\'s default ACL.', $file, $what, $shared ) );
 		}
 
 		$size_kb = round( $bytes / 1024, 1 );
@@ -2135,18 +2184,35 @@ final class PerfLocaleCommand {
 		$include_inactive = isset( $assoc_args['include-inactive'] );
 		$plugin_basename  = plugin_basename( PERFLOCALE_FILE );
 
-		$site_ids       = get_sites(
-			[
-				'fields'     => 'ids',
-				// Every site at once: the list is ids.
-				'number'     => 0,
-				// The network WP-CLI points at (--url), not every network: WP_Site_Query's network_id 0 means all, and other
-				// networks' sites would land under this network's url and plugin state.
-				'network_id' => get_current_network_id(),
-				// Core's default, stated so the export order stays.
-				'orderby'    => 'id',
-			]
-		);
+		// get_sites( number 0, this network, by id ) as a checked read: core's get_col() answers an unread list as "no sites".
+		// Only the network WP-CLI points at (--url): other networks' sites would land under this network's url and plugin state.
+		$db     = \PerfLocale\Admin\Typed::wpdb();
+		$sql    = $db->prepare( 'SELECT blog_id FROM %i WHERE site_id = %d ORDER BY blog_id ASC', $db->blogs, get_current_network_id() );
+		$listed = \PerfLocale\Database\Readback::select( $db, is_string( $sql ) ? $sql : null );
+
+		if ( null === $listed || [] === $listed ) {
+			\WP_CLI::error( "Network export not written: the list of sites could not be read. {$file} was left as it was." );
+			return;
+		}
+
+		$site_ids   = array_map( static fn( array $row ): int => \PerfLocale\Util\Scalar::int( $row['blog_id'] ?? 0 ), $listed );
+		$row_active = false;
+
+		// Each site's "not network-active" from core is backed by the row core reads: a failed read is not "no".
+		if ( ! $include_inactive ) {
+			// Core's statement; the first row, as an uncached get_network_option() takes it; OR-ed with core's own answer below.
+			$sql  = $db->prepare( 'SELECT meta_value FROM %i WHERE meta_key = %s AND site_id = %d', $db->sitemeta, 'active_sitewide_plugins', get_current_network_id() );
+			$rows = \PerfLocale\Database\Readback::select( $db, is_string( $sql ) ? $sql : null );
+
+			if ( null === $rows ) {
+				\WP_CLI::error( "Network export not written: the network's active plugins could not be read. {$file} was left as it was." );
+				return;
+			}
+
+			$meta       = $rows[0]['meta_value'] ?? null;
+			$row_active = is_string( $meta ) && isset( ( (array) maybe_unserialize( $meta ) )[ $plugin_basename ] );
+		}
+
 		$exported_count = 0;
 		$failed_sites   = [];
 
@@ -2162,12 +2228,12 @@ final class PerfLocaleCommand {
 		// renamed over the target, so a crash never leaves a truncated file.
 		$out_tmp = $file . '.' . bin2hex( random_bytes( 6 ) ) . '.tmp';
 
-		// phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fopen -- Streaming write; WP_Filesystem has no streaming API.
-		$out = fopen( $out_tmp, 'xb' );
+		$out = \PerfLocale\Admin\DataExporter::owner_only_file( $out_tmp );
 
-		if ( ! $out ) {
+		if ( false === $out ) {
+			$cause = \PerfLocale\Admin\DataExporter::refusal( \PerfLocale\Admin\DataExporter::REFUSED_NEXT_STEP_NETWORK );
 			self::drop_stage( $stage );
-			\WP_CLI::error( "Failed to write to: {$file}" );
+			\WP_CLI::error( "Failed to write to: {$file}" . ( '' === $cause ? '' : '. ' . $cause ) );
 			return;
 		}
 
@@ -2193,25 +2259,52 @@ final class PerfLocaleCommand {
 
 		$first = true;
 
+		// Every switch_blog of the loop (restore and core's own switches too) runs this before core's reader (priority 1):
+		// a cold load that does not run then finds no rows of the previous blog.
+		$flush = static function () use ( $db ): void {
+			$db->flush();
+		};
+		add_action( 'switch_blog', $flush, 0 );
+
 		try {
 			foreach ( $site_ids as $site_id ) {
 				$site_id = (int) $site_id;
 				switch_to_blog( $site_id );
 
 				try {
-					if ( ! $include_inactive && ! is_plugin_active( $plugin_basename )
-						&& ! is_plugin_active_for_network( $plugin_basename ) ) {
+					// As is_plugin_active(), from checked reads: an unread activation or address row is a failed site, never skipped.
+					try {
+						// Before the skip decision: a switch may have cached another blog's list for this one.
+						$exporter = new \PerfLocale\Admin\DataExporter();
+						$exporter->begin_options();
+						$active = $include_inactive || is_plugin_active_for_network( $plugin_basename ) || $row_active || in_array( $plugin_basename, (array) \PerfLocale\Admin\ExportItems::option( 'active_plugins', [] ), true );
+
+						// Roles only for a site that is exported: a skipped site's role row decides nothing.
+						if ( $active ) {
+							$exporter->begin_site();
+						}
+
+						$site_url = $active ? \PerfLocale\Admin\DataExporter::site_address() : '';
+					} catch ( \RuntimeException $e ) {
+						// phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log -- The read's name, as the exporter logs it.
+						error_log( 'PerfLocale network-export: ' . $e->getMessage() );
+						\WP_CLI::warning( "Failed to export site {$site_id}." );
+						$failed_sites[] = $site_id;
+						continue;
+					}
+
+					if ( ! $active ) {
 						\WP_CLI::log( "Skipping site {$site_id}: PerfLocale not active." );
 						continue;
 					}
 
 					// The per-site export through the single-site exporter's checks into a staged file, then copied under sites[].
-					$tmp      = $stage . "/site-{$site_id}.json";
-					$exporter = new \PerfLocale\Admin\DataExporter();
-					$bytes    = $exporter->write_to_file( $tmp, [] );
+					$tmp   = $stage . "/site-{$site_id}.json";
+					$bytes = $exporter->write_to_file( $tmp, [] );
 
 					if ( $bytes === false || $bytes <= 0 ) {
-						\WP_CLI::warning( "Failed to export site {$site_id}." );
+						$cause = false === $bytes ? \PerfLocale\Admin\DataExporter::refusal() : '';
+						\WP_CLI::warning( "Failed to export site {$site_id}." . ( '' === $cause ? '' : ' ' . $cause ) );
 						wp_delete_file( $tmp );
 						$failed_sites[] = $site_id;
 						continue;
@@ -2229,7 +2322,7 @@ final class PerfLocaleCommand {
 
 					// From the producer of the per-site envelope's own `site_url`, the copy network-import reads; this outer one is for
 					// operators reading the file.
-					$write( ( $first ? "\n" : ",\n" ) . wp_json_encode( (string) $site_id ) . ': {"site_url": ' . wp_json_encode( \PerfLocale\Admin\DataExporter::site_address() ) . ', "export": ' );
+					$write( ( $first ? "\n" : ",\n" ) . wp_json_encode( (string) $site_id ) . ': {"site_url": ' . wp_json_encode( $site_url ) . ', "export": ' );
 
 					while ( $ok && ! feof( $in ) ) {
 						// phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fread -- Streaming copy.
@@ -2255,12 +2348,14 @@ final class PerfLocaleCommand {
 				}
 			}
 		} catch ( \Throwable $e ) {
-			// phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fclose -- Paired with the fopen above.
+			// phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fclose -- Paired with owner_only_file().
 			fclose( $out );
 			wp_delete_file( $out_tmp );
 			self::drop_stage( $stage );
 
 			throw $e;
+		} finally {
+			remove_action( 'switch_blog', $flush, 0 );
 		}
 
 		self::drop_stage( $stage );
@@ -2268,7 +2363,7 @@ final class PerfLocaleCommand {
 
 		// phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fflush -- Streaming write.
 		$ok = $ok && fflush( $out );
-		// phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fclose -- Paired with the fopen above.
+		// phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fclose -- Paired with owner_only_file().
 		$ok = fclose( $out ) && $ok;
 
 		// A backup missing sites never replaces the last good file (scripts read only the exit status).
@@ -2561,9 +2656,16 @@ final class PerfLocaleCommand {
 			$switched = false;
 
 			if ( $only_site === '' ) {
-				if ( ! get_blog_details( (int) $source_site_id ) ) {
+				// get_blog_details() answers false after a failed lookup too (and caches it): one confirmed read of the row decides.
+				$site_row = get_blog_details( (int) $source_site_id ) ? [ [] ] : self::blog_row( (int) $source_site_id );
+
+				if ( null === $site_row || [] === $site_row ) {
 					wp_delete_file( $tmp );
-					\WP_CLI::warning( "Site {$source_site_id} doesn't exist on this network; skipping. To restore it into another site, run the import on that site with --site={$source_site_id}." );
+					\WP_CLI::warning(
+						null === $site_row
+							? sprintf( 'Site %d: could not confirm that the site exists; skipping. Run the import again.', (int) $source_site_id )
+							: "Site {$source_site_id} doesn't exist on this network; skipping. To restore it into another site, run the import on that site with --site={$source_site_id}."
+					);
 					++$total_errors;
 					continue;
 				}
@@ -2575,16 +2677,36 @@ final class PerfLocaleCommand {
 			// comparison); --force overrides for a domain-migrated network. No address is not checked; an unreadable one mismatches.
 			$slice_url = $slice_env['site_url'] ?? null;
 			$has_url   = isset( $slice_env['site_url'] ) && '' !== $slice_env['site_url'];
-			$verdict   = \PerfLocale\Admin\DataImporter::bundle_matches_this_site( $slice_url );
+
+			// An unread target address is never a mismatch: the slice is skipped as failed, to run again.
+			try {
+				$verdict = \PerfLocale\Admin\DataImporter::bundle_matches_this_site( $slice_url );
+			} catch ( \RuntimeException $e ) {
+				\WP_CLI::warning( "Site {$source_site_id}: this site's address could not be read; skipping. Run the import again." );
+
+				if ( $switched ) {
+					restore_current_blog();
+				}
+
+				wp_delete_file( $tmp );
+				++$total_errors;
+				continue;
+			}
 
 			if ( ! $forced && ( false === $verdict || ( $has_url && null === $verdict ) ) ) {
 				// The slice address as the file recorded it; the target as the comparison reads it (the raw `home` option).
+				try {
+					$target = \PerfLocale\Admin\DataExporter::site_address();
+				} catch ( \RuntimeException $e ) {
+					$target = '(unread)';
+				}
+
 				\WP_CLI::warning(
 					sprintf(
 						'Site %1$s: export site_url (%2$s) does not match target (%3$s); skipping. Pass --force if the blog IDs are correct (e.g. after a domain migration).',
 						$source_site_id,
 						is_string( $slice_url ) ? $slice_url : '(none)',
-						\PerfLocale\Admin\DataExporter::site_address()
+						$target
 					)
 				);
 
@@ -3571,7 +3693,7 @@ final class PerfLocaleCommand {
 
 		try {
 			$report = $check->run( $fix && ! $sqlite_pending );
-			$slugs  = [] === $report['replaced'] ? [] : $check->language_slugs();
+			$slugs  = [] === $report['replaced'] && [] === $report['blocked'] ? [] : $check->language_slugs();
 		} catch ( \RuntimeException $e ) {
 			$done = $check->committed();
 
@@ -3639,7 +3761,7 @@ final class PerfLocaleCommand {
 			$unfixable += $kept;
 		}
 
-		$needy = $report['missing'] + $report['not_string'] + $report['shared'];
+		$needy = $report['missing'] + $report['not_string'] + $report['shared'] + $report['foreign_link'];
 
 		if ( 0 === $needy ) {
 			\WP_CLI::log( ' Strings without their own translation group: 0 ✓' );
@@ -3649,7 +3771,7 @@ final class PerfLocaleCommand {
 
 		$issues += $needy;
 
-		\WP_CLI::warning( sprintf( ' Strings without their own translation group: %1$d (group missing: %2$d, not a string group: %3$d, shared: %4$d)', $needy, $report['missing'], $report['not_string'], $report['shared'] ) );
+		\WP_CLI::warning( sprintf( ' Strings without their own translation group: %1$d (group missing: %2$d, not a string group: %3$d, shared: %4$d, holds another item\'s link: %5$d)', $needy, $report['missing'], $report['not_string'], $report['shared'], $report['foreign_link'] ) );
 		\WP_CLI::log( '   String ids: ' . implode( ', ', $report['sample'] ) . ( $needy > count( $report['sample'] ) ? sprintf( ' and %d more', $needy - count( $report['sample'] ) ) : '' ) . '.' );
 
 		if ( ! $fix ) {
@@ -3665,10 +3787,23 @@ final class PerfLocaleCommand {
 
 		\WP_CLI::log( sprintf( ' Fixed: gave %1$d string(s) their own translation group (%2$d link(s) moved, %3$d link(s) added).', $report['fixed'], $report['moved'], $report['linked'] ) );
 
-		if ( $report['failed'] > 0 ) {
-			\WP_CLI::log( sprintf( '   %d string(s) could not be changed (a database error; each was rolled back). Run the check again.', $report['failed'] ) );
-			$unfixable += $report['failed'];
+		$blocked = count( array_unique( array_column( $report['blocked'], 'string' ) ) );
+
+		foreach ( array_slice( $report['blocked'], 0, 20 ) as $b ) {
+			\WP_CLI::log( sprintf( '   String #%1$d was not changed: string #%2$d would lose its %3$s translation, because its own link for that language is in group #%4$d.', $b['string'], $b['member'], $slugs[ $b['language'] ] ?? '#' . $b['language'], $b['link_group'] ) );
 		}
+
+		if ( null !== $report['engine'] ) {
+			\WP_CLI::log( '   Fixing stopped: ' . $report['engine'] );
+		}
+
+		$db_failed = $report['failed'] - $blocked - ( null === $report['engine'] ? 0 : 1 );
+
+		if ( $db_failed > 0 ) {
+			\WP_CLI::log( sprintf( '   %d string(s) could not be changed (a database error; each was rolled back). Run the check again.', $db_failed ) );
+		}
+
+		$unfixable += null === $report['engine'] ? $report['failed'] : $needy - $report['fixed'];
 
 		return $report['moved'] + $report['linked'] > 0;
 	}
@@ -5608,5 +5743,23 @@ final class PerfLocaleCommand {
 	 */
 	public function review( array $args, array $assoc_args ): void {
 		( new ResyncCommand( $this->print_rows( ... ) ) )->review( $args, $assoc_args );
+	}
+
+	/**
+	 * The blogs row of one site, read past every cache: [] when absent, null when the read did not run as sent.
+	 *
+	 * @param int $blog_id Site id.
+	 * @return list<array<string, mixed>>|null
+	 */
+	private static function blog_row( int $blog_id ): ?array {
+		global $wpdb;
+
+		if ( ! $wpdb instanceof \wpdb ) {
+			return null;
+		}
+
+		$sql = $wpdb->prepare( 'SELECT blog_id FROM %i WHERE blog_id = %d', $wpdb->blogs, $blog_id );
+
+		return \PerfLocale\Database\Readback::select( $wpdb, is_string( $sql ) ? $sql : null );
 	}
 }

@@ -28,6 +28,7 @@ final class Composition {
 	 * @param array<int, string>             $units   The text of every unit of the output, in document order.
 	 * @param array<int, string|null>        $origins The source block path key each output block came from, per block.
 	 * @param array<string, int>             $counts  Unit counts: reused, same_as_source, fuzzy, changed, new, removed_in_translation, left_source, machine_translated.
+	 * @param array<string, BlockNode>       $carried The translation block a source block carried T-only text from, by source path key.
 	 * @phpstan-param list<array{int, string}> $blocks
 	 * @phpstan-param list<string> $units
 	 * @phpstan-param list<string|null> $origins
@@ -38,7 +39,8 @@ final class Composition {
 		public readonly array $blocks,
 		public readonly array $units,
 		public readonly array $origins,
-		public readonly array $counts
+		public readonly array $counts,
+		public readonly array $carried = []
 	) {}
 
 	/**

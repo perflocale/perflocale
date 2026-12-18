@@ -254,6 +254,23 @@ final class DataExporter {
 	private const REDACT_MAX_DEPTH = 8;
 
 	/**
+	 * Next step after a refused job file: the direct download streams only when the export is not sent to the background.
+	 *
+	 * @internal
+	 */
+	public const REFUSED_NEXT_STEP = 'Use Export under PerfLocale → Settings → Export & Import while Background Processing is not set to Always (a direct download), or run wp perflocale export <file> to a folder you choose.';
+
+	/**
+	 * Next step after a refused network-export file: no other path writes the network envelope.
+	 *
+	 * @internal
+	 */
+	public const REFUSED_NEXT_STEP_NETWORK = 'Choose a folder on a disk that keeps file permissions, then run network-export again.';
+
+	/** owner_only_file()'s refusal when umask() is disabled; it names its own next step. */
+	private const NO_UMASK = 'PHP\'s umask() is disabled, so no file can be made that only this account can read. Remove umask from PHP\'s disable_functions.';
+
+	/**
 	 * Temp files write_to_file() created but has not published, by absolute path (so no per-blog state).
 	 *
 	 * The shutdown sweep removes them after a fatal, which would leave a partial export in web-served uploads.
@@ -268,6 +285,35 @@ final class DataExporter {
 	 * @var bool
 	 */
 	private static bool $shutdown_registered = false;
+
+	/**
+	 * Why the last owner_only_file() call refused, for the caller's message; '' when it did not refuse.
+	 *
+	 * @var string
+	 */
+	private static string $refusal = '';
+
+	/**
+	 * Mode of the last file owner_only_file() kept with $shared_ok although it is not owner-only; null when none, -1
+	 * when fstat() failed.
+	 *
+	 * @var int|null
+	 */
+	private static ?int $shared_mode = null;
+
+	/**
+	 * Blog whose state begin_site() refreshed for this export; 0 before it ran.
+	 *
+	 * @var int
+	 */
+	private int $site = 0;
+
+	/**
+	 * Blog whose autoload list begin_options() refreshed; 0 before it ran.
+	 *
+	 * @var int
+	 */
+	private int $options_site = 0;
 
 	/**
 	 * Rows per table that the last estimate_bytes() counted.
@@ -298,6 +344,21 @@ final class DataExporter {
 	private array $legacy_counts = [];
 
 	/**
+	 * The exception legacy_unique() threw: write_checked() retries on this very object only, never on a class or code.
+	 *
+	 * @var \RuntimeException|null
+	 */
+	private ?\RuntimeException $twin_refusal = null;
+
+	/**
+	 * Set when legacy_unique() refused format 1: write_checked() rewrites the handle once in format 2.
+	 *
+	 * @since 1.0.8.2
+	 * @var bool
+	 */
+	private bool $legacy_twin = false;
+
+	/**
 	 * Export selected sections as an HTTP JSON download, then exit; CLI and code callers use write_to_file().
 	 *
 	 * @param array<int, string>      $sections Section keys to export. Empty, with no group either, = all.
@@ -305,47 +366,253 @@ final class DataExporter {
 	 *                                          keys), or null for every group when the sections include
 	 *                                          Add-on data.
 	 * @return void Dies after sending the file.
-	 * @throws \Throwable Any non-RuntimeException, so a bug is not disguised as an aborted-export envelope.
+	 * @throws \Throwable Any non-RuntimeException, so a bug is not disguised as a refused export.
 	 */
 	public function download( array $sections = [], ?array $groups = null ): void {
+		$this->send_download( $sections, $groups );
+		exit;
+	}
+
+	/**
+	 * Write the whole export to an owner-only handle, then send it: a refused export sends no header and no byte.
+	 *
+	 * @param array<int, string>      $sections Section keys, as download().
+	 * @param array<int, string>|null $groups   Group parts, as download().
+	 * @return void
+	 * @throws \Throwable Any non-RuntimeException (write_checked()).
+	 */
+	private function send_download( array $sections, ?array $groups ): void {
 		[ $sections, $groups ] = $this->normalize_sections( $sections, $groups );
-		$filename = 'perflocale-export-' . gmdate( 'Y-m-d-His' ) . '.json';
 
-		header( 'Content-Type: application/json; charset=utf-8' );
-		header( 'Content-Disposition: attachment; filename="' . $filename . '"' );
-		nocache_headers();
+		$named = '';
 
-		// phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fopen -- Streaming to php://output requires direct PHP file functions.
-		$out = fopen( 'php://output', 'w' );
+		try {
+			$this->begin_site();
 
-		if ( ! $out ) {
+			// PHP's tmpfile() first; else never a folder PerfLocale did not harden (WP_TEMP_DIR may be web-served).
+			$handle = self::owner_only_file();
+
+			if ( false === $handle ) {
+				$dir = self::exports_dir();
+
+				if ( '' !== $dir ) {
+					[ $handle, $named ] = self::private_export_file( $dir );
+				}
+			}
+		} catch ( \RuntimeException $e ) {
+			// phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log
+			error_log( 'PerfLocale DataExporter: ' . $e->getMessage() );
+			$handle = false;
+		}
+
+		if ( false === $handle ) {
+			// phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log
+			error_log( 'PerfLocale DataExporter: no owner-only file could be made to stage the download.' );
 			wp_die( esc_html__( 'Failed to create export stream.', 'perflocale' ) );
 		}
 
 		try {
-			$this->write_to( $out, $sections, $groups );
-		} catch ( \Throwable $e ) {
-			// Body already sent: end without the closing brace, so a partial dump is not valid JSON and the importer refuses it.
-			// Caught because admin_init would white-screen; the route is admin-only, so naming the DB error is safe.
-			// Only export_table()'s RuntimeException is expected: re-raise anything else before the abort marker.
-			if ( ! $e instanceof \RuntimeException ) {
-				// phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fclose -- Streaming to php://output requires direct PHP file functions.
-				fclose( $out );
-				throw $e;
+			// The refusal and its read are in the error log (write_checked()); the admin screen shows the existing message.
+			if ( false === $this->write_checked( $handle, $sections, $groups ) ) {
+				wp_die( esc_html__( 'Failed to create export stream.', 'perflocale' ) );
 			}
 
-			// phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fwrite -- Streaming to php://output requires direct PHP file functions.
-			fwrite( $out, "\n" . '"__perflocale_export_aborted": ' . wp_json_encode( $e->getMessage() ) );
-			// phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fclose -- Streaming to php://output requires direct PHP file functions.
-			fclose( $out );
-			// phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log
-			error_log( 'PerfLocale DataExporter: streamed export aborted - ' . $e->getMessage() );
-			exit;
+			if ( ! rewind( $handle ) ) {
+				// phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log
+				error_log( 'PerfLocale DataExporter: the staged download could not be read back.' );
+				wp_die( esc_html__( 'Failed to create export stream.', 'perflocale' ) );
+			}
+
+			header( 'Content-Type: application/json; charset=utf-8' );
+			header( 'Content-Disposition: attachment; filename="perflocale-export-' . gmdate( 'Y-m-d-His' ) . '.json"' );
+			nocache_headers();
+
+			// The same handle, never reopened by path.
+			fpassthru( $handle );
+		} finally {
+			// phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fclose -- Paired with tmpfile() / fopen().
+			fclose( $handle );
+
+			if ( '' !== $named ) {
+				self::discard_temp_file( $named );
+			}
+		}
+	}
+
+	/**
+	 * A new owner-only file in $dir with a random name (the download's fallback).
+	 *
+	 * @param string $dir Existing folder, no trailing slash.
+	 * @return array{0: resource|false, 1: string} Its read-write handle and path; false and '' when none could be made.
+	 */
+	private static function private_export_file( string $dir ): array {
+		// The random name is the secret, as DataExportJob's: uploads is web-served where .htaccess is not honoured.
+		$path   = $dir . '/perflocale-export-' . bin2hex( random_bytes( 16 ) ) . '.json';
+		$handle = self::owner_only_file( $path );
+
+		return false === $handle ? [ false, '' ] : [ $handle, $path ];
+	}
+
+	/**
+	 * The one place an export handle is made: owner-only, proven on its handle before its first byte; a named file is
+	 * tracked until unlinked or published.
+	 *
+	 * @internal Also network-export's (its outer file) and `wp perflocale export`'s.
+	 *
+	 * @param string|null $path      New file; an existing node is never opened ('x'). Null: PHP's tmpfile().
+	 * @param bool        $shared_ok Keep a named file others can read (shared_mode() says so); only for a folder the
+	 *                               operator named.
+	 * @return resource|false Read-write handle; false when none was made or it was refused (logged).
+	 */
+	public static function owner_only_file( ?string $path = null, bool $shared_ok = false ) {
+		self::$refusal     = '';
+		self::$shared_mode = null;
+
+		if ( null === $path ) {
+			// PHP 8 removes a disabled function, so it is asked for first; PHP removes the file at fclose() or shutdown.
+			// phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged -- No usable temp dir: the caller tries the exports folder.
+			$handle = function_exists( 'tmpfile' ) ? @tmpfile() : false;
+		} else {
+			if ( self::no_umask() ) {
+				self::$refusal = self::NO_UMASK;
+
+				return false;
+			}
+
+			// umask(), not chmod(): no other account can open it even before its first byte; restored also after a throw.
+			$umask = umask( 0077 );
+
+			try {
+				// phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fopen, WordPress.PHP.NoSilencedErrors.Discouraged -- A kept read-write handle; the result is checked.
+				$handle = @fopen( $path, 'x+b' );
+			} finally {
+				umask( $umask );
+			}
+
+			if ( false !== $handle ) {
+				self::track_temp_file( $path );
+			}
 		}
 
-		// phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fclose -- Streaming to php://output requires direct PHP file functions.
-		fclose( $out );
-		exit;
+		if ( false === $handle ) {
+			return false;
+		}
+
+		$stat = fstat( $handle );
+
+		if ( self::owner_only( $stat ) ) {
+			return $handle;
+		}
+
+		$mode = is_array( $stat ) ? $stat['mode'] & 07777 : 0;
+
+		if ( $shared_ok && null !== $path ) {
+			self::$shared_mode = is_array( $stat ) ? $mode : -1;
+
+			return $handle;
+		}
+
+		// A default ACL or a fixed-mode mount gave the file to others; an account that opened it would read every byte.
+		// phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fclose -- Paired with fopen() / tmpfile().
+		fclose( $handle );
+
+		if ( null !== $path ) {
+			self::discard_temp_file( $path );
+		}
+
+		// No folder in the shared text: the job's stored error reaches supervisors and REST; the log names it.
+		self::$refusal = sprintf( 'New files in this export\'s folder can be read by other accounts (mode %o). Either the folder has a default ACL, or its disk sets one mode for every file (for example a CIFS, WSL or Docker Desktop mount).', $mode );
+		// phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log
+		error_log( 'PerfLocale DataExporter: no export file was made in ' . ( null === $path ? sys_get_temp_dir() : dirname( $path ) ) . '. ' . self::$refusal );
+
+		return false;
+	}
+
+	/**
+	 * Mode of the file the last owner_only_file() call kept although it is not owner-only; null when none, -1 when
+	 * fstat() failed.
+	 *
+	 * @internal For `wp perflocale export`'s warning.
+	 *
+	 * @return int|null
+	 */
+	public static function shared_mode(): ?int {
+		return self::$shared_mode;
+	}
+
+	/**
+	 * Why the last owner_only_file() call refused (plain text, names no folder); '' when it did not.
+	 *
+	 * @internal For DataExportJob's and network-export's messages.
+	 *
+	 * @param string $next_step Added only when the folder or its disk is the cause (not a disabled umask()).
+	 * @return string
+	 */
+	public static function refusal( string $next_step = '' ): string {
+		if ( '' === self::$refusal || self::NO_UMASK === self::$refusal || '' === $next_step ) {
+			return self::$refusal;
+		}
+
+		return self::$refusal . ' ' . $next_step;
+	}
+
+	/**
+	 * Whether umask() is missing (disabled): then no named file can be made owner-only, and core's wp_mkdir_p() would fatal.
+	 *
+	 * @return bool
+	 */
+	private static function no_umask(): bool {
+		if ( function_exists( 'umask' ) ) {
+			return false;
+		}
+
+		// phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log
+		error_log( 'PerfLocale DataExporter: umask() is disabled; no export file can be made that only this account reads. Remove umask from PHP\'s disable_functions.' );
+
+		return true;
+	}
+
+	/**
+	 * The hardened exports folder, made when missing; '' when it cannot be (or umask() is missing: asked first).
+	 *
+	 * @internal Also DataExportJob's.
+	 *
+	 * @return string
+	 * @throws \RuntimeException When the uploads path option could not be read.
+	 */
+	public static function exports_dir(): string {
+		if ( self::no_umask() ) {
+			return '';
+		}
+
+		$base = self::uploads_basedir();
+		$dir  = '' === $base ? '' : trailingslashit( $base ) . 'perflocale/exports';
+
+		if ( '' === $dir || ! ( is_dir( $dir ) || wp_mkdir_p( $dir ) ) ) {
+			return '';
+		}
+
+		\PerfLocale\Util\Uploads::harden_directory( $dir );
+
+		return $dir;
+	}
+
+	/**
+	 * Whether fstat() shows a regular file only its owner can read and write (with an ACL, the group bits are its mask).
+	 *
+	 * On Windows PHP reports 0666 for every file (no modes; NTFS ACLs as for core's files): a regular file is enough.
+	 *
+	 * @internal Also `wp perflocale export`'s.
+	 *
+	 * @param array<int|string, mixed>|false $stat fstat()'s answer.
+	 * @param string                         $os   PHP_OS_FAMILY.
+	 * @return bool
+	 */
+	public static function owner_only( array|false $stat, string $os = PHP_OS_FAMILY ): bool {
+		$mode = is_array( $stat ) ? ( $stat['mode'] ?? null ) : null;
+
+		// The owner can read and write it (it is reopened); no one else can do anything.
+		return is_int( $mode ) && 0100000 === ( $mode & 0170000 ) && ( 'Windows' === $os || 0600 === ( $mode & 0677 ) );
 	}
 
 	/**
@@ -359,81 +626,55 @@ final class DataExporter {
 	 * @param array<int, string>|null $groups   Add-on group parts to export (DataRegistry::addon_groups()
 	 *                                          keys), or null for every group when the sections include
 	 *                                          Add-on data.
+	 * @param bool                    $shared_ok Keep a file others can read (owner_only_file()); only for a folder the
+	 *                                           operator named.
 	 * @return int|false Bytes written, or false on failure.
 	 * @throws \Throwable Any non-RuntimeException; also random_bytes() when the CSPRNG is unavailable.
 	 */
-	public function write_to_file( string $path, array $sections = [], ?array $groups = null ) {
+	public function write_to_file( string $path, array $sections = [], ?array $groups = null, bool $shared_ok = false ) {
 		[ $sections, $groups ] = $this->normalize_sections( $sections, $groups );
+		$tmp                   = '';
 
-		// Sibling temp, so rename() never crosses devices; both halves stay native to share a UID.
-		// 'xb' (O_EXCL) never opens an existing node, so no symlink is followed; rename() replaces a symlink at $path.
-		$tmp = $path . '.' . bin2hex( random_bytes( 6 ) ) . '.tmp';
+		try {
+			$this->begin_site();
+		} catch ( \RuntimeException $e ) {
+			// phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log
+			error_log( 'PerfLocale DataExporter: ' . $e->getMessage() );
 
-		// phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fopen -- Streaming to disk; WP_Filesystem has no streaming API.
-		$out = fopen( $tmp, 'xb' );
-
-		if ( ! $out ) {
 			return false;
 		}
 
-		self::track_temp_file( $tmp );
+		// Sibling temp, so rename() never crosses devices; both halves stay native to share a UID.
+		// 'x' (O_EXCL) never opens an existing node, so no symlink is followed; rename() replaces a symlink at $path.
+		$tmp = $path . '.' . bin2hex( random_bytes( 6 ) ) . '.tmp';
+
+		$out = self::owner_only_file( $tmp, $shared_ok );
+
+		if ( false === $out ) {
+			return false;
+		}
 
 		try {
-			$this->write_to( $out, $sections, $groups );
+			$size = $this->write_checked( $out, $sections, $groups );
 		} catch ( \Throwable $e ) {
-			// Nothing was published, so only the temp goes; the DB error is logged because the job's message names only the path.
 			// phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fclose -- Streaming to disk requires direct PHP file functions.
 			fclose( $out );
 			self::discard_temp_file( $tmp );
-			// phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log
-			error_log( 'PerfLocale DataExporter: export aborted before publication - ' . $e->getMessage() );
 
-			// Only export_table()'s RuntimeException becomes `false`; any other error (a hooked third party) must stay loud.
-			if ( ! $e instanceof \RuntimeException ) {
-				throw $e;
-			}
-
-			return false;
+			throw $e;
 		}
 
-		// Flush before fclose(): a full disk surfaces only at flush, not from each fwrite().
-		// phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fflush -- Streaming to disk requires direct PHP file functions.
-		$flushed = fflush( $out );
-		$stat    = fstat( $out );
 		// phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fclose -- Streaming to disk requires direct PHP file functions.
 		$closed = fclose( $out );
 
-		if ( $flushed === false || $closed === false ) {
-			// phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log
-			error_log( 'PerfLocale DataExporter: flush/close failed on ' . $path . ' - disk full or quota exhausted?' );
-			self::discard_temp_file( $tmp );
-			return false;
-		}
-
-		// A valid export ends with `}`: a truncated file is dropped, never handed back.
-		$size = isset( $stat['size'] ) ? (int) $stat['size'] : 0;
-		if ( $size < 2 ) {
-			self::discard_temp_file( $tmp );
-			return false;
-		}
-
-		// phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fopen, WordPress.PHP.NoSilencedErrors.Discouraged -- Streaming validation needs fopen; @ suppresses the open-failure warning that the truthiness check on the next line handles.
-		$fh = @fopen( $tmp, 'r' );
-		if ( $fh ) {
-			// The last 16 bytes: only whitespace may follow the closing brace (write_to() ends with "}\n").
-			$tail_len = min( 16, $size );
-			fseek( $fh, max( 0, $size - $tail_len ) );
-			// phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fread -- Reading the closing bytes of a file we just wrote; WP_Filesystem reads the whole file which would defeat the streaming-validation purpose.
-			$tail = fread( $fh, $tail_len );
-			fclose( $fh ); // phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fclose -- Paired with the fopen above.
-
-			$trimmed = is_string( $tail ) ? rtrim( $tail ) : '';
-
-			if ( $trimmed === '' || substr( $trimmed, -1 ) !== '}' ) {
-				error_log( 'PerfLocale DataExporter: produced truncated JSON (tail: ' . var_export( $tail, true ) . ') - dropping the temp for ' . $path ); // phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log, WordPress.PHP.DevelopmentFunctions.error_log_var_export
-				self::discard_temp_file( $tmp );
-				return false;
+		if ( false === $size || false === $closed ) {
+			if ( false !== $size ) {
+				// phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log
+				error_log( 'PerfLocale DataExporter: flush/close failed on ' . $path . ' - disk full or quota exhausted?' );
 			}
+
+			self::discard_temp_file( $tmp );
+			return false;
 		}
 
 		// Native rename() is atomic on one filesystem, so a reader never sees a partial export.
@@ -447,6 +688,170 @@ final class DataExporter {
 		}
 
 		unset( self::$pending_temp_files[ $tmp ] );
+
+		return $size;
+	}
+
+	/**
+	 * Refresh what a blog switch may have loaded unchecked (autoload list, roles, the current user's caps) before any
+	 * decision about this blog: destination or capability. Once per blog per instance.
+	 *
+	 * @internal Also network-export's and DataExportJob's.
+	 *
+	 * @return void
+	 * @throws \RuntimeException When the autoload list or the role map could not be read.
+	 */
+	public function begin_site(): void {
+		global $wp_user_roles;
+
+		$blog = get_current_blog_id();
+
+		if ( $blog === $this->site ) {
+			return;
+		}
+
+		$this->begin_options();
+		$db = Typed::wpdb();
+
+		// Core's switch read the roles and the user's caps unchecked (wp_switch_roles_and_user()); read them again.
+		if ( is_multisite() && empty( $wp_user_roles ) ) {
+			$map = \PerfLocale\Database\OptionRead::role_map();
+
+			if ( null === $map ) {
+				ExportItems::read_failed( 'the user roles' );
+			}
+
+			// Core cached what its unchecked read answered (a value or "absent"): drop both so for_site() reads the row.
+			$key = $db->get_blog_prefix( $blog ) . 'user_roles';
+			wp_cache_delete( $key, 'options' );
+			\PerfLocale\Database\NotOptions::unlist( [ $key ] );
+
+			$db->flush();
+			wp_roles()->for_site( $blog );
+			$user = wp_get_current_user();
+
+			if ( $user->ID > 0 ) {
+				$user->for_site( $blog );
+			}
+
+			// Narrow only: other plugins' role filters may change the map.
+			if ( [] !== $map && empty( wp_roles()->roles ) ) {
+				ExportItems::read_failed( 'the user roles' );
+			}
+		}
+
+		$this->site = $blog;
+	}
+
+	/**
+	 * Refresh the autoload list a blog switch may have loaded unchecked; begin_site()'s first step. Once per blog.
+	 *
+	 * @internal Also network-export's: its skip decision needs only this list, so a skipped site's roles are never read.
+	 *
+	 * @return void
+	 * @throws \RuntimeException When the autoload list could not be read.
+	 */
+	public function begin_options(): void {
+		$blog = get_current_blog_id();
+
+		if ( $blog === $this->options_site ) {
+			return;
+		}
+
+		wp_cache_delete( 'alloptions', 'options' );
+		Typed::wpdb()->flush();
+
+		// Every site autoloads rows (siteurl, home): an empty list is a load that did not run.
+		if ( [] === wp_load_alloptions() ) {
+			ExportItems::read_failed( 'the autoloaded options' );
+		}
+
+		$this->options_site = $blog;
+	}
+
+	/**
+	 * This blog's uploads base folder, computed afresh (core caches it per blog) without making a folder; '' on error.
+	 *
+	 * @internal Also DataExportJob's.
+	 *
+	 * @return string
+	 * @throws \RuntimeException When the uploads path option could not be read.
+	 */
+	public static function uploads_basedir(): string {
+		$stored = ExportItems::option( 'upload_path', '' );
+		// No folder is made (core's wp_mkdir_p() calls umask()), and the per-blog static cache is recomputed.
+		$up = wp_upload_dir( null, false, true );
+
+		// Core's own read of the option must be the checked one.
+		if ( get_option( 'upload_path', '' ) !== $stored ) {
+			ExportItems::read_failed( 'option upload_path' );
+		}
+
+		return empty( $up['error'] ) ? (string) $up['basedir'] : '';
+	}
+
+	/**
+	 * Write the export to a read-write handle and check it on that handle: flushed, at least 2 bytes, ends with `}`.
+	 *
+	 * @param resource                $out      Empty read-write handle.
+	 * @param array<int, string>      $sections Normalized section keys.
+	 * @param array<int, string>|null $groups   Normalized group parts.
+	 * @return int|false Bytes written, or false when the export was refused or is not whole (logged).
+	 * @throws \Throwable Any non-RuntimeException, so a bug is not disguised as a refused export.
+	 * @throws \LogicException When begin_site() did not run on this blog.
+	 */
+	private function write_checked( $out, array $sections, ?array $groups ) {
+		if ( get_current_blog_id() !== $this->site ) {
+			throw new \LogicException( 'PerfLocale DataExporter: begin_site() must run on this blog before the export is written.' );
+		}
+
+		$this->legacy_twin = false;
+
+		for ( $attempt = 0; ; ++$attempt ) {
+			try {
+				$this->write_to( $out, $sections, $groups );
+				break;
+			} catch ( \Throwable $e ) {
+				// A twin legacy_collision() missed: the same handle emptied and written once more in format 2 (idempotent).
+				if ( 0 === $attempt && $e === $this->twin_refusal && ftruncate( $out, 0 ) && rewind( $out ) ) {
+					$this->legacy_twin = true;
+					continue;
+				}
+
+				// The DB error is logged because the job's message names only the path.
+				// phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log
+				error_log( 'PerfLocale DataExporter: export aborted before publication - ' . $e->getMessage() );
+
+				// Only export_table()'s RuntimeException becomes `false`; any other error (a hooked third party) must stay loud.
+				if ( ! $e instanceof \RuntimeException ) {
+					throw $e;
+				}
+
+				return false;
+			}
+		}
+
+		// A full disk surfaces only at flush, not from each fwrite().
+		// phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fflush -- Streaming to disk requires direct PHP file functions.
+		if ( false === fflush( $out ) ) {
+			// phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log
+			error_log( 'PerfLocale DataExporter: flush failed - disk full or quota exhausted?' );
+			return false;
+		}
+
+		$stat = fstat( $out );
+		$size = isset( $stat['size'] ) ? (int) $stat['size'] : 0;
+
+		// The last 16 bytes: only whitespace may follow the closing brace (write_to() ends with "}\n").
+		$tail_len = min( 16, max( 2, $size ) );
+		// phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fread -- The closing bytes of the handle just written.
+		$tail    = $size >= 2 && 0 === fseek( $out, $size - $tail_len ) ? fread( $out, $tail_len ) : false;
+		$trimmed = is_string( $tail ) ? rtrim( $tail ) : '';
+
+		if ( '' === $trimmed || ! str_ends_with( $trimmed, '}' ) ) {
+			error_log( 'PerfLocale DataExporter: produced truncated JSON (tail: ' . var_export( $tail, true ) . ') - dropping it.' ); // phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log, WordPress.PHP.DevelopmentFunctions.error_log_var_export
+			return false;
+		}
 
 		return $size;
 	}
@@ -469,14 +874,18 @@ final class DataExporter {
 	}
 
 	/**
-	 * Delete an unpublished temp file and forget it.
+	 * Delete an unpublished temp file and forget it once it is gone.
 	 *
 	 * @param string $tmp Absolute path to the temp file.
 	 * @return void
 	 */
 	private static function discard_temp_file( string $tmp ): void {
-		unset( self::$pending_temp_files[ $tmp ] );
-		wp_delete_file( $tmp );
+		// Forgotten only on a proven delete: file_exists() is also false when the folder cannot be searched.
+		// Not wp_delete_file(): a filter can cancel it and older cores return nothing.
+		// phpcs:ignore WordPress.WP.AlternativeFunctions.unlink_unlink, WordPress.PHP.NoSilencedErrors.Discouraged -- PerfLocale's own temp file; the result is the proof.
+		if ( @unlink( $tmp ) ) {
+			unset( self::$pending_temp_files[ $tmp ] );
+		}
 	}
 
 	/**
@@ -488,11 +897,7 @@ final class DataExporter {
 	 */
 	public static function sweep_pending_temp_files(): void {
 		foreach ( array_keys( self::$pending_temp_files ) as $tmp ) {
-			unset( self::$pending_temp_files[ $tmp ] );
-
-			if ( file_exists( $tmp ) ) {
-				wp_delete_file( $tmp );
-			}
+			self::discard_temp_file( $tmp );
 		}
 	}
 
@@ -624,6 +1029,8 @@ final class DataExporter {
 	public static function setting_labels(): array {
 		return [
 			'language_domains'         => __( 'Per-language domain', 'perflocale' ),
+			'mt_microsoft_region'      => __( 'Microsoft Region', 'perflocale' ),
+			'mt_microsoft_endpoint'    => __( 'Microsoft Endpoint', 'perflocale' ),
 			'mt_libre_url'             => __( 'LibreTranslate URL', 'perflocale' ),
 			'mt_agency_url'            => __( 'Agency Endpoint URL', 'perflocale' ),
 			'mt_agency_batch'          => __( 'My endpoint accepts batches', 'perflocale' ),
@@ -787,28 +1194,42 @@ final class DataExporter {
 	 *
 	 * Other roles' caps are filtered to `perflocale_*`, so no unrelated plugin's capabilities leak into the export.
 	 *
+	 * The stored row, never a cache: core reads it unchecked on every blog switch.
+	 *
 	 * @return array{caps_version:int, translator:array<string,bool>, role_grants:array<string, array<string,bool>>}
+	 * @throws \RuntimeException When an option could not be read.
 	 */
 	public static function snapshot_roles(): array {
-		$translator_caps = [];
-		$translator      = get_role( TranslatorRole::ROLE_SLUG );
+		global $wp_user_roles;
 
-		if ( $translator instanceof \WP_Role ) {
-			foreach ( (array) $translator->capabilities as $cap => $grant ) {
-				$translator_caps[ (string) $cap ] = (bool) $grant;
-			}
+		$roles = empty( $wp_user_roles ) ? \PerfLocale\Database\OptionRead::role_map() : $wp_user_roles;
+
+		if ( null === $roles ) {
+			ExportItems::read_failed( 'the user roles' );
+		}
+
+		$caps = static function ( string $slug ) use ( $roles ): ?array {
+			$role = is_array( $roles ) ? ( $roles[ $slug ] ?? null ) : null;
+
+			return is_array( $role ) && is_array( $role['capabilities'] ?? null ) ? $role['capabilities'] : null;
+		};
+
+		$translator_caps = [];
+
+		foreach ( $caps( TranslatorRole::ROLE_SLUG ) ?? [] as $cap => $grant ) {
+			$translator_caps[ (string) $cap ] = (bool) $grant;
 		}
 
 		$role_grants = [];
 		foreach ( self::grant_roles() as $role_slug ) {
-			$role = get_role( $role_slug );
+			$role = $caps( $role_slug );
 
-			if ( ! $role instanceof \WP_Role ) {
+			if ( null === $role ) {
 				continue;
 			}
 
 			$grants = [];
-			foreach ( (array) $role->capabilities as $cap => $grant ) {
+			foreach ( $role as $cap => $grant ) {
 				if ( str_starts_with( (string) $cap, 'perflocale_' ) ) {
 					$grants[ (string) $cap ] = (bool) $grant;
 				}
@@ -820,7 +1241,7 @@ final class DataExporter {
 		}
 
 		return [
-			'caps_version' => (int) get_option( 'perflocale_caps_version', 0 ),
+			'caps_version' => \PerfLocale\Util\Scalar::int( ExportItems::option( 'perflocale_caps_version', 0 ) ),
 			'translator'   => $translator_caps,
 			'role_grants'  => $role_grants,
 		];
@@ -931,9 +1352,10 @@ final class DataExporter {
 	 * The raw `home` option, not home_url(): PerfLocale's filter can add a language path, subdomain or domain.
 	 *
 	 * @return string Untrailingslashed site address.
+	 * @throws \RuntimeException When the option could not be read.
 	 */
 	public static function site_address(): string {
-		$home = get_option( 'home' );
+		$home = ExportItems::option( 'home' );
 
 		return is_string( $home ) ? untrailingslashit( $home ) : '';
 	}
@@ -941,13 +1363,21 @@ final class DataExporter {
 	/**
 	 * Whether two strings may share 1.0.7.5's hash: the switch-over is not `done` (twins it has not counted yet), P1 kept
 	 * twin pairs, or a bar context's `d|c|t` is another bar context's or a bar-free tuple's identity (stored under it, or
-	 * under its pre-release form).
+	 * under its pre-release form). Twins it misses are found by legacy_unique() and written again (write_checked()).
 	 *
-	 * @return bool True also when a read failed.
+	 * @return bool
+	 * @throws \RuntimeException When a read did not run as sent (neither answer is known).
 	 */
 	private static function legacy_collision(): bool {
-		$wpdb  = Typed::wpdb();
-		$state = json_decode( Typed::str( get_option( \PerfLocale\Strings\StrIdentMigration::OPTION, '' ) ), true );
+		$wpdb = Typed::wpdb();
+		// The state row as its writer reads it (raw, past the caches).
+		$row = \PerfLocale\Database\OptionRead::of( \PerfLocale\Strings\StrIdentMigration::OPTION );
+
+		if ( $row->failed ) {
+			ExportItems::read_failed( 'option ' . \PerfLocale\Strings\StrIdentMigration::OPTION );
+		}
+
+		$state = json_decode( (string) $row->bytes, true );
 
 		if ( ! is_array( $state ) || 'done' !== ( $state['phase'] ?? '' ) || ! empty( $state['held_n'] ) ) {
 			return true;
@@ -958,11 +1388,7 @@ final class DataExporter {
 		$after = 0;
 
 		do {
-			$rows = self::read_rows( (string) $wpdb->prepare( 'SELECT id, domain, context, original FROM %i WHERE id > %d AND context LIKE %s ORDER BY id LIMIT 500', $table, $after, '%' . $wpdb->esc_like( '|' ) . '%' ) );
-
-			if ( null === $rows ) {
-				return true;
-			}
+			$rows = ExportItems::confirmed( $wpdb->prepare( 'SELECT id, domain, context, original FROM %i WHERE id > %d AND context LIKE %s ORDER BY id LIMIT 500', $table, $after, '%' . $wpdb->esc_like( '|' ) . '%' ), 'table "' . $table . '"' );
 
 			$probe = [];
 
@@ -988,11 +1414,7 @@ final class DataExporter {
 			}
 
 			// phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared, WordPress.DB.PreparedSQLPlaceholders -- One %s per hash.
-			$held = self::read_rows( (string) $wpdb->prepare( 'SELECT id, original_hash FROM %i WHERE original_hash IN (' . implode( ',', array_fill( 0, count( $probe ), '%s' ) ) . ')', $table, ...array_keys( $probe ) ) );
-
-			if ( null === $held ) {
-				return true;
-			}
+			$held = ExportItems::confirmed( $wpdb->prepare( 'SELECT id, original_hash FROM %i WHERE original_hash IN (' . implode( ',', array_fill( 0, count( $probe ), '%s' ) ) . ')', $table, ...array_keys( $probe ) ), 'table "' . $table . '"' );
 
 			foreach ( $held as $row ) {
 				// Only the row itself, still under its 1.0.7.5 hash, holds its own legacy hash.
@@ -1074,45 +1496,33 @@ final class DataExporter {
 			$list = '' === $data ? [] : str_split( $data, 32 );
 
 			if ( count( $list ) !== count( array_unique( $list ) ) ) {
-				throw new \RuntimeException( 'PerfLocale export: two strings share a 1.0.7.5 identity - refusing to emit a file that would lose one.' );
+				$this->twin_refusal = new \RuntimeException( 'PerfLocale export: two strings share a 1.0.7.5 identity - refusing to emit a file that would lose one.' );
+
+				throw $this->twin_refusal;
 			}
 		}
 	}
 
 	/**
-	 * A read's rows (ARRAY_A), or null when it failed.
-	 *
-	 * @param string $sql Prepared statement.
-	 * @return list<array<string, mixed>>|null
-	 */
-	private static function read_rows( string $sql ): ?array {
-		$wpdb = Typed::wpdb();
-		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.NotPrepared, PluginCheck.Security.DirectDB.UnescapedDBParameter -- Prepared by the caller.
-		$rows = $wpdb->get_results( $sql, ARRAY_A );
-
-		return is_array( $rows ) && '' === $wpdb->last_error ? Typed::rows( $rows ) : null;
-	}
-
-	/**
-	 * Shared streaming logic used by download() and write_to_file().
+	 * The export's bytes, for write_to_file() (download() sends its staged file).
 	 *
 	 * @param resource                $out      Output stream.
 	 * @param array<int, string>      $sections Normalized section keys.
 	 * @param array<int, string>|null $groups   Group parts, or null (see export_parts()).
 	 * @return void
-	 * @throws \RuntimeException When a batch read fails or a stream write is refused or short; both callers catch it.
+	 * @throws \RuntimeException When a read fails or a stream write is refused or short; write_to_file() catches it.
 	 */
 	private function write_to( $out, array $sections, ?array $groups = null ): void {
-		// phpcs:disable WordPress.WP.AlternativeFunctions.file_system_operations_fwrite -- Streaming to a JSON output stream; WP_Filesystem has no streaming API and download() targets php://output.
+		// phpcs:disable WordPress.WP.AlternativeFunctions.file_system_operations_fwrite -- Streaming to a JSON output stream; WP_Filesystem has no streaming API.
 
 		// A blog below database version 2 has no automation table: the file does not declare the section, so a
 		// Replace import of it leaves the target's automation history alone.
-		if ( ! \PerfLocale\Automation\ChangeService::available() ) {
+		if ( in_array( 'automation', $sections, true ) && \PerfLocale\Util\Scalar::int( ExportItems::option( 'perflocale_db_version', 0 ) ) < 2 ) {
 			$sections = array_values( array_diff( $sections, [ 'automation' ] ) );
 		}
 
 		// 1.0.7.5 would keep one of two strings sharing its hash: such a file is format 2, which 1.0.7.5 refuses before any write.
-		$this->format        = in_array( 'strings', self::tables_for( $sections )[0], true ) && self::legacy_collision() ? 2 : self::FORMAT_VERSION;
+		$this->format        = in_array( 'strings', self::tables_for( $sections )[0], true ) && ( $this->legacy_twin || self::legacy_collision() ) ? 2 : self::FORMAT_VERSION;
 		$this->legacy_parts  = [];
 		$this->legacy_counts = [];
 
@@ -1134,7 +1544,7 @@ final class DataExporter {
 		}
 
 		if ( in_array( 'settings', $sections, true ) ) {
-			$settings = get_option( 'perflocale_settings', [] );
+			$settings = ExportItems::option( 'perflocale_settings', [] );
 
 			if ( is_array( $settings ) ) {
 				$settings = self::without_hidden_paths( self::redact_credentials( $settings ) );
@@ -1143,7 +1553,7 @@ final class DataExporter {
 			self::write_chunk( $out, '"settings": ' . self::encode_or_fail( $settings, 'settings' ) . ',' . "\n" );
 
 			// Add-on settings travel with 'settings', redacted the same way, so a staging to prod clone keeps add-on config.
-			$addon_settings = get_option( 'perflocale_addon_settings', [] );
+			$addon_settings = ExportItems::option( 'perflocale_addon_settings', [] );
 
 			if ( is_array( $addon_settings ) ) {
 				$addon_settings = self::redact_addon_credentials( $addon_settings );
@@ -1152,7 +1562,7 @@ final class DataExporter {
 			self::write_chunk( $out, '"addon_settings": ' . self::encode_or_fail( $addon_settings, 'addon_settings' ) . ',' . "\n" );
 
 			// The disabled add-ons travel too, else a clone is "configured but disabled"; an empty list means none disabled.
-			$disabled_addons = (array) get_option( 'perflocale_disabled_addons', [] );
+			$disabled_addons = (array) ExportItems::option( 'perflocale_disabled_addons', [] );
 			self::write_chunk( $out, '"disabled_addons": ' . self::encode_or_fail( array_values( array_filter( array_map( 'strval', $disabled_addons ) ) ), 'disabled_addons' ) . ',' . "\n" );
 		}
 
@@ -1421,6 +1831,7 @@ final class DataExporter {
 	 * @param array<int, array<string, mixed>> $rows        Rows of one batch.
 	 * @param string                           $type_column The column that says whether `object_id` is a post or a term.
 	 * @return array<int, array<string, mixed>>
+	 * @throws \RuntimeException When a fingerprint read did not run (a row without one would import as unchecked).
 	 */
 	public static function with_fingerprints( array $rows, string $type_column ): array {
 		$ids = [];
@@ -1436,7 +1847,12 @@ final class DataExporter {
 		$found = [];
 
 		foreach ( $ids as $kind => $list ) {
-			$found[ $kind ] = ObjectFingerprint::for_ids( $kind, $list );
+			$unread         = '';
+			$found[ $kind ] = ObjectFingerprint::for_ids( $kind, $list, $unread );
+
+			if ( '' !== $unread ) {
+				ExportItems::read_failed( $unread );
+			}
 		}
 
 		foreach ( $rows as $i => $row ) {
@@ -1498,11 +1914,11 @@ final class DataExporter {
 
 		$wpdb = Typed::wpdb();
 
-		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.NotPrepared, PluginCheck.Security.DirectDB.UnescapedDBParameter -- Column names from the fixed list above.
-		$values = $wpdb->get_row( $wpdb->prepare( 'SELECT ' . implode( ', ', $read ) . ' FROM %i WHERE id = %d', $table, \PerfLocale\Util\Scalar::int( $row['id'] ?? 0 ) ), ARRAY_A );
+		// phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared -- Column names from the fixed list above.
+		$values = ExportItems::confirmed( $wpdb->prepare( 'SELECT ' . implode( ', ', $read ) . ' FROM %i WHERE id = %d', $table, \PerfLocale\Util\Scalar::int( $row['id'] ?? 0 ) ), 'a value of table "' . $table . '"' )[0] ?? null;
 
-		if ( '' !== (string) $wpdb->last_error || ! is_array( $values ) ) {
-			throw new \RuntimeException( esc_html( sprintf( 'PerfLocale export: reading a value of table "%1$s" failed (%2$s) - refusing to emit a partial export.', $table, '' !== (string) $wpdb->last_error ? (string) $wpdb->last_error : 'row gone' ) ) );
+		if ( null === $values ) {
+			throw new \RuntimeException( esc_html( sprintf( 'PerfLocale export: reading a value of table "%s" failed (row gone) - refusing to emit a partial export.', $table ) ) );
 		}
 
 		foreach ( $read as $column ) {
@@ -1580,8 +1996,8 @@ final class DataExporter {
 	 * @throws \RuntimeException When a batch SELECT fails, so a partial table never passes as a complete one.
 	 */
 	private function export_table( $out, string $table_name, bool $is_last, ?string $type_scope = null ): void {
-		// phpcs:disable WordPress.WP.AlternativeFunctions.file_system_operations_fwrite -- Streaming to php://output requires direct PHP file functions.
-		global $wpdb;
+		// phpcs:disable WordPress.WP.AlternativeFunctions.file_system_operations_fwrite -- Streaming to the export file requires direct PHP file functions.
+		$wpdb = Typed::wpdb();
 
 		$full_table = Schema::table( $table_name );
 
@@ -1611,61 +2027,20 @@ final class DataExporter {
 		[ $select, $select_args ] = self::select_of( $table_name, $inline );
 
 		do {
-			// phpcs:disable WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, PluginCheck.Security.DirectDB.UnescapedDBParameter
 			// Keyset, not OFFSET: OFFSET is O(n^2), and a concurrent write shifts its window so rows are skipped or duplicated.
 			if ( $has_id && $type_scope !== null ) {
 				// Owned slice of a polymorphic table: the type is bound as a value, so the scope cannot widen the query.
-				$rows = $wpdb->get_results(
-					$wpdb->prepare(
-						'SELECT * FROM %i WHERE type = %s AND id > %d ORDER BY id ASC LIMIT %d',
-						$full_table,
-						$type_scope,
-						$last_id,
-						$batch_size
-					),
-					ARRAY_A
-				);
+				$sql = $wpdb->prepare( 'SELECT * FROM %i WHERE type = %s AND id > %d ORDER BY id ASC LIMIT %d', $full_table, $type_scope, $last_id, $batch_size );
 			} elseif ( $has_id ) {
-				$rows = $wpdb->get_results(
-					// phpcs:ignore WordPress.DB.PreparedSQLPlaceholders.ReplacementsWrongNumber -- select_of()'s SQL brings its own placeholders; the array holds their values.
-					$wpdb->prepare(
-						// phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared -- select_of()'s fixed SQL.
-						'SELECT ' . $select . ' FROM %i WHERE id > %d ORDER BY id ASC LIMIT %d',
-						array_merge( $select_args, [ $full_table, $last_id, $batch_size ] )
-					),
-					ARRAY_A
-				);
+				// phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared, WordPress.DB.PreparedSQLPlaceholders.ReplacementsWrongNumber -- select_of()'s fixed SQL brings its own placeholders; the array holds their values.
+				$sql = $wpdb->prepare( 'SELECT ' . $select . ' FROM %i WHERE id > %d ORDER BY id ASC LIMIT %d', array_merge( $select_args, [ $full_table, $last_id, $batch_size ] ) );
 			} else {
-				$rows = $wpdb->get_results(
-					$wpdb->prepare(
-						'SELECT * FROM %i WHERE string_id > %d OR ( string_id = %d AND language_id > %d ) ORDER BY string_id ASC, language_id ASC LIMIT %d',
-						$full_table,
-						$last_str,
-						$last_str,
-						$last_lang,
-						$batch_size
-					),
-					ARRAY_A
-				);
+				$sql = $wpdb->prepare( 'SELECT * FROM %i WHERE string_id > %d OR ( string_id = %d AND language_id > %d ) ORDER BY string_id ASC, language_id ASC LIMIT %d', $full_table, $last_str, $last_str, $last_lang, $batch_size );
 			}
-			// phpcs:enable WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, PluginCheck.Security.DirectDB.UnescapedDBParameter
 
-			// A failed read returns [] like an empty table; a replace restore of that backup would empty the table.
-			// wpdb resets last_error before each query, so it is this SELECT's; the instanceof only narrows for PHPStan.
-			// See docs-ai/11-code-rationale.md, "DataExporter: failed batch read".
-			$db_error = $wpdb instanceof \wpdb ? (string) $wpdb->last_error : '';
-
-			if ( $db_error !== '' || ! is_array( $rows ) ) {
-				throw new \RuntimeException(
-					esc_html(
-						sprintf(
-							'PerfLocale export: reading table "%1$s" failed (%2$s) - refusing to emit a partial export.',
-							$table_name,
-							$db_error !== '' ? $db_error : 'no result set'
-						)
-					)
-				);
-			}
+			// Only rows of this very SELECT (Readback): a failed or cancelled read is not an empty table, whose
+			// Replace restore would empty it. See docs-ai/11-code-rationale.md, "DataExporter: failed batch read".
+			$rows = ExportItems::confirmed( $sql, 'table "' . $table_name . '"' );
 
 			// Rows naming a post or term by ID carry its fingerprint (ObjectFingerprint), one query per kind and batch.
 			if ( null !== $fp_column && [] !== $rows ) {
@@ -1677,11 +2052,11 @@ final class DataExporter {
 			}
 
 			foreach ( $rows as $row ) {
-				if ( 'pending_changes' === $table_name && is_array( $row ) ) {
+				if ( 'pending_changes' === $table_name ) {
 					$row = self::automation_export_row( self::with_large_values( $row, $inline, $full_table ) );
 				}
 
-				if ( 'strings' === $table_name && is_array( $row ) ) {
+				if ( 'strings' === $table_name ) {
 					$row = self::strings_export_row( $row );
 				}
 

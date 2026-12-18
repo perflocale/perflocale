@@ -10,6 +10,7 @@ declare( strict_types=1 );
 namespace PerfLocale\Resync;
 
 use PerfLocale\Background\Jobs\ContentResyncJob;
+use PerfLocale\Database\Readback;
 use PerfLocale\Database\Schema;
 use PerfLocale\Helper;
 use PerfLocale\MachineTranslation\BuilderLayout;
@@ -38,8 +39,11 @@ final class Estimator {
 	/** An upper bound that finished. */
 	public const BOUND_AT_MOST = 'at_most';
 
-	/** An upper bound that ran out of time: a lower bound of the work. */
+	/** Work already counted on an incomplete run. */
 	public const BOUND_AT_LEAST = 'at_least';
+
+	/** Full sources can include unchanged text and omit billed context. */
+	public const BOUND_APPROXIMATE = 'approximate';
 
 	/** Pairs up to which the estimate is a dry run. */
 	public const EXACT_PAIRS = 200;
@@ -86,12 +90,13 @@ final class Estimator {
 			return self::read_failed( $ce, $totals );
 		}
 
-		// Billed context is not in the source text, so with it the bound is a floor.
-		if ( $finished && $args['machine'] && $totals['proposals'] > 0 && self::context_billed() ) {
-			$finished = false;
+		// Full sources can overstate changed parts even when context or later pages are missing.
+		$bound = $finished ? self::BOUND_AT_MOST : self::BOUND_AT_LEAST;
+		if ( $args['machine'] && $totals['proposals'] > 0 && ( ! $finished || self::context_billed() ) ) {
+			$bound = self::BOUND_APPROXIMATE;
 		}
 
-		return self::envelope( $ce, $totals, $finished ? self::BOUND_AT_MOST : self::BOUND_AT_LEAST ) + [
+		return self::envelope( $ce, $totals, $bound ) + [
 			'mt_unavailable' => '',
 			'stopped'        => '',
 			'first_error'    => '',
@@ -158,11 +163,11 @@ final class Estimator {
 	 *
 	 * @param CostEstimator        $ce     The cost estimator.
 	 * @param array<string, mixed> $totals Counts by key.
-	 * @param string               $bound  exact, at_most or at_least.
+	 * @param string               $bound  exact, at_most, at_least or approximate.
 	 * @return array<string, mixed>
 	 */
 	public static function envelope( CostEstimator $ce, array $totals, string $bound ): array {
-		$bound = in_array( $bound, [ self::BOUND_EXACT, self::BOUND_AT_MOST ], true ) ? $bound : self::BOUND_AT_LEAST;
+		$bound = in_array( $bound, [ self::BOUND_EXACT, self::BOUND_AT_MOST, self::BOUND_APPROXIMATE ], true ) ? $bound : self::BOUND_AT_LEAST;
 		$out   = [];
 
 		foreach ( self::COUNTS as $key ) {
@@ -175,7 +180,7 @@ final class Estimator {
 
 		return $ce->summarize( $mt_chars + $fill_chars, $items, 0 ) + [
 			'bound'    => $bound,
-			'complete' => self::BOUND_AT_LEAST !== $bound,
+			'complete' => in_array( $bound, [ self::BOUND_EXACT, self::BOUND_AT_MOST ], true ),
 		] + $out;
 	}
 
@@ -304,10 +309,35 @@ final class Estimator {
 			}
 
 			$chars  = [];
+			$types  = [];
+			$extra  = [];
 			$rights = [];
 
 			if ( $args['machine'] || ContentResyncJob::FILL_MACHINE === $fill ) {
-				$chars = $ce->chars_by_post( $page, $fields );
+				$chars = $ce->chars_by_post( $page, $fields, [], $types );
+
+				if ( null === $chars ) {
+					return [ $totals + [ 'items' => $items ], false, true ];
+				}
+			}
+
+			// A machine fill sends the add-ons' texts with the post (Filler): counted once per page, for fill sources only.
+			if ( ContentResyncJob::FILL_MACHINE === $fill ) {
+				$fills = [];
+
+				foreach ( $page as $source_id ) {
+					foreach ( $langs as $language_id ) {
+						if ( 'fill' === self::kind( $args, $links[ $source_id ][ $language_id ] ?? null ) ) {
+							$fills[ $source_id ] = true;
+						}
+					}
+				}
+
+				$extra = [] === $fills ? [] : $ce->extra_by_post( array_intersect_key( $types, $fills ) );
+
+				if ( null === $extra ) {
+					return [ $totals + [ 'items' => $items ], false, true ];
+				}
 			}
 
 			// Pairs whose page builder holds the layout are refused by the run (PairRunner): no proposal, nothing sent.
@@ -319,7 +349,11 @@ final class Estimator {
 				}
 			}
 
-			$builder_owned = BuilderLayout::owners_by_post( array_merge( $page, $link_ids ) );
+			$builder_owned = BuilderLayout::read_owners( array_merge( $page, $link_ids ) );
+
+			if ( null === $builder_owned ) {
+				return [ $totals + [ 'items' => $items ], false, true ];
+			}
 
 			$groups = self::checked_posts( $args, $page, $links, $langs );
 			$bound  = PostReads::post_bound( $ceiling );
@@ -378,8 +412,16 @@ final class Estimator {
 
 							if ( ContentResyncJob::FILL_MACHINE === $fill ) {
 								// An empty translation whose builder holds the layout: the fill sends no content (Filler).
-								$out                   = $translation_id > 0 && isset( $builder_owned[ $translation_id ] ) && ! isset( $builder_owned[ $source_id ] );
-								$totals['fill_chars'] += $out ? ( $ce->chars_by_post( [ $source_id ], $fields, [ $source_id ] )[ $source_id ] ?? 0 ) : ( $chars[ $source_id ] ?? 0 );
+								$out = $translation_id > 0 && isset( $builder_owned[ $translation_id ] ) && ! isset( $builder_owned[ $source_id ] );
+								$one = $out ? $ce->chars_by_post( [ $source_id ], $fields, [ $source_id ] ) : $chars;
+
+								if ( null === $one ) {
+									PostReads::release( $primed, array_values( $held ) );
+									return [ $totals + [ 'items' => $items ], false, true ];
+								}
+
+								// A fill sends the add-ons' texts with the post (Filler); an update sends units only.
+								$totals['fill_chars'] += ( $one[ $source_id ] ?? 0 ) + ( $extra[ $source_id ] ?? 0 );
 								++$items;
 							}
 						} elseif ( 'missing' === $kind ) {
@@ -713,38 +755,13 @@ final class Estimator {
 	}
 
 	/**
-	 * The rows of a read, or null when it failed. Through query(): get_results() answers [] for a failed read too.
+	 * The rows of exactly this read, or null when it failed, was cancelled or rewritten (never a complete empty page).
 	 *
 	 * @param string|null $sql The prepare() result.
 	 * @return list<array<string, mixed>>|null
 	 */
 	private static function read_rows( ?string $sql ): ?array {
-		$wpdb = self::db();
-
-		if ( ! is_string( $sql ) || '' === $sql ) {
-			return null;
-		}
-
-		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.NotPrepared, PluginCheck.Security.DirectDB.UnescapedDBParameter -- $sql is the prepare() result.
-		$read = $wpdb->query( $sql );
-
-		if ( ! is_int( $read ) ) {
-			return null;
-		}
-
-		$rows = [];
-
-		foreach ( (array) $wpdb->last_result as $row ) {
-			$item = [];
-
-			foreach ( (array) $row as $key => $value ) {
-				$item[ (string) $key ] = $value;
-			}
-
-			$rows[] = $item;
-		}
-
-		return $rows;
+		return Readback::select( self::db(), $sql );
 	}
 
 	/**

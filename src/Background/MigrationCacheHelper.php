@@ -54,6 +54,9 @@ final class MigrationCacheHelper {
 				update_option( 'perflocale_has_any_groups', '', true );
 			},
 			static function () use ( $cache, $regenerate ): void {
+				// In either mode: a later switch to files mode must not skip a language on a record of the old data.
+				\PerfLocale\Strings\TranslationFileGenerator::forget_too_large();
+
 				if ( null === $cache ) {
 					return;
 				}
@@ -64,7 +67,13 @@ final class MigrationCacheHelper {
 				if ( $regenerate && Plugin::get_instance()->has( 'settings' )
 					&& Plugin::get_instance()->get( 'settings' )->get( 'string_translation_mode' ) === 'files'
 				) {
-					( new \PerfLocale\Strings\TranslationFileGenerator( $cache ) )->generate_all();
+					$generator = new \PerfLocale\Strings\TranslationFileGenerator( $cache );
+					$generator->generate_all( null, false );
+
+					// Retry the languages it skipped as too large in a background run: built here, one could kill the import.
+					if ( [] !== $generator->get_skipped_locales() && ! BackgroundEvents::is_scheduled( \PerfLocale\Bootstrap::FILES_REGENERATE_HOOK, [] ) ) {
+						BackgroundEvents::enqueue( \PerfLocale\Bootstrap::FILES_REGENERATE_HOOK );
+					}
 				}
 			}
 		);

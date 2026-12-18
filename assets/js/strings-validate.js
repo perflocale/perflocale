@@ -6,11 +6,9 @@
  *   1. The Edit Translation MODAL - live-highlights placeholders as the
  *      user types. Each chip turns green when present, red when missing,
  *      amber when over-counted. Clicking a missing chip inserts the token
- *      at the textarea's caret. Clicking Apply on a non-clean state shows
- *      a confirm dialog (still allows save - translators sometimes
- *      legitimately drop a placeholder when collapsing args). This is the
- *      authoritative validation gate for translators editing one string
- *      at a time.
+ *      at the textarea's caret. A form a save would refuse (refusal())
+ *      blocks Apply with the server's reason; any other chip issue shows a
+ *      confirm dialog (translators sometimes drop a placeholder on purpose).
  *
  *   2. The PER-ROW INLINE indicator - paints a red border + ⚠ icon on any
  *      row whose translation is missing a source placeholder, updated on
@@ -21,8 +19,10 @@
  *      than helpful (most users dismissed without reading), so it was
  *      removed in favour of the always-visible inline marker.
  *
- * Regex must match `\PerfLocale\Util\SprintfTokens::PATTERN` in PHP exactly so the
- * server and client never disagree.
+ * One grammar with the server: the token regex is PHP's
+ * \PerfLocale\Strings\Placeholders::TOKEN (perflocaleStrI18n.token), and
+ * refusal() mirrors Placeholders::refusal() without its filter, so the modal
+ * blocks Apply for exactly what a save refuses.
  *
  * After the extractor below: the PO notice clean-up (only after a PO notice),
  * then both consumers.
@@ -30,29 +30,130 @@
 ( function ( global ) {
 	'use strict';
 
-	// Mirrors \PerfLocale\Util\SprintfTokens::PATTERN. Zeros before the width
-	// are flags and a width starts 1-9: one parse per input, linear time.
-	var TOKEN_RE = /%(%|(?:\d+\$)?[-+ #0']*(?:[1-9]\d*|\*)?(?:\.(?:\d+|\*))?[bcdeEfFgGoOsuxX])/g;
+	var INT_MAX = 2147483647;
+	var tokenRe = null;
+
+	function i18n() {
+		return ( typeof perflocaleStrI18n !== 'undefined' && perflocaleStrI18n ) || global.perflocaleStrI18n || {};
+	}
+
+	// Sticky: one token exactly at lastIndex. Null while the screen sent no grammar.
+	function token() {
+		if ( tokenRe === null && typeof i18n().token === 'string' ) {
+			tokenRe = new RegExp( i18n().token, 'y' );
+		}
+		return tokenRe;
+	}
+
+	// Every token that parses as [ raw, groups, end ], and whether every % does.
+	function scan( text ) {
+		var re = token();
+		var tokens = [];
+		var ok = true;
+		var at = re && text ? text.indexOf( '%' ) : -1;
+		while ( at !== -1 ) {
+			re.lastIndex = at;
+			var m = re.exec( text );
+			if ( m ) {
+				var end = at + m[ 0 ].length;
+				tokens.push( [ m[ 0 ], m, end ] );
+				at = text.indexOf( '%', end );
+			} else {
+				ok = false;
+				at = text.indexOf( '%', at + 1 );
+			}
+		}
+		return { tokens: tokens, ok: ok };
+	}
 
 	function extractPlaceholders( text ) {
-		if ( ! text ) {
-			return [];
-		}
 		var out = [];
 		var seen = {};
-		var m;
-		// Reset lastIndex on a stateful /g regex before reuse.
-		TOKEN_RE.lastIndex = 0;
-		while ( ( m = TOKEN_RE.exec( text ) ) !== null ) {
-			if ( m[ 1 ] === '%' ) {
-				continue; // %% literal escape - skip
+		scan( text || '' ).tokens.forEach( function ( t ) {
+			if ( t[ 0 ] !== '%%' && ! seen[ t[ 0 ] ] ) {
+				seen[ t[ 0 ] ] = true;
+				out.push( t[ 0 ] );
 			}
-			if ( ! seen[ m[ 0 ] ] ) {
-				seen[ m[ 0 ] ] = true;
-				out.push( m[ 0 ] );
+		} );
+		return out;
+	}
+
+	// A digit run as PHP's strtol() caps it; '' is 0.
+	function number( digits ) {
+		var d = String( digits || '' ).replace( /^0+/, '' );
+		return d.length > 10 ? Infinity : Number( d || 0 );
+	}
+
+	function alpha( c ) {
+		return /^[A-Za-z]$/.test( c );
+	}
+
+	// A bare space flag whose conversion letter runs into a word ("50% off", "50 % d'un").
+	function prose( raw, m, next ) {
+		var flags = m[ 2 ] || '';
+		return m[ 1 ] === undefined && flags !== '' && flags.replace( / /g, '' ) === '' &&
+			raw === '%' + flags + m[ 9 ] && alpha( m[ 9 ] ) &&
+			( alpha( next ) || next === '\'' || ( next !== '' && next.charCodeAt( 0 ) >= 0x80 ) );
+	}
+
+	function args( text ) {
+		var s = scan( text );
+		var out = { ok: s.ok, sure: false, need: 0, size: 0, stars: {} };
+		var next = 1;
+		s.tokens.forEach( function ( t ) {
+			var raw = t[ 0 ], m = t[ 1 ];
+			if ( raw === '%%' ) {
+				return;
+			}
+			// PHP takes the * width, then the * precision, then the value (numbered or next).
+			[ [ 3, 4 ], [ 6, 7 ], [ 9, 1 ] ].forEach( function ( p ) {
+				if ( m[ p[ 0 ] ] === undefined ) {
+					return;
+				}
+				var n = m[ p[ 1 ] ] === undefined ? next++ : number( m[ p[ 1 ] ] );
+				out.ok = out.ok && n >= 1 && n < INT_MAX;
+				out.need = Math.max( out.need, n );
+				if ( p[ 0 ] !== 9 ) {
+					out.stars[ n ] = true;
+				}
+			} );
+			out.size = Math.max( out.size, number( m[ 5 ] ), number( m[ 8 ] ) );
+			out.sure = out.sure || ! prose( raw, m, text.charAt( t[ 2 ] ) );
+		} );
+		return out;
+	}
+
+	// '' or the server's reason (invalid, extra, width, star) a save would refuse the form for.
+	function refusal( original, form ) {
+		if ( ! form || ! token() ) {
+			return '';
+		}
+		var source = args( original || '' );
+		// An original sprintf() throws on is never passed to it (wp_sprintf %l, strftime, %tag%): as core, no check.
+		if ( ! source.ok ) {
+			return '';
+		}
+		// A `%%` shows the original goes through printf: a format taking no argument.
+		var format = source.sure || ( original || '' ).indexOf( '%%' ) !== -1;
+		var target = args( form );
+		if ( ! format && ! target.sure ) {
+			return '';
+		}
+		if ( ! target.ok ) {
+			return 'invalid';
+		}
+		if ( target.need > ( format ? source.need : 1 ) ) {
+			return 'extra';
+		}
+		if ( target.size > Math.max( Number( i18n().maxSize ) || 99, format ? source.size : 0 ) ) {
+			return 'width';
+		}
+		for ( var n in target.stars ) {
+			if ( ! format || ! source.stars[ n ] ) {
+				return 'star';
 			}
 		}
-		return out;
+		return '';
 	}
 
 	// Count occurrences of a literal substring without regex escaping
@@ -90,6 +191,7 @@
 		extract: extractPlaceholders,
 		compare: comparePlaceholders,
 		count: countOccurrences,
+		refusal: refusal,
 	};
 } )( window );
 
@@ -139,6 +241,8 @@ if ( window.perflocaleStrPo ) {
 		var phList = document.getElementById( 'perflocale-str-modal-ph' );
 		var phStatus = document.getElementById( 'perflocale-str-modal-ph-status' );
 		var applyBtn = document.getElementById( 'perflocale-str-modal-apply' );
+		var refusalEl = document.getElementById( 'perflocale-str-modal-refusal' );
+		var modalRefusal = '';
 		var langLabel = document.getElementById( 'perflocale-str-modal-lang-label' );
 		var targetField = null;
 		var modalOriginal = '';
@@ -168,8 +272,20 @@ if ( window.perflocaleStrPo ) {
 			} );
 		}
 
+		// What a save would refuse: Apply stays blocked and the server's reason shows.
+		function runRefusal() {
+			modalRefusal = window.perflocaleStrValidate ? window.perflocaleStrValidate.refusal( modalOriginal, textarea.value ) : '';
+			var reason = modalRefusal ? ( ( perflocaleStrI18n.reasons || {} )[ modalRefusal ] || modalRefusal ) : '';
+			applyBtn.disabled = modalRefusal !== '';
+			if ( refusalEl ) {
+				refusalEl.textContent = reason ? perflocaleStrI18n.refused.replace( '%s', function () { return reason; } ) : '';
+				refusalEl.hidden = ! reason;
+			}
+		}
+
 		// Recompute chip states + status + Apply button warning.
 		function runValidate() {
+			runRefusal();
 			if ( ! window.perflocaleStrValidate || ! modalOriginal ) {
 				return;
 			}
@@ -225,6 +341,7 @@ if ( window.perflocaleStrPo ) {
 			} else {
 				phWrap.style.display = 'none';
 				applyBtn.classList.remove( 'has-warning' );
+				runRefusal();
 			}
 			modal.style.display = '';
 			textarea.focus();
@@ -233,12 +350,17 @@ if ( window.perflocaleStrPo ) {
 			modal.style.display = 'none';
 			targetField = null;
 			modalOriginal = '';
+			modalRefusal = '';
+			applyBtn.disabled = false;
 			applyBtn.classList.remove( 'has-warning' );
 			// Return keyboard focus to the row button that opened the dialog,
 			// so keyboard users are not stranded at the top of the page.
 			if ( lastOpener ) { lastOpener.focus(); lastOpener = null; }
 		}
 		function applyModal() {
+			if ( modalRefusal ) {
+				return;
+			}
 			if ( applyBtn.classList.contains( 'has-warning' ) ) {
 				if ( ! confirm( perflocaleStrI18n.applyConfirm ) ) return;
 			}
@@ -312,6 +434,15 @@ if ( window.perflocaleStrPo ) {
 				input.classList.remove( 'perflocale-str-input--invalid' );
 				var icon = wrap && wrap.querySelector( '.perflocale-str-input-warn' );
 				if ( icon ) icon.style.display = 'none';
+				return;
+			}
+			var why = window.perflocaleStrValidate.refusal( src, val );
+			if ( why ) {
+				var reason = ( perflocaleStrI18n.reasons || {} )[ why ] || why;
+				input.classList.add( 'perflocale-str-input--invalid' );
+				var icon0 = ensureWarn( wrap );
+				icon0.style.display = '';
+				icon0.title = perflocaleStrI18n.refused.replace( '%s', function () { return reason; } );
 				return;
 			}
 			var srcTokens = window.perflocaleStrValidate.extract( src );

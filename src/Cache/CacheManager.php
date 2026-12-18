@@ -9,8 +9,6 @@ declare( strict_types=1 );
 
 namespace PerfLocale\Cache;
 
-use PerfLocale\Settings;
-
 if ( ! defined( 'ABSPATH' ) ) {
 	exit;
 }
@@ -217,11 +215,16 @@ final class CacheManager {
 
 	/**
 	 * Constructor.
-	 *
-	 * @param Settings $settings Plugin settings.
 	 */
-	public function __construct( Settings $settings ) {
-		$this->object_cache_enabled = (bool) $settings->get( 'cache_object_enabled', true );
+	public function __construct() {
+		/**
+		 * Whether PerfLocale uses the object cache; false skips its reads and writes. Read once at boot (plugin or mu-plugin).
+		 *
+		 * @hook perflocale/cache/use_object_cache
+		 * @since 1.0.8.2
+		 * @param bool $use True (default); only false changes anything.
+		 */
+		$this->object_cache_enabled = false !== apply_filters( 'perflocale/cache/use_object_cache', true );
 	}
 
 	/**
@@ -263,7 +266,7 @@ final class CacheManager {
 			return $this->static_cache[ $full_key ];
 		}
 
-		// L2: WordPress Object Cache (skipped if disabled in settings).
+		// L2: WordPress Object Cache (skipped when off).
 		if ( $this->object_cache_enabled ) {
 			$found = false;
 			$value = wp_cache_get( self::l2_key( $key, $group ), $group, false, $found );
@@ -365,7 +368,7 @@ final class CacheManager {
 
 		$this->static_cache[ $full_key ] = $value;
 
-		// L2 (skipped if disabled in settings). A sized cache refuses a large value: CacheDiagnostics logs and flags it.
+		// L2 (skipped when off). A sized cache refuses a large value: CacheDiagnostics logs and flags it.
 		if ( $this->object_cache_enabled && false === wp_cache_set( self::l2_key( $key, $group ), $value, $group, $ttl ) ) {
 			require_once __DIR__ . '/CacheDiagnostics.php';
 			CacheDiagnostics::refused( $key, $group, $value );
@@ -419,7 +422,7 @@ final class CacheManager {
 			$this->static_cache = array_slice( $this->static_cache, $overflow, null, true );
 		}
 
-		// L2 (skipped if disabled in settings): wp_cache_set_multiple() where available.
+		// L2 (skipped when off): wp_cache_set_multiple() where available.
 		if ( $this->object_cache_enabled ) {
 			if ( function_exists( 'wp_cache_set_multiple' ) ) {
 				$l2_entries = [];
@@ -1549,7 +1552,7 @@ final class CacheManager {
 	}
 
 	/**
-	 * Whether L2 is active: the setting allows it and a persistent object cache is in place.
+	 * Whether L2 is active: on (use_object_cache) and a persistent object cache is in place.
 	 *
 	 * @return bool
 	 */

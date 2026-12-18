@@ -579,6 +579,11 @@ final class CacheInvalidator {
 			return;
 		}
 
+		// SEO plugins' stored sitemaps were built under the old switch (no indexable reset: URLs are unchanged).
+		if ( (bool) ( $new_settings['seo_sitemap_enabled'] ?? true ) !== (bool) ( $old_settings['seo_sitemap_enabled'] ?? true ) ) {
+			\PerfLocale\Router\UrlBases\Publication::flush_seo_sitemaps();
+		}
+
 		// Fallback pages change status, robots or target with these: page caches must drop every page (flush_all's hook).
 		if ( ( $new_settings['missing_translation_action'] ?? null ) !== ( $old_settings['missing_translation_action'] ?? null )
 			|| ( $new_settings['language_fallbacks'] ?? null ) !== ( $old_settings['language_fallbacks'] ?? null ) ) {

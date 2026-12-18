@@ -1790,11 +1790,12 @@ final class JobState {
 	 * Delete the export file a finished job owns, if it still exists: only a path the job recorded, inside the plugin's
 	 * exports dir, never a hardening file, and only the file it created. Anything unproven is left to the age sweep.
 	 *
+	 * @internal Also used after a complete download.
 	 * @param string                    $job_id Job UUID.
-	 * @param array<string, mixed>|null $state  The job's row when the caller already read it (and has since deleted it); null reads it.
+	 * @param array<string, mixed>|null $state  The job's row when the caller already read it, else null.
 	 * @return bool True when a file was removed.
 	 */
-	private static function delete_owned_artifact( string $job_id, ?array $state = null ): bool {
+	public static function delete_owned_artifact( string $job_id, ?array $state = null ): bool {
 		$state = $state ?? self::get( $job_id );
 
 		if ( ! is_array( $state ) ) {
@@ -1838,6 +1839,7 @@ final class JobState {
 
 		// lstat(), not is_file() (which follows links): only a plain file, never a symlink, FIFO, socket, device or
 		// dir.
+		clearstatcache( true, $target );
 		$st = @lstat( $target ); // phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged -- A missing artifact is the normal already-cleaned case, not an error.
 
 		if ( ! is_array( $st ) || ! isset( $st['mode'] ) ) {

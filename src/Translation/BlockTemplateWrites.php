@@ -418,7 +418,8 @@ final class BlockTemplateWrites {
 				if ( $new_post->post_name !== $expected ) {
 					// The update saves the copied content again; it keeps the
 					// source's markup as the insert did.
-					$copied = new CopiedContentSave( $source_id, $source_id, $new_post_id );
+					require_once __DIR__ . '/SourceTrust.php';
+					$copied = new CopiedContentSave( $source_id, $source_id, SourceTrust::verdict( $source_id ), $new_post_id );
 
 					try {
 						$copied->arm();

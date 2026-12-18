@@ -55,12 +55,17 @@ final class ProtectedUnits {
 	/**
 	 * The units of a source's stored content: its marked blocks that are real
 	 * blocks there (rule 2) with balanced HTML (rule 4), each with its parent
-	 * block chain and HTML context.
+	 * block chain and HTML context. None unless the verdict keeps the source's bytes as stored.
 	 *
-	 * @param string $content Stored content.
+	 * @param string        $content Stored content.
+	 * @param SourceVerdict $verdict Verdict on the content's writers.
 	 * @return array<int, array{bytes: string, chain: string, context: string}>
 	 */
-	public static function of_source( string $content ): array {
+	public static function of_source( string $content, SourceVerdict $verdict ): array {
+		if ( ! $verdict->as_stored() ) {
+			return [];
+		}
+
 		$marked  = [];
 		$lengths = [];
 
@@ -229,14 +234,13 @@ final class ProtectedUnits {
 	 *
 	 * For routes that sanitize before wp_update_post(): the save rule (ProtectedBlockSave) verifies those bytes again.
 	 *
-	 * @param string                   $html      Content (unslashed).
-	 * @param int                      $source_id Source post.
-	 * @param callable(string): string $sanitize  Sanitizer for the rest.
+	 * @param string                   $html     Content (unslashed).
+	 * @param SourceRead               $source   The source's row read (SourceTrust::read()); read only for marked content.
+	 * @param callable(string): string $sanitize Sanitizer for the rest.
 	 * @return string
 	 */
-	public static function sanitize_around( string $html, int $source_id, callable $sanitize ): string {
-		$source           = BlockSkipFilter::may_have_marker( $html ) ? get_post_field( 'post_content', $source_id, 'raw' ) : '';
-		$units            = is_string( $source ) && '' !== $source ? self::of_source( $source ) : [];
+	public static function sanitize_around( string $html, SourceRead $source, callable $sanitize ): string {
+		$units            = BlockSkipFilter::may_have_marker( $html ) ? $source->units() : [];
 		[ $masked, $map ] = self::swap( $html, $units, static fn(): string => '<!-- perflocale-hold-' . wp_generate_uuid4() . ' -->' );
 		$clean            = (string) $sanitize( $masked );
 		$at               = 0;

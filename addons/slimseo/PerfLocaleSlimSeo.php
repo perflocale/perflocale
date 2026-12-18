@@ -79,10 +79,12 @@ final class PerfLocaleSlimSeo implements \PerfLocale\Addon\AddonInterface {
 		// rides Slim SEO's filter; HreflangTags leaves a `slim_seo[canonical]` override alone.
 		add_filter( 'slim_seo_canonical_url', [ $this, 'pin_fallback_canonical' ] );
 
-		// Slim SEO's sitemap (replaces core's) uses plain WP_Query/get_terms calls, which
-		// PerfLocale would limit to one language.
-		add_filter( 'slim_seo_sitemap_post_type_query_args', [ $this, 'include_all_languages' ] );
-		add_filter( 'slim_seo_taxonomy_query_args', [ $this, 'include_all_languages' ] );
+		if ( $plugin->settings()->get( 'seo_sitemap_enabled', true ) ) {
+			// Slim SEO's sitemap (replaces core's) uses plain WP_Query/get_terms calls, which
+			// PerfLocale would limit to one language.
+			add_filter( 'slim_seo_sitemap_post_type_query_args', [ $this, 'include_all_languages' ] );
+			add_filter( 'slim_seo_taxonomy_query_args', [ $this, 'include_all_languages' ] );
+		}
 
 		// Schema enrichment, only when on. `slim_seo_schema_graph`, never `slim_seo_schema_entities`:
 		// that one holds entity objects, and an array added to it fatals on is_active().

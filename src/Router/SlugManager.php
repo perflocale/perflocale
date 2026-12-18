@@ -137,13 +137,7 @@ final class SlugManager {
 		add_action( 'perflocale/cache/flush_all', [ $this, 'forget_slugs' ] );
 		add_action( 'perflocale/cache/flush_slugs', [ $this, 'forget_slugs' ] );
 
-		// Preload slug translations for WP_Query results (setting cache_preload_slugs, default on).
-		$plugin = \PerfLocale\Plugin::get_instance();
-
-		if ( $plugin->has( 'settings' ) && ! (bool) $plugin->get( 'settings' )->get( 'cache_preload_slugs', true ) ) {
-			return;
-		}
-
+		// One batched slug read per query's posts.
 		add_filter( 'the_posts', [ $this, 'preload_slugs' ], 10, 2 );
 
 		$reset_static = [ self::class, 'reset_static_caches' ];
@@ -310,9 +304,14 @@ final class SlugManager {
 		);
 		// phpcs:enable
 
+		// A failed SELECT proves nothing: seed no null sentinels, so each read runs its own lookup.
+		if ( ! is_array( $rows ) || ! $wpdb instanceof \wpdb || '' !== $wpdb->last_error ) {
+			return;
+		}
+
 		$found = [];
 
-		foreach ( (array) $rows as $row ) {
+		foreach ( $rows as $row ) {
 			$found[ (int) $row->object_id . ':' . (int) $row->language_id ] = (string) $row->slug;
 		}
 

@@ -682,8 +682,9 @@ final class Engine {
 
 			// Text a guessed or positional pair carried is no proof: its entry names no origin, so no recording makes it an
 			// anchor (ownership still judges by the real one).
+			$from  = $composition->carried[ $origin ] ?? null;
 			$guess = isset( $guessed[ $origin ] ) || ( null !== $person && ( ( $strict && $person->on_guess( $origin ) ) || $person->from_guess( $origin, '' === $own ? $hash16 : $own ) ) );
-			$map[] = PersonBlocks::entry( Segmentation::path_key( $node ), $hash16, $guess ? '' : $origin, $tracks && $person->keeps( $origin ), $own );
+			$map[] = PersonBlocks::entry( Segmentation::path_key( $node ), $hash16, $guess ? '' : $origin, $tracks && $person->keeps( $origin, $from ), $own );
 		}
 
 		return [ $map, $owns ];

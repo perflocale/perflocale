@@ -75,7 +75,7 @@ Then open **PerfLocale → Dashboard** for per-language progress across every po
 
 ## For developers
 
-- **200+ action and filter hooks**, documented at <https://perflocale.com/docs/hooks/>.
+- **400+ action and filter hooks**, documented at <https://perflocale.com/docs/hooks/>.
 - **REST API** under `perflocale/v1`, and a full **WP-CLI** command set under `wp perflocale`.
 - **Addon system** with a documented toolkit — see <https://perflocale.com/docs/addon-system/>.
 - Every internal primitive is marked `@api` and is semver-stable across `1.x`.

@@ -24,6 +24,13 @@ if ( ! defined( 'ABSPATH' ) ) {
 final class MtAdmission {
 
 	/**
+	 * Provider calls made in this request (calls()); a run's spend counts only calls that reached the provider.
+	 *
+	 * @var int
+	 */
+	private static int $calls = 0;
+
+	/**
 	 * The built-in providers, by exact class (a subclass is someone else's code).
 	 */
 	private const BUILT_IN = [
@@ -49,7 +56,11 @@ final class MtAdmission {
 
 		AbstractProvider::refuse_unread( $budget );
 
-		if ( $chars > 0 && $budget->would_exceed( $chars ) ) {
+		if ( $chars > 0 && $budget->would_exceed( $chars, $unread ) ) {
+			if ( $unread ) {
+				NotSentException::refuse_unread();
+			}
+
 			$budget->limit_reached();
 
 			throw new NotSentException( esc_html( AbstractProvider::over_cap( $chars, $budget->limit ) ) );
@@ -67,10 +78,64 @@ final class MtAdmission {
 	 * @param int               $chars    check()'s characters.
 	 * @param callable(): T     $call     The provider call.
 	 * @return T What $call returns.
-	 * @throws NotSentException When the cap would be passed or could not be counted; $call is not run then.
-	 * @throws \RuntimeException What $call throws (a provider failure, DeadlineReachedException).
+	 * @throws NotSentException When the cap would be passed or could not be counted (counted only after a send).
+	 * @throws \PerfLocale\Concurrency\BreakerOpenException When the provider's breaker is open (counted only after a send).
+	 * @throws \Throwable What $call throws (a provider failure, DeadlineReachedException), counted as a call.
 	 */
 	public static function call( MtBudget $budget, ProviderInterface $provider, int $chars, callable $call ): mixed {
+		$sends = AbstractProvider::attempts();
+		$ran   = false;
+
+		try {
+			$out = self::admitted(
+				$budget,
+				$provider,
+				$chars,
+				static function () use ( $call, &$ran ): mixed {
+					$ran = true;
+
+					return $call();
+				}
+			);
+		} catch ( NotSentException | \PerfLocale\Concurrency\BreakerOpenException $e ) {
+			// A refusal after a send is a paid call: a built-in admits each attempt, another provider cannot prove none went out.
+			if ( $ran && ( ! isset( self::BUILT_IN[ $provider::class ] ) || AbstractProvider::attempts() > $sends ) ) {
+				++self::$calls;
+			}
+
+			throw $e;
+		} catch ( \Throwable $e ) {
+			++self::$calls;
+
+			throw $e;
+		}
+
+		++self::$calls;
+
+		return $out;
+	}
+
+	/**
+	 * Provider calls made in this request so far: refusals before any send excluded, failures included.
+	 *
+	 * @since 1.0.8.2
+	 * @return int
+	 */
+	public static function calls(): int {
+		return self::$calls;
+	}
+
+	/**
+	 * The admitted call, uncounted (call() counts it).
+	 *
+	 * @template T
+	 * @param MtBudget          $budget   check()'s budget.
+	 * @param ProviderInterface $provider Provider called.
+	 * @param int               $chars    check()'s characters.
+	 * @param callable(): T     $call     The provider call.
+	 * @return T
+	 */
+	private static function admitted( MtBudget $budget, ProviderInterface $provider, int $chars, callable $call ): mixed {
 		if ( $chars <= 0 || isset( self::BUILT_IN[ $provider::class ] ) ) {
 			return $call();
 		}

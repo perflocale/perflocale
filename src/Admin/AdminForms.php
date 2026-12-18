@@ -193,6 +193,10 @@ final class AdminForms {
 			$redirect_args['mt-agency-http'] = '1';
 		}
 
+		if ( \PerfLocale\Util\OutboundUrl::refused_microsoft_endpoint() ) {
+			$redirect_args['mt-ms-endpoint'] = '1';
+		}
+
 		// A refused domain save: kept per user on the server, the redirect names the record.
 		$domain_refused = class_exists( DomainRows::class, false ) ? DomainRows::redirect_arg() : '';
 
@@ -630,8 +634,8 @@ final class AdminForms {
 			// The ticked add-on groups this site declares; null (every group) for a post not from such a form.
 			$groups = self::posted_addon_choices( 'export_addon_groups', false );
 
-			// Sync or async decided here, not by Dispatcher::dispatch(): the sync path streams the download, where Dispatcher
-			// would write to disk first. The async path goes through Dispatcher so JobState records it.
+			// Sync or async decided here, not by Dispatcher::dispatch(): the sync path sends the download from this request;
+			// the async path goes through Dispatcher so JobState records it.
 			$plugin   = \PerfLocale\Plugin::get_instance();
 			$settings = $plugin->get( 'settings' );
 			$job      = new \PerfLocale\Background\Jobs\DataExportJob();
@@ -649,14 +653,19 @@ final class AdminForms {
 			}
 
 			if ( $job->should_run_async( $job_args, $settings ) ) {
-				$result = \PerfLocale\Background\Dispatcher::dispatch( $job, $job_args );
+				$result = \PerfLocale\Background\Dispatcher::dispatch( $job, $job_args, async_only: true );
 
 				if ( $result['mode'] === 'async' ) {
 					wp_safe_redirect( add_query_arg( 'perflocale_notice', 'export_queued', admin_url( 'admin.php?page=perflocale-jobs' ) ) );
 					exit;
 				}
 
-				// Dispatcher ran inline anyway (denied, never): stream below.
+				// Never also inline: an unconfirmed job may be queued, and busy or a veto must not be bypassed.
+				$error = isset( $result['error'] ) && '' !== $result['error']
+					? $result['error']
+					: __( 'The export could not be queued. Check the Jobs list, then try again.', 'perflocale' );
+				wp_safe_redirect( ImportNotice::url( $redirect_url, 'error', $error ) );
+				exit;
 			}
 
 			$exporter = new \PerfLocale\Admin\DataExporter();
@@ -1760,12 +1769,18 @@ final class AdminForms {
 			exit;
 		}
 
-		// The cells as the browser posted them, only hashed: kses may rewrite untouched text, which would read as an edit.
-		$raw_trans = null !== $shown && isset( $_POST['perflocale_str_trans'] ) ? Typed::arr( wp_unslash( $_POST['perflocale_str_trans'] ) ) : []; // phpcs:ignore WordPress.Security.ValidatedSanitizedInput.InputNotSanitized -- Only hashed.
-		$raw_extra = null !== $shown && isset( $_POST['perflocale_str_extra'] ) ? Typed::arr( wp_unslash( $_POST['perflocale_str_extra'] ) ) : []; // phpcs:ignore WordPress.Security.ValidatedSanitizedInput.InputNotSanitized -- Only hashed.
+		// The cells as the browser posted them, only hashed or tested for '': kses may rewrite untouched text, which would
+		// read as an edit, or remove all of it, which must not read as a clear.
+		$raw_trans = isset( $_POST['perflocale_str_trans'] ) ? Typed::arr( wp_unslash( $_POST['perflocale_str_trans'] ) ) : []; // phpcs:ignore WordPress.Security.ValidatedSanitizedInput.InputNotSanitized -- Only hashed or compared with ''.
+		$raw_extra = isset( $_POST['perflocale_str_extra'] ) ? Typed::arr( wp_unslash( $_POST['perflocale_str_extra'] ) ) : []; // phpcs:ignore WordPress.Security.ValidatedSanitizedInput.InputNotSanitized -- Only hashed or compared with ''.
 		$blank     = \PerfLocale\Admin\Pages\StringsPage::cell_fingerprint( '', [], false );
 		// Edited cells another writer changed after render: not written, reported as "<string_id>_<lang_id>".
 		$stale = [];
+		// Cells whose typed text kses removed entirely: not written (never a clear), reported as "<string_id>_<lang_id>".
+		$emptied = [];
+		// Edited cells whose value would make the theme's sprintf() throw: not written, reported likewise with the first reason.
+		$format_refused = [];
+		$format_why     = '';
 
 		global $wpdb;
 
@@ -1785,6 +1800,8 @@ final class AdminForms {
 		$mismatch = 0;
 		// Edited cells whose string row was deleted (since render, or by a fold before the write with no single survivor).
 		$gone = 0;
+		// Edited cells whose plural forms cannot be encoded as JSON (non-UTF-8 blog without mbstring).
+		$unencodable = 0;
 
 		// Every string's group_id in one query (also dedups repeated ids); a string of a domain the user may not see
 		// (perflocale/strings/domain_capability) is skipped and counted.
@@ -1796,19 +1813,10 @@ final class AdminForms {
 		$restricted = 0;
 
 		if ( ! empty( $string_ids ) ) {
-			$placeholders = implode( ',', array_fill( 0, count( $string_ids ), '%d' ) );
+			$rows   = $wpdb instanceof \wpdb ? self::save_rows( $wpdb, $strings_table, $string_ids ) : null;
+			$listed = null !== $rows;
 
-			// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.InterpolatedNotPrepared, WordPress.DB.PreparedSQL.NotPrepared, WordPress.DB.PreparedSQLPlaceholders.UnfinishedPrepare
-			$rows = $wpdb->get_results(
-				$wpdb->prepare(
-					"SELECT id, group_id, domain, context, original FROM %i WHERE id IN ({$placeholders})",
-					array_merge( [ $strings_table ], $string_ids )
-				)
-			);
-
-			$listed = is_array( $rows ) && $wpdb instanceof \wpdb && '' === $wpdb->last_error;
-
-			foreach ( is_array( $rows ) ? $rows : [] as $row ) {
+			foreach ( $rows ?? [] as $row ) {
 				$id          = \PerfLocale\Util\Scalar::int( \PerfLocale\Util\Scalar::prop( $row, 'id' ) );
 				$domain      = \PerfLocale\Util\Scalar::str( \PerfLocale\Util\Scalar::prop( $row, 'domain' ) );
 				$seen[ $id ] = true;
@@ -1862,7 +1870,6 @@ final class AdminForms {
 
 		// Languages written or deleted, to scope the cache flush and file regeneration.
 		$touched_lang_ids = [];
-
 		foreach ( $translations as $string_id => $lang_translations ) {
 			$string_id = absint( $string_id );
 
@@ -1879,21 +1886,26 @@ final class AdminForms {
 			$group_id = $group_map[ $string_id ] ?? null;
 
 			// group_id can be 0, gone, or a post or term group's; links under any of them would orphan or repoint that group,
-			// and skipping would lose the typed text without a message. So the group is healed at the first write below.
-			$needs_group = null !== $group_id && ! $group_repo->is_string_group( $group_id );
+			// and skipping would lose the typed text without a message. So the group is healed at the first write below. An
+			// unread type heals nothing: the string's written cells fail.
+			$fits         = null === $group_id ? true : $group_repo->is_string_group( $group_id );
+			$needs_group  = true !== $fits;
+			$unread_group = null === $fits;
 
 			foreach ( $lang_translations as $lang_id => $value ) {
 				$lang_id = absint( $lang_id );
 				// Already unslashed and sanitized by map_deep() above: another wp_unslash() would eat real backslashes.
 				$value = (string) $value;
 
-				$over_mt = false;
+				$over_mt   = false;
+				$raw_text  = Typed::str( Typed::arr( $raw_trans[ $string_id ] ?? null )[ $lang_id ] ?? '' );
+				$raw_forms = Typed::strs( Typed::arr( $raw_extra[ $string_id ] ?? null )[ $lang_id ] ?? null );
+				$row_extra = $extra_forms_post[ $string_id ][ $lang_id ] ?? null;
 
 				if ( null !== $shown ) {
 					$key        = $string_id . '_' . $lang_id;
 					$was        = is_string( $shown[ $key ] ?? null ) ? $shown[ $key ] : $blank;
-					$raw_forms  = Typed::strs( Typed::arr( $raw_extra[ $string_id ] ?? null )[ $lang_id ] ?? null );
-					$posted_now = \PerfLocale\Admin\Pages\StringsPage::cell_fingerprint( Typed::str( Typed::arr( $raw_trans[ $string_id ] ?? null )[ $lang_id ] ?? '' ), $raw_forms, false );
+					$posted_now = \PerfLocale\Admin\Pages\StringsPage::cell_fingerprint( $raw_text, $raw_forms, false );
 
 					// Untouched by the person: never written, so a stale form cannot clear or revert what others saved since.
 					if ( $posted_now === $was ) {
@@ -1915,6 +1927,12 @@ final class AdminForms {
 					$over_mt = $stored_now !== $was;
 				}
 
+				// Only a field submitted empty clears; text kses removed entirely is refused, so stored text stays (rule 23).
+				if ( self::kses_emptied( $value, $raw_text, $row_extra, $raw_forms ) ) {
+					$emptied[] = $string_id . '_' . $lang_id;
+					continue;
+				}
+
 				if ( null === $group_id ) {
 					$gone += '' === $value ? 0 : 1;
 					continue;
@@ -1922,11 +1940,23 @@ final class AdminForms {
 
 				$read_text  = $current_map[ $string_id ][ $lang_id ] ?? null;
 				$read_forms = $current_extra_map[ $string_id ][ $lang_id ] ?? null;
-				$row_extra  = $extra_forms_post[ $string_id ][ $lang_id ] ?? null;
 				$cell       = $string_id . '_' . $lang_id;
 
+				// Posted forms in canonical form, checked before any branch writes: unencodable forms refuse the whole cell, a
+				// clear included (blank forms are null, so a deliberate clear still runs).
+				$posted_extra_json = null;
+
+				if ( is_array( $row_extra ) ) {
+					$posted_extra_json = \PerfLocale\Database\Repository\StringTranslationRepository::normalize_extra_forms( Typed::strs( $row_extra ) );
+
+					if ( false === $posted_extra_json ) {
+						++$unencodable;
+						continue;
+					}
+				}
+
 				// Without a string group no link can say the stored value is a machine translation.
-				if ( $needs_group && $over_mt ) {
+				if ( $needs_group && $over_mt && ! $unread_group ) {
 					$stale[] = $cell;
 					continue;
 				}
@@ -1934,7 +1964,7 @@ final class AdminForms {
 				if ( $value === '' ) {
 					if ( $needs_group ) {
 						// Value only: the unusable group_id may be a live post or term group's, so its links stay.
-						$outcome = null === $read_text ? 'none' : \PerfLocale\Strings\StringCellWrite::clear( $string_id, $lang_id, $read_text, is_array( $row_extra ) ? $read_forms : false );
+						$outcome = null === $read_text ? 'none' : ( $unread_group ? false : \PerfLocale\Strings\StringCellWrite::clear( $string_id, $lang_id, $read_text, is_array( $row_extra ) ? $read_forms : false ) );
 						$outcome = match ( $outcome ) {
 							1       => 'saved',
 							0       => 'stale',
@@ -1961,19 +1991,46 @@ final class AdminForms {
 
 				$text_change = $read_text !== $value;
 
+				// Only the forms the grid shows for this language come from the post; stored forms past them stay.
+				$posted_extra_json = null;
+
+				if ( is_array( $row_extra ) ) {
+					/** @var \PerfLocale\Database\Repository\LanguageRepository $langs */
+					$langs             = $plugin->get( 'lang_repo' );
+					$lang              = $langs->find( $lang_id );
+					$posted_extra_json = null === $lang ? false : self::grid_forms( $row_extra, $read_forms, \PerfLocale\Admin\Pages\StringsPage::extra_form_count( (object) [ 'context' => $tuples[ $string_id ][1] ?? '' ], $lang ) );
+
+					// No language to count its forms, or stored forms that are not a list: nothing is written.
+					if ( false === $posted_extra_json ) {
+						++$link_failures;
+						continue;
+					}
+				}
+
 				// Touched when the text or the stored plural forms differ (compared in canonical form), so unchanged forms are no edit.
-				$posted_extra_json = is_array( $row_extra ) ? \PerfLocale\Database\Repository\StringTranslationRepository::normalize_extra_forms( array_map( 'strval', $row_extra ) ) : null;
-				$extra_change      = is_array( $row_extra ) && $posted_extra_json !== $read_forms;
+				$extra_change = is_array( $row_extra ) && $posted_extra_json !== $read_forms;
 
 				// Untouched cell: left alone, or the write would reset a needs_update the source tracker set and re-run wp_kses.
 				if ( ! $text_change && ! $extra_change && ! $over_mt ) {
 					continue;
 				}
 
+				// Last, on the forms as stored (L-8970): one the theme's sprintf() would throw on fatals every page printing it.
+				require_once __DIR__ . '/../Strings/Placeholders.php';
+				$why = isset( $tuples[ $string_id ] )
+					? \PerfLocale\Strings\Placeholders::refusal_forms( $tuples[ $string_id ][2], array_merge( [ $value ], Typed::strs( json_decode( (string) $posted_extra_json, true ) ) ), $lang_id )
+					: 'original';
+
+				if ( '' !== $why ) {
+					$format_refused[] = $cell;
+					$format_why       = '' === $format_why ? $why : $format_why;
+					continue;
+				}
+
 				// Mint a string group and point the string at it first (repair_orphaned_translations() step 2's statements), so
 				// the value is written once, with its link; only the first written cell pays.
 				if ( $needs_group ) {
-					if ( ! $wpdb instanceof \wpdb ) {
+					if ( $unread_group || ! $wpdb instanceof \wpdb ) {
 						++$link_failures;
 						continue 2;
 					}
@@ -2104,6 +2161,17 @@ final class AdminForms {
 			$redirect_args['save_stale_n'] = count( $stale );
 		}
 
+		if ( [] !== $emptied ) {
+			$redirect_args['save_emptied']   = implode( ',', array_slice( $emptied, 0, 10 ) );
+			$redirect_args['save_emptied_n'] = count( $emptied );
+		}
+
+		if ( [] !== $format_refused ) {
+			$redirect_args['save_format']     = implode( ',', array_slice( $format_refused, 0, 10 ) );
+			$redirect_args['save_format_n']   = count( $format_refused );
+			$redirect_args['save_format_why'] = $format_why;
+		}
+
 		if ( $mismatch > 0 ) {
 			$redirect_args['save_mismatch'] = $mismatch;
 		}
@@ -2112,12 +2180,85 @@ final class AdminForms {
 			$redirect_args['save_gone'] = $gone;
 		}
 
+		if ( $unencodable > 0 ) {
+			$redirect_args['save_unencodable'] = $unencodable;
+		}
+
 		if ( $restricted > 0 ) {
 			$redirect_args['restricted'] = $restricted;
 		}
 
 		wp_safe_redirect( add_query_arg( self::strings_filters( $redirect_args ), admin_url( 'admin.php' ) ) );
 		exit;
+	}
+
+	/**
+	 * The posted strings' rows (id, group_id, domain, context, original) by this SELECT only; null when it did not run
+	 * as sent (a cancelled read leaves another query's rows, whose missing domain would read as '').
+	 *
+	 * @param \wpdb           $wpdb  Database.
+	 * @param string          $table The strings table.
+	 * @param array<int, int> $ids   String ids.
+	 * @return list<object>|null
+	 */
+	private static function save_rows( \wpdb $wpdb, string $table, array $ids ): ?array {
+		// phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared, WordPress.DB.PreparedSQL.NotPrepared, WordPress.DB.PreparedSQLPlaceholders.UnfinishedPrepare -- The id list is placeholders only.
+		$sql  = $wpdb->prepare( 'SELECT id, group_id, domain, context, original FROM %i WHERE id IN (' . implode( ',', array_fill( 0, count( $ids ), '%d' ) ) . ')', array_merge( [ $table ], $ids ) );
+		$rows = \PerfLocale\Database\Readback::select( $wpdb, is_string( $sql ) ? $sql : null );
+
+		return null === $rows ? null : array_map( static fn( array $row ): object => (object) $row, $rows );
+	}
+
+	/**
+	 * Plural forms 2..N to store for a grid cell: the first $shown posted, every stored form past them byte for byte.
+	 *
+	 * @param array<mixed> $posted Forms 2..N as posted (after kses).
+	 * @param string|null  $stored Stored extra_forms JSON.
+	 * @param int          $shown  Forms 2..N the grid shows for the row and language.
+	 * @return string|false|null JSON, null for none, false when the stored value is not a list.
+	 */
+	private static function grid_forms( array $posted, ?string $stored, int $shown ): string|false|null {
+		$forms = null === $stored || '' === $stored ? [] : json_decode( $stored, true );
+
+		if ( ! is_array( $forms ) || array_values( $forms ) !== $forms ) { // Not array_is_list(): Plugin Check flags it as WordPress 6.5.
+			return false;
+		}
+
+		$read = $forms;
+
+		foreach ( array_slice( array_values( $posted ), 0, $shown ) as $i => $form ) {
+			$forms[ $i ] = Typed::str( $form );
+		}
+
+		// Unchanged forms keep the stored JSON as it is, never re-encoded.
+		if ( $forms === $read ) {
+			return $stored;
+		}
+
+		return \PerfLocale\Database\Repository\StringTranslationRepository::normalize_extra_forms( array_map( 'strval', $forms ) );
+	}
+
+	/**
+	 * Whether kses removed all of a typed grid field (form 1 or a plural form) that was not submitted empty.
+	 *
+	 * @param string             $value     Form 1 after kses.
+	 * @param string             $raw_text  Form 1 as posted.
+	 * @param mixed              $row_extra Plural forms after kses, or null.
+	 * @param array<int, string> $raw_forms Plural forms as posted.
+	 * @return bool
+	 */
+	private static function kses_emptied( string $value, string $raw_text, $row_extra, array $raw_forms ): bool {
+		if ( '' === $value ) {
+			return '' !== $raw_text; // Form 1 submitted empty clears the whole cell: its plural forms do not matter.
+		}
+
+		foreach ( array_values( Typed::arr( $row_extra ) ) as $i => $form ) {
+			if ( '' === Typed::str( $form ) && '' !== ( $raw_forms[ $i ] ?? '' ) ) {
+				return true;
+			}
+		}
+
+		return false;
 	}
 
 	/**
@@ -2768,9 +2909,23 @@ final class AdminForms {
 		$real_path   = realpath( $file_path );
 
 		if ( $real_dir === false || $real_path === false
-			|| ! str_starts_with( $real_path, rtrim( $real_dir, '/' ) . DIRECTORY_SEPARATOR )
-			|| ! is_readable( $real_path ) ) {
+			|| ! str_starts_with( $real_path, rtrim( $real_dir, '/' ) . DIRECTORY_SEPARATOR ) ) {
 			wp_die( esc_html__( 'Export file is no longer available.', 'perflocale' ), '', [ 'response' => 410 ] );
+		}
+
+		// The file is owner-only: a job run by another system account (a system cron) wrote it for that account alone.
+		if ( ! is_readable( $real_path ) ) {
+			wp_die(
+				esc_html(
+					sprintf(
+						/* translators: %s: export file name */
+						__( 'Export file %s cannot be read by this website. Most likely another server account, the one that runs background jobs, wrote it and only that account can read it. Run background jobs as the web server\'s account, then export again.', 'perflocale' ),
+						basename( $real_path )
+					)
+				),
+				'',
+				[ 'response' => 403 ]
+			);
 		}
 
 		/**
@@ -2788,19 +2943,31 @@ final class AdminForms {
 		 */
 		do_action( 'perflocale/export/download/before_serve', $job_id, $real_path, $job );
 
-		nocache_headers();
-		header( 'Content-Type: application/json; charset=utf-8' );
-		// sanitize_file_name() keeps the name from injecting Content-Disposition fields (a custom `path` could carry one).
-		$safe_filename = sanitize_file_name( basename( $real_path ) );
-		header( 'Content-Disposition: attachment; filename="' . $safe_filename . '"' );
-
-		$size = filesize( $real_path );
-		if ( $size !== false && $size > 0 ) {
-			header( 'Content-Length: ' . (int) $size );
+		// Check and stream the same handle. A jobs link may outlive the file its path named.
+		$stream = @fopen( $real_path, 'rb' ); // phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fopen, WordPress.PHP.NoSilencedErrors.Discouraged -- A missing export is a handled refusal.
+		$stat   = is_resource( $stream ) ? fstat( $stream ) : false;
+		if ( ! is_resource( $stream ) || ! is_array( $stat ) || $stat['size'] <= 0
+			|| ( isset( $result['bytes'] ) && Typed::int( $result['bytes'] ) !== $stat['size'] )
+			|| ( isset( $result['ino'] ) && Typed::str( $result['ino'] ) !== (string) $stat['ino'] )
+			|| ( isset( $result['dev'] ) && Typed::str( $result['dev'] ) !== (string) $stat['dev'] ) ) {
+			if ( is_resource( $stream ) ) {
+				fclose( $stream ); // phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fclose -- Local stream.
+			}
+			wp_die( esc_html__( 'Export file is no longer available.', 'perflocale' ), '', [ 'response' => 410 ] );
 		}
 
-		// phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_readfile -- Streaming a known file inside uploads/perflocale/exports/; WP_Filesystem reads the whole payload into memory which defeats streaming.
-		readfile( $real_path );
+		nocache_headers();
+		header( 'Content-Type: application/json; charset=utf-8' );
+		$safe_filename = sanitize_file_name( basename( $real_path ) );
+		header( 'Content-Disposition: attachment; filename="' . $safe_filename . '"' );
+		header( 'Content-Length: ' . $stat['size'] );
+
+		$sent = @fpassthru( $stream ); // phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged -- Never append a warning to a partial download.
+		fclose( $stream ); // phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fclose -- Local stream.
+
+		if ( $sent !== $stat['size'] || connection_aborted() ) {
+			exit;
+		}
 
 		/**
 		 * Fires after the export file was streamed and before it is deleted: the last chance to read it (an offsite copy,
@@ -2814,19 +2981,11 @@ final class AdminForms {
 		 *                                       (still on disk until the
 		 *                                       wp_delete_file() call below).
 		 * @param array<string,mixed> $job       The JobState row.
-		 * @param int                 $size      Size in bytes that was served
-		 *                                       (0 when filesize() failed).
+		 * @param int                 $size      Bytes streamed.
 		 */
-		do_action(
-			'perflocale/export/download/after_serve',
-			$job_id,
-			$real_path,
-			$job,
-			(int) ( $size !== false ? $size : 0 )
-		);
+		do_action( 'perflocale/export/download/after_serve', $job_id, $real_path, $job, $sent );
 
-		// One use: the file goes, the job row stays; the link then answers 410 Gone through the gates above.
-		wp_delete_file( $real_path );
+		\PerfLocale\Background\JobState::delete_owned_artifact( $job_id, $job );
 
 		exit;
 	}

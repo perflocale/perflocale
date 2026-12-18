@@ -1,6 +1,6 @@
 <?php
 /**
- * Multisite: which LibreTranslate or agency address may receive a provider key the network supplies.
+ * Multisite: which LibreTranslate, agency or Microsoft Translator address may receive a provider key the network supplies.
  *
  * @package PerfLocale
  */
@@ -35,6 +35,7 @@ final class MtAddressMark {
 	private const PROVIDERS = [
 		'libretranslate'  => [ 'mt_libre_url', 'mt_libre_api_key' ],
 		'external_agency' => [ 'mt_agency_url', 'mt_agency_api_key' ],
+		'microsoft'       => [ 'mt_microsoft_endpoint', 'mt_microsoft_api_key' ],
 	];
 
 	/**
@@ -91,7 +92,13 @@ final class MtAddressMark {
 			return '';
 		}
 
-		$url   = $settings->get( $url_key, '' );
+		$url = $settings->get( $url_key, '' );
+
+		// An empty Microsoft endpoint is Microsoft's global host, not an address a site chose.
+		if ( 'microsoft' === $provider_id && '' === $url ) {
+			return '';
+		}
+
 		$marks = $settings->get( self::SETTING, [] );
 		$mark  = is_array( $marks ) && is_string( $marks[ $provider_id ] ?? null ) ? $marks[ $provider_id ] : '';
 
@@ -99,11 +106,22 @@ final class MtAddressMark {
 			return '';
 		}
 
+		$constant = $settings->get_constant_name( $url_key );
+
+		// The Microsoft endpoint has no constant: only a network admin's save confirms it.
+		if ( '' === $constant ) {
+			return sprintf(
+				/* translators: %1$s: provider name */
+				__( 'Machine translation refused: the network supplies the %1$s API key, and the %1$s endpoint of this site was not saved by a network admin. Ask a network admin to save it in the Machine Translation settings of this site.', 'perflocale' ),
+				$name
+			);
+		}
+
 		return sprintf(
 			/* translators: 1: provider name, 2: constant name */
 			__( 'Machine translation refused: the network supplies the %1$s API key, and the %1$s URL of this site was not saved by a network admin. Ask a network admin to save the URL in the Machine Translation settings of this site, or to define %2$s.', 'perflocale' ),
 			$name,
-			$settings->get_constant_name( $url_key )
+			$constant
 		);
 	}
 
@@ -118,6 +136,7 @@ final class MtAddressMark {
 		$names = [
 			'libretranslate'  => 'LibreTranslate',
 			'external_agency' => 'External Agency',
+			'microsoft'       => 'Microsoft Translator',
 		];
 
 		foreach ( $names as $provider_id => $name ) {

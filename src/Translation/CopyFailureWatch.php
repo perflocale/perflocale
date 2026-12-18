@@ -83,6 +83,8 @@ final class CopyFailureWatch {
 				'unresolved_fields' => __( 'custom fields whose definition was not loaded', 'perflocale' ),
 				/* translators: %s: comma-separated meta keys. */
 				'cleaned_values'    => sprintf( __( 'scripts in custom fields that the author of the original may not save (%s)', 'perflocale' ), $named ),
+				/* translators: %s: comma-separated parts of a post (title, content, excerpt). */
+				'cleaned_content'   => sprintf( __( 'the exact %s (cleaned because the author or last editor of the original may not post unfiltered HTML)', 'perflocale' ), self::columns( $err['keys'] ?? [] ) ),
 				/* translators: %s: comma-separated meta keys. */
 				'damaged_rows'      => sprintf( __( 'custom fields whose saved data is damaged (%s)', 'perflocale' ), $named ),
 				/* translators: %s: comma-separated meta keys. */
@@ -96,6 +98,22 @@ final class CopyFailureWatch {
 		$items = implode( ', ', array_filter( $labels, static fn( string $label ): bool => '' !== $label ) );
 
 		return '' !== $items ? $items : __( 'custom fields, image or terms', 'perflocale' );
+	}
+
+	/**
+	 * Post columns by name: "title, content".
+	 *
+	 * @param mixed $keys Column names.
+	 * @return string
+	 */
+	private static function columns( mixed $keys ): string {
+		$names = [
+			'post_title'   => __( 'title', 'perflocale' ),
+			'post_content' => __( 'content', 'perflocale' ),
+			'post_excerpt' => __( 'excerpt', 'perflocale' ),
+		];
+
+		return implode( ', ', array_intersect_key( $names, array_flip( array_filter( (array) $keys, 'is_string' ) ) ) );
 	}
 
 	/**

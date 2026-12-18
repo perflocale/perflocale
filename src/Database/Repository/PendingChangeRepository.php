@@ -320,6 +320,24 @@ final class PendingChangeRepository {
 	}
 
 	/**
+	 * Whether the row's payload, summary and previous can be stored: encode() would turn a failure into ''.
+	 *
+	 * @param array<string, mixed> $row Row values.
+	 * @return bool
+	 */
+	public static function encodable( array $row ): bool {
+		foreach ( [ 'payload', 'summary', 'previous' ] as $column ) {
+			$value = $row[ $column ] ?? null;
+
+			if ( null !== $value && ! is_string( $value ) && ! is_string( wp_json_encode( $value, JSON_UNESCAPED_SLASHES ) ) ) {
+				return false;
+			}
+		}
+
+		return true;
+	}
+
+	/**
 	 * Decode a JSON column that proves something: '' is [], anything but a JSON object or array (a missing column, invalid
 	 * JSON, a scalar, null) is null, so the caller treats it as unknown.
 	 *
@@ -874,7 +892,8 @@ final class PendingChangeRepository {
 
 	/**
 	 * How many string rows hold a write-ahead intent, read with a locking read on MySQL (inside a transaction a
-	 * later mark_intent() waits for its end). Null when the read failed.
+	 * later mark_intent() waits for its end). Null when the read did not run as sent (Readback): a cancelled count
+	 * would answer from the previous statement's buffer.
 	 *
 	 * @return int|null
 	 */
@@ -882,7 +901,8 @@ final class PendingChangeRepository {
 		$locking = ! ( defined( 'DB_ENGINE' ) && 'sqlite' === DB_ENGINE );
 
 		// phpcs:disable WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, PluginCheck.Security.DirectDB.UnescapedDBParameter, WordPress.DB.PreparedSQL.NotPrepared -- The locking clause is a fixed literal.
-		$open = $this->wpdb->get_var(
+		$open = \PerfLocale\Database\Readback::count(
+			$this->wpdb,
 			$this->wpdb->prepare(
 				'SELECT COUNT(*) FROM %i WHERE object_type = %s AND result_status IN ( %s, %s ) AND ( ( status = %s AND result_status = %s ) OR ( status = %s AND result_status = %s ) )' . ( $locking ? ' FOR UPDATE' : '' ),
 				$this->table(),
@@ -897,7 +917,7 @@ final class PendingChangeRepository {
 		);
 		// phpcs:enable WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, PluginCheck.Security.DirectDB.UnescapedDBParameter, WordPress.DB.PreparedSQL.NotPrepared
 
-		return null === $open || '' !== $this->wpdb->last_error ? null : (int) $open;
+		return $open;
 	}
 
 	/**

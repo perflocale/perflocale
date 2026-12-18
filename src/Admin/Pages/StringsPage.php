@@ -115,12 +115,21 @@ final class StringsPage {
 		// Edited cells not written because they changed after render: "<string_id>_<lang_id>" list and total.
 		$save_stale   = isset( $_GET['save_stale'] ) && is_string( $_GET['save_stale'] ) ? sanitize_text_field( wp_unslash( $_GET['save_stale'] ) ) : '';
 		$save_stale_n = isset( $_GET['save_stale_n'] ) && is_string( $_GET['save_stale_n'] ) ? absint( $_GET['save_stale_n'] ) : 0;
+		// Edited cells not written because kses removed all their text: same list format.
+		$save_emptied   = isset( $_GET['save_emptied'] ) && is_string( $_GET['save_emptied'] ) ? sanitize_text_field( wp_unslash( $_GET['save_emptied'] ) ) : '';
+		$save_emptied_n = max( 0, Scalar::query_int( 'save_emptied_n' ) ?? 0 );
+		// Edited cells not written because the theme's sprintf() would throw on them: list, total and the first reason.
+		$save_format     = isset( $_GET['save_format'] ) && is_string( $_GET['save_format'] ) ? sanitize_text_field( wp_unslash( $_GET['save_format'] ) ) : '';
+		$save_format_n   = max( 0, Scalar::query_int( 'save_format_n' ) ?? 0 );
+		$save_format_why = isset( $_GET['save_format_why'] ) && is_string( $_GET['save_format_why'] ) ? sanitize_key( wp_unslash( $_GET['save_format_why'] ) ) : '';
 		// A save refused because its record of what the page showed was missing or unreadable.
 		$save_unchecked = ! empty( $_GET['save_unchecked'] );
 		// Edited cells the database could not compare byte for byte.
 		$save_mismatch = isset( $_GET['save_mismatch'] ) ? absint( $_GET['save_mismatch'] ) : 0;
 		// Edited cells not written because their string was deleted since the page was loaded.
 		$save_gone = max( 0, Scalar::query_int( 'save_gone' ) ?? 0 );
+		// Edited cells not written because their plural forms could not be encoded.
+		$save_unencodable = max( 0, Scalar::query_int( 'save_unencodable' ) ?? 0 );
 		// Cells the save skipped: their domain is restricted for this user (no ext-filter needed).
 		$restricted_saved = max( 0, Scalar::query_int( 'restricted' ) ?? 0 );
 
@@ -320,13 +329,31 @@ final class StringsPage {
 
 			<?php if ( $save_stale_n > 0 ) : ?>
 				<div class="notice notice-error is-dismissible">
-					<p><?php echo esc_html( self::stale_message( $save_stale, $save_stale_n, Typed::arr( $languages ), $string_repo ) ); ?></p>
+					<p><?php echo esc_html( self::stale_message( $save_stale, $save_stale_n, Typed::arr( $languages ) ) ); ?></p>
+				</div>
+			<?php endif; ?>
+
+			<?php if ( $save_emptied_n > 0 ) : ?>
+				<div class="notice notice-error is-dismissible">
+					<p><?php echo esc_html( self::emptied_message( $save_emptied, $save_emptied_n, Typed::arr( $languages ) ) ); ?></p>
+				</div>
+			<?php endif; ?>
+
+			<?php if ( $save_format_n > 0 ) : ?>
+				<div class="notice notice-error is-dismissible">
+					<p><?php echo esc_html( self::format_message( $save_format, $save_format_n, $save_format_why, Typed::arr( $languages ) ) ); ?></p>
 				</div>
 			<?php endif; ?>
 
 			<?php if ( $save_mismatch > 0 ) : ?>
 				<div class="notice notice-error is-dismissible">
 					<p><?php echo esc_html( self::mismatch_message( $save_mismatch ) ); ?></p>
+				</div>
+			<?php endif; ?>
+
+			<?php if ( $save_unencodable > 0 ) : ?>
+				<div class="notice notice-error is-dismissible">
+					<p><?php /* translators: %s: number of translations not saved, formatted for the site's locale */ echo esc_html( sprintf( _n( '%s translation was not saved because the site could not read its plural forms. Ask your host to enable mbstring, then enter the translation again.', '%s translations were not saved because the site could not read their plural forms. Ask your host to enable mbstring, then enter the translations again.', $save_unencodable, 'perflocale' ), number_format_i18n( $save_unencodable ) ) ); ?></p>
 				</div>
 			<?php endif; ?>
 
@@ -785,9 +812,11 @@ final class StringsPage {
 								</tr>
 							<?php endif; ?>
 							<?php
+							require_once __DIR__ . '/../../Strings/Placeholders.php';
+
 							foreach ( $strings as $string ) :
-								// Sprintf tokens; strings-validate.js extracts them the same way.
-								$placeholders     = \PerfLocale\Util\SprintfTokens::extract( (string) $string->original );
+								// Sprintf tokens; strings-validate.js reads them with the same Placeholders::TOKEN.
+								$placeholders     = \PerfLocale\Strings\Placeholders::extract( (string) $string->original );
 								$has_placeholders = ! empty( $placeholders );
 								?>
 								<tr>
@@ -951,6 +980,7 @@ final class StringsPage {
 					<div class="perflocale-str-modal__translation">
 						<label id="perflocale-str-modal-lang-label" for="perflocale-str-modal-textarea"><?php echo esc_html__( 'Translation', 'perflocale' ); ?></label>
 						<textarea id="perflocale-str-modal-textarea" rows="5" dir="auto"></textarea>
+						<p id="perflocale-str-modal-refusal" class="perflocale-str-modal__ph-status is-dirty" role="alert" hidden></p>
 					</div>
 				</div>
 				<div class="perflocale-str-modal__footer">
@@ -964,10 +994,23 @@ final class StringsPage {
 		// The modal and the per-row placeholder check are in
 		// strings-validate.js, which Assets enqueues for this screen; their
 		// strings travel on that handle, printed with it in the footer.
+		require_once __DIR__ . '/../../Strings/Placeholders.php';
+
 		wp_localize_script(
 			'perflocale-strings-validate',
 			'perflocaleStrI18n',
 			[
+				// The server's grammar and refusal wording: the modal blocks Apply for what a save would refuse.
+				'token'           => \PerfLocale\Strings\Placeholders::TOKEN,
+				'maxSize'         => \PerfLocale\Strings\Placeholders::MAX_SIZE,
+				'reasons'         => [
+					'invalid' => \PerfLocale\Strings\Placeholders::message( 'invalid' ),
+					'extra'   => \PerfLocale\Strings\Placeholders::message( 'extra' ),
+					'width'   => \PerfLocale\Strings\Placeholders::message( 'width' ),
+					'star'    => \PerfLocale\Strings\Placeholders::message( 'star' ),
+				],
+				/* translators: %s: why the pages that show the string could not print the translation. */
+				'refused'         => __( 'This translation cannot be saved: %s.', 'perflocale' ),
 				'allPresent'      => __( 'All placeholders present.', 'perflocale' ),
 				/* translators: %s: comma-separated list of placeholder tokens (e.g. "%1$s, %2$d") missing from the translation. */
 				'someMissing'     => __( 'Missing: %s', 'perflocale' ),
@@ -1044,7 +1087,7 @@ final class StringsPage {
 	 */
 	private function render_tablenav( int $current, int $total_pages, int $total_items, array $base_args ): void {
 		// Ensure transient scan params never leak into pagination links.
-		unset( $base_args['scan_new'], $base_args['scan_total'], $base_args['saved'], $base_args['save_failed'], $base_args['save_stale'], $base_args['save_stale_n'], $base_args['save_unchecked'], $base_args['save_mismatch'], $base_args['save_gone'], $base_args['restricted'] );
+		unset( $base_args['scan_new'], $base_args['scan_total'], $base_args['saved'], $base_args['save_failed'], $base_args['save_stale'], $base_args['save_stale_n'], $base_args['save_emptied'], $base_args['save_emptied_n'], $base_args['save_format'], $base_args['save_format_n'], $base_args['save_format_why'], $base_args['save_unchecked'], $base_args['save_mismatch'], $base_args['save_gone'], $base_args['save_unencodable'], $base_args['restricted'] );
 
 		$page_links = paginate_links(
 			[
@@ -1100,7 +1143,7 @@ final class StringsPage {
 	 * @param mixed $lang Language; carries `locale`.
 	 * @return int
 	 */
-	private static function extra_form_count( $row, $lang ): int {
+	public static function extra_form_count( $row, $lang ): int {
 		$context = self::field( $row, 'context' );
 
 		if ( 'plural' !== $context && ! str_ends_with( $context, ' (plural)' ) ) {
@@ -1186,39 +1229,12 @@ final class StringsPage {
 	/**
 	 * Notice for edited cells the save did not write because they changed after the page was loaded.
 	 *
-	 * @param string           $cells       Up to ten "<string_id>_<lang_id>" pairs, comma-separated.
-	 * @param int              $total       Cells not written.
-	 * @param array<mixed>     $languages   Active languages.
-	 * @param StringRepository $string_repo Strings.
+	 * @param string       $cells     Up to ten "<string_id>_<lang_id>" pairs, comma-separated (from the URL).
+	 * @param int          $total     Cells not written.
+	 * @param array<mixed> $languages Active languages.
 	 * @return string
 	 */
-	private static function stale_message( string $cells, int $total, array $languages, StringRepository $string_repo ): string {
-		$names = [];
-
-		foreach ( $languages as $lang ) {
-			$names[ (int) self::field( $lang, 'id' ) ] = self::field( $lang, 'name' );
-		}
-
-		$items = [];
-
-		foreach ( array_slice( explode( ',', $cells ), 0, 10 ) as $cell ) {
-			if ( 1 !== preg_match( '/^(\d+)_(\d+)$/', $cell, $m ) ) {
-				continue;
-			}
-
-			$string = $string_repo->find( (int) $m[1] );
-
-			/* translators: 1: original string (shortened), 2: language name. */
-			$items[] = sprintf( __( '"%1$s" (%2$s)', 'perflocale' ), null === $string ? '#' . (int) $m[1] : self::truncate( self::field( $string, 'original' ), 60 ), $names[ (int) $m[2] ] ?? '#' . (int) $m[2] );
-		}
-
-		$more = $total - count( $items );
-
-		if ( $more > 0 && [] !== $items ) {
-			/* translators: %d: number of further translations not saved. */
-			$items[] = sprintf( _n( 'and %d more', 'and %d more', $more, 'perflocale' ), $more );
-		}
-
+	private static function stale_message( string $cells, int $total, array $languages ): string {
 		return sprintf(
 			/* translators: 1: number of translations not saved, 2: list of strings with their language. */
 			_n(
@@ -1228,8 +1244,97 @@ final class StringsPage {
 				'perflocale'
 			),
 			$total,
-			implode( ', ', $items )
+			wp_sprintf( '%l', self::cell_items( $cells, $total, $languages ) )
 		);
+	}
+
+	/**
+	 * Notice for edited cells the save did not write because the theme's sprintf() would throw on them.
+	 *
+	 * @param string       $cells     Up to ten "<string_id>_<lang_id>" pairs, comma-separated (from the URL).
+	 * @param int          $total     Cells not written.
+	 * @param string       $why       The first cell's Placeholders::refusal() reason.
+	 * @param array<mixed> $languages Active languages.
+	 * @return string
+	 */
+	private static function format_message( string $cells, int $total, string $why, array $languages ): string {
+		require_once __DIR__ . '/../../Strings/Placeholders.php';
+
+		return sprintf(
+			/* translators: 1: number of translations not saved, 2: list of strings with their language, 3: why the first one was refused. */
+			_n(
+				'%1$d translation was not saved because the pages that show it could not print it: %2$s. The first one: %3$s. Correct it, then enter it again.',
+				'%1$d translations were not saved because the pages that show them could not print them: %2$s. The first one: %3$s. Correct them, then enter them again.',
+				$total,
+				'perflocale'
+			),
+			$total,
+			wp_sprintf( '%l', self::cell_items( $cells, $total, $languages ) ),
+			\PerfLocale\Strings\Placeholders::message( $why )
+		);
+	}
+
+	/**
+	 * Notice for edited cells not saved because kses removed all their text.
+	 *
+	 * @param string       $cells     Comma-separated "<string_id>_<lang_id>" list (at most 10, from the URL).
+	 * @param int          $total     Number of cells not saved.
+	 * @param array<mixed> $languages Languages, for their names.
+	 * @return string
+	 */
+	private static function emptied_message( string $cells, int $total, array $languages ): string {
+		return sprintf(
+			/* translators: 1: number of translations not saved, 2: list of strings with their language. */
+			_n(
+				'%1$d translation was not saved because only HTML that is not allowed was entered: %2$s. Nothing was changed. Enter the text without that HTML, or empty the field to delete the translation.',
+				'%1$d translations were not saved because only HTML that is not allowed was entered: %2$s. Nothing was changed. Enter the text without that HTML, or empty the field to delete a translation.',
+				$total,
+				'perflocale'
+			),
+			$total,
+			wp_sprintf( '%l', self::cell_items( $cells, $total, $languages ) )
+		);
+	}
+
+	/**
+	 * A notice's cell list: each cell as its shortened original and language name, then "N more".
+	 *
+	 * @param string       $cells     Comma-separated "<string_id>_<lang_id>" list (at most 10, from the URL).
+	 * @param int          $total     Number of cells.
+	 * @param array<mixed> $languages Languages, for their names.
+	 * @return array<int, string>
+	 */
+	private static function cell_items( string $cells, int $total, array $languages ): array {
+		$names = [];
+
+		foreach ( $languages as $lang ) {
+			$names[ (int) self::field( $lang, 'id' ) ] = self::field( $lang, 'name' );
+		}
+
+		$pairs = [];
+
+		foreach ( array_slice( explode( ',', $cells ), 0, 10 ) as $cell ) {
+			if ( 1 === preg_match( '/^(\d+)_(\d+)$/', $cell, $m ) ) {
+				$pairs[] = [ (int) $m[1], (int) $m[2] ];
+			}
+		}
+
+		$originals = self::visible_originals( array_column( $pairs, 0 ) );
+		$items     = [];
+
+		foreach ( $pairs as [ $string_id, $lang_id ] ) {
+			/* translators: 1: original string (shortened), 2: language name. */
+			$items[] = sprintf( __( '"%1$s" (%2$s)', 'perflocale' ), isset( $originals[ $string_id ] ) ? self::truncate( $originals[ $string_id ], 60 ) : '#' . $string_id, $names[ $lang_id ] ?? '#' . $lang_id );
+		}
+
+		$more = $total - count( $items );
+
+		if ( $more > 0 && [] !== $items ) {
+			/* translators: %d: number of further translations not saved; the last item of a list ("A, B, and 3 more"). */
+			$items[] = sprintf( _n( '%d more', '%d more', $more, 'perflocale' ), $more );
+		}
+
+		return $items;
 	}
 
 	/**
@@ -1400,6 +1505,37 @@ final class StringsPage {
 	/**
 
 	/**
+	 * The originals of the ids the current user may see, read by this SELECT only; a hidden, missing or unread string
+	 * has none (the ids come from the URL).
+	 *
+	 * @param array<int, int> $ids String ids.
+	 * @return array<int, string> Id => original.
+	 */
+	private static function visible_originals( array $ids ): array {
+		global $wpdb;
+
+		$ids        = array_values( array_unique( array_filter( $ids, static fn( int $id ): bool => $id > 0 ) ) );
+		$restricted = array_values( array_filter( \PerfLocale\Strings\Domains::restricted_for_current_user(), static fn( string $d ): bool => '' !== $d ) );
+
+		if ( [] === $ids || ! $wpdb instanceof \wpdb ) {
+			return [];
+		}
+
+		$sql  = 'SELECT id, original FROM %i WHERE id IN (' . implode( ',', array_fill( 0, count( $ids ), '%d' ) ) . ')';
+		$sql .= [] === $restricted ? '' : ' AND CAST(domain AS BINARY) NOT IN (' . implode( ',', array_fill( 0, count( $restricted ), 'CAST(%s AS BINARY)' ) ) . ')';
+
+		// phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared, WordPress.DB.PreparedSQLPlaceholders -- Both lists are placeholders only.
+		$prepared = $wpdb->prepare( $sql, array_merge( [ \PerfLocale\Database\Schema::table( 'strings' ) ], $ids, $restricted ) );
+		$out      = [];
+
+		foreach ( \PerfLocale\Database\Readback::select( $wpdb, is_string( $prepared ) ? $prepared : null ) ?? [] as $row ) {
+			$out[ \PerfLocale\Util\Scalar::int( $row['id'] ?? 0 ) ] = \PerfLocale\Util\Scalar::str( $row['original'] ?? '' );
+		}
+
+		return $out;
+	}
+
+	/**
 	 * Get available domains.
 	 *
 	 * @param CacheManager $cache Unused; kept for signature parity with the sibling getters.
@@ -1411,25 +1547,26 @@ final class StringsPage {
 		$domains_key = \PerfLocale\Cache\CacheManager::l2_key( 'available_domains', 'perflocale_strings' );
 		$cached      = wp_cache_get( $domains_key, 'perflocale_strings' );
 
+		// An entry cached before the '' row was left out may hold null for it.
 		if ( is_array( $cached ) ) {
-			return $cached;
+			return array_values( array_filter( $cached, static fn( $d ): bool => is_string( $d ) && '' !== $d ) );
 		}
 
-		// phpcs:disable WordPress.DB.PreparedSQL.NotPrepared, WordPress.DB.PreparedSQL.InterpolatedNotPrepared, WordPress.DB.PreparedSQLPlaceholders, PluginCheck.Security.DirectDB.UnescapedDBParameter
 		global $wpdb;
 
-		$table = \PerfLocale\Database\Schema::table( 'strings' );
+		if ( ! $wpdb instanceof \wpdb ) {
+			return [];
+		}
 
-		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
-		$result = $wpdb->get_col(
-			$wpdb->prepare(
-				'SELECT DISTINCT domain FROM %i ORDER BY domain ASC',
-				$table
-			)
-		);
+		// No '' row: the "All Domains" option already covers it. Only this SELECT's own rows are listed and cached.
+		$sql  = $wpdb->prepare( "SELECT DISTINCT domain FROM %i WHERE domain <> '' ORDER BY domain ASC", \PerfLocale\Database\Schema::table( 'strings' ) );
+		$rows = \PerfLocale\Database\Readback::select( $wpdb, is_string( $sql ) ? $sql : null );
 
-		// phpcs:enable WordPress.DB.PreparedSQL.NotPrepared, WordPress.DB.PreparedSQL.InterpolatedNotPrepared, WordPress.DB.PreparedSQLPlaceholders, PluginCheck.Security.DirectDB.UnescapedDBParameter
-		$result = $result ?: [];
+		if ( null === $rows ) {
+			return [];
+		}
+
+		$result = array_map( static fn( array $row ): string => \PerfLocale\Util\Scalar::str( $row['domain'] ?? '' ), $rows );
 
 		wp_cache_set( $domains_key, $result, 'perflocale_strings', 5 * MINUTE_IN_SECONDS );
 
@@ -1461,19 +1598,28 @@ final class StringsPage {
 		// phpcs:disable WordPress.DB.PreparedSQL.NotPrepared, WordPress.DB.PreparedSQL.InterpolatedNotPrepared, PluginCheck.Security.DirectDB.UnescapedDBParameter
 		global $wpdb;
 
-		$table        = \PerfLocale\Database\Schema::table( 'strings' );
-		$placeholders = implode( ',', array_fill( 0, count( $excluded ), '%s' ) );
+		if ( ! $wpdb instanceof \wpdb ) {
+			return [];
+		}
 
-		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQLPlaceholders.UnfinishedPrepare -- The NOT IN list is placeholders only.
-		$result = $wpdb->get_col(
-			$wpdb->prepare(
-				"SELECT DISTINCT context FROM %i WHERE context != '' AND domain NOT IN ({$placeholders}) ORDER BY context ASC",
-				array_merge( [ $table ], $excluded )
-			)
+		$table        = \PerfLocale\Database\Schema::table( 'strings' );
+		$placeholders = implode( ',', array_fill( 0, count( $excluded ), 'CAST(%s AS BINARY)' ) );
+
+		// phpcs:ignore WordPress.DB.PreparedSQLPlaceholders.UnfinishedPrepare -- The NOT IN list is placeholders only; byte for byte, as Domains::is_restricted().
+		$sql = $wpdb->prepare(
+			"SELECT DISTINCT context FROM %i WHERE context != '' AND CAST(domain AS BINARY) NOT IN ({$placeholders}) ORDER BY context ASC",
+			array_merge( [ $table ], $excluded )
 		);
 
 		// phpcs:enable WordPress.DB.PreparedSQL.NotPrepared, WordPress.DB.PreparedSQL.InterpolatedNotPrepared, PluginCheck.Security.DirectDB.UnescapedDBParameter
-		$result = $result ?: [];
+		// Only this SELECT's own rows, and only those are cached: a cancelled one leaves another query's rows.
+		$rows = \PerfLocale\Database\Readback::select( $wpdb, is_string( $sql ) ? $sql : null );
+
+		if ( null === $rows ) {
+			return [];
+		}
+
+		$result = array_map( static fn( array $row ): string => \PerfLocale\Util\Scalar::str( $row['context'] ?? '' ), $rows );
 
 		wp_cache_set( $contexts_key, $result, 'perflocale_strings', 5 * MINUTE_IN_SECONDS );
 

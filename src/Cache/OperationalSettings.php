@@ -37,6 +37,7 @@ final class OperationalSettings {
 		'mt_google_api_key',
 		'mt_microsoft_api_key',
 		'mt_microsoft_region',
+		'mt_microsoft_endpoint',
 		'mt_libre_url',
 		'mt_libre_api_key',
 		'mt_agency_url',

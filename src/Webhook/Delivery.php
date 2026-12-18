@@ -312,45 +312,33 @@ final class Delivery {
 			}
 		);
 
+		// An unread queue was left as stored: try again later (no other tick is due for it).
+		if ( 'unread' === $claimed && ! wp_next_scheduled( Dispatcher::DRAIN_HOOK ) ) {
+			BackgroundEvents::enqueue( Dispatcher::DRAIN_HOOK, [], self::RETRY_DELAYS[0] );
+		}
+
 		// A refused claim still delivers: the write may have committed, and a repeat keeps the same delivery ids.
-		if ( null === $claimed || $batch === [] ) {
+		if ( null === $claimed || is_string( $claimed ) || $batch === [] ) {
 			return;
 		}
 
 		// After a fatal mid-batch, shutdown re-queues the unsent tail (same delivery ids, at-least-once).
 		$pending  = $batch;
 		$reappend = static function () use ( &$pending ): void {
-			if ( $pending === [] ) {
-				return;
-			}
-
-			// To the front, preserving order.
-			$requeued = Dispatcher::run_under_queue_lock(
-				static function ( array $queue ) use ( $pending ): array {
-					return array_merge( array_values( $pending ), $queue );
-				}
-			);
-
-			if ( true === $requeued && ! wp_next_scheduled( Dispatcher::DRAIN_HOOK ) ) {
-				BackgroundEvents::enqueue( Dispatcher::DRAIN_HOOK, [] );
-			} elseif ( false === $requeued ) {
-				Dispatcher::schedule_unqueued( $pending );
-			}
+			self::requeue( $pending );
 		};
 		register_shutdown_function( $reappend );
 
 		foreach ( $batch as $i => $delivery ) {
-			if ( is_array( $delivery ) && count( $delivery ) >= 4 ) {
-				$webhook_id  = (string) ( $delivery[0] ?? '' );
-				$event       = (string) ( $delivery[1] ?? '' );
-				$payload     = (array) ( $delivery[2] ?? [] );
-				$timestamp   = (string) ( $delivery[3] ?? '' );
+			if ( Dispatcher::is_delivery( $delivery ) ) {
 				// The delivery id minted at enqueue; a 4-tuple gets one minted downstream.
-				$delivery_id = (string) ( $delivery[4] ?? '' );
-				self::deliver( $webhook_id, $event, $payload, $timestamp, 1, $delivery_id );
+				self::deliver( $delivery[0], $delivery[1], $delivery[2], $delivery[3], 1, $delivery[4] ?? '' );
+			} else {
+				// phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log -- Dropped, not requeued: back at the front it would stop every later drain.
+				error_log( sprintf( 'PerfLocale webhook: item %d of the delivery queue is no delivery and was dropped.', $i + 1 ) );
 			}
 
-			// Handled (delivered or retry scheduled): the shutdown handler skips it.
+			// Handled (delivered, retry scheduled or dropped): the shutdown handler skips it.
 			unset( $pending[ $i ] );
 		}
 
@@ -358,6 +346,30 @@ final class Delivery {
 
 		if ( $more && ! wp_next_scheduled( Dispatcher::DRAIN_HOOK ) ) {
 			BackgroundEvents::enqueue( Dispatcher::DRAIN_HOOK, [] );
+		}
+	}
+
+	/**
+	 * Put a batch's unsent tail back at the queue's front, in order; a tail the queue did not take is scheduled one by one.
+	 *
+	 * @param array<mixed> $pending Unsent queue items, as stored.
+	 * @return void
+	 */
+	private static function requeue( array $pending ): void {
+		if ( $pending === [] ) {
+			return;
+		}
+
+		$requeued = Dispatcher::run_under_queue_lock(
+			static function ( array $queue ) use ( $pending ): array {
+				return array_merge( array_values( $pending ), $queue );
+			}
+		);
+
+		if ( true === $requeued && ! wp_next_scheduled( Dispatcher::DRAIN_HOOK ) ) {
+			BackgroundEvents::enqueue( Dispatcher::DRAIN_HOOK, [] );
+		} elseif ( false === $requeued || is_string( $requeued ) ) {
+			Dispatcher::schedule_unqueued( $pending );
 		}
 	}
 
@@ -389,16 +401,44 @@ final class Delivery {
 
 		$webhooks = Events::stored();
 
+		if ( null === $webhooks ) {
+			self::retry_unread( $webhook_id, $event, $data, $timestamp, $attempt, $delivery_id );
+
+			return;
+		}
+
+		// An event fired while the list was unread: one delivery per subscribed webhook now, ids derived from this one's.
+		if ( '' === $webhook_id ) {
+			if ( Helper::is_outbound_dispatch_allowed( 'webhooks' ) ) {
+				Dispatcher::queue( $webhooks, $event, $data, $timestamp, $delivery_id );
+			}
+
+			return;
+		}
+
 		if ( ! isset( $webhooks[ $webhook_id ] ) ) {
 			// Deleted webhook: discard without a failure entry.
 			return;
 		}
 
-		$webhook = $webhooks[ $webhook_id ];
+		$webhook = is_array( $webhooks[ $webhook_id ] ) ? $webhooks[ $webhook_id ] : [];
+		$secret  = '';
+
+		// Only a non-empty string signs; any other stored secret, null included, stops the delivery (never unsigned or
+		// signed with a coerced key). Only a row without the key sends unsigned. Logged without the value.
+		if ( array_key_exists( 'secret', $webhook ) ) {
+			if ( ! is_string( $webhook['secret'] ) || '' === $webhook['secret'] ) {
+				self::record_failure( $webhook_id, $event, $timestamp, 'The webhook secret is damaged, so the delivery was not sent. Delete the webhook and register it again.' );
+
+				return;
+			}
+
+			$secret = $webhook['secret'];
+		}
 
 		// URL safety again at delivery (DNS or the filter may differ). 'unresolvable' retries like a 5xx; a policy
 		// refusal is true of the URL itself, so it is logged once and dropped.
-		$url           = (string) ( $webhook['url'] ?? '' );
+		$url           = \PerfLocale\Util\Scalar::str( $webhook['url'] ?? '' );
 		$safety_reason = '';
 		$addresses     = [];
 
@@ -517,11 +557,11 @@ final class Delivery {
 			'X-PerfLocale-Attempt'     => (string) $attempt,
 		];
 
-		if ( ! empty( $webhook['secret'] ) ) {
+		if ( '' !== $secret ) {
 			$headers['X-PerfLocale-Signature'] = 'sha256=' . hash_hmac(
 				'sha256',
 				(string) $payload,
-				(string) $webhook['secret']
+				$secret
 			);
 		}
 
@@ -604,6 +644,26 @@ final class Delivery {
 		} else {
 			self::record_failure( $webhook_id, $event, $timestamp, $error );
 		}
+	}
+
+	/**
+	 * Try a delivery again later when the webhook list could not be read (the retry ladder); the last miss is logged.
+	 *
+	 * @param string               $webhook_id  Webhook UUID ('' for every subscriber).
+	 * @param string               $event       Event name.
+	 * @param array<string, mixed> $data        Payload data.
+	 * @param string               $timestamp   Event time.
+	 * @param int                  $attempt     Current attempt number.
+	 * @param string               $delivery_id Delivery ID.
+	 * @return void
+	 */
+	private static function retry_unread( string $webhook_id, string $event, array $data, string $timestamp, int $attempt, string $delivery_id ): void {
+		if ( $attempt < self::MAX_ATTEMPTS && BackgroundEvents::enqueue( Dispatcher::RETRY_HOOK, [ $webhook_id, $event, $data, $timestamp, $attempt + 1, $delivery_id ], self::RETRY_DELAYS[ $attempt - 1 ] ?? 30 ) ) {
+			return;
+		}
+
+		// phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log -- A lost delivery must never be silent.
+		error_log( sprintf( 'PerfLocale webhook: the %1$s event of %2$s was not delivered: the webhook list could not be read.', $event, $timestamp ) );
 	}
 
 	/**

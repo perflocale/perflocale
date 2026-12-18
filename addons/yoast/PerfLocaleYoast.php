@@ -122,21 +122,23 @@ final class PerfLocaleYoast implements \PerfLocale\Addon\AddonInterface {
 		// rides Yoast's filter; HreflangTags leaves a `_yoast_wpseo_canonical` override alone.
 		add_filter( 'wpseo_canonical', [ $this, 'pin_fallback_canonical' ] );
 
-		// PHP_INT_MAX: capture after every URL rewriter, so the map key is the final URL
-		// add_sitemap_alternates() looks up (its url_to_postid() fallback misses terms).
-		add_filter( 'wpseo_sitemap_entry', [ $this, 'capture_sitemap_entry' ], PHP_INT_MAX, 3 );
+		if ( $plugin->settings()->get( 'seo_sitemap_enabled', true ) ) {
+			// PHP_INT_MAX: capture after every URL rewriter, so the map key is the final URL
+			// add_sitemap_alternates() looks up (its url_to_postid() fallback misses terms).
+			add_filter( 'wpseo_sitemap_entry', [ $this, 'capture_sitemap_entry' ], PHP_INT_MAX, 3 );
 
-		// Add alternate URLs to Yoast's sitemap entries.
-		add_filter( 'wpseo_sitemap_url', [ $this, 'add_sitemap_alternates' ], 10, 2 );
+			// Add alternate URLs to Yoast's sitemap entries.
+			add_filter( 'wpseo_sitemap_url', [ $this, 'add_sitemap_alternates' ], 10, 2 );
 
-		// All languages' terms in taxonomy sitemaps; registered on sitemap requests only,
-		// because get_terms_args runs on every term query.
-		if ( $this->is_sitemap_request() ) {
-			add_filter( 'get_terms_args', [ $this, 'include_all_languages_in_sitemap' ] );
+			// All languages' terms in taxonomy sitemaps; registered on sitemap requests only,
+			// because get_terms_args runs on every term query.
+			if ( $this->is_sitemap_request() ) {
+				add_filter( 'get_terms_args', [ $this, 'include_all_languages_in_sitemap' ] );
+			}
+
+			// Add xhtml namespace to Yoast sitemap urlset.
+			add_filter( 'wpseo_sitemap_urlset', [ $this, 'add_urlset_xhtml_namespace' ] );
 		}
-
-		// Add xhtml namespace to Yoast sitemap urlset.
-		add_filter( 'wpseo_sitemap_urlset', [ $this, 'add_urlset_xhtml_namespace' ] );
 
 		// Translate breadcrumb links.
 		add_filter( 'wpseo_breadcrumb_links', [ $this, 'translate_breadcrumbs' ] );

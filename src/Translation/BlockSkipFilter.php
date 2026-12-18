@@ -37,11 +37,11 @@ final class BlockSkipFilter {
 
 	/**
 	 * Held-aside subtrees per run, keyed by stash_key(): [1] placeholder => subtree,
-	 * [2] placeholder => parent block chain. unmask_after() or discard_stash()
+	 * [2] placeholder => parent block chain, 'verdict' the source's (decide()). unmask_after() or discard_stash()
 	 * removes an entry; a caller of `perflocale/mt/pre_translate` outside
 	 * translate_post() must clear its own.
 	 *
-	 * @var array<string, array<int, array<string, string>>>
+	 * @var array<string, array{1?: array<string, string>, 2?: array<string, string>, verdict?: SourceVerdict}>
 	 */
 	private static array $stash = [];
 
@@ -74,6 +74,13 @@ final class BlockSkipFilter {
 	 * @var array<string, array<int, array{bytes: string, chain: string}>>
 	 */
 	private static array $restored = [];
+
+	/**
+	 * Runs whose restore cleaned source bytes (SourceVerdict::bytes()), keyed like self::$stash.
+	 *
+	 * @var array<string, true>
+	 */
+	private static array $cleaned = [];
 
 	/**
 	 * Whether a content may hold a block marked "Do not translate"; false only
@@ -212,11 +219,26 @@ final class BlockSkipFilter {
 			return $translated;
 		}
 
-		$map    = self::$stash[ $key ][1];
-		$chains = self::$stash[ $key ][2] ?? [];
+		$map     = self::$stash[ $key ][1];
+		$chains  = self::$stash[ $key ][2] ?? [];
+		$verdict = self::$stash[ $key ]['verdict'] ?? null;
 		unset( self::$stash[ $key ] );
 
-		self::$restored[ $key ] = self::units( $map, $chains );
+		// The held bytes are the source's: the verdict decide()'s caller set (none: undecided, so cleaned); cleaned ones are
+		// not kept on save (ProtectedBlockSave).
+		if ( null === $verdict ) {
+			require_once __DIR__ . '/SourceTrust.php';
+			$verdict = SourceVerdict::undecided();
+		}
+
+		$narrow  = [ \PerfLocale\MachineTranslation\TranslationService::class, 'sanitize_mt_html' ];
+		$cleaned = false;
+
+		foreach ( $map as $placeholder => $bytes ) {
+			$map[ $placeholder ] = $verdict->bytes( $bytes, $narrow, $cleaned );
+		}
+
+		self::$restored[ $key ] = $verdict->as_stored() ? self::units( $map, $chains ) : [];
 
 		$content = self::put_back( (string) $translated[1], $map );
 
@@ -229,12 +251,14 @@ final class BlockSkipFilter {
 			// Reported through consume_kept_source(), so the run is not a plain success.
 			self::$kept_source[ $key ] = true;
 
-			$translated[1] = (string) $original[1];
-
-			return $translated;
+			$translated[1] = $verdict->bytes( (string) $original[1], $narrow, $cleaned );
+		} else {
+			$translated[1] = $content;
 		}
 
-		$translated[1] = $content;
+		if ( $cleaned ) {
+			self::$cleaned[ $key ] = true;
+		}
 
 		return $translated;
 	}
@@ -365,13 +389,47 @@ final class BlockSkipFilter {
 	 * @return void
 	 */
 	public static function discard_stash( array $texts ): void {
-		if ( self::$stash === [] && self::$kept_source === [] && self::$restored === [] ) {
+		if ( self::$stash === [] && self::$kept_source === [] && self::$restored === [] && self::$cleaned === [] ) {
 			return;
 		}
 
 		$key = self::stash_key( $texts );
 
-		unset( self::$stash[ $key ], self::$kept_source[ $key ], self::$restored[ $key ] );
+		unset( self::$stash[ $key ], self::$kept_source[ $key ], self::$restored[ $key ], self::$cleaned[ $key ] );
+	}
+
+	/**
+	 * The verdict on this run's source writers, for unmask_after() to put the held bytes back by.
+	 *
+	 * @param array<int, string> $texts   Raw [title, content, excerpt] triple the run started from.
+	 * @param SourceVerdict      $verdict SourceTrust::verdict() of the source.
+	 * @return void
+	 */
+	public static function decide( array $texts, SourceVerdict $verdict ): void {
+		$key = self::stash_key( $texts );
+
+		if ( ! empty( self::$stash[ $key ][1] ) ) {
+			self::$stash[ $key ]['verdict'] = $verdict;
+		}
+	}
+
+	/**
+	 * Whether this run's restore cleaned source bytes its writers may not keep. Reading clears it.
+	 *
+	 * @param array<int, string> $texts Raw [title, content, excerpt] triple the run started from.
+	 * @return bool
+	 */
+	public static function consume_cleaned( array $texts ): bool {
+		if ( self::$cleaned === [] ) {
+			return false;
+		}
+
+		$key     = self::stash_key( $texts );
+		$cleaned = isset( self::$cleaned[ $key ] );
+
+		unset( self::$cleaned[ $key ] );
+
+		return $cleaned;
 	}
 
 	/**

@@ -178,7 +178,9 @@ final class ResyncNotices {
 
 		$refusal = RunRequest::KIND_STRINGS === $kind ? '' : ResyncEntry::machine_refusal( $args );
 		$refusal = '' !== $refusal ? $refusal : ResyncEntry::limit_refusal( $estimate );
-		$view    = self::view( '' === $refusal && '' === $warning ? 'info' : 'warning', self::title( $kind, true ), $lines, 'estimate' );
+		// A refusal that repeats a line (Estimate not available) is printed once, as the refusal.
+		$lines = '' === $refusal ? $lines : array_values( array_filter( $lines, static fn( array $line ): bool => $line['text'] !== $refusal ) );
+		$view  = self::view( '' === $refusal && '' === $warning ? 'info' : 'warning', self::title( $kind, true ), $lines, 'estimate' );
 
 		$view['refusal'] = $refusal;
 		$view['start']   = '' === $refusal ? self::link( 'perflocale_resync_start', $token ) : '';
@@ -520,6 +522,11 @@ final class ResyncNotices {
 	 * @return list<array{text: string, url: string, label: string, action: string}>
 	 */
 	private static function strings_lines( array $e ): array {
+		// A size not read shows no count: a partial one would read as the run's size.
+		if ( ! empty( $e['unknown'] ) || '' !== Scalar::str( $e['first_error'] ?? '' ) ) {
+			return [ self::line( ResyncEntry::not_available( $e ) ) ];
+		}
+
 		$lines = [];
 
 		if ( ! empty( $e['missing'] ) ) {
@@ -550,7 +557,7 @@ final class ResyncNotices {
 			}
 		}
 
-		$lines[] = self::line( self::chars_text( Scalar::int( $e['chars'] ?? 0 ), Estimator::BOUND_EXACT ) );
+		$lines[] = self::line( self::chars_text( Scalar::int( $e['chars'] ?? 0 ), Scalar::str( $e['bound'] ?? Estimator::BOUND_EXACT ) ) );
 
 		return $lines;
 	}
@@ -566,6 +573,12 @@ final class ResyncNotices {
 
 		if ( $limit <= 0 ) {
 			return [];
+		}
+
+		// The counter read failed: its stand-in value is not a usage.
+		if ( ! empty( $e['usage_unread'] ) ) {
+			/* translators: %s: the monthly limit in characters. */
+			return [ self::line( sprintf( __( 'Monthly limit: %s characters. Usage not available.', 'perflocale' ), number_format_i18n( $limit ) ) ) ];
 		}
 
 		return [
@@ -584,7 +597,7 @@ final class ResyncNotices {
 	 * The characters line, with the bound.
 	 *
 	 * @param int    $chars Characters.
-	 * @param string $bound exact, at_most or at_least.
+	 * @param string $bound exact, at_most, at_least or approximate.
 	 * @return string
 	 */
 	private static function chars_text( int $chars, string $bound ): string {
@@ -593,6 +606,11 @@ final class ResyncNotices {
 		if ( Estimator::BOUND_AT_MOST === $bound ) {
 			/* translators: %s: characters. */
 			return sprintf( __( 'Characters sent to machine translation: at most %s.', 'perflocale' ), $n );
+		}
+
+		if ( Estimator::BOUND_APPROXIMATE === $bound ) {
+			/* translators: %s: source characters counted. */
+			return sprintf( __( 'Source characters counted: %s. Machine translation may use more or fewer characters.', 'perflocale' ), $n );
 		}
 
 		if ( Estimator::BOUND_AT_LEAST === $bound ) {

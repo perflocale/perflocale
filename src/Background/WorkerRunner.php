@@ -386,8 +386,9 @@ final class WorkerRunner {
 				return;
 			}
 
-			// A row with no user (anonymized, or a system job) runs only for a type that opts in.
-			if ( ( $created_by <= 0 && ! $job->runs_without_user() ) || ! user_can( $created_by, $required_cap ) || ! $job->holds_also_required( $created_by ) ) {
+			// A row with no user (anonymized, or a system job) runs only for a type that opts in; a deleted user never runs.
+			$allowed = $created_by > 0 ? \PerfLocale\Util\StoredUser::can( $created_by, $required_cap ) : $job->runs_without_user() && user_can( 0, $required_cap );
+			if ( ! $allowed || ! $job->holds_also_required( $created_by ) ) {
 				self::fail_for_good( $job_id, $type, __( 'Permission revoked or dispatching user no longer has access.', 'perflocale' ) );
 				return;
 			}

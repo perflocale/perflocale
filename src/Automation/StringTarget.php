@@ -9,6 +9,7 @@ declare( strict_types=1 );
 
 namespace PerfLocale\Automation;
 
+use PerfLocale\Database\Readback;
 use PerfLocale\Database\Repository\StringTranslationRepository;
 use PerfLocale\Database\Repository\TranslationGroupWrites;
 use PerfLocale\Database\Schema;
@@ -57,10 +58,35 @@ final class StringTarget {
 	 *
 	 * @param string             $translation Value.
 	 * @param array<int, string> $extra_forms Forms 2..N.
+	 * @return string|false False when the forms cannot be encoded: such a state has no hash ({@see same()}).
+	 */
+	public static function hash( string $translation, array $extra_forms ): string|false {
+		$json = StringTranslationRepository::normalize_extra_forms( $extra_forms );
+
+		return false === $json ? false : StateHash::stored( $translation, (string) $json );
+	}
+
+	/**
+	 * Whether two hash() results name the same state; a failed hash matches nothing, not even another failure.
+	 *
+	 * @param string|false $a A hash.
+	 * @param string|false $b Another.
+	 * @return bool
+	 */
+	public static function same( string|false $a, string|false $b ): bool {
+		return false !== $a && $a === $b;
+	}
+
+	/**
+	 * Why forms 2..N cannot be stored ('' when they can): callers refuse before any write, hash or intent.
+	 *
+	 * @param array<int, string>|null $extra_forms Forms 2..N (null: the stored ones stay).
 	 * @return string
 	 */
-	public static function hash( string $translation, array $extra_forms ): string {
-		return StateHash::stored( $translation, (string) StringTranslationRepository::normalize_extra_forms( $extra_forms ) );
+	public static function forms_error( ?array $extra_forms ): string {
+		return null !== $extra_forms && false === StringTranslationRepository::normalize_extra_forms( $extra_forms )
+			? __( 'The site could not read the plural forms in this translation. Check the plural text and try saving again.', 'perflocale' )
+			: '';
 	}
 
 	/**
@@ -68,9 +94,9 @@ final class StringTarget {
 	 *
 	 * @param string $translation      Value.
 	 * @param string $extra_forms_json The stored `extra_forms` ('' for none).
-	 * @return string
+	 * @return string|false
 	 */
-	public static function stored_hash( string $translation, string $extra_forms_json ): string {
+	public static function stored_hash( string $translation, string $extra_forms_json ): string|false {
 		return self::hash( $translation, self::stored_forms( $extra_forms_json ) );
 	}
 
@@ -258,7 +284,7 @@ final class StringTarget {
 	 * @return bool
 	 */
 	public static function holds( array $state, array $previous ): bool {
-		if ( self::hash( $state['translation'], $state['extra_forms'] ) !== self::hash( Scalar::str( $previous['translation'] ?? '' ), Scalar::strings( $previous['extra_forms'] ?? [] ) ) ) {
+		if ( ! self::same( self::hash( $state['translation'], $state['extra_forms'] ), self::hash( Scalar::str( $previous['translation'] ?? '' ), Scalar::strings( $previous['extra_forms'] ?? [] ) ) ) ) {
 			return false;
 		}
 
@@ -316,6 +342,10 @@ final class StringTarget {
 
 		$row = self::string_row( $string_id );
 
+		if ( false === $row ) {
+			return __( 'The translation could not be saved: its string could not be read.', 'perflocale' );
+		}
+
 		if ( null === $row ) {
 			return __( 'The string no longer exists.', 'perflocale' );
 		}
@@ -351,10 +381,15 @@ final class StringTarget {
 	 * @param array<mixed>                               $previous    From previous_of().
 	 * @param array{0: string|null, 1: string|null}|null $read        The cell as read; null: unconditional, $check unused.
 	 * @param callable|null                              $check       fn(): bool.
+	 * @param bool                                       $undo        An Undo: a value the pages' sprintf() would throw on is not restored.
 	 * @return string As restore(); '' when $check refused.
 	 */
-	private static function restore_checked( int $string_id, int $language_id, array $previous, ?array $read, ?callable $check ): string {
+	private static function restore_checked( int $string_id, int $language_id, array $previous, ?array $read, ?callable $check, bool $undo = false ): string {
 		$row = self::string_row( $string_id );
+
+		if ( false === $row ) {
+			return __( 'The translation could not be saved: its string could not be read.', 'perflocale' );
+		}
 
 		if ( null === $row ) {
 			return __( 'The string no longer exists.', 'perflocale' );
@@ -364,6 +399,25 @@ final class StringTarget {
 
 		if ( '' !== $restriction ) {
 			return $restriction;
+		}
+
+		$stored = StringTranslationRepository::normalize_extra_forms( Scalar::strings( $previous['extra_forms'] ?? [] ) );
+
+		// Unencodable forms: refused before any write or group repair, on both restore paths.
+		if ( false === $stored ) {
+			return __( 'The previous translation could not be written back.', 'perflocale' );
+		}
+
+		$text = Scalar::str( $previous['translation'] ?? '' );
+
+		// The row's own read gives the original, so the check costs no query; the current value stays.
+		if ( $undo && '' !== $text ) {
+			/* translators: %s: why the pages could not print the earlier version. */
+			$refusal = self::format_refusal( $row, $language_id, $text, $stored, __( 'The earlier version was not restored: the pages that show it could not print it (%s).', 'perflocale' ) );
+
+			if ( '' !== $refusal ) {
+				return $refusal;
+			}
 		}
 
 		if ( null !== $read ) {
@@ -433,7 +487,7 @@ final class StringTarget {
 				return '' === $refused;
 			};
 
-			return self::restore_checked( $string_id, $language_id, $previous, $read, $check );
+			return self::restore_checked( $string_id, $language_id, $previous, $read, $check, true );
 		}
 
 		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- Transaction control.
@@ -442,7 +496,7 @@ final class StringTarget {
 		}
 
 		$refused = self::target_differs( $string_id, $language_id, $target );
-		$error   = '' === $refused ? self::restore( $string_id, $language_id, $previous ) : '';
+		$error   = '' === $refused ? self::restore_checked( $string_id, $language_id, $previous, null, null, true ) : '';
 
 		if ( ! $own ) {
 			return $error;
@@ -540,14 +594,31 @@ final class StringTarget {
 	 * @return string As write().
 	 */
 	private static function write_as_read( \stdClass $row, int $language_id, string $translation, ?array $extra_forms, SourceType $source, array $read, ?array $target = null ): string {
+		$forms = null === $extra_forms ? $read[1] : StringTranslationRepository::normalize_extra_forms( $extra_forms );
+
+		// Before the group repair: a refused write changes nothing.
+		if ( false === $forms ) {
+			return self::forms_error( $extra_forms );
+		}
+
+		/* translators: %s: why the pages could not print the translation. */
+		$refusal = self::format_refusal( $row, $language_id, $translation, $forms, __( 'The translation was not saved: the pages that show it could not print it (%s).', 'perflocale' ) );
+
+		if ( '' !== $refusal ) {
+			return $refusal;
+		}
+
 		$groups   = Plugin::get_instance()->group_repo();
 		$group_id = self::string_group( $groups, $row );
 
-		if ( $group_id <= 0 ) {
+		if ( $group_id < 0 ) {
+			return __( 'The translation could not be saved: its string could not be read.', 'perflocale' );
+		}
+
+		if ( 0 === $group_id ) {
 			return __( 'The translation could not be saved: its translation group could not be repaired.', 'perflocale' );
 		}
 
-		$forms   = null === $extra_forms ? $read[1] : StringTranslationRepository::normalize_extra_forms( $extra_forms );
 		$id      = Scalar::int( $row->id );
 		$why     = '';
 		$check   = null === $target ? null : static function () use ( $id, $language_id, $target, &$why ): bool {
@@ -577,10 +648,16 @@ final class StringTarget {
 	 * @return string As restore_checked().
 	 */
 	private static function restore_as_read( \stdClass $row, int $language_id, array $previous, array $read, ?callable $check, bool &$refused = false ): string {
+		$forms = StringTranslationRepository::normalize_extra_forms( Scalar::strings( $previous['extra_forms'] ?? [] ) );
+
+		// restore_checked() refused these already; checked here too so no group is repaired for them.
+		if ( false === $forms ) {
+			return __( 'The previous translation could not be written back.', 'perflocale' );
+		}
+
 		$groups      = Plugin::get_instance()->group_repo();
 		$group_id    = self::string_group( $groups, $row );
 		$translation = Scalar::str( $previous['translation'] ?? '' );
-		$forms       = StringTranslationRepository::normalize_extra_forms( Scalar::strings( $previous['extra_forms'] ?? [] ) );
 		$link        = is_array( $previous['link'] ?? null ) ? $previous['link'] : [];
 		$status      = Scalar::str( $link['status'] ?? '' );
 		$label       = SourceType::tryFrom( Scalar::str( $link['source'] ?? '' ) ) ?? SourceType::Manual;
@@ -642,6 +719,25 @@ final class StringTarget {
 	}
 
 	/**
+	 * $message with the reason when the forms would make the theme's sprintf() throw (Placeholders), else ''.
+	 *
+	 * @param \stdClass   $row         The string row (with original).
+	 * @param int         $language_id Language id.
+	 * @param string      $translation Form 1.
+	 * @param string|null $forms       extra_forms JSON as it will be stored.
+	 * @param string      $message     Text with one %s for the reason.
+	 * @return string
+	 */
+	private static function format_refusal( \stdClass $row, int $language_id, string $translation, ?string $forms, string $message ): string {
+		require_once __DIR__ . '/../Strings/Placeholders.php';
+
+		$all = array_merge( [ $translation ], Scalar::strings( null === $forms ? [] : json_decode( $forms, true ) ) );
+		$why = \PerfLocale\Strings\Placeholders::refusal_forms( Scalar::str( $row->original ?? '' ), $all, $language_id );
+
+		return '' === $why ? '' : sprintf( $message, \PerfLocale\Strings\Placeholders::message( $why ) );
+	}
+
+	/**
 	 * The answer of write_as_read() and restore_as_read() from a StringCellWrite outcome; an `unlinked` cell is linked, or
 	 * put back as read when that fails.
 	 *
@@ -694,12 +790,19 @@ final class StringTarget {
 	 *
 	 * @param \PerfLocale\Database\Repository\TranslationGroupRepository $groups Group/link repository.
 	 * @param \stdClass                                                  $row    The string row; its group_id is updated.
-	 * @return int The group, or 0 when the repair failed.
+	 * @return int The group, 0 when the repair failed, -1 when the type read failed (nothing repaired).
 	 */
 	private static function string_group( \PerfLocale\Database\Repository\TranslationGroupRepository $groups, \stdClass $row ): int {
 		$group_id = Scalar::int( $row->group_id ?? 0 );
 
-		if ( ! $groups->is_string_group( $group_id ) ) {
+		$fits = $groups->is_string_group( $group_id );
+
+		// Unread: a healthy group would be replaced and its links orphaned.
+		if ( null === $fits ) {
+			return -1;
+		}
+
+		if ( ! $fits ) {
 			$group_id      = StringValueWriter::mint_group( Scalar::int( $row->id ?? 0 ), $group_id );
 			$row->group_id = $group_id;
 		}
@@ -776,33 +879,38 @@ final class StringTarget {
 	}
 
 	/**
-	 * The `strings` row the writer needs (id and group id).
+	 * The `strings` row the writer needs (id, group id, domain, original), read through Readback: a cancelled query leaves the
+	 * previous statement's rows in wpdb, so only this SELECT's own answer counts.
 	 *
 	 * @param int $string_id String id.
-	 * @return \stdClass|null
+	 * @return \stdClass|false|null Null only for a read that ran and found no row; false for any other failure ('' is a
+	 *                              stored domain: restrictions name domains, so none keeps it).
 	 */
-	private static function string_row( int $string_id ): ?\stdClass {
+	private static function string_row( int $string_id ): \stdClass|false|null {
 		if ( $string_id <= 0 ) {
 			return null;
 		}
 
 		$wpdb = self::db();
 
-		// phpcs:disable WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, PluginCheck.Security.DirectDB.UnescapedDBParameter
-		$row = $wpdb->get_row(
-			$wpdb->prepare( 'SELECT id, group_id, domain FROM %i WHERE id = %d', Schema::table( 'strings' ), $string_id ),
-			ARRAY_A
-		);
-		// phpcs:enable WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, PluginCheck.Security.DirectDB.UnescapedDBParameter
+		$sql  = $wpdb->prepare( 'SELECT id, group_id, domain, original FROM %i WHERE id = %d', Schema::table( 'strings' ), $string_id );
+		$rows = Readback::select( $wpdb, is_string( $sql ) ? $sql : null );
 
-		if ( ! is_array( $row ) ) {
+		if ( [] === $rows ) {
 			return null;
 		}
 
+		$row = 1 === count( $rows ?? [] ) ? $rows[0] : null;
+
+		if ( null === $row || Scalar::int( $row['id'] ?? 0 ) !== $string_id || ! is_string( $row['domain'] ?? null ) ) {
+			return false;
+		}
+
 		$out           = new \stdClass();
-		$out->id       = Scalar::int( $row['id'] ?? 0 );
+		$out->id       = $string_id;
 		$out->group_id = Scalar::int( $row['group_id'] ?? 0 );
-		$out->domain   = Scalar::str( $row['domain'] ?? '' );
+		$out->domain   = $row['domain'];
+		$out->original = Scalar::str( $row['original'] ?? '' );
 
 		return $out;
 	}
@@ -822,7 +930,8 @@ final class StringTarget {
 	}
 
 	/**
-	 * Whether the string's domain is kept from the acting user. No query while no domain is restricted.
+	 * Whether the string's domain is kept from the acting user. No query while no domain is restricted; a string whose
+	 * domain cannot be established (failed read, no such row) is kept, as map_meta_cap() denies a missing object.
 	 *
 	 * @param int $string_id String id.
 	 * @return bool
@@ -834,7 +943,7 @@ final class StringTarget {
 
 		$row = self::string_row( $string_id );
 
-		return null !== $row && '' !== self::restriction( $row );
+		return ! $row instanceof \stdClass || '' !== self::restriction( $row );
 	}
 
 	/**

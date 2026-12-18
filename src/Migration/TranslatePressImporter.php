@@ -21,6 +21,7 @@ use PerfLocale\Enum\ObjectType;
 use PerfLocale\Enum\SourceType;
 use PerfLocale\Enum\TranslationStatus;
 use PerfLocale\Translation\PostTranslationManager;
+use PerfLocale\Util\Scalar;
 
 if ( ! defined( 'ABSPATH' ) ) {
 	exit;
@@ -118,6 +119,17 @@ final class TranslatePressImporter {
 	 * @var array{count: int, items: list<string>, db_error: string}
 	 */
 	private array $failed = [
+		'count'    => 0,
+		'items'    => [],
+		'db_error' => '',
+	];
+
+	/**
+	 * Plural entries skipped because their forms cannot be stored as JSON; a re-run on the same site skips them again.
+	 *
+	 * @var array{count: int, items: list<string>, db_error: string}
+	 */
+	private array $unencodable = [
 		'count'    => 0,
 		'items'    => [],
 		'db_error' => '',
@@ -409,6 +421,19 @@ final class TranslatePressImporter {
 	}
 
 	/**
+	 * Add one error line to the result.
+	 *
+	 * @param string $message Translated message.
+	 * @return void
+	 */
+	private function add_error( string $message ): void {
+		$errors   = is_array( $this->result['errors'] ?? null ) ? $this->result['errors'] : [];
+		$errors[] = $message;
+
+		$this->result['errors'] = $errors;
+	}
+
+	/**
 	 * Record that part of the TranslatePress data was not imported by this run.
 	 *
 	 * @return void
@@ -485,11 +510,23 @@ final class TranslatePressImporter {
 	}
 
 	/**
-	 * One error for every write that failed this run, which leaves it incomplete: a re-run writes them.
+	 * One error for skipped plural entries, one for every write that failed this run (incomplete: a re-run writes them).
 	 *
 	 * @return void
 	 */
 	private function report_write_failures(): void {
+		// Not incomplete: a re-run on this site cannot store these forms either.
+		if ( $this->unencodable['count'] > 0 ) {
+			$this->add_error(
+				sprintf(
+					/* translators: 1: number of plural translations, 2: comma-separated items, e.g. "apples" (fi) */
+					_n( '%1$d TranslatePress plural translation was skipped because its plural forms could not be stored: %2$s. Ask your host to enable the PHP mbstring extension, then run the import again.', '%1$d TranslatePress plural translations were skipped because their plural forms could not be stored: %2$s. Ask your host to enable the PHP mbstring extension, then run the import again.', $this->unencodable['count'], 'perflocale' ),
+					$this->unencodable['count'],
+					wp_sprintf( '%l', $this->unencodable['items'] )
+				)
+			);
+		}
+
 		$dict  = $this->dictionary?->failed() ?? [
 			'count'    => 0,
 			'items'    => [],
@@ -1701,6 +1738,7 @@ final class TranslatePressImporter {
 
 		$imported            = 0;
 		$link_failures       = 0;
+		$unprintable         = 0;
 		$string_translations = new StringTranslationRepository( $this->cache );
 
 		$gettext_original_table = $this->wpdb->prefix . 'trp_gettext_original_strings';
@@ -1754,6 +1792,28 @@ final class TranslatePressImporter {
 			$plural_columns = $this->has_column( $gettext_original_table, 'original_plural' ) && $this->has_column( $gettext_table, 'plural_form' )
 				? 'o.original_plural, g.plural_form'
 				: 'NULL AS original_plural, 0 AS plural_form';
+
+			// A plural entry whose forms 2..N cannot be stored is skipped before its first write: form 0 by its own original_id,
+			// forms 1..N by the plural row they share with other entries.
+			$none    = [
+				'keys' => [],
+				'ids'  => [],
+			];
+			$refused = 'NULL AS original_plural, 0 AS plural_form' === $plural_columns ? $none : $this->unencodable_plurals( $gettext_table, $gettext_original_table, $gettext_batch_size, (int) $pl_lang_id );
+
+			if ( false === $refused ) {
+				self::log_db_error( 'reading the ' . $trp_locale . ' strings', $this->read_error() );
+
+				$this->add_error(
+					sprintf(
+						/* translators: %s: TRP locale */
+						__( 'TranslatePress string import failed for %s because of a database error. Re-run the import.', 'perflocale' ),
+						$trp_locale
+					)
+				);
+				$this->mark_incomplete();
+				continue;
+			}
 
 			// Keyset pages on g.id: every row is imported (no fixed LIMIT) and memory stays one batch.
 			$last_id = 0;
@@ -1811,6 +1871,10 @@ final class TranslatePressImporter {
 					$plural_original = (string) ( $row->original_plural ?? '' );
 					$plural_form     = (int) ( $row->plural_form ?? 0 );
 
+					if ( $plural_original !== '' && ( 0 === $plural_form ? isset( $refused['ids'][ Scalar::int( Scalar::prop( $row, 'original_id' ) ) ] ) : isset( $refused['keys'][ $domain . "\0" . $context . "\0" . $plural_original ] ) ) ) {
+						continue;
+					}
+
 					if ( $plural_original !== '' ) {
 						if ( $plural_form === 0 ) {
 							$context = $context !== '' ? $context : 'singular';
@@ -1853,14 +1917,17 @@ final class TranslatePressImporter {
 						// without a link is never served and a re-run is how a failed link write heals.
 						$has_translation = $string_translations->get( (int) $string_id, (int) $pl_lang_id ) !== '';
 
-						if ( ! $has_translation ) {
+						// Keeps newlines, as TranslatePress's own save (trp_sanitize_string) and PerfLocale's do.
+						$value = self::untrusted_quotes( sanitize_textarea_field( $row->translated ), $original );
+
+						// Last, on the value as stored (L-8970): one the theme's sprintf() would throw on is left out, unlinked.
+						require_once __DIR__ . '/../Strings/Placeholders.php';
+
+						if ( ! $has_translation && '' !== \PerfLocale\Strings\Placeholders::refusal( $original, $value, (int) $pl_lang_id ) ) {
+							++$unprintable;
+						} elseif ( ! $has_translation ) {
 							// The return decides the count and the link: a value never stored is neither counted nor linked (as WPML's loop).
-							$saved = $string_translations->set(
-								(int) $string_id,
-								(int) $pl_lang_id,
-								// Keeps newlines, as TranslatePress's own save (trp_sanitize_string) and PerfLocale's do.
-								self::untrusted_quotes( sanitize_textarea_field( $row->translated ), $original )
-							);
+							$saved = $string_translations->set( (int) $string_id, (int) $pl_lang_id, $value );
 
 							if ( $saved ) {
 								++$imported;
@@ -1877,7 +1944,8 @@ final class TranslatePressImporter {
 
 						if ( $has_translation && $group_id > 0 ) {
 							// String links go into string groups only: an existing string in a post or term group (or none) gets one first.
-							if ( ! $existing || ( isset( $existing->group_type ) && 'string' === $existing->group_type ) ) {
+							// The column's collation decides, as serving does ('String' is a string group on MySQL).
+							if ( ! $existing || 1 === \PerfLocale\Util\Scalar::int( $existing->is_string ?? 0 ) ) {
 								TranslationGroupRepository::remember_string_group( $group_id );
 							} else {
 								$group_id = $this->groups->assign_new_string_group( (int) $string_id );
@@ -1941,13 +2009,25 @@ final class TranslatePressImporter {
 					$positional[] = self::untrusted_quotes( (string) ( $forms[ $i ] ?? '' ), $original );
 				}
 
-				if ( ! $string_translations->set_extra_forms( (int) $plural_row->id, (int) $pl_lang_id, $positional ) ) {
+				require_once __DIR__ . '/../Strings/Placeholders.php';
+
+				if ( '' !== \PerfLocale\Strings\Placeholders::refusal_forms( $original, $positional, (int) $pl_lang_id ) ) {
+					++$unprintable;
+				} elseif ( ! $string_translations->set_extra_forms( (int) $plural_row->id, (int) $pl_lang_id, $positional ) ) {
 					$this->write_failed( $this->wpdb->last_error, $this->string_item( $original, (int) $pl_lang_id ) );
 				}
 			}
 		}
 
 		$this->beat( 'strings', $done, $done );
+
+		if ( $unprintable > 0 ) {
+			$this->result['errors'][] = sprintf(
+				/* translators: %d: number of string translations */
+				_n( 'TranslatePress string import: %d translation was not imported because the pages that show it could not print it (for example a percent sign not written as %%%%, or a placeholder the original does not have).', 'TranslatePress string import: %d translations were not imported because the pages that show them could not print them (for example a percent sign not written as %%%%, or a placeholder the original does not have).', $unprintable, 'perflocale' ),
+				$unprintable
+			);
+		}
 
 		if ( $link_failures > 0 ) {
 			$this->result['errors'][] = sprintf(
@@ -1964,8 +2044,84 @@ final class TranslatePressImporter {
 	}
 
 	/**
-	 * A PerfLocale string by domain, context and original, with its group's type (`group_type`, null without a group),
-	 * in one read.
+	 * Plural entries of one language whose forms 2..N fail to encode, each recorded once as skipped.
+	 *
+	 * @param string $gettext_table          The language's gettext table.
+	 * @param string $gettext_original_table TranslatePress's originals table.
+	 * @param int    $batch_size             Rows per page.
+	 * @param int    $language_id            PerfLocale language ID.
+	 * @return array{keys: array<string, true>, ids: array<int, true>}|false Plural keys "domain\0context\0plural original" as the
+	 *                                                                      import computes them, and the refused original_ids; false on a failed read.
+	 */
+	private function unencodable_plurals( string $gettext_table, string $gettext_original_table, int $batch_size, int $language_id ): array|false {
+		$refused = [
+			'keys' => [],
+			'ids'  => [],
+		];
+		$last_id = 0;
+
+		do {
+			// phpcs:disable WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.NotPrepared -- One prepared read per page of an import.
+			$rows = $this->wpdb->get_results(
+				$this->wpdb->prepare(
+					'SELECT g.id AS gettext_row_id, g.original_id, o.domain, o.context, g.translated, o.original_plural, g.plural_form
+					FROM %i g
+					INNER JOIN %i o ON o.id = g.original_id
+					WHERE g.translated != \'\' AND g.status >= %d AND g.status <= %d AND g.plural_form >= 2 AND g.id > %d
+					ORDER BY g.id ASC
+					LIMIT %d',
+					$gettext_table,
+					$gettext_original_table,
+					$this->min_status(),
+					$this->gettext_max_status(),
+					$last_id,
+					$batch_size
+				)
+			);
+			// phpcs:enable WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.NotPrepared
+
+			if ( $this->read_error() !== '' ) {
+				return false;
+			}
+
+			if ( ! is_array( $rows ) || $rows === [] ) {
+				break;
+			}
+
+			foreach ( $rows as $row ) {
+				$plural = Scalar::str( Scalar::prop( $row, 'original_plural' ) );
+
+				if ( Scalar::int( Scalar::prop( $row, 'plural_form' ) ) < 2 || $plural === '' ) {
+					continue;
+				}
+
+				// The same domain, context and value the import loop computes.
+				$domain  = sanitize_text_field( Scalar::str( Scalar::prop( $row, 'domain' ) ?? 'default' ) );
+				$context = Scalar::str( Scalar::prop( $row, 'context' ) );
+				$key     = $domain . "\0" . ( 'trp_context' === $context ? '' : $context ) . "\0" . $plural;
+				$form    = self::untrusted_quotes( sanitize_textarea_field( Scalar::str( Scalar::prop( $row, 'translated' ) ) ), $plural );
+				$oid     = Scalar::int( Scalar::prop( $row, 'original_id' ) );
+
+				if ( ! isset( $refused['ids'][ $oid ] ) && false === StringTranslationRepository::normalize_extra_forms( [ $form ] ) ) {
+					$refused['ids'][ $oid ] = true;
+
+					if ( ! isset( $refused['keys'][ $key ] ) ) {
+						$refused['keys'][ $key ] = true;
+						self::add_failure( $this->unencodable, $this->string_item( $plural, $language_id ), '' );
+					}
+				}
+			}
+
+			$last_id = Scalar::int( Scalar::prop( end( $rows ), 'gettext_row_id' ) );
+			$fetched = count( $rows );
+		} while ( $fetched >= $batch_size );
+
+		return $refused;
+	}
+
+	/**
+	 * A PerfLocale string by domain, context and original, with its group's type (`group_type`, null without a group)
+	 * and `is_string` (the column's collation), in one read.
 	 *
 	 * @param string $domain   Text domain.
 	 * @param string $context  Context.
@@ -1981,7 +2137,7 @@ final class TranslatePressImporter {
 		// phpcs:disable WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.NotPrepared, WordPress.DB.PreparedSQLPlaceholders, PluginCheck.Security.DirectDB.UnescapedDBParameter -- Identifiers are bound with %i; an import reads each string once.
 		$row = $this->wpdb->get_row(
 			$this->wpdb->prepare(
-				'SELECT s.*, g.type AS group_type FROM %i s LEFT JOIN %i g ON g.id = s.group_id WHERE s.original_hash = %s',
+				"SELECT s.*, g.type AS group_type, g.type = 'string' AS is_string FROM %i s LEFT JOIN %i g ON g.id = s.group_id WHERE s.original_hash = %s",
 				Schema::table( 'strings' ),
 				Schema::table( 'translation_groups' ),
 				StringRepository::compute_hash( $domain, $context, $original )

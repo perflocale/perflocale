@@ -356,14 +356,17 @@ final class BlockDelimiterMask {
 	 *
 	 * Only when kind and name of every delimiter match in order; any other delimiter keeps its sanitized text.
 	 *
-	 * @param string              $sanitized Content after sanitize_mt_html().
-	 * @param string              $before    The same content before it.
-	 * @param array<string, true> $trusted   Trusted delimiter texts.
+	 * @param string                                $sanitized Content after sanitize_mt_html().
+	 * @param string                                $before    The same content before it.
+	 * @param array<string, true>                   $masked    The mask's delimiter texts (BlockDelimiterMask::trusted()).
+	 * @param string                                $stored    The source's stored content.
+	 * @param \PerfLocale\Translation\SourceVerdict $verdict   Verdict on the source's writers: no set without with_actor().
 	 * @return string
 	 */
-	public static function keep_delimiters( string $sanitized, string $before, array $trusted ): string {
-		$after  = BlockStructureGuard::delimiters( $sanitized );
-		$source = BlockStructureGuard::delimiters( $before );
+	public static function keep_delimiters( string $sanitized, string $before, array $masked, string $stored, \PerfLocale\Translation\SourceVerdict $verdict ): string {
+		$trusted = $verdict->with_actor() ? $masked + self::delimiter_texts( $stored ) : [];
+		$after   = BlockStructureGuard::delimiters( $sanitized );
+		$source  = BlockStructureGuard::delimiters( $before );
 
 		if ( null === $after || null === $source || count( $after ) !== count( $source ) ) {
 			return $sanitized;

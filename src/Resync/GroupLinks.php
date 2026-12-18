@@ -49,6 +49,71 @@ final class GroupLinks {
 	}
 
 	/**
+	 * Language slug => post id of a post's group, or null when the read failed or did not run as sent (never "no group").
+	 *
+	 * @since 1.0.8.2
+	 *
+	 * @param int $post_id Any post of the group.
+	 * @return array<string, int>|null
+	 */
+	public static function read_of( int $post_id ): ?array {
+		$plugin = \PerfLocale\Plugin::get_instance();
+
+		return ( new self( $plugin->cache(), $plugin->group_repo() ) )->read_map( $post_id );
+	}
+
+	/**
+	 * The read_of() answer of this reader: the request's cache or the eager map first, else one checked read.
+	 *
+	 * @param int $post_id Any post of the group.
+	 * @return array<string, int>|null
+	 */
+	public function read_map( int $post_id ): ?array {
+		global $wpdb;
+
+		$key    = 'translations_post_' . $post_id;
+		$cached = wp_using_ext_object_cache() ? $this->cache->get_cached( $key, self::GROUP ) : $this->cache->get_static( $key, self::GROUP );
+		$eager  = is_array( $cached ) || $post_id <= 0 ? null : $this->repo->get_eager_link_map( ObjectType::Post );
+
+		if ( $post_id <= 0 || is_array( $cached ) || is_array( $eager ) ) {
+			return $this->map( $post_id );
+		}
+
+		if ( ! $wpdb instanceof \wpdb ) {
+			return null;
+		}
+
+		$rows = \PerfLocale\Database\Readback::select(
+			$wpdb,
+			$wpdb->prepare(
+				'SELECT l2.object_id, lang.slug AS language_slug FROM %i l1 INNER JOIN %i g ON g.id = l1.group_id AND g.type = %s INNER JOIN %i l2 ON l2.group_id = l1.group_id INNER JOIN %i lang ON lang.id = l2.language_id WHERE l1.object_id = %d',
+				\PerfLocale\Database\Schema::table( 'translation_links' ),
+				\PerfLocale\Database\Schema::table( 'translation_groups' ),
+				ObjectType::Post->value,
+				\PerfLocale\Database\Schema::table( 'translation_links' ),
+				\PerfLocale\Database\Schema::table( 'languages' ),
+				$post_id
+			)
+		);
+
+		if ( null === $rows ) {
+			return null;
+		}
+
+		$map = [];
+
+		foreach ( $rows as $row ) {
+			$slug = Scalar::str( $row['language_slug'] ?? '' );
+
+			if ( '' !== $slug ) {
+				$map[ $slug ] = Scalar::int( $row['object_id'] ?? 0 );
+			}
+		}
+
+		return $map;
+	}
+
+	/**
 	 * Language slug => post id of a post's group ([] when it has none or the read failed).
 	 *
 	 * @param int $post_id Any post of the group.

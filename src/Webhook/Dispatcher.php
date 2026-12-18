@@ -11,6 +11,8 @@ namespace PerfLocale\Webhook;
 
 use PerfLocale\Background\BackgroundEvents;
 use PerfLocale\Concurrency\Lock;
+use PerfLocale\Database\OptionRead;
+use PerfLocale\Database\OptionWriter;
 
 if ( ! defined( 'ABSPATH' ) ) {
 	exit;
@@ -102,7 +104,7 @@ final class Dispatcher {
 
 		$webhooks = Events::stored();
 
-		if ( empty( $webhooks ) ) {
+		if ( [] === $webhooks ) {
 			return;
 		}
 
@@ -119,12 +121,37 @@ final class Dispatcher {
 			self::$created_sent[ $once ] = true;
 		}
 
+		self::queue( $webhooks, $event, $data, gmdate( 'Y-m-d\TH:i:s\Z' ) );
+	}
+
+	/**
+	 * Queue $event for each webhook of $webhooks subscribed to it; null (an unread list): one item with no webhook id,
+	 * which Delivery::deliver() fans out once the list reads.
+	 *
+	 * @internal Dispatcher and Delivery.
+	 * @param array<mixed>|null    $webhooks  The stored webhooks, or null.
+	 * @param string               $event     Event name.
+	 * @param array<string, mixed> $data      Whitelisted payload.
+	 * @param string               $ts        Event time.
+	 * @param string               $parent_id The fanned-out item's delivery id: each delivery id derives from it, so a
+	 *                                        repeated fan-out sends the same ids; '' mints new ones.
+	 * @return void
+	 */
+	public static function queue( ?array $webhooks, string $event, array $data, string $ts, string $parent_id = '' ): void {
 		// On WP-Cron every scheduled event rewrites the autoloaded `cron` option, so deliveries are coalesced into one
 		// queue; Action Scheduler stores each action as its own row and enqueues directly.
 		$coalesce = ! BackgroundEvents::is_action_scheduler_engine();
-		$ts       = gmdate( 'Y-m-d\TH:i:s\Z' );
 
-		foreach ( $webhooks as $webhook ) {
+		$every = [
+			'id'     => '',
+			'events' => [ $event ],
+		];
+
+		foreach ( $webhooks ?? [ $every ] as $webhook ) {
+			if ( ! is_array( $webhook ) || ! is_string( $webhook['id'] ?? null ) || ! is_array( $webhook['events'] ?? null ) ) {
+				continue;
+			}
+
 			if ( ! in_array( $event, $webhook['events'], true ) ) {
 				continue;
 			}
@@ -132,7 +159,8 @@ final class Dispatcher {
 			if ( $coalesce ) {
 				// The delivery id is minted once here, so a redelivery keeps it for receiver dedup. The blog id routes the
 				// shutdown flush to that blog's queue (webhooks, queue and cron are per blog).
-				self::$pending_buffer[] = [ $webhook['id'], $event, $data, $ts, wp_generate_uuid4(), get_current_blog_id() ];
+				$id                     = '' === $parent_id ? wp_generate_uuid4() : self::derived_id( $parent_id, $webhook['id'] );
+				self::$pending_buffer[] = [ $webhook['id'], $event, $data, $ts, $id, get_current_blog_id() ];
 				continue;
 			}
 
@@ -143,6 +171,19 @@ final class Dispatcher {
 		if ( self::$pending_buffer !== [] && ! self::$flush_registered ) {
 			self::arm_shutdown_flush();
 		}
+	}
+
+	/**
+	 * A fanned-out delivery's id: a version-8 UUID (RFC 9562) of the parent id and the webhook id, framed by StateHash.
+	 *
+	 * @param string $parent_id  The fanned-out item's delivery id.
+	 * @param string $webhook_id Webhook id.
+	 * @return string
+	 */
+	private static function derived_id( string $parent_id, string $webhook_id ): string {
+		$h = \PerfLocale\Util\StateHash::plain( $parent_id, $webhook_id );
+
+		return sprintf( '%s-%s-8%s-%x%s-%s', substr( $h, 0, 8 ), substr( $h, 8, 4 ), substr( $h, 13, 3 ), ( hexdec( $h[16] ) & 0x3 ) | 0x8, substr( $h, 17, 3 ), substr( $h, 20, 12 ) );
 	}
 
 	/**
@@ -159,36 +200,52 @@ final class Dispatcher {
 	 * Read-modify-write the coalesced queue under the webhook_queue lock, with a bounded acquire retry.
 	 *
 	 * True: stored; false: lock taken but the write refused (never a no-op, as every caller changes the queue);
-	 * null: no lock. The write's own result is used, as get_option() reads a failed SELECT as a missing option.
+	 * null: no lock; 'unread' or 'damaged': the row could not be read or is not a list, and nothing was written (core's
+	 * get_option() answers a failed read with its default, which a write would then store over the queue).
 	 *
-	 * @param callable(array<int, array<int, mixed>>): array<int, array<int, mixed>> $mutator
-	 * @return bool|null
+	 * @param callable(array<mixed>): array<mixed> $mutator The stored queue (items as stored) to the queue to write.
+	 * @return bool|'unread'|'damaged'|null
 	 */
-	public static function run_under_queue_lock( callable $mutator ): ?bool {
+	public static function run_under_queue_lock( callable $mutator ): bool|string|null {
 		for ( $attempt = 0; $attempt < self::QUEUE_LOCK_TRIES; $attempt++ ) {
 			$ran = Lock::with(
 				'webhook_queue',
 				10,
-				static function () use ( $mutator ): bool {
-					// Fresh DB read, not a cached copy another process has since grown.
+				static function () use ( $mutator ): bool|string {
+					// Read past the caches: another process may have changed the row.
 					wp_cache_delete( self::QUEUE_OPTION, 'options' );
 					self::forget_listed_absence( self::QUEUE_OPTION );
-					$queue = get_option( self::QUEUE_OPTION, [] );
-					$queue = is_array( $queue ) ? $queue : [];
+					$row = OptionRead::of( self::QUEUE_OPTION );
 
-					$new = $mutator( $queue );
-					$new = is_array( $new ) ? array_values( $new ) : [];
-
-					if ( $new === [] ) {
-						return delete_option( self::QUEUE_OPTION );
+					if ( $row->failed ) {
+						return 'unread';
 					}
 
-					return update_option( self::QUEUE_OPTION, $new, false );
+					$queue = [];
+
+					if ( null !== $row->bytes && '' !== $row->bytes ) {
+						$queue = maybe_unserialize( $row->bytes );
+					}
+
+					if ( ! is_array( $queue ) ) {
+						// phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log -- Deliveries are scheduled one by one until it is fixed; that must never be silent.
+						error_log( 'PerfLocale webhook: the delivery queue (option perflocale_webhook_queue) is damaged and was kept as stored; new deliveries are scheduled one by one. Delete that option to start a new queue.' );
+
+						return 'damaged';
+					}
+
+					$new = array_values( $mutator( $queue ) );
+
+					if ( $new === [] ) {
+						return null === $row->bytes || true === OptionWriter::compare_and_delete( self::QUEUE_OPTION, $row->bytes, true );
+					}
+
+					return true === OptionWriter::compare_and_set( self::QUEUE_OPTION, $new, $queue, $row->bytes, false, true );
 				}
 			);
 
 			if ( null !== $ran ) {
-				return true === $ran;
+				return 'unread' === $ran || 'damaged' === $ran ? $ran : true === $ran;
 			}
 
 			usleep( self::QUEUE_LOCK_WAIT_US );
@@ -212,22 +269,39 @@ final class Dispatcher {
 	}
 
 	/**
+	 * Whether a stored queue item is a delivery tuple: webhook id, event, payload, time and an optional delivery id.
+	 *
+	 * Our writers store typed tuples; another writer's item may hold anything, even an object.
+	 *
+	 * @internal Dispatcher and Delivery.
+	 * @param mixed $item A queue item as stored.
+	 * @return bool
+	 * @phpstan-assert-if-true array{0: string, 1: string, 2: array<string, mixed>, 3: string, 4?: string} $item
+	 */
+	public static function is_delivery( mixed $item ): bool {
+		return is_array( $item ) && array_values( $item ) === $item // Not array_is_list(): Plugin Check flags it as WordPress 6.5.
+			&& is_string( $item[0] ?? null ) && is_string( $item[1] ?? null )
+			&& is_array( $item[2] ?? null ) && is_string( $item[3] ?? null )
+			&& is_string( $item[4] ?? '' );
+	}
+
+	/**
 	 * Schedule deliveries whose queue write was refused one by one (attempt 1 on RETRY_HOOK), keeping their ids.
 	 *
 	 * Capped at DRAIN_BATCH, as a refusal can repeat on every flush; the lost rest is always logged.
 	 *
-	 * @param array<int, array<int, mixed>> $deliveries Queue-shaped delivery tuples.
+	 * @param array<mixed> $deliveries Queue-shaped delivery tuples; a stored queue's tail may hold anything.
 	 * @return void
 	 */
 	public static function schedule_unqueued( array $deliveries ): void {
 		$scheduled = 0;
 
 		foreach ( array_slice( $deliveries, 0, self::DRAIN_BATCH ) as $delivery ) {
-			if ( count( $delivery ) < 4 ) {
+			if ( ! self::is_delivery( $delivery ) ) {
 				continue;
 			}
 
-			$args   = array_slice( array_values( $delivery ), 0, 4 );
+			$args   = array_slice( $delivery, 0, 4 );
 			$args[] = 1;
 			$args[] = $delivery[4] ?? '';
 
@@ -245,8 +319,8 @@ final class Dispatcher {
 	/**
 	 * Cap the queue at MAX_QUEUE, dropping the oldest overflow (logged on WP_DEBUG).
 	 *
-	 * @param array<int, array<int, mixed>> $queue
-	 * @return array<int, array<int, mixed>>
+	 * @param array<mixed> $queue
+	 * @return array<mixed>
 	 */
 	private static function cap_queue( array $queue ): array {
 		if ( count( $queue ) <= self::MAX_QUEUE ) {
@@ -320,14 +394,14 @@ final class Dispatcher {
 			return;
 		}
 
-		// No lock at all: one DELIVERY_HOOK event per delivery. Re-arming shutdown from inside shutdown may never fire.
+		// No lock or an unread queue: one DELIVERY_HOOK event per delivery. Re-arming shutdown from inside shutdown may never fire.
 		$written = self::run_under_queue_lock(
 			static function ( array $queue ) use ( $deliveries ): array {
 				return self::cap_queue( array_merge( $queue, $deliveries ) );
 			}
 		);
 
-		if ( null === $written ) {
+		if ( null === $written || is_string( $written ) ) {
 			foreach ( $deliveries as $delivery ) {
 				if ( is_array( $delivery ) && count( $delivery ) >= 4 ) {
 					BackgroundEvents::enqueue( self::DELIVERY_HOOK, array_slice( array_values( $delivery ), 0, 4 ) );

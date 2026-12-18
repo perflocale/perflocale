@@ -402,7 +402,7 @@ final class SchemaWrites {
 	 * Whether the caller's transaction cannot commit as a whole, so it sends nothing more and rolls back.
 	 *
 	 * True when its own statement failed, or a failure since $errors (any plugin's) ended the transaction: any on
-	 * SQLite, a deadlock or (innodb_rollback_on_timeout ON) a lock wait timeout on MySQL; see Schema::transaction_lost().
+	 * SQLite, a deadlock or (innodb_rollback_on_timeout ON or unread) a lock wait timeout on MySQL; see Schema::transaction_lost().
 	 *
 	 * @param int  $errors     query_error_count() when the transaction started.
 	 * @param bool $own_failed Whether one of the caller's own statements failed.
@@ -429,7 +429,7 @@ final class SchemaWrites {
 				return true;
 			}
 
-			if ( false !== stripos( $text, 'Lock wait timeout exceeded' ) && self::rollback_on_timeout() ) {
+			if ( false !== stripos( $text, 'Lock wait timeout exceeded' ) && false !== self::rollback_on_timeout() ) {
 				return true;
 			}
 		}
@@ -440,20 +440,21 @@ final class SchemaWrites {
 	/**
 	 * Whether the server rolls back the whole transaction on a lock wait timeout (innodb_rollback_on_timeout).
 	 *
-	 * Read once per request, only after a timeout; the variable is read-only at runtime.
+	 * Read only after a timeout; a read value is kept for the request (the variable is read-only at runtime).
 	 *
-	 * @return bool
+	 * @return bool|null Null when the variable could not be read.
 	 */
-	private static function rollback_on_timeout(): bool {
+	private static function rollback_on_timeout(): ?bool {
 		$wpdb = $GLOBALS['wpdb'] ?? null;
 
 		if ( null === self::$rollback_on_timeout && $wpdb instanceof \wpdb ) {
-			// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- A server variable, read once per request.
-			$value                     = $wpdb->get_var( 'SELECT @@innodb_rollback_on_timeout' );
-			self::$rollback_on_timeout = is_string( $value ) && in_array( strtoupper( $value ), [ '1', 'ON' ], true );
+			$rows  = Readback::select( $wpdb, 'SELECT @@innodb_rollback_on_timeout' );
+			$value = null !== $rows && 1 === count( $rows ) ? strtoupper( \PerfLocale\Util\Scalar::str( array_values( $rows[0] )[0] ?? null ) ) : '';
+
+			self::$rollback_on_timeout = in_array( $value, [ '1', 'ON' ], true ) ? true : ( in_array( $value, [ '0', 'OFF' ], true ) ? false : null );
 		}
 
-		return true === self::$rollback_on_timeout;
+		return self::$rollback_on_timeout;
 	}
 
 	/**

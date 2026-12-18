@@ -208,7 +208,7 @@ final class ResyncEntry {
 		}
 
 		// An inline machine-mode run is one request to the hourly limiter.
-		if ( $args['machine'] && Scalar::int( $request['estimate']['chars'] ?? 0 ) > 0
+		if ( $args['machine'] && self::counts_hourly( $request['estimate'] )
 			&& ! ( new ContentResyncJob() )->should_run_async( $args, \PerfLocale\Plugin::get_instance()->settings() )
 		) {
 			$limited = \PerfLocale\Translation\MtRateLimiter::admit( get_current_user_id() );
@@ -455,9 +455,10 @@ final class ResyncEntry {
 		$o_chars = 0;
 		$o_items = 0;
 		$o_left  = 0;
+		$unread  = false;
 
 		if ( ! empty( $args['missing'] ) ) {
-			$ids = $job->resolve_ids_for_estimate(
+			$ids = $job->resolve_ids_for_admission(
 				[
 					'mode'            => 'all',
 					'target_lang_ids' => $langs,
@@ -467,6 +468,7 @@ final class ResyncEntry {
 			);
 
 			$m       = $ce->estimate_strings( $ids, $langs, false );
+			$unread  = ! empty( $m['unknown'] );
 			$m_chars = Scalar::int( $m['chars'] ?? 0 );
 			$m_items = Scalar::int( $m['items'] ?? 0 );
 		}
@@ -478,19 +480,23 @@ final class ResyncEntry {
 				$exclude,
 				'',
 				0,
-				static function ( array $send ) use ( $job, $ce, &$o_chars ): void {
-					$o_chars += self::outdated_page_chars( $send, $job, $ce );
+				static function ( array $send ) use ( $job, $ce, &$o_chars, &$unread ): void {
+					$page     = $unread ? null : $job->outdated_page_chars( $send, $ce );
+					$unread   = null === $page;
+					$o_chars += $page ?? 0;
 				}
 			);
+			$unread  = $unread || $split['unread'];
 			$o_left  = BulkStringTranslateJob::rejected_count( $split );
 			$o_items = $split['pairs'];
 		}
 
+		// A size that could not be read: not complete, as a content estimate whose read failed.
 		return $ce->summarize( $m_chars + $o_chars, $m_items + $o_items, 0 ) + [
-			'bound'             => Estimator::BOUND_EXACT,
-			'complete'          => true,
-			'stopped'           => '',
-			'first_error'       => '',
+			'bound'             => $unread ? Estimator::BOUND_AT_LEAST : Estimator::BOUND_EXACT,
+			'complete'          => ! $unread,
+			'stopped'           => $unread ? 'db_error' : '',
+			'first_error'       => $unread ? CostEstimator::unread_text() : '',
 			'missing'           => ! empty( $args['missing'] ),
 			'outdated'          => ! empty( $args['outdated'] ),
 			'missing_strings'   => $m_items,
@@ -499,34 +505,6 @@ final class ResyncEntry {
 			'outdated_chars'    => $o_chars,
 			'outdated_rejected' => $o_left,
 		];
-	}
-
-	/**
-	 * The characters one page of outdated pairs sends: each set of languages sharing the same strings sends them
-	 * once, plus each language's context characters.
-	 *
-	 * @param array<int, list<int>>  $send Language id => string ids of the page.
-	 * @param BulkStringTranslateJob $job  The job.
-	 * @param CostEstimator          $ce   The estimator.
-	 * @return int
-	 */
-	private static function outdated_page_chars( array $send, BulkStringTranslateJob $job, CostEstimator $ce ): int {
-		$sets  = [];
-		$chars = 0;
-
-		foreach ( $send as $lang => $ids ) {
-			$key = md5( implode( ',', $ids ) );
-
-			$sets[ $key ]['ids']     = $ids;
-			$sets[ $key ]['langs'][] = $lang;
-			$chars                  += $job->outdated_context_chars( $ids, $lang );
-		}
-
-		foreach ( $sets as $set ) {
-			$chars += Scalar::int( $ce->estimate_strings( $set['ids'], $set['langs'], true )['chars'] ?? 0 );
-		}
-
-		return $chars;
 	}
 
 	/**
@@ -577,8 +555,8 @@ final class ResyncEntry {
 	}
 
 	/**
-	 * Whether a stored estimate refuses Start: exact, over the monthly limit with characters to send, while the
-	 * limit is enforced on bulk runs. '' when it does not.
+	 * Whether a stored estimate refuses Start while a monthly limit is enforced on bulk runs: its size is unknown, or an
+	 * exact or at-least count is over the limit with characters to send. '' when it does not.
 	 *
 	 * @param array<string, mixed> $estimate The estimate.
 	 * @return string
@@ -586,10 +564,17 @@ final class ResyncEntry {
 	public static function limit_refusal( array $estimate ): string {
 		$settings = \PerfLocale\Plugin::get_instance()->settings();
 
-		if ( Estimator::BOUND_EXACT !== Scalar::str( $estimate['bound'] ?? '' )
+		if ( 0 === Scalar::int( $estimate['monthly_limit'] ?? 0 ) || ! (bool) $settings->get( 'mt_enforce_cap_on_bulk', true ) ) {
+			return '';
+		}
+
+		if ( ! empty( $estimate['unknown'] ) || 'db_error' === Scalar::str( $estimate['stopped'] ?? '' ) ) {
+			return self::not_available( $estimate );
+		}
+
+		if ( ! in_array( Scalar::str( $estimate['bound'] ?? '' ), [ Estimator::BOUND_EXACT, Estimator::BOUND_AT_LEAST ], true )
 			|| empty( $estimate['would_exceed'] )
 			|| Scalar::int( $estimate['chars'] ?? 0 ) <= 0
-			|| ! (bool) $settings->get( 'mt_enforce_cap_on_bulk', true )
 		) {
 			return '';
 		}
@@ -601,6 +586,29 @@ final class ResyncEntry {
 			number_format_i18n( max( 0, Scalar::int( $estimate['monthly_remaining'] ?? 0 ) ) ),
 			number_format_i18n( Scalar::int( $estimate['monthly_limit'] ?? 0 ) )
 		);
+	}
+
+	/**
+	 * The line shown for an estimate whose size could not be read: never a count.
+	 *
+	 * @param array<string, mixed> $estimate The estimate.
+	 * @return string
+	 */
+	public static function not_available( array $estimate ): string {
+		$error = Scalar::str( $estimate['first_error'] ?? '' );
+
+		/* translators: %s: why the estimate could not be made, a full sentence. */
+		return sprintf( __( 'Estimate not available: %s', 'perflocale' ), '' !== $error ? $error : CostEstimator::unread_text() );
+	}
+
+	/**
+	 * Whether an inline Start counts one request to the hourly limiter: characters to send, or a size not read.
+	 *
+	 * @param array<string, mixed> $estimate The stored estimate.
+	 * @return bool
+	 */
+	private static function counts_hourly( array $estimate ): bool {
+		return Scalar::int( $estimate['chars'] ?? 0 ) > 0 || ! empty( $estimate['unknown'] ) || 'db_error' === Scalar::str( $estimate['stopped'] ?? '' );
 	}
 
 	/**

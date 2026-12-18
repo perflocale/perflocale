@@ -13,12 +13,36 @@ if ( ! defined( 'ABSPATH' ) ) {
 	exit;
 }
 
+require_once __DIR__ . '/SourceVerdict.php';
+require_once __DIR__ . '/SourceRead.php';
+
 /**
  * Least trust: a post's markup is kept as written only when the acting user, the post's author and its last editor all
  * have `unfiltered_html`; else it gets the HTML rules of a user without it. Core never KSES-filters meta, so a
  * Contributor's custom field could otherwise reach a page under an administrator's rules. Loaded by require_once.
  */
 final class SourceTrust {
+
+	/**
+	 * The trust verdict on a source's writers, required by every path that writes its bytes into another post.
+	 *
+	 * @param int           $source_id Source post.
+	 * @param \WP_Post|null $row       The post as read from its row (writers()); null: the cached post.
+	 * @return SourceVerdict
+	 */
+	public static function verdict( int $source_id, ?\WP_Post $row = null ): SourceVerdict {
+		return SourceVerdict::decide( $source_id, self::writers( $source_id, $row ) );
+	}
+
+	/**
+	 * The one read of a source's row for writing its bytes into another post (SourceRead: decided bytes only).
+	 *
+	 * @param int $source_id Source post.
+	 * @return SourceRead
+	 */
+	public static function read( int $source_id ): SourceRead {
+		return new SourceRead( $source_id );
+	}
 
 	/**
 	 * Whether a post's stored markup may be kept as written.
@@ -33,7 +57,8 @@ final class SourceTrust {
 	}
 
 	/**
-	 * Whether these writers (writers()) and the actor (0: none) all have `unfiltered_html`; null never is.
+	 * Whether these writers (writers()) and the actor (0: none) all have `unfiltered_html`; null never is. An id that is no
+	 * user is untrusted: core's user_can() would check an empty user, which on multisite borrows the current super admin.
 	 *
 	 * @param array{int, int}|null $writers Author and last editor.
 	 * @param int                  $actor   Acting user.
@@ -52,8 +77,11 @@ final class SourceTrust {
 			}
 		}
 
+		// The user read is the one asked: a second lookup by id could miss a user deleted meanwhile and borrow.
 		foreach ( array_unique( $users ) as $user ) {
-			if ( $user <= 0 || ! user_can( $user, 'unfiltered_html' ) ) {
+			$data = $user > 0 ? get_userdata( $user ) : false;
+
+			if ( ! $data || ! user_can( $data, 'unfiltered_html' ) ) {
 				return false;
 			}
 		}

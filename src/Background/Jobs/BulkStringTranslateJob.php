@@ -12,9 +12,11 @@ namespace PerfLocale\Background\Jobs;
 use PerfLocale\Background\AbstractJob;
 use PerfLocale\Database\Repository\StringRepository;
 use PerfLocale\Database\Repository\StringTranslationRepository;
+use PerfLocale\Database\Repository\TranslationGroupWrites;
 use PerfLocale\Database\Schema;
 use PerfLocale\MachineTranslation\BlockStructureGuard;
 use PerfLocale\MachineTranslation\CallDeadline;
+use PerfLocale\MachineTranslation\CostEstimator;
 use PerfLocale\MachineTranslation\DeadlineReachedException;
 use PerfLocale\MachineTranslation\TranslationService;
 use PerfLocale\Plugin;
@@ -138,8 +140,18 @@ final class BulkStringTranslateJob extends AbstractJob {
 	 */
 	protected function args_size( array $args ): int {
 		$string_count = $this->resolve_string_count( $args );
-		$targets      = is_array( $args['target_lang_ids'] ?? null ) ? $args['target_lang_ids'] : [];
+		$targets      = self::target_ids( (array) ( $args['target_lang_ids'] ?? [] ) );
 		return $string_count * count( $targets );
+	}
+
+	/**
+	 * One position per target, in first occurrence order, including for resumed jobs.
+	 *
+	 * @param array<mixed> $ids Requested languages.
+	 * @return list<int>
+	 */
+	public static function target_ids( array $ids ): array {
+		return array_values( array_unique( array_filter( array_map( 'intval', $ids ), static fn( int $id ): bool => $id > 0 ) ) );
 	}
 
 	/**
@@ -160,7 +172,7 @@ final class BulkStringTranslateJob extends AbstractJob {
 			$ids = is_array( $args['string_ids'] ?? null ) ? $args['string_ids'] : [];
 			$ids = array_values( array_filter( array_map( 'intval', $ids ), static fn( int $id ): bool => $id > 0 ) );
 			// The filters resolve_string_ids() uses, so the reported 'capped' shortfall is exact.
-			return count( $this->without_excluded_domains( $ids, $this->excluded_domains( $args ), PHP_INT_MAX ) );
+			return count( $this->without_excluded_domains( $ids, $this->excluded_domains( $args ), PHP_INT_MAX ) ?? [] );
 		}
 
 		$repo = new StringRepository( Plugin::get_instance()->get( 'cache' ) );
@@ -179,12 +191,12 @@ final class BulkStringTranslateJob extends AbstractJob {
 
 	/**
 	 * The string ids a dispatch with these args would translate, read-only, with the job's selection (mode,
-	 * skip-existing, cap): for the pre-dispatch budget gate and the /machine-translate/estimate endpoint.
+	 * skip-existing, cap): for the dispatch budget gate and the estimates.
 	 *
 	 * @param array<string, mixed> $args Dispatch args.
-	 * @return int[] String row IDs.
+	 * @return int[]|null Null when a selection read did not run as sent: unknown, never a short count.
 	 */
-	public function resolve_ids_for_estimate( array $args ): array {
+	public function resolve_ids_for_admission( array $args ): ?array {
 		return $this->resolve_string_ids( $args );
 	}
 
@@ -194,14 +206,16 @@ final class BulkStringTranslateJob extends AbstractJob {
 	 * translated (an overwrite run takes table order).
 	 *
 	 * @param array<string, mixed> $args Dispatch args.
-	 * @return int[]
+	 * @return int[]|null Null when a domain-excluding read did not run as sent.
 	 */
-	private function resolve_string_ids( array $args ): array {
+	private function resolve_string_ids( array $args ): ?array {
 		$mode = isset( $args['mode'] ) ? (string) $args['mode'] : 'ids';
 		$cap  = self::max_per_dispatch();
 
 		if ( $mode === 'outdated' ) {
-			return $this->outdated_of_args( $args, self::keep_of( $cap ) )['ids'];
+			$split = $this->outdated_of_args( $args, self::keep_of( $cap ) );
+
+			return $split['unread'] ? null : $split['ids'];
 		}
 
 		if ( $mode === 'ids' ) {
@@ -212,7 +226,7 @@ final class BulkStringTranslateJob extends AbstractJob {
 
 		$repo = new StringRepository( Plugin::get_instance()->get( 'cache' ) );
 
-		$rows = $repo->find_all(
+		$rows = $repo->find_all_checked(
 			array_merge(
 				$this->selection_filter( $args ),
 				[
@@ -222,7 +236,7 @@ final class BulkStringTranslateJob extends AbstractJob {
 			)
 		);
 
-		return array_values( array_map( static fn( $r ): int => (int) $r->id, $rows ) );
+		return null === $rows ? null : array_values( array_map( static fn( $r ): int => (int) $r->id, $rows ) );
 	}
 
 	/**
@@ -275,9 +289,9 @@ final class BulkStringTranslateJob extends AbstractJob {
 	 * @param array<int, int>    $ids      String ids.
 	 * @param array<int, string> $excluded Excluded domains.
 	 * @param int                $cap      Most ids returned.
-	 * @return array<int, int>
+	 * @return array<int, int>|null Null when a chunk's read did not run as sent.
 	 */
-	private function without_excluded_domains( array $ids, array $excluded, int $cap ): array {
+	private function without_excluded_domains( array $ids, array $excluded, int $cap ): ?array {
 		if ( $ids === [] || $excluded === [] ) {
 			return array_slice( $ids, 0, max( 0, $cap ) );
 		}
@@ -291,7 +305,13 @@ final class BulkStringTranslateJob extends AbstractJob {
 				break;
 			}
 
-			$out = array_merge( $out, $repo->ids_outside_domains( $chunk, $excluded ) );
+			$allowed = $repo->ids_outside_domains( $chunk, $excluded );
+
+			if ( null === $allowed ) {
+				return null;
+			}
+
+			$out = array_merge( $out, $allowed );
 		}
 
 		return array_slice( $out, 0, max( 0, $cap ) );
@@ -321,7 +341,7 @@ final class BulkStringTranslateJob extends AbstractJob {
 	 *
 	 * @param array<string, mixed> $args Dispatch args.
 	 * @param int|null             $keep Strings kept; null: the dispatch cap.
-	 * @return array{send: array<int, list<int>>, rejected: array<int, list<int>>, ids: list<int>, strings: int, pairs: int, rejected_pairs: int}
+	 * @return array{send: array<int, list<int>>, rejected: array<int, list<int>>, ids: list<int>, strings: int, pairs: int, rejected_pairs: int, unread: bool}
 	 */
 	private function outdated_of_args( array $args, ?int $keep ): array {
 		$langs = [];
@@ -335,6 +355,7 @@ final class BulkStringTranslateJob extends AbstractJob {
 				'strings'        => 0,
 				'pairs'          => 0,
 				'rejected_pairs' => 0,
+				'unread'         => false,
 			];
 		}
 
@@ -391,6 +412,7 @@ final class BulkStringTranslateJob extends AbstractJob {
 	 * The string translations flagged Outdated per target language (needs_update link, non-empty translation, outside
 	 * the excluded domains, no pending change), split into `send` and `rejected`. Keyset pages never split a string's
 	 * pairs; the first `$keep` strings to send are kept, every page is counted. Public for the Strings page estimate.
+	 * A page whose SELECT did not run as sent ends the pass with `unread` (the worker stops on it).
 	 *
 	 * @param array<int, int>                              $target_lang_ids Target languages.
 	 * @param array<int, string>                           $exclude_domains Domains left out.
@@ -398,7 +420,7 @@ final class BulkStringTranslateJob extends AbstractJob {
 	 * @param int|null                                     $keep            Strings kept; null: the dispatch cap; 0 keeps none.
 	 * @param (callable(array<int, list<int>>): void)|null $each_page       Receives each page's `send` pairs.
 	 * @param array<int, int>|null                         $only_ids        Only these strings (a resumed slice's selection).
-	 * @return array{send: array<int, list<int>>, rejected: array<int, list<int>>, ids: list<int>, strings: int, pairs: int, rejected_pairs: int}
+	 * @return array{send: array<int, list<int>>, rejected: array<int, list<int>>, ids: list<int>, strings: int, pairs: int, rejected_pairs: int, unread: bool}
 	 */
 	public function outdated_split( array $target_lang_ids, array $exclude_domains, string $provider_id = '', ?int $keep = null, ?callable $each_page = null, ?array $only_ids = null ): array {
 		$langs = array_values( array_unique( array_filter( $target_lang_ids, static fn( int $id ): bool => $id > 0 ) ) );
@@ -410,16 +432,18 @@ final class BulkStringTranslateJob extends AbstractJob {
 			'strings'        => 0,
 			'pairs'          => 0,
 			'rejected_pairs' => 0,
+			'unread'         => false,
 		];
 
 		if ( $langs === [] || ! $wpdb instanceof \wpdb || [] === $only_ids ) {
 			return $out;
 		}
 
+		// The domain exclusion compares byte for byte, as Domains::is_restricted().
 		$keep       = null === $keep ? self::keep_of( self::max_per_dispatch() ) : max( 0, $keep );
 		$lang_ph    = implode( ',', array_fill( 0, count( $langs ), '%d' ) );
 		$exclude    = array_values( array_filter( $exclude_domains, static fn( string $d ): bool => '' !== $d ) );
-		$domain_sql = $exclude === [] ? '' : ' AND s.domain NOT IN (' . implode( ',', array_fill( 0, count( $exclude ), '%s' ) ) . ')';
+		$domain_sql = $exclude === [] ? '' : ' AND CAST(s.domain AS BINARY) NOT IN (' . implode( ',', array_fill( 0, count( $exclude ), 'CAST(%s AS BINARY)' ) ) . ')';
 		$only       = null === $only_ids ? [] : array_values( array_map( 'intval', $only_ids ) );
 		$only_sql   = $only === [] ? '' : ' AND l.object_id IN (' . implode( ',', array_fill( 0, count( $only ), '%d' ) ) . ')';
 		$store      = \PerfLocale\Automation\ChangeService::available();
@@ -456,21 +480,25 @@ final class BulkStringTranslateJob extends AbstractJob {
 			$bound    = $first ? [ $limit ] : [ $after, $limit ];
 			$first    = false;
 			// phpcs:disable WordPress.DB.PreparedSQL.NotPrepared, WordPress.DB.PreparedSQL.InterpolatedNotPrepared, WordPress.DB.PreparedSQLPlaceholders.UnfinishedPrepare, WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, PluginCheck.Security.DirectDB.UnescapedDBParameter, WordPress.DB.PreparedSQLPlaceholders.ReplacementsWrongNumber -- The lists are placeholders only; the values follow the placeholder order.
-			$rows = $wpdb->get_results(
-				$wpdb->prepare(
-					"SELECT l.object_id, l.language_id{$reject_col} FROM %i l{$no_order}
-					 INNER JOIN %i s{$no_order} ON s.id = l.object_id
-					 INNER JOIN %i t ON t.string_id = l.object_id AND t.language_id = l.language_id{$reject_sql}
-					 WHERE l.type = %s AND l.status = %s AND l.language_id IN ({$lang_ph}) AND t.translation <> ''{$domain_sql}{$only_sql}{$held_sql}{$keyset}
-					 ORDER BY {$order} ASC
-					 LIMIT %d",
-					array_merge( $values, $bound )
-				),
-				ARRAY_A
+			$sql = $wpdb->prepare(
+				"SELECT l.object_id, l.language_id{$reject_col} FROM %i l{$no_order}
+				 INNER JOIN %i s{$no_order} ON s.id = l.object_id
+				 INNER JOIN %i t ON t.string_id = l.object_id AND t.language_id = l.language_id{$reject_sql}
+				 WHERE l.type = %s AND l.status = %s AND l.language_id IN ({$lang_ph}) AND t.translation <> ''{$domain_sql}{$only_sql}{$held_sql}{$keyset}
+				 ORDER BY {$order} ASC
+				 LIMIT %d",
+				array_merge( $values, $bound )
 			);
+			// Only this SELECT's rows: a cancelled one leaves another query's pairs.
+			$rows = \PerfLocale\Database\Readback::select( $wpdb, is_string( $sql ) ? $sql : null );
 			// phpcs:enable
 
-			$rows = is_array( $rows ) ? $rows : [];
+			if ( null === $rows ) {
+				$out['unread'] = true;
+
+				return $out;
+			}
+
 			$more = count( $rows ) >= $limit;
 
 			if ( $more ) {
@@ -516,9 +544,9 @@ final class BulkStringTranslateJob extends AbstractJob {
 	/**
 	 * Add one page to the pass: its counts, and its strings with a pair to send while fewer than `$keep` are kept.
 	 *
-	 * @param array{send: array<int, list<int>>, rejected: array<int, list<int>>, ids: list<int>, strings: int, pairs: int, rejected_pairs: int} $out  The pass so far (by ref).
-	 * @param array{send: array<int, list<int>>, rejected: array<int, list<int>>}                                                                $page One page, from split_outdated().
-	 * @param int                                                                                                                                $keep Strings kept.
+	 * @param array{send: array<int, list<int>>, rejected: array<int, list<int>>, ids: list<int>, strings: int, pairs: int, rejected_pairs: int, unread: bool} $out  The pass so far (by ref).
+	 * @param array{send: array<int, list<int>>, rejected: array<int, list<int>>}                                                                              $page One page, from split_outdated().
+	 * @param int                                                                                                                                              $keep Strings kept.
 	 * @return void
 	 */
 	private static function add_page( array &$out, array $page, int $keep ): void {
@@ -596,7 +624,7 @@ final class BulkStringTranslateJob extends AbstractJob {
 		return '' !== $source
 			&& \PerfLocale\Strings\StrIdentMigration::same_source_id( $source, \PerfLocale\Util\Scalar::str( $row['rejected_source'] ?? '' ), \PerfLocale\Util\Scalar::int( $row['object_id'] ?? 0 ) )
 			&& hash_equals( $options_hash, \PerfLocale\Util\Scalar::str( $summary['options_hash'] ?? '' ) )
-			&& hash_equals( $hash, \PerfLocale\Automation\StringTarget::stored_hash( \PerfLocale\Util\Scalar::str( $row['rejected_translation'] ), \PerfLocale\Util\Scalar::str( $row['rejected_forms'] ?? '' ) ) );
+			&& \PerfLocale\Automation\StringTarget::same( $hash, \PerfLocale\Automation\StringTarget::stored_hash( \PerfLocale\Util\Scalar::str( $row['rejected_translation'] ), \PerfLocale\Util\Scalar::str( $row['rejected_forms'] ?? '' ) ) );
 	}
 
 	/**
@@ -719,7 +747,7 @@ final class BulkStringTranslateJob extends AbstractJob {
 		// Domains this user may not see now are left out, whatever the dispatch recorded.
 		$args['exclude_domains'] = array_values( array_unique( array_merge( $this->excluded_domains( $args ), \PerfLocale\Strings\Domains::restricted_for_current_user() ) ) );
 
-		$target_lang_ids = array_values( array_filter( array_map( 'intval', (array) ( $args['target_lang_ids'] ?? [] ) ) ) );
+		$target_lang_ids = self::target_ids( (array) ( $args['target_lang_ids'] ?? [] ) );
 		$outdated        = ( $args['mode'] ?? '' ) === 'outdated';
 
 		if ( $outdated && ! \PerfLocale\Util\ResyncSwitch::on() ) {
@@ -754,7 +782,7 @@ final class BulkStringTranslateJob extends AbstractJob {
 		if ( $outdated ) {
 			$this->options_hash = self::current_options_hash( $provider_id );
 			$split              = $this->outdated_split( $target_lang_ids, $this->excluded_domains( $args ), $provider_id, self::keep_of( self::max_per_dispatch() ), null, null !== $resume ? $resume['string_ids'] : null );
-			self::stop_on_failed_read();
+			self::stop_on_failed_read( $split['unread'] );
 			$rejected = null !== $resume ? $rejected : self::rejected_count( $split );
 		}
 
@@ -997,12 +1025,12 @@ final class BulkStringTranslateJob extends AbstractJob {
 						// as get() === ''.
 						if ( null === $existing_for_batch ) {
 							$existing_for_batch = $skip_existing || $with_context
-								? $translation_repo->get_many( $batch_ids, (int) $target_lang->id )
+								? $translation_repo->read_many( $batch_ids, (int) $target_lang->id )
 								: [];
 
-							// Unread is not "untranslated": skip-existing would overwrite.
+							// Unread is not "untranslated": skip-existing would overwrite (a cancelled read leaves no error).
 							if ( $skip_existing || $with_context ) {
-								self::stop_on_failed_read();
+								self::stop_on_failed_read( null === $existing_for_batch );
 							}
 						}
 
@@ -1075,8 +1103,11 @@ final class BulkStringTranslateJob extends AbstractJob {
 							$sent = \PerfLocale\Automation\StringTarget::snapshot( array_column( $items, 'id' ), $target_lang_id );
 
 							foreach ( $items as $k => $item ) {
-								$state               = $sent[ $item['id'] ] ?? null;
-								$items[ $k ]['base'] = null === $state ? '' : \PerfLocale\Automation\StringTarget::hash( $state['translation'], $state['extra_forms'] );
+								$state = $sent[ $item['id'] ] ?? null;
+								$base  = null === $state ? false : \PerfLocale\Automation\StringTarget::hash( $state['translation'], $state['extra_forms'] );
+
+								// '' (no base) for a state without a hash too: an approval then finds it edited.
+								$items[ $k ]['base'] = false === $base ? '' : $base;
 							}
 						}
 
@@ -1418,29 +1449,101 @@ final class BulkStringTranslateJob extends AbstractJob {
 	}
 
 	/**
-	 * The context characters an outdated run in one language sends and the provider bills (the Strings page
-	 * estimate): each string's context once per text it is sent as; 0 without billed context.
+	 * The requested provider's service when it bills context.
 	 *
-	 * @param array<int, int> $ids         The outdated string ids of the language.
-	 * @param int             $language_id Target language id.
-	 * @return int
+	 * @param string $provider_id Provider id, empty for the configured provider.
+	 * @return TranslationService|null
 	 */
-	public function outdated_context_chars( array $ids, int $language_id ): int {
-		$plugin   = Plugin::get_instance();
-		$settings = $plugin->settings();
-		$service  = new TranslationService( $settings, $plugin->cache() );
+	private static function billing_context( string $provider_id ): ?TranslationService {
+		$plugin  = Plugin::get_instance();
+		$service = new TranslationService( $plugin->settings(), $plugin->cache() );
 
-		if ( $ids === [] || ! self::outdated_context_on( $service, '' ) ) {
-			return 0;
+		if ( ! self::outdated_context_on( $service, $provider_id ) ) {
+			return null;
 		}
 
 		try {
-			if ( ! $service->context_billed( $service->get_provider() ) ) {
-				return 0;
-			}
+			return $service->context_billed( $service->get_provider( $provider_id ) ) ? $service : null;
 		} catch ( \RuntimeException $e ) {
 			unset( $e );
 
+			return null;
+		}
+	}
+
+	/**
+	 * Count only the pairs retained for this dispatch, including billed context.
+	 *
+	 * @param array<string, mixed> $args Dispatch arguments.
+	 * @param CostEstimator        $ce   Estimator for the selected provider.
+	 * @return array<string, mixed>
+	 */
+	public function outdated_estimate( array $args, CostEstimator $ce ): array {
+		$split = $this->outdated_of_args( $args, self::keep_of( self::max_per_dispatch() ) );
+		$chars = $split['unread'] ? null : $this->outdated_page_chars( $split['send'], $ce );
+
+		if ( null === $chars ) {
+			return $ce->estimate_strings( null, [] );
+		}
+
+		return $ce->summarize( $chars, array_sum( array_map( 'count', $split['send'] ) ), 0 );
+	}
+
+	/**
+	 * The characters one page of outdated pairs sends: each set of languages sharing the same strings sends them
+	 * once, plus each language's context characters.
+	 *
+	 * @param array<int, list<int>> $send Language id => string ids of the page.
+	 * @param CostEstimator         $ce   The estimator.
+	 * @return int|null Null when a size could not be read.
+	 */
+	public function outdated_page_chars( array $send, CostEstimator $ce ): ?int {
+		$sets  = [];
+		$chars = 0;
+
+		foreach ( $send as $lang => $ids ) {
+			$key = md5( implode( ',', $ids ) );
+
+			$sets[ $key ]['ids']     = $ids;
+			$sets[ $key ]['langs'][] = $lang;
+
+			$context = $this->outdated_context_chars( $ids, $lang, $ce->provider_id );
+
+			if ( null === $context ) {
+				return null;
+			}
+
+			$chars += $context;
+		}
+
+		foreach ( $sets as $set ) {
+			$est = $ce->estimate_strings( $set['ids'], $set['langs'], true );
+
+			if ( ! empty( $est['unknown'] ) ) {
+				return null;
+			}
+
+			$chars += \PerfLocale\Util\Scalar::int( $est['chars'] ?? 0 );
+		}
+
+		return $chars;
+	}
+
+	/**
+	 * The context characters an outdated run in one language sends and the provider bills (the Strings page
+	 * estimate, the dispatch gate): each string's context once per text it is sent as; 0 without billed context.
+	 *
+	 * @param array<int, int> $ids         The outdated string ids of the language.
+	 * @param int             $language_id Target language id.
+	 * @param string          $provider_id Provider id, empty for the configured provider.
+	 * @return int|null Null when a string or its previous text could not be read.
+	 */
+	public function outdated_context_chars( array $ids, int $language_id, string $provider_id = '' ): ?int {
+		$plugin   = Plugin::get_instance();
+		$settings = $plugin->settings();
+		$service  = self::billing_context( $provider_id );
+
+		if ( $ids === [] || null === $service ) {
 			return 0;
 		}
 
@@ -1455,20 +1558,33 @@ final class BulkStringTranslateJob extends AbstractJob {
 			}
 		}
 
+		// A missing bootstrap cannot prove that a billed request carries no context.
 		if ( [] === $lang || ! $default ) {
-			return 0;
+			return null;
 		}
 
 		$slug        = \PerfLocale\Util\Scalar::str( $lang['slug'] ?? '' );
 		$locale      = is_string( $lang['locale'] ?? null ) && $lang['locale'] !== '' ? $lang['locale'] : $slug;
 		$source_slug = \PerfLocale\Util\Scalar::str( get_object_vars( $default )['slug'] ?? '' );
-		$live        = ( new StringTranslationRepository( $plugin->cache() ) )->get_many( $ids, $language_id );
+		$live        = ( new StringTranslationRepository( $plugin->cache() ) )->read_many( $ids, $language_id );
 		$max_chars   = \PerfLocale\MachineTranslation\ContextSettings::max_chars( $settings );
 		$chars       = 0;
 
-		foreach ( $this->load_strings_by_ids( $ids ) as $row ) {
+		if ( null === $live ) {
+			return null;
+		}
+
+		try {
+			$rows = $this->load_strings_by_ids( $ids );
+		} catch ( \RuntimeException $e ) {
+			unset( $e );
+
+			return null;
+		}
+
+		foreach ( $rows as $row ) {
 			$item   = self::build_item( $row, $locale );
-			$chars += \PerfLocale\Util\Utf8::length( self::string_context( $item, $live[ $item['id'] ] ?? '', $max_chars, $source_slug, $slug, $service, '' ) ) * count( $item['texts'] );
+			$chars += \PerfLocale\Util\Utf8::length( self::string_context( $item, $live[ $item['id'] ] ?? '', $max_chars, $source_slug, $slug, $service, $provider_id ) ) * count( $item['texts'] );
 		}
 
 		return $chars;
@@ -1819,16 +1935,17 @@ final class BulkStringTranslateJob extends AbstractJob {
 				'limit'  => self::max_per_dispatch(),
 				'offset' => 0,
 			];
-			$rows  = ( new StringRepository( Plugin::get_instance()->cache() ) )->find_all( array_merge( $this->selection_filter( $args ), $range, $page ) );
+			$rows  = ( new StringRepository( Plugin::get_instance()->cache() ) )->find_all_checked( array_merge( $this->selection_filter( $args ), $range, $page ) );
 
-			self::stop_on_failed_read();
+			self::stop_on_failed_read( null === $rows );
 
-			return array_values( array_map( static fn( object $r ): array => [ (string) ( $r->domain ?? '' ), (int) $r->id ], $rows ) );
+			return array_values( array_map( static fn( object $r ): array => [ (string) ( $r->domain ?? '' ), (int) $r->id ], $rows ?? [] ) );
 		}
 
 		if ( 'outdated' === $mode ) {
-			$ids = $this->outdated_of_args( $args, self::keep_of( self::max_per_dispatch() ) )['ids'];
-			self::stop_on_failed_read();
+			$split = $this->outdated_of_args( $args, self::keep_of( self::max_per_dispatch() ) );
+			self::stop_on_failed_read( $split['unread'] );
+			$ids = $split['ids'];
 		} else {
 			$ids = $this->checked_ids_outside_excluded( $args );
 		}
@@ -1881,9 +1998,9 @@ final class BulkStringTranslateJob extends AbstractJob {
 		}
 
 		$ids = $this->resolve_string_ids( $args );
-		self::stop_on_failed_read();
+		self::stop_on_failed_read( null === $ids );
 
-		return array_values( $ids );
+		return array_values( $ids ?? [] );
 	}
 
 	/**
@@ -1911,8 +2028,9 @@ final class BulkStringTranslateJob extends AbstractJob {
 				break;
 			}
 
-			$out = array_merge( $out, $repo->ids_outside_domains( $chunk, $excluded ) );
-			self::stop_on_failed_read();
+			$allowed = $repo->ids_outside_domains( $chunk, $excluded );
+			self::stop_on_failed_read( null === $allowed );
+			$out = array_merge( $out, $allowed ?? [] );
 		}
 
 		return array_slice( $out, 0, max( 0, $cap ) );
@@ -2548,6 +2666,60 @@ final class BulkStringTranslateJob extends AbstractJob {
 			$forms[] = \PerfLocale\Strings\UntrustedTranslation::trusted() ? $text : \PerfLocale\Strings\UntrustedTranslation::quotes( $text, $original );
 		}
 
+		// On the forms as stored (L-8970): one the theme's sprintf() would throw on fatals its pages. A later form
+		// refused is a failed form as above: form 1 alone.
+		require_once __DIR__ . '/../../Strings/Placeholders.php';
+
+		foreach ( $forms as $k => $form ) {
+			$why = \PerfLocale\Strings\Placeholders::refusal( $original, $form, $language_id );
+
+			if ( '' === $why ) {
+				continue;
+			}
+
+			$format_error = sprintf(
+				/* translators: 1: string ID, 2: why the pages could not print it. */
+				__( 'Translation for string #%1$d was rejected: the pages that show it could not print it (%2$s).', 'perflocale' ),
+				$string_id,
+				\PerfLocale\Strings\Placeholders::message( $why )
+			);
+
+			if ( 0 === $k ) {
+				return [
+					'saved'       => false,
+					'error'       => $format_error,
+					'translation' => '',
+				];
+			}
+
+			$forms       = array_slice( $forms, 0, $k );
+			$forms_error = $format_error;
+			break;
+		}
+
+		// Forms 2..N as stored (null: the stored forms stay), refused before any hold or write when they cannot be encoded;
+		// after a later form failed too, since form 1 would still be written.
+		$extra = null;
+
+		if ( is_array( $item['numbers'] ) && count( $forms ) > 1 ) {
+			$extra = StringTranslationRepository::normalize_extra_forms( array_slice( $forms, 1 ) );
+
+			if ( false === $extra ) {
+				return [
+					'saved'       => false,
+					'error'       => sprintf(
+						/* translators: %d: string ID. */
+						__( 'The site could not read the plural forms for string #%d. Open the string in Strings and enter the translation there.', 'perflocale' ),
+						$string_id
+					),
+					'translation' => '',
+				];
+			}
+
+			// Partial forms are never stored: form 1 alone, the stored forms stay.
+			$extra = '' === $forms_error ? $extra : null;
+		}
+
 		if ( $hold ) {
 			$hold_error = self::hold_item( $item, $language_id, $forms, $forms_error, $this->options_hash );
 
@@ -2583,9 +2755,6 @@ final class BulkStringTranslateJob extends AbstractJob {
 		}
 
 		if ( $skip_existing ) {
-			$extra = is_array( $item['numbers'] ) && $forms_error === '' && count( $forms ) > 1
-				? StringTranslationRepository::normalize_extra_forms( array_slice( $forms, 1 ) )
-				: null;
 			$saved = $this->save_if_empty( $group_repo, $item['row'], $string_id, $language_id, $forms[0], $extra, $now );
 
 			if ( false === $saved ) {
@@ -2699,6 +2868,14 @@ final class BulkStringTranslateJob extends AbstractJob {
 			return '';
 		}
 
+		if ( 'unencodable' === ( $held['reason'] ?? '' ) ) {
+			return sprintf(
+				/* translators: %d: string ID. */
+				__( 'The new translation of string #%d could not be held for review: the site could not read its text. Ask your host to enable the PHP mbstring extension.', 'perflocale' ),
+				$string_id
+			);
+		}
+
 		return sprintf(
 			/* translators: 1: string ID, 2: reason code. */
 			__( 'The new translation of string #%1$d could not be held for review (%2$s).', 'perflocale' ),
@@ -2792,8 +2969,14 @@ final class BulkStringTranslateJob extends AbstractJob {
 		$string_id         = \PerfLocale\Util\Scalar::int( \PerfLocale\Util\Scalar::prop( $row, 'id' ) );
 		$original_group_id = $group_id;
 		$minted_group_id   = 0;
+		$fits              = $group_repo->is_string_group( $group_id );
 
-		if ( ! $group_repo->is_string_group( $group_id ) ) {
+		// An unread type is no proof the group serves nothing: never moved.
+		if ( null === $fits ) {
+			return self::unread_group_message( $string_id );
+		}
+
+		if ( ! $fits ) {
 			$own             = false;
 			$group_id        = $this->mint_string_group( $string_id, $original_group_id, $own );
 			$minted_group_id = $own ? $group_id : 0;
@@ -2818,29 +3001,7 @@ final class BulkStringTranslateJob extends AbstractJob {
 			\PerfLocale\Enum\SourceType::MachineTranslation
 		);
 
-		if ( $linked === false ) {
-			// A stale type='string' link of this string in another group blocks the object_lang key: drop it and
-			// retry once. Never this group's link: after a failed write it still serves the stored translation.
-			global $wpdb;
-
-			if ( $wpdb instanceof \wpdb ) {
-				$sql = $wpdb->prepare( 'DELETE FROM %i WHERE type = %s AND object_id = %d AND language_id = %d AND group_id != %d', Schema::table( 'translation_links' ), \PerfLocale\Enum\ObjectType::String->value, $string_id, $language_id, $group_id );
-
-				if ( is_string( $sql ) ) {
-					// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.NotPrepared -- Debris removal on a self-heal path (prepared above); no cache to consult.
-					$wpdb->query( $sql );
-				}
-			}
-
-			$linked = $group_repo->upsert_link(
-				$group_id,
-				$string_id,
-				$language_id,
-				'translated',
-				\PerfLocale\Enum\SourceType::MachineTranslation
-			);
-		}
-
+		// No reap here: upsert_link() reaps a colliding row only with proof that it serves nobody.
 		if ( $linked === false ) {
 			if ( $minted_group_id > 0 ) {
 				self::undo_group_repair( $row, $string_id, $minted_group_id, $original_group_id );
@@ -2881,7 +3042,7 @@ final class BulkStringTranslateJob extends AbstractJob {
 	 * @param string                                                     $text        Form 1.
 	 * @param string|null                                                $extra       Forms 2..N JSON; null leaves them.
 	 * @param array<string, mixed>                                       $now         From stored_now().
-	 * @phpstan-param array{group_id: int, translation: string, link: array{source: string, status: string, object_id: int}|null} $now
+	 * @phpstan-param array{group_id: int, translation: string, link: array{source: string, status: string, object_id: int, type: string}|null} $now
 	 * @return bool|string True saved, false kept (another writer's value), else why nothing was saved.
 	 */
 	private function save_if_empty(
@@ -2896,8 +3057,13 @@ final class BulkStringTranslateJob extends AbstractJob {
 		$group_id = $now['group_id'];
 		$link     = $now['link'];
 		$minted   = 0;
+		$fits     = $group_repo->is_string_group( $group_id );
 
-		if ( ! $group_repo->is_string_group( $group_id ) ) {
+		if ( null === $fits ) {
+			return self::unread_group_message( $string_id );
+		}
+
+		if ( ! $fits ) {
 			$own    = false;
 			$minted = $this->mint_string_group( $string_id, $now['group_id'], $own );
 
@@ -2929,7 +3095,11 @@ final class BulkStringTranslateJob extends AbstractJob {
 			return self::fill_empty( $string_id, $language_id, $text, $extra ) ?? self::not_saved( $string_id );
 		}
 
-		$as_mt = \PerfLocale\Enum\SourceType::MachineTranslation->value === $link['source'] && 'translated' === $link['status'] && $string_id === $link['object_id'];
+		if ( $string_id !== $link['object_id'] || 'string' !== $link['type'] ) {
+			return self::not_linked( $string_id );
+		}
+
+		$as_mt = \PerfLocale\Enum\SourceType::MachineTranslation->value === $link['source'] && 'translated' === $link['status'];
 
 		$filled     = null;
 		$relabelled = false;
@@ -3079,14 +3249,14 @@ final class BulkStringTranslateJob extends AbstractJob {
 	}
 
 	/**
-	 * Link a group to a language as MT unless a link already holds the key, which then stays as it is. A stale link of
-	 * this string in another group (object_lang) is dropped and the insert retried once, as upsert_link() does.
+	 * Link a group to a language as MT unless a link already holds the key, which then stays as it is. Written only while
+	 * the string names the group; a colliding row of this string in another group goes through the one reaper, then one retry.
 	 *
 	 * @param \PerfLocale\Database\Repository\TranslationGroupRepository $group_repo  Group/link repository.
 	 * @param int                                                        $group_id    String group.
 	 * @param int                                                        $string_id   String.
 	 * @param int                                                        $language_id Language.
-	 * @return bool Whether the group has a link in the language now.
+	 * @return bool Whether this string owns the group's link in the language.
 	 */
 	private static function link_if_free( \PerfLocale\Database\Repository\TranslationGroupRepository $group_repo, int $group_id, int $string_id, int $language_id ): bool {
 		$wpdb = $GLOBALS['wpdb'] ?? null;
@@ -3099,8 +3269,8 @@ final class BulkStringTranslateJob extends AbstractJob {
 
 		// phpcs:disable WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.NotPrepared -- Insert-only link write and its debris removal, prepared here.
 		for ( $try = 0; $try < 2; $try++ ) {
-			// Only while the string row exists, read (locked on MySQL) in the statement (design R9).
-			$sql = $wpdb->prepare( "INSERT IGNORE INTO %i (group_id, object_id, language_id, type, status, source) SELECT %d, id, %d, 'string', 'translated', %s FROM %i WHERE id = %d", $links, $group_id, $language_id, \PerfLocale\Enum\SourceType::MachineTranslation->value, Schema::table( 'strings' ), $string_id );
+			// Only while the string row names the group, read (locked on MySQL) in the statement (design R9).
+			$sql = $wpdb->prepare( "INSERT IGNORE INTO %i (group_id, object_id, language_id, type, status, source) SELECT %d, id, %d, 'string', 'translated', %s FROM %i WHERE id = %d AND group_id = %d", $links, $group_id, $language_id, \PerfLocale\Enum\SourceType::MachineTranslation->value, Schema::table( 'strings' ), $string_id, $group_id );
 			// phpcs:ignore PluginCheck.Security.DirectDB.UnescapedDBParameter -- Prepared above; lock_suffix() is the guard's fixed clause.
 			$inserted = is_string( $sql ) ? $wpdb->query( $sql . \PerfLocale\Database\ConnectionGuard::lock_suffix() ) : false;
 
@@ -3113,20 +3283,17 @@ final class BulkStringTranslateJob extends AbstractJob {
 				return true;
 			}
 
-			// A string that is gone (or unreadable) gets no link and no reap.
-			if ( 0 === $inserted && ! is_numeric( $wpdb->get_var( $wpdb->prepare( 'SELECT id FROM %i WHERE id = %d', Schema::table( 'strings' ), $string_id ) ) ) ) {
+			if ( 0 === $inserted ) {
+				$link_id = TranslationGroupWrites::string_link_after_write( $wpdb, $group_id, $string_id, $language_id, true );
+
+				if ( 0 !== $link_id ) {
+					return $link_id > 0;
+				}
+			}
+
+			// Nothing reaped (the row serves another string, or the delete failed): no retry.
+			if ( 1 > (int) TranslationGroupWrites::reap_stray_link( $wpdb, $group_id, $string_id, $language_id ) ) {
 				return false;
-			}
-
-			if ( 0 === $inserted && is_numeric( $wpdb->get_var( $wpdb->prepare( 'SELECT id FROM %i WHERE group_id = %d AND language_id = %d LIMIT 1', $links, $group_id, $language_id ) ) ) ) {
-				return true;
-			}
-
-			// Never this group's link: after a failed write it still serves the stored translation.
-			$sql = $wpdb->prepare( 'DELETE FROM %i WHERE type = %s AND object_id = %d AND language_id = %d AND group_id != %d', $links, \PerfLocale\Enum\ObjectType::String->value, $string_id, $language_id, $group_id );
-
-			if ( is_string( $sql ) ) {
-				$wpdb->query( $sql );
 			}
 		}
 		// phpcs:enable WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.NotPrepared
@@ -3259,38 +3426,54 @@ final class BulkStringTranslateJob extends AbstractJob {
 		$placeholders = implode( ',', array_fill( 0, count( $ids ), '%d' ) );
 
 		// phpcs:disable WordPress.DB.PreparedSQL.NotPrepared, WordPress.DB.PreparedSQL.InterpolatedNotPrepared, WordPress.DB.PreparedSQLPlaceholders.UnfinishedPrepare, WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, PluginCheck.Security.DirectDB.UnescapedDBParameter, WordPress.DB.PreparedSQLPlaceholders.ReplacementsWrongNumber -- Replacements are assembled with array_merge()/unpacking, which WPCS cannot count; the %i table names lead, then the values in placeholder order.
-		$rows = $wpdb->get_results(
+		$rows = $wpdb instanceof \wpdb ? \PerfLocale\Database\Readback::select(
+			$wpdb,
 			$wpdb->prepare(
 				'SELECT id, group_id, domain, context, original' . ( $with_hash ? ', original_hash' : '' ) . " FROM %i WHERE id IN ({$placeholders})",
 				$table,
 				...$ids
 			)
-		);
+		) : null;
 		// phpcs:enable
 
 		// Unread is not "missing": every string would be counted skipped and the run completed.
-		self::stop_on_failed_read();
+		self::stop_on_failed_read( null === $rows );
 
 		$by_id = [];
 		foreach ( (array) $rows as $r ) {
-			$by_id[ \PerfLocale\Util\Scalar::int( $r->id ) ] = $r;
+			$by_id[ \PerfLocale\Util\Scalar::int( $r['id'] ?? 0 ) ] = (object) $r;
 		}
 		return $by_id;
 	}
 
 	/**
-	 * Stop the run when the last read failed.
+	 * Stop the run when the last read failed or, with $unread, did not run as sent (no error is left then).
 	 *
+	 * @param bool $unread Whether the caller's checked read answered null.
 	 * @return void
 	 *
 	 * @throws \RuntimeException When it failed.
 	 */
-	private static function stop_on_failed_read(): void {
+	private static function stop_on_failed_read( bool $unread = false ): void {
 		$wpdb = $GLOBALS['wpdb'] ?? null;
 
-		if ( $wpdb instanceof \wpdb && '' !== $wpdb->last_error ) {
+		if ( $unread || ( $wpdb instanceof \wpdb && '' !== $wpdb->last_error ) ) {
 			throw new \RuntimeException( esc_html__( 'Could not read the strings to translate from the database, so the run stopped. Nothing was skipped; retry the job.', 'perflocale' ) );
 		}
+	}
+
+	/**
+	 * Why nothing was saved when the string's group type could not be read.
+	 *
+	 * @param int $string_id Row in the `strings` table.
+	 * @return string
+	 */
+	private static function unread_group_message( int $string_id ): string {
+		return sprintf(
+			/* translators: %d: id of the row in the plugin's strings table. */
+			__( 'Could not read the translation group of string #%d; its translation was not saved. Re-run to retry.', 'perflocale' ),
+			$string_id
+		);
 	}
 
 	/**
@@ -3299,7 +3482,7 @@ final class BulkStringTranslateJob extends AbstractJob {
 	 *
 	 * @param int $string_id   String.
 	 * @param int $language_id Language.
-	 * @return array{group_id: int, translation: string, link: array{source: string, status: string, object_id: int}|null}|null
+	 * @return array{group_id: int, translation: string, link: array{source: string, status: string, object_id: int, type: string}|null}|null
 	 */
 	private static function stored_now( int $string_id, int $language_id ): ?array {
 		$wpdb = $GLOBALS['wpdb'] ?? null;
@@ -3308,13 +3491,13 @@ final class BulkStringTranslateJob extends AbstractJob {
 			return null;
 		}
 
-		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- The stored row right before the write.
-		$row = $wpdb->get_row( $wpdb->prepare( 'SELECT s.group_id, g.type AS group_type, t.translation, l.source AS link_source, l.status AS link_status, l.object_id AS link_object FROM %i s LEFT JOIN %i g ON g.id = s.group_id LEFT JOIN %i t ON t.string_id = s.id AND t.language_id = %d LEFT JOIN %i l ON l.group_id = s.group_id AND l.language_id = %d WHERE s.id = %d', Schema::table( 'strings' ), Schema::table( 'translation_groups' ), Schema::table( 'string_translations' ), $language_id, Schema::table( 'translation_links' ), $language_id, $string_id ) );
+		$rows = \PerfLocale\Database\Readback::select( $wpdb, $wpdb->prepare( 'SELECT s.group_id, g.type AS group_type, t.translation, l.source AS link_source, l.status AS link_status, l.object_id AS link_object, l.type AS link_type FROM %i s LEFT JOIN %i g ON g.id = s.group_id LEFT JOIN %i t ON t.string_id = s.id AND t.language_id = %d LEFT JOIN %i l ON l.group_id = s.group_id AND l.language_id = %d WHERE s.id = %d', Schema::table( 'strings' ), Schema::table( 'translation_groups' ), Schema::table( 'string_translations' ), $language_id, Schema::table( 'translation_links' ), $language_id, $string_id ) );
 
-		if ( ! is_object( $row ) || '' !== $wpdb->last_error ) {
+		if ( ! isset( $rows[0] ) ) {
 			return null;
 		}
 
+		$row      = (object) $rows[0];
 		$group_id = is_numeric( $row->group_id ?? null ) ? (int) $row->group_id : 0;
 
 		if ( 'string' === ( $row->group_type ?? null ) ) {
@@ -3328,6 +3511,7 @@ final class BulkStringTranslateJob extends AbstractJob {
 				'source'    => (string) $row->link_source,
 				'status'    => is_scalar( $row->link_status ?? null ) ? (string) $row->link_status : '',
 				'object_id' => is_numeric( $row->link_object ?? null ) ? (int) $row->link_object : 0,
+				'type'      => is_string( $row->link_type ?? null ) ? $row->link_type : '',
 			] : null,
 		];
 	}

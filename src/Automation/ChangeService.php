@@ -310,14 +310,23 @@ final class ChangeService {
 	 *                                      `state` (posts): the state row the producer read (null: none); a row moved since is stale.
 	 * @return array{status: string, id: int, reason?: string} status: held, busy (the target is locked; reason `import`
 	 *                                        when an import ran or runs), stale (a post change computed from a source
-	 *                                        saved since, or reason `state` from a state row moved since), failed,
-	 *                                        target_gone (its language was deleted) or unavailable.
+	 *                                        saved since, or reason `state` from a state row moved since), failed
+	 *                                        (reason `unencodable`: the change cannot be stored as JSON), target_gone (its language was deleted) or unavailable.
 	 */
 	public static function hold( array $change, array $options = [] ): array {
 		if ( ! self::available() ) {
 			return [
 				'status' => 'unavailable',
 				'id'     => 0,
+			];
+		}
+
+		// Before any settle or supersede: an unencodable payload would replace the older proposal with an empty one.
+		if ( ! Repo::encodable( $change ) ) {
+			return [
+				'status' => 'failed',
+				'id'     => 0,
+				'reason' => 'unencodable',
 			];
 		}
 
@@ -919,13 +928,6 @@ final class ChangeService {
 			return self::outcome( 'target_gone' );
 		}
 
-		// The translation changed since the change was made.
-		if ( StringTarget::hash( $state['translation'], $state['extra_forms'] ) !== $row['base_hash'] ) {
-			$repo->set_reason( $id, Repo::STATUS_PENDING, 'human_edit' );
-
-			return self::outcome( 'edited_since' );
-		}
-
 		// A machine proposal passes the MT allowlist whoever approves it; the original's own held elements are kept under
 		// the approver's rules.
 		$mt = static function ( string $value ) use ( $state ): string {
@@ -943,6 +945,27 @@ final class ChangeService {
 		];
 		$values   = $proposal;
 
+		// Forms that cannot be encoded are refused before any comparison, hash or intent (they would hash as no forms).
+		$forms_error = StringTarget::forms_error( $proposal['extra_forms'] );
+
+		if ( '' !== $forms_error ) {
+			return self::outcome( 'write_failed', $forms_error );
+		}
+
+		// So are an edit's forms as submitted, before the base compare marks the row human_edit.
+		$forms_error = null === $edited ? '' : StringTarget::forms_error( Scalar::strings( $edited['extra_forms'] ?? [] ) );
+
+		if ( '' !== $forms_error ) {
+			return self::outcome( 'write_failed', $forms_error );
+		}
+
+		// The translation changed since the change was made (a state without a hash matches no base).
+		if ( ! StringTarget::same( StringTarget::hash( $state['translation'], $state['extra_forms'] ), $row['base_hash'] ) ) {
+			$repo->set_reason( $id, Repo::STATUS_PENDING, 'human_edit' );
+
+			return self::outcome( 'edited_since' );
+		}
+
 		// A submission equal to the proposal (browser line breaks) approves it as it is, before sanitising
 		// could make the two differ.
 		if ( null !== $edited && self::matches_proposal( $edited, $proposal ) ) {
@@ -954,6 +977,12 @@ final class ChangeService {
 
 			if ( null === $clean ) {
 				return self::outcome( 'invalid_edit' );
+			}
+
+			$forms_error = StringTarget::forms_error( $clean['extra_forms'] );
+
+			if ( '' !== $forms_error ) {
+				return self::outcome( 'write_failed', $forms_error );
 			}
 
 			// An edit that leaves the proposal as it is approves the proposal.
@@ -1029,7 +1058,7 @@ final class ChangeService {
 			// A later step failed: put the target back only over the cell as read or this Apply's own value. The intent stays while that fails too.
 			$after = null;
 			$now   = StringTarget::state( $string_id, $lang );
-			$mine  = is_array( $now ) && ( $now['stored'] === $read || StringTarget::hash( $now['translation'], $now['extra_forms'] ) === $intent['hash'] );
+			$mine  = is_array( $now ) && ( $now['stored'] === $read || StringTarget::same( StringTarget::hash( $now['translation'], $now['extra_forms'] ), $intent['hash'] ) );
 			$code  = $mine ? self::roll_back_applying( $repo, $id, $string_id, $lang, $previous, $now, $after ) : '';
 
 			if ( self::SETTLED_MOVED === $code || ( is_array( $now ) && ! $mine && self::settle_moved( $repo, $id ) ) ) {
@@ -1119,7 +1148,7 @@ final class ChangeService {
 		$previous = StringTarget::previous_from( $stored ) + self::target_record( $stored );
 		$live     = StringTarget::hash( $state['translation'], $state['extra_forms'] );
 
-		if ( $live === $intent['hash'] ) {
+		if ( StringTarget::same( $live, $intent['hash'] ) ) {
 			$moved = $repo->transition(
 				$row['id'],
 				Repo::STATUS_PENDING,
@@ -1147,7 +1176,7 @@ final class ChangeService {
 
 		// Only the replaced cell as it was (value, forms and label) is rolled back: a unit writes value and forms in
 		// one statement, so any other cell, a partial pair or a same-text save under another label, is a person's.
-		$untouched = StringTarget::hash( $previous['translation'], $previous['extra_forms'] ) === $live
+		$untouched = StringTarget::same( StringTarget::hash( $previous['translation'], $previous['extra_forms'] ), $live )
 			&& ( '' === $previous['link']['source'] || $previous['link']['source'] === $state['link']['source'] );
 
 		if ( ! $untouched ) {
@@ -1602,11 +1631,12 @@ final class ChangeService {
 	 */
 	private static function settle_reverting( Repo $repo, array $row, ?array $state ): string {
 		$previous = Repo::decode( $row['previous'] );
-		$live     = null === $state ? '' : StringTarget::hash( $state['translation'], $state['extra_forms'] );
-		$restored = [] === $previous ? '' : StringTarget::hash( Scalar::str( $previous['translation'] ?? '' ), Scalar::strings( $previous['extra_forms'] ?? [] ) );
+		// False for no state or no hash: same() matches it with nothing.
+		$live     = null === $state ? false : StringTarget::hash( $state['translation'], $state['extra_forms'] );
+		$restored = [] === $previous ? false : StringTarget::hash( Scalar::str( $previous['translation'] ?? '' ), Scalar::strings( $previous['extra_forms'] ?? [] ) );
 		$stopped  = Scalar::str( $previous[ self::STOPPED_UNDO ] ?? '' );
 
-		$finish = null !== $state && '' !== $restored && ( $live === $restored || ( '' !== $stopped && $live === $stopped ) ) && $live !== $row['result_hash'];
+		$finish = null !== $state && ( StringTarget::same( $live, $restored ) || ( '' !== $stopped && StringTarget::same( $live, $stopped ) ) ) && ! StringTarget::same( $live, $row['result_hash'] );
 		$moved  = $finish ? self::target_moved( $row, $previous, $state ) : '';
 		$saved  = false;
 
@@ -1650,7 +1680,7 @@ final class ChangeService {
 		}
 
 		// $saved: a save after the settle's read stands.
-		return ! $saved && ( null === $state || $live === $row['result_hash'] ) ? self::SETTLED_CLEAR : self::SETTLED_MOVED;
+		return ! $saved && ( null === $state || StringTarget::same( $live, $row['result_hash'] ) ) ? self::SETTLED_CLEAR : self::SETTLED_MOVED;
 	}
 
 	/**
@@ -1665,7 +1695,10 @@ final class ChangeService {
 		$out   = self::map( $previous );
 		$value = Scalar::str( $out['translation'] ?? '' );
 
-		$out[ self::STOPPED_UNDO ] = '' === $value ? '' : StringTarget::hash( $value, Scalar::strings( $current['extra_forms'] ?? [] ) );
+		$hash = '' === $value ? false : StringTarget::hash( $value, Scalar::strings( $current['extra_forms'] ?? [] ) );
+
+		// '' when none or without a hash: settle_reverting() then matches no stopped state.
+		$out[ self::STOPPED_UNDO ] = false === $hash ? '' : $hash;
 
 		return $out;
 	}
@@ -3427,10 +3460,14 @@ final class ChangeService {
 	 */
 	private static function matches_proposal( array $edited, array $proposal ): bool {
 		$eol   = static fn ( string $text ): string => str_replace( [ "\r\n", "\r" ], "\n", $text );
-		$forms = static fn ( mixed $value ): ?string => \PerfLocale\Database\Repository\StringTranslationRepository::normalize_extra_forms( array_map( $eol, Scalar::strings( $value ) ) );
+		$forms = static fn ( mixed $value ): string|false|null => \PerfLocale\Database\Repository\StringTranslationRepository::normalize_extra_forms( array_map( $eol, Scalar::strings( $value ) ) );
 
-		return $eol( Scalar::str( $edited['translation'] ?? '' ) ) === $eol( $proposal['translation'] )
-			&& $forms( $edited['extra_forms'] ?? [] ) === $forms( $proposal['extra_forms'] ?? [] );
+		$mine = $forms( $edited['extra_forms'] ?? [] );
+
+		// Forms that cannot be encoded match nothing, not even each other.
+		return false !== $mine
+			&& $eol( Scalar::str( $edited['translation'] ?? '' ) ) === $eol( $proposal['translation'] )
+			&& $mine === $forms( $proposal['extra_forms'] ?? [] );
 	}
 
 	/**

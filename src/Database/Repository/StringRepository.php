@@ -14,6 +14,7 @@ use PerfLocale\Cache\CacheManager;
 use PerfLocale\Concurrency\Lock;
 use PerfLocale\Contract\RepositoryInterface;
 use PerfLocale\Database\ConnectionGuard;
+use PerfLocale\Database\Readback;
 use PerfLocale\Database\Schema;
 use PerfLocale\Enum\SourceType;
 use PerfLocale\Strings\Domains;
@@ -42,6 +43,9 @@ final class StringRepository implements RepositoryInterface {
 
 	/** Longest context the strings table holds (Schema: VARCHAR(191)). */
 	public const CONTEXT_MAX_BYTES = 191;
+
+	/** The copy_translations() answer for plural forms that cannot be encoded; a retry would refuse them again. */
+	public const COPY_UNENCODABLE = -2;
 
 	/** Prefix of the per-scope option of deferred removals, written only under that scope's lock; never autoloaded. */
 	public const PENDING_REMOVALS_PREFIX = 'perflocale_scope_removals_';
@@ -90,7 +94,7 @@ final class StringRepository implements RepositoryInterface {
 	private readonly CacheManager $cache;
 
 	/**
-	 * The connection marker of this repository's own transaction (scope edits, copy_held()), MySQL only.
+	 * The connection marker for registrations, scope edits and copies on MySQL.
 	 *
 	 * @var ConnectionGuard|null
 	 */
@@ -464,6 +468,16 @@ final class StringRepository implements RepositoryInterface {
 	 * (int[]: rows still missing a translation in one of these languages), and `after` / `until` ([ domain, id ] keys).
 	 */
 	public function find_all( array $args = [] ): array {
+		return $this->find_all_checked( $args ) ?? [];
+	}
+
+	/**
+	 * The rows of find_all(); null when the SELECT did not run as sent (the bulk job stops on it).
+	 *
+	 * @param array<string, mixed> $args Filter arguments, as find_all().
+	 * @return array<int, object>|null
+	 */
+	public function find_all_checked( array $args = [] ): ?array {
 		// phpcs:disable WordPress.DB.PreparedSQL.NotPrepared, WordPress.DB.PreparedSQL.InterpolatedNotPrepared, WordPress.DB.PreparedSQLPlaceholders, PluginCheck.Security.DirectDB.UnescapedDBParameter
 		$domain      = sanitize_text_field( $args['domain'] ?? '' );
 		$context_f   = is_string( $args['context'] ?? null ) ? $args['context'] : '';
@@ -659,23 +673,23 @@ final class StringRepository implements RepositoryInterface {
 		$query_args[] = $limit;
 		$query_args[] = $offset;
 
-		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
-		$results = $this->wpdb->get_results(
-			$this->wpdb->prepare(
-				"SELECT s.* FROM %i s {$join} WHERE {$where} ORDER BY s.domain ASC, s.id ASC LIMIT %d OFFSET %d",
-				...array_merge( [ $this->table() ], $join_args, $query_args )
-			)
+		$prepared = $this->wpdb->prepare(
+			"SELECT s.* FROM %i s {$join} WHERE {$where} ORDER BY s.domain ASC, s.id ASC LIMIT %d OFFSET %d",
+			...array_merge( [ $this->table() ], $join_args, $query_args )
 		);
 
+		// Only this SELECT's rows: a cancelled one leaves another query's rows.
+		$rows = Readback::select( $this->wpdb, is_string( $prepared ) ? $prepared : null );
+
 		// phpcs:enable WordPress.DB.PreparedSQL.NotPrepared, WordPress.DB.PreparedSQL.InterpolatedNotPrepared, WordPress.DB.PreparedSQLPlaceholders, PluginCheck.Security.DirectDB.UnescapedDBParameter
-		return is_array( $results ) ? $results : [];
+		return null === $rows ? null : array_map( static fn( array $row ): object => (object) $row, $rows );
 	}
 
 	/**
 	 * WHERE fragment for the `domain` and `exclude_domains` arguments of find_all() and count().
 	 *
-	 * `exclude_domains`: domains the user may not see. A filter on one selects nothing; otherwise the exclusion stays
-	 * beside the domain filter so both compare under the column collation and no equated spelling slips through.
+	 * `exclude_domains`: domains the user may not see, compared byte for byte as Domains::is_restricted() does (a
+	 * case-insensitive collation would hide a variant the per-string check allows). A filter on one selects nothing.
 	 *
 	 * @param string               $domain Domain filter ('' = all).
 	 * @param array<string, mixed> $args   Query arguments.
@@ -703,8 +717,8 @@ final class StringRepository implements RepositoryInterface {
 		}
 
 		if ( $exclude !== [] ) {
-			$placeholders = implode( ',', array_fill( 0, count( $exclude ), '%s' ) );
-			$sql         .= " AND s.domain NOT IN ({$placeholders})";
+			$placeholders = implode( ',', array_fill( 0, count( $exclude ), 'CAST(%s AS BINARY)' ) );
+			$sql         .= " AND CAST(s.domain AS BINARY) NOT IN ({$placeholders})";
 			$args         = array_merge( $args, array_values( $exclude ) );
 		}
 
@@ -912,10 +926,12 @@ final class StringRepository implements RepositoryInterface {
 		// The tables bind as %i, so every call goes through prepare(); JOIN args before WHERE args, in SQL order.
 		$all_args = array_merge( [ $this->table() ], $join_args, $query_args );
 
-		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
-		return (int) $this->wpdb->get_var(
-			$this->wpdb->prepare( $sql, ...$all_args )
-		);
+		$prepared = $this->wpdb->prepare( $sql, ...$all_args );
+
+		// The total counts only when this SELECT ran (0 otherwise): a cancelled one leaves another query's row.
+		$rows = Readback::select( $this->wpdb, is_string( $prepared ) ? $prepared : null );
+
+		return null !== $rows && 1 === count( $rows ) ? Scalar::int( array_values( $rows[0] )[0] ?? 0 ) : 0;
 		// phpcs:enable WordPress.DB.PreparedSQL.NotPrepared, WordPress.DB.PreparedSQL.InterpolatedNotPrepared, WordPress.DB.PreparedSQLPlaceholders, PluginCheck.Security.DirectDB.UnescapedDBParameter
 	}
 
@@ -1148,15 +1164,15 @@ final class StringRepository implements RepositoryInterface {
 	}
 
 	/**
-	 * Register a non-gettext string (settings, WooCommerce emails). Unchanged: nothing. Changed text (same domain and
-	 * context): translations move to the new string as needs_update; a migration that moved nothing removes the new
-	 * string, so the next registration retries. Docs: docs-ai/11-code-rationale.md, "StringRepository: stale strings and their migration".
+	 * Register a non-gettext string (settings, WooCommerce emails). Changed text (same domain and context): the new
+	 * string and the move of its translations commit together so a failed move can retry. Unchanged: older siblings
+	 * left by an unfinished move hand over their missing languages, in the same kind of transaction.
 	 *
 	 * @param string $text Original text.
 	 * @param string $domain Text domain.
 	 * @param string $context Translation context.
 	 * @return bool True when registered, or unchanged and its touch proven; false when the lock was busy, a read or the
-	 *              touch failed, the insert failed or the migration removed the new string.
+	 *              touch, enumeration, insert or migration failed.
 	 */
 	public function register_setting_string( string $text, string $domain, string $context ): bool {
 		if ( $text === '' ) {
@@ -1177,8 +1193,7 @@ final class StringRepository implements RepositoryInterface {
 
 				// phpcs:disable WordPress.DB.PreparedSQL.NotPrepared, WordPress.DB.PreparedSQLPlaceholders, WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, PluginCheck.Security.DirectDB.UnescapedDBParameter
 
-				// Unchanged: only mark it seen, so the GC keeps it while its code path runs. A row the GC deleted meanwhile is
-				// read again once, then registered anew below.
+				// Touch an existing row, then resume any unfinished migration from older siblings.
 				for ( $try = 0; ; $try++ ) {
 					$held = $this->wpdb->get_row(
 						$this->wpdb->prepare(
@@ -1202,7 +1217,7 @@ final class StringRepository implements RepositoryInterface {
 					$touched = $this->touch_registered( $exists, $hash );
 
 					if ( true === $touched ) {
-						return true;
+						break;
 					}
 
 					if ( null === $touched || $try > 0 ) {
@@ -1220,66 +1235,119 @@ final class StringRepository implements RepositoryInterface {
 
 				// Old strings with the same domain and context: the source text changed; migrate their translations. Both are
 				// also compared byte for byte: under a case-insensitive collation another spelling is another setting's row.
-				$rows = $this->wpdb->get_results(
-					$this->wpdb->prepare(
-						'SELECT id, group_id, domain, context, original, original_hash FROM %i WHERE domain = %s AND context = %s AND CAST( domain AS BINARY ) = CAST( %s AS BINARY ) AND CAST( context AS BINARY ) = CAST( %s AS BINARY ) AND original_hash NOT IN (%s, %s)',
-						$this->table(),
-						$domain,
-						$context,
-						$domain,
-						$context,
-						$hash,
-						$old
-					)
+				$sql  = $this->wpdb->prepare(
+					'SELECT id, group_id, domain, context, original, original_hash FROM %i WHERE domain = %s AND context = %s AND CAST( domain AS BINARY ) = CAST( %s AS BINARY ) AND CAST( context AS BINARY ) = CAST( %s AS BINARY ) AND original_hash NOT IN (%s, %s)',
+					$this->table(),
+					$domain,
+					$context,
+					$domain,
+					$context,
+					$hash,
+					$old
 				);
+				$rows = Readback::select( $this->wpdb, is_string( $sql ) ? $sql : null );
 
 				// phpcs:enable WordPress.DB.PreparedSQL.NotPrepared, WordPress.DB.PreparedSQLPlaceholders, WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, PluginCheck.Security.DirectDB.UnescapedDBParameter
 
-				$old_strings = array_values(
-					array_filter(
-						is_array( $rows ) ? $rows : [],
-						static fn( \stdClass $row ): bool => Scalar::str( Scalar::prop( $row, 'domain' ) ) === $domain
-							&& Scalar::str( Scalar::prop( $row, 'context' ) ) === $context
-					)
-				);
+				if ( null === $rows ) {
+					return false;
+				}
 
-				$new_string_id = $this->insert(
-					[
-						'domain'       => $domain,
-						'context'      => $context,
-						'original'     => $text,
-						'last_seen_at' => $born,
-					]
-				);
+				// An existing row takes only older siblings: a newer one is a later save's string.
+				$old_strings = [];
 
-				$migrated = true;
-
-				if ( ! empty( $old_strings ) && $new_string_id ) {
-					$migrated = $this->migrate_stale_translations( $old_strings, $new_string_id, false, 0, $seen_by );
-
-					// Moved nothing: kept, the new row would answer every later registration and nothing would retry; removed, the
-					// next save or scan inserts it again and retries.
-					if ( ! $migrated ) {
-						$this->remove_unmigrated_string( $new_string_id, $hash, $born );
-					}
-
-					// The translation moved to a new hash: bust the strings cache or the string reads untranslated until the 6 h TTL.
-					$this->cache->invalidate_group( 'perflocale_strings' );
-					$this->cache->invalidate_group( 'perflocale_trans' );
-
-					// The hook per replaced string; not when nothing was marked needs_update.
-					if ( $migrated ) {
-						// Files mode keys translations by source text: the moved one is served after a regeneration.
-						\PerfLocale\Bootstrap::queue_files_regeneration();
-
-						foreach ( $old_strings as $old ) {
-							/** @hook perflocale/string/needs_update Fires when a string's source text changes and translations are marked as needs_update. */
-							do_action( 'perflocale/string/needs_update', $new_string_id, (string) $old->original, $text, $domain, $context );
-						}
+				foreach ( $rows as $row ) {
+					if ( $domain === ( $row['domain'] ?? null ) && $context === ( $row['context'] ?? null )
+						&& ( 0 === $exists || Scalar::int( $row['id'] ?? 0 ) < $exists ) ) {
+						$old_strings[] = (object) $row;
 					}
 				}
 
-				return false !== $new_string_id && $migrated;
+				if ( [] === $old_strings ) {
+					return $exists > 0 || false !== $this->insert(
+						[
+							'domain'       => $domain,
+							'context'      => $context,
+							'original'     => $text,
+							'last_seen_at' => $born,
+						]
+					);
+				}
+
+				// A resume that would write nothing needs no transaction (none on a non-InnoDB site), hook or regeneration.
+				if ( $exists > 0 ) {
+					$plan = $this->migration_plan( $old_strings, $exists, 0, true );
+
+					if ( null === $plan ) {
+						return false;
+					}
+
+					if ( ! $plan['carries'] && ! $plan['removes'] ) {
+						return true;
+					}
+				}
+
+				// Registration callers cannot roll back a partial move. Never commit another owner's transaction.
+				if ( TranslationGroupWrites::in_transaction() || ConnectionGuard::in_transaction() || ! $this->begin_own() ) {
+					return false;
+				}
+
+				$commit  = false;
+				$carries = false;
+
+				try {
+					$refusal = $this->engine_refusal();
+
+					if ( null !== $refusal ) {
+						// phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log -- A refused option registration has no screen; the log carries the reason.
+						error_log( sprintf( 'PerfLocale option string not registered (%1$s): %2$s', $domain, $refusal ) );
+						return false;
+					}
+
+					$group         = 0;
+					$new_string_id = $exists > 0 ? $exists : $this->insert(
+						[
+							'domain'       => $domain,
+							'context'      => $context,
+							'original'     => $text,
+							'last_seen_at' => $born,
+						],
+						true,
+						$group
+					);
+					// Read again in the transaction: the plan above may be stale.
+					$plan    = false === $new_string_id ? null : $this->migration_plan( $old_strings, $new_string_id, $group, $exists > 0 );
+					$carries = null !== $plan && $plan['carries'];
+					$commit  = null !== $plan && true === $this->apply_migration( $plan, $new_string_id, true, $seen_by );
+				} finally {
+					$migrated = $this->end_own( $commit );
+				}
+
+				// A lost commit reply can leave the new hash live even when registration reports failure.
+				$this->cache->invalidate_group( 'perflocale_strings' );
+				$this->cache->invalidate_group( 'perflocale_trans' );
+
+				if ( ! $migrated ) {
+					return false;
+				}
+
+				// A resume that carried nothing (it only removed an emptied sibling) changed no served text.
+				if ( $exists > 0 && ! $carries ) {
+					return true;
+				}
+
+				\PerfLocale\Bootstrap::queue_files_regeneration();
+
+				foreach ( $old_strings as $old ) {
+					/**
+					 * Fires after a changed setting's translations commit.
+					 *
+					 * @hook perflocale/string/needs_update
+					 */
+					do_action( 'perflocale/string/needs_update', $new_string_id, (string) $old->original, $text, $domain, $context );
+				}
+
+				return true;
 			}
 		);
 
@@ -1380,7 +1448,8 @@ final class StringRepository implements RepositoryInterface {
 					}
 
 					// Each copy only while the record still names it (a Replace import takes the record with it).
-					[ $copies, $copy_failed, $copied, $gone ] = $this->retry_copies( $copies, $ends_by_id, fn ( int $to, int $from ): ?bool => $this->record_names_copy( $domain, $context_prefix, $to, $from ) );
+					// Counted per completed copy: one that wrote 0 (an earlier run wrote its cells) still refreshes maps and files.
+					[ $copies, $copy_failed, , $gone, $copied ] = $this->retry_copies( $copies, $ends_by_id, fn ( int $to, int $from ): ?bool => $this->record_names_copy( $domain, $context_prefix, $to, $from ) );
 
 					if ( $gone ) {
 						if ( $copied > 0 ) {
@@ -1392,6 +1461,12 @@ final class StringRepository implements RepositoryInterface {
 
 					if ( $copy_failed !== [] ) {
 						$this->store_pending_removals( $domain, $context_prefix, $pending, $copies, false );
+
+						// A copy that completed is off the record: no later run refreshes for it.
+						if ( $copied > 0 ) {
+							$this->after_scope_change( true );
+						}
+
 						$refused = [];
 
 						foreach ( $copy_failed as $to ) {
@@ -1562,31 +1637,32 @@ final class StringRepository implements RepositoryInterface {
 	 *
 	 * @param int $from_id Source string.
 	 * @param int $to_id   Destination string.
-	 * @return int Rows copied, 0 when there was nothing to copy, or -1 when a write failed.
+	 * @return int Rows copied, 0 when there was nothing to copy, -1 when a read or write failed, or COPY_UNENCODABLE.
 	 */
 	public function copy_translations( int $from_id, int $to_id ): int {
 		if ( $from_id <= 0 || $to_id <= 0 || $from_id === $to_id ) {
 			return 0;
 		}
 
-		$links_table = Schema::table( 'translation_links' );
-		$trans_table = Schema::table( 'string_translations' );
+		// The destination's original decides the carried bytes: a read that did not run as sent is not proof (rule 23).
+		$sql         = $this->wpdb->prepare( 'SELECT id, group_id, original FROM %i WHERE id IN (%d, %d)', $this->table(), $from_id, $to_id );
+		$groups      = Readback::select( $this->wpdb, is_string( $sql ) ? $sql : null );
+		$from_group  = 0;
+		$to_group    = 0;
+		$to_original = '';
 
-		// phpcs:disable WordPress.DB.PreparedSQL.NotPrepared, WordPress.DB.PreparedSQL.InterpolatedNotPrepared, WordPress.DB.PreparedSQLPlaceholders, WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, PluginCheck.Security.DirectDB.UnescapedDBParameter
-		$groups     = $this->wpdb->get_results(
-			$this->wpdb->prepare( 'SELECT id, group_id FROM %i WHERE id IN (%d, %d)', $this->table(), $from_id, $to_id ),
-			ARRAY_A
-		);
-		$from_group = 0;
-		$to_group   = 0;
+		if ( null === $groups ) {
+			return -1;
+		}
 
-		foreach ( is_array( $groups ) ? $groups : [] as $group ) {
+		foreach ( $groups as $group ) {
 			$id = Scalar::int( $group['id'] ?? 0 );
 
 			if ( $id === $from_id ) {
 				$from_group = Scalar::int( $group['group_id'] ?? 0 );
 			} elseif ( $id === $to_id ) {
-				$to_group = Scalar::int( $group['group_id'] ?? 0 );
+				$to_group    = Scalar::int( $group['group_id'] ?? 0 );
+				$to_original = Scalar::str( $group['original'] ?? '' );
 			}
 		}
 
@@ -1598,6 +1674,26 @@ final class StringRepository implements RepositoryInterface {
 			return 0;
 		}
 
+		$plan = $this->copy_plan( $from_id, $from_group, $to_original, $to_id );
+
+		return is_int( $plan ) ? $plan : $this->copy_write( $plan, $from_id, $to_id, $to_group );
+	}
+
+	/**
+	 * Every read of a copy and its carried cells, before any write: the linked languages the destination lacks, their
+	 * cells, carried into $to_original.
+	 *
+	 * @param int    $from_id     Source string.
+	 * @param int    $from_group  Its group.
+	 * @param string $to_original The destination's original.
+	 * @param int    $to_id       Destination string; 0 for a row not yet inserted.
+	 * @return int|array{sources: array<int, string>, cells: list<array{0: int, 1: string, 2: string|null, 3: string, 4: string|null}>} The plan, or as copy_translations().
+	 */
+	private function copy_plan( int $from_id, int $from_group, string $to_original, int $to_id ): int|array {
+		$links_table = Schema::table( 'translation_links' );
+		$trans_table = Schema::table( 'string_translations' );
+
+		// phpcs:disable WordPress.DB.PreparedSQL.NotPrepared, WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, PluginCheck.Security.DirectDB.UnescapedDBParameter
 		// Languages with a linked non-empty source value and no destination value, with the link's provenance;
 		// read through query() so a failed read is not "no languages".
 		$sql  = $this->wpdb->prepare(
@@ -1624,9 +1720,39 @@ final class StringRepository implements RepositoryInterface {
 			return 0;
 		}
 
-		$languages = array_keys( $sources );
-		$guarded   = $this->guarded();
+		// phpcs:enable WordPress.DB.PreparedSQL.NotPrepared, WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, PluginCheck.Security.DirectDB.UnescapedDBParameter
 
+		$cells = \PerfLocale\Strings\CarriedCells::read( $this->wpdb, $from_id, array_keys( $sources ) );
+
+		// Every read and the carried forms before the first write: a failure leaves nothing to undo.
+		if ( null === $cells ) {
+			return -1;
+		}
+
+		$cells = \PerfLocale\Strings\CarriedCells::carry( $cells, $to_original );
+
+		return null === $cells ? self::COPY_UNENCODABLE : [
+			'sources' => $sources,
+			'cells'   => $cells,
+		];
+	}
+
+	/**
+	 * The writes of a planned copy: links as needs_update, then the carried cells.
+	 *
+	 * @param array{sources: array<int, string>, cells: list<array{0: int, 1: string, 2: string|null, 3: string, 4: string|null}>} $plan     From copy_plan().
+	 * @param int                                                                                                                  $from_id  Source string.
+	 * @param int                                                                                                                  $to_id    Destination string.
+	 * @param int                                                                                                                  $to_group Its group.
+	 * @return int As copy_translations().
+	 */
+	private function copy_write( array $plan, int $from_id, int $to_id, int $to_group ): int {
+		$trans_table = Schema::table( 'string_translations' );
+		$sources     = $plan['sources'];
+		$languages   = array_keys( $sources );
+		$guarded     = $this->guarded();
+
+		// phpcs:disable WordPress.DB.PreparedSQL.NotPrepared, WordPress.DB.PreparedSQL.InterpolatedNotPrepared, WordPress.DB.PreparedSQLPlaceholders, WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, PluginCheck.Security.DirectDB.UnescapedDBParameter
 		// Link first (both serving paths join a value to its link); the link keeps the source's provenance.
 		if ( false === $this->link_needs_update( $to_group, $to_id, $sources ) ) {
 			return -1;
@@ -1646,17 +1772,9 @@ final class StringRepository implements RepositoryInterface {
 			return -1;
 		}
 
-		$copied = $this->run(
-			$this->wpdb->prepare(
-				"INSERT IGNORE INTO %i (string_id, language_id, translation, extra_forms)
-				SELECT %d, language_id, translation, extra_forms FROM %i
-				WHERE string_id = %d AND LENGTH( translation ) > 0 AND language_id IN ({$lang_ph})",
-				array_merge( [ $trans_table, $to_id, $trans_table, $from_id ], $languages )
-			) . $guarded
-		);
 		// phpcs:enable WordPress.DB.PreparedSQL.NotPrepared, WordPress.DB.PreparedSQL.InterpolatedNotPrepared, WordPress.DB.PreparedSQLPlaceholders, WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, PluginCheck.Security.DirectDB.UnescapedDBParameter
 
-		return false === $copied ? -1 : (int) $copied;
+		return \PerfLocale\Strings\CarriedCells::write( $this->wpdb, $from_id, $to_id, $plan['cells'], false, $guarded );
 	}
 
 	/**
@@ -1882,7 +2000,7 @@ final class StringRepository implements RepositoryInterface {
 
 		// Copies an earlier sync could not finish, retried before any removal while their source holds the values, each
 		// only while the record names it (an import clears it); their reasons wait for the record below.
-		[ $copies, $retry_failed, $copied, $gone ] = $this->retry_copies( $record['copies'], $by_id, fn ( int $to, int $from ): ?bool => $this->record_names_copy( $domain, $context_prefix, $to, $from ) );
+		[ $copies, $retry_failed, $copied, $gone, $completed ] = $this->retry_copies( $record['copies'], $by_id, fn ( int $to, int $from ): ?bool => $this->record_names_copy( $domain, $context_prefix, $to, $from ) );
 
 		if ( $gone ) {
 			return self::import_stopped( $refused );
@@ -1892,7 +2010,8 @@ final class StringRepository implements RepositoryInterface {
 			$failed = true;
 		}
 
-		if ( $copied > 0 ) {
+		// A completed copy refreshes the maps and files even when it wrote 0 (an earlier run wrote its cells).
+		if ( $completed > 0 ) {
 			$migrated += $copied;
 			$moved     = true;
 		}
@@ -1936,6 +2055,24 @@ final class StringRepository implements RepositoryInterface {
 				return self::import_stopped( $refused );
 			}
 
+			// The copy is read and carried before the insert and written from that plan: forms it cannot carry refuse the
+			// edit with nothing to undo (a MyISAM table or a borrowed transaction cannot). A failed read is no proof (rule 23).
+			$plan = $edit['copy'] ? $this->copy_plan_for( $edit['old_id'], $edit['text'] ) : 0;
+
+			if ( is_int( $plan ) && $plan < 0 ) {
+				$this->end_edit( $own, false );
+				$failed = true;
+
+				if ( self::COPY_UNENCODABLE === $plan ) {
+					/* translators: %s: the edited text */
+					$refused[] = sprintf( __( '%s: not stored: the site could not read the plural forms of its translations. Ask your host to enable the PHP mbstring extension.', 'perflocale' ), self::preview( $edit['text'] ) );
+				} else {
+					/* translators: %s: the edited text */
+					$refused[] = sprintf( __( '%s: could not be stored; the edit is retried by the next sync', 'perflocale' ), self::preview( $edit['text'] ) );
+				}
+				continue;
+			}
+
 			// Inside the edit's transaction (own or borrowed): no cleanup statement after a refused insert.
 			$group  = 0;
 			$new_id = $this->insert(
@@ -1962,7 +2099,7 @@ final class StringRepository implements RepositoryInterface {
 			++$inserted;
 
 			if ( $edit['copy'] ) {
-				$values = $this->copy_translations( $edit['old_id'], $new_id );
+				$values = is_array( $plan ) ? $this->copy_write( $plan, $edit['old_id'], $new_id, $group ) : 0;
 
 				// New row and link are committed; the copy is recorded for the next sync (the only retry: a rerun
 				// has no proof of the edit). When the record cannot be written either, the edit is undone below.
@@ -2022,19 +2159,19 @@ final class StringRepository implements RepositoryInterface {
 
 			// A stopped migration or failed move rolls back; the undo statements cover what a rollback cannot
 			// (another owner's transaction, a table that ignored it).
-			if ( ! $this->migrate_stale_translations( [ $old_row ], $new_id, $own, $group, $seen_by ) ) {
-				$this->end_edit( $own, false );
-				$this->remove_unmigrated_string( $new_id, self::compute_hash( $domain, $edit['context'], $edit['text'] ), $born );
-				--$inserted;
-				$failed = true;
-				continue;
-			}
+			$move = $this->migrate_stale_translations( [ $old_row ], $new_id, $own, $group, $seen_by );
 
-			// The migration reports true after a failed move too (the old row keeps its translations), and the next
-			// complete sync would remove that row: undo the edit instead. A failed read counts as "still there".
-			if ( false !== $this->string_exists( Scalar::int( $old_row->id ) ) ) {
+			// A partial move (null) keeps the old row, and a later complete sync would remove it. An unread row counts as still there.
+			if ( false === $move || false !== $this->string_exists( Scalar::int( $old_row->id ) ) ) {
 				$this->end_edit( $own, false );
-				$this->remove_unmoved_edit( $new_id, self::compute_hash( $domain, $edit['context'], $edit['text'] ), $born );
+				$hash = self::compute_hash( $domain, $edit['context'], $edit['text'] );
+
+				if ( false === $move ) {
+					$this->remove_unmigrated_string( $new_id, $hash, $born );
+				} else {
+					$this->remove_unmoved_edit( $new_id, $hash, $born );
+				}
+
 				--$inserted;
 				$failed = true;
 				/* translators: %s: the edited text */
@@ -2198,7 +2335,7 @@ final class StringRepository implements RepositoryInterface {
 			$refused[] = sprintf( __( '%s: the translations could not be copied again and the retry could not be recorded; translate it again', 'perflocale' ), $text );
 		}
 
-		if ( $inserted > 0 || $migrated > 0 || $deleted > 0 ) {
+		if ( $inserted > 0 || $migrated > 0 || $deleted > 0 || $moved ) {
 			$this->after_scope_change( $moved || $deleted > 0 );
 		}
 
@@ -2371,13 +2508,13 @@ final class StringRepository implements RepositoryInterface {
 	}
 
 	/**
-	 * The ids among a list whose string is not in any of the given domains.
+	 * The ids among a list whose string is not in any of the given domains (byte for byte, as Domains::is_restricted()).
 	 *
 	 * @param array<int, int>    $ids     String ids.
 	 * @param array<int, string> $domains Domains to leave out.
-	 * @return array<int, int>
+	 * @return array<int, int>|null Null when the read did not run as sent.
 	 */
-	public function ids_outside_domains( array $ids, array $domains ): array {
+	public function ids_outside_domains( array $ids, array $domains ): ?array {
 		$ids     = array_values( array_filter( $ids, static fn( int $id ): bool => $id > 0 ) );
 		$domains = array_values( array_filter( $domains, static fn( string $domain ): bool => '' !== $domain ) );
 
@@ -2386,18 +2523,23 @@ final class StringRepository implements RepositoryInterface {
 		}
 
 		$id_ph     = implode( ',', array_fill( 0, count( $ids ), '%d' ) );
-		$domain_ph = implode( ',', array_fill( 0, count( $domains ), '%s' ) );
+		$domain_ph = implode( ',', array_fill( 0, count( $domains ), 'CAST(%s AS BINARY)' ) );
 
-		// phpcs:disable WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.NotPrepared, WordPress.DB.PreparedSQL.InterpolatedNotPrepared, WordPress.DB.PreparedSQLPlaceholders, PluginCheck.Security.DirectDB.UnescapedDBParameter -- Both lists are placeholders only.
-		$allowed = $this->wpdb->get_col(
-			$this->wpdb->prepare(
-				"SELECT id FROM %i WHERE id IN ({$id_ph}) AND domain NOT IN ({$domain_ph})",
-				array_merge( [ $this->table() ], $ids, $domains )
-			)
+		// phpcs:disable WordPress.DB.PreparedSQL.NotPrepared, WordPress.DB.PreparedSQL.InterpolatedNotPrepared, WordPress.DB.PreparedSQLPlaceholders, PluginCheck.Security.DirectDB.UnescapedDBParameter -- Both lists are placeholders only.
+		$sql = $this->wpdb->prepare(
+			"SELECT id FROM %i WHERE id IN ({$id_ph}) AND CAST(domain AS BINARY) NOT IN ({$domain_ph})",
+			array_merge( [ $this->table() ], $ids, $domains )
 		);
-		// phpcs:enable WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.NotPrepared, WordPress.DB.PreparedSQL.InterpolatedNotPrepared, WordPress.DB.PreparedSQLPlaceholders, PluginCheck.Security.DirectDB.UnescapedDBParameter
+		// phpcs:enable WordPress.DB.PreparedSQL.NotPrepared, WordPress.DB.PreparedSQL.InterpolatedNotPrepared, WordPress.DB.PreparedSQLPlaceholders, PluginCheck.Security.DirectDB.UnescapedDBParameter
 
-		$allowed = array_fill_keys( array_map( [ Scalar::class, 'int' ], $allowed ), true );
+		// Only this SELECT's own rows count: a cancelled one leaves another query's rows.
+		$rows = Readback::select( $this->wpdb, is_string( $sql ) ? $sql : null );
+
+		if ( null === $rows ) {
+			return null;
+		}
+
+		$allowed = array_fill_keys( array_map( static fn( array $row ): int => Scalar::int( $row['id'] ?? 0 ), $rows ), true );
 
 		return array_values( array_filter( $ids, static fn( int $id ): bool => isset( $allowed[ $id ] ) ) );
 	}
@@ -2693,6 +2835,26 @@ final class StringRepository implements RepositoryInterface {
 	 */
 	private function end_edit( bool $own, bool $commit ): bool {
 		return $own ? $this->end_own( $commit ) : $commit;
+	}
+
+	/**
+	 * The copy_plan() of a row not yet inserted, from the source row's group as read now.
+	 *
+	 * @param int    $from_id  Source string.
+	 * @param string $original The new row's original.
+	 * @return int|array{sources: array<int, string>, cells: list<array{0: int, 1: string, 2: string|null, 3: string, 4: string|null}>} As copy_plan().
+	 */
+	private function copy_plan_for( int $from_id, string $original ): int|array {
+		$sql = $this->wpdb->prepare( 'SELECT group_id FROM %i WHERE id = %d', $this->table(), $from_id );
+		$row = Readback::select( $this->wpdb, is_string( $sql ) ? $sql : null );
+
+		if ( null === $row ) {
+			return -1;
+		}
+
+		$group = Scalar::int( $row[0]['group_id'] ?? 0 );
+
+		return $group > 0 ? $this->copy_plan( $from_id, $group, $original, 0 ) : 0;
 	}
 
 	/**
@@ -3024,11 +3186,12 @@ final class StringRepository implements RepositoryInterface {
 	 * @param array<int, \stdClass> $rows   The scope's rows by id.
 	 * @param callable|null         $holds  fn( int $to, int $from ): ?bool, run in each copy's transaction before its writes:
 	 *                                      true copies, null stops (the copies are gone), false fails the copy.
-	 * @return array{0: array<int, int>, 1: array<int, int>, 2: int, 3: bool} The copies still pending, the destination ids whose copy failed again, how many values were copied, and whether $holds stopped.
+	 * @return array{0: array<int, int>, 1: array<int, int>, 2: int, 3: bool, 4: int} The copies still pending, the destination ids whose copy failed again, how many values were copied, whether $holds stopped, and how many copies completed.
 	 */
 	private function retry_copies( array $copies, array $rows, ?callable $holds = null ): array {
 		$failed = [];
 		$values = 0;
+		$done   = 0;
 
 		foreach ( $copies as $to => $from ) {
 			if ( ! isset( $rows[ $to ], $rows[ $from ] ) ) {
@@ -3039,7 +3202,7 @@ final class StringRepository implements RepositoryInterface {
 			$copied = null === $holds ? $this->copy_translations( $from, $to ) : $this->copy_held( $from, $to, $holds );
 
 			if ( null === $copied ) {
-				return [ [], $failed, $values, true ];
+				return [ [], $failed, $values, true, $done ];
 			}
 
 			if ( $copied < 0 ) {
@@ -3049,6 +3212,7 @@ final class StringRepository implements RepositoryInterface {
 
 			unset( $copies[ $to ] );
 			$values += $copied;
+			++$done;
 
 			/**
 			 * Fires when a string's source text changes and translations are marked as needs_update.
@@ -3058,7 +3222,7 @@ final class StringRepository implements RepositoryInterface {
 			do_action( 'perflocale/string/needs_update', $to, Scalar::str( $rows[ $from ]->original ?? '' ), Scalar::str( $rows[ $to ]->original ?? '' ), Scalar::str( $rows[ $to ]->domain ?? '' ), Scalar::str( $rows[ $to ]->context ?? '' ) );
 		}
 
-		return [ $copies, $failed, $values, false ];
+		return [ $copies, $failed, $values, false, $done ];
 	}
 
 	/**
@@ -3339,35 +3503,47 @@ final class StringRepository implements RepositoryInterface {
 	 * @param bool               $stop_on_failure Whether the caller's own transaction holds the migration (a refused delete fails it).
 	 * @param int                $new_group_id    The new string's group when the caller knows it, else 0 (read here).
 	 * @param string             $seen_by         Database time read before the old rows were.
-	 * @return bool False when it stopped before moving or linking anything (every translation is still on its old
-	 *              string), or when the caller's transaction must roll back; true otherwise, even after a failed move.
+	 * @param bool               $resume          Fill only missing languages on an existing setting.
+	 * @return bool|null True on success; false when it stopped before moving or linking anything, or the caller's
+	 *                   transaction must roll back; null after a partial move in a borrowed transaction (both rows kept).
 	 */
-	private function migrate_stale_translations( array $old_strings, int $new_string_id, bool $stop_on_failure, int $new_group_id, string $seen_by ): bool {
-		$links_table  = Schema::table( 'translation_links' );
-		$groups_table = Schema::table( 'translation_groups' );
-		$trans_table  = Schema::table( 'string_translations' );
+	private function migrate_stale_translations( array $old_strings, int $new_string_id, bool $stop_on_failure, int $new_group_id, string $seen_by, bool $resume = false ): ?bool {
+		$plan = $this->migration_plan( $old_strings, $new_string_id, $new_group_id, $resume );
 
-		// In the own transaction every write carries the marker: resent on a new connection it matches nothing.
-		$guarded = $this->guarded();
+		return null === $plan ? false : $this->apply_migration( $plan, $new_string_id, $stop_on_failure, $seen_by );
+	}
+
+	/**
+	 * Every read of a migration, before its first write: the new row, the old rows' cells and the languages to link.
+	 *
+	 * @param array<int, object> $old_strings   Old string rows (id, group_id, original, original_hash).
+	 * @param int                $new_string_id New string's ID.
+	 * @param int                $new_group_id  The new string's group when the caller knows it, else 0 (read here).
+	 * @param bool               $resume        Fill only missing languages on an existing setting.
+	 * @return array{original: string, group: int, ids: list<int>, moved: list<object>, orphans: list<object>, cells: array<int, list<array{0: int, 1: string, 2: string|null, 3: string, 4: string|null}>>, sources: array<int, string>, carries: bool, removes: bool}|null
+	 *         Null when a read failed; carries: a value or link to write; removes: an old row the delete may take.
+	 */
+	private function migration_plan( array $old_strings, int $new_string_id, int $new_group_id, bool $resume ): ?array {
+		$links_table = Schema::table( 'translation_links' );
+		$trans_table = Schema::table( 'string_translations' );
 
 		// phpcs:disable WordPress.DB.PreparedSQL.NotPrepared, WordPress.DB.PreparedSQL.InterpolatedNotPrepared, WordPress.DB.PreparedSQLPlaceholders, WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, PluginCheck.Security.DirectDB.UnescapedDBParameter
 
-		if ( $new_group_id <= 0 ) {
-			$new_group_id = (int) $this->wpdb->get_var(
-				$this->wpdb->prepare(
-					'SELECT group_id FROM %i WHERE id = %d',
-					$this->table(),
-					$new_string_id
-				)
-			);
-		}
+		// The new row as stored: its original decides the carried bytes; exactly one row proves it exists.
+		$sql          = $this->wpdb->prepare( 'SELECT group_id, original FROM %i WHERE id = %d', $this->table(), $new_string_id );
+		$new_row      = Readback::select( $this->wpdb, is_string( $sql ) ? $sql : null );
+		$new_original = null !== $new_row && 1 === count( $new_row ) ? Scalar::str( $new_row[0]['original'] ?? '' ) : null;
 
-		$translations_repo = new StringTranslationRepository( $this->cache );
+		if ( null !== $new_original && $new_group_id <= 0 ) {
+			$new_group_id = Scalar::int( $new_row[0]['group_id'] ?? 0 );
+		}
 
 		// Strings whose group survives vs orphans.
 		$grouped_ids = [];
 		$group_ids   = [];
 		$all_old_ids = [];
+		$moved       = [];
+		$orphans     = [];
 
 		foreach ( $old_strings as $old ) {
 			$old_id        = (int) $old->id;
@@ -3377,17 +3553,21 @@ final class StringRepository implements RepositoryInterface {
 			if ( $old_group_id > 0 ) {
 				$grouped_ids[] = $old_id;
 				$group_ids[]   = $old_group_id;
+				$moved[]       = $old;
+			} else {
+				$orphans[] = $old;
 			}
 		}
 
 		// insert() always gives a group: 0 means the read failed, so there is nothing to link to.
-		if ( $new_group_id <= 0 ) {
+		if ( null === $new_original || $new_group_id <= 0 ) {
 			$this->log_migration_abort( "reading the new string's group", $new_string_id, $all_old_ids );
-			return false;
+			return null;
 		}
 
-		// Set when a move fails; every cleanup DELETE below waits for it to stay false.
-		$move_failed = false;
+		$cells   = [];
+		$sources = [];
+		$removes = [] !== $orphans;
 
 		if ( $grouped_ids !== [] ) {
 			// Id lists bound as %d, tables as %i; only the generated placeholder lists are
@@ -3396,8 +3576,30 @@ final class StringRepository implements RepositoryInterface {
 			$gid_ph   = implode( ',', array_fill( 0, count( $gid_list ), '%d' ) );
 			$sid_ph   = implode( ',', array_fill( 0, count( $grouped_ids ), '%d' ) );
 
-			// Link the new group before moving anything (serving needs the link), in every language an old sibling holds a
-			// linked non-empty value in. Through query(), not get_col(), which answers [] or stale rows on a failure.
+			// Every old string's cells before the first write: a failed read stops here with nothing to undo (rule 23).
+			foreach ( $grouped_ids as $old_id ) {
+				$old_cells = \PerfLocale\Strings\CarriedCells::read( $this->wpdb, $old_id, null );
+
+				if ( null === $old_cells ) {
+					$this->log_migration_abort( 'reading the translations to move', $new_string_id, $all_old_ids );
+					return null;
+				}
+
+				// A row holding no cell is one the delete may take.
+				$removes = $removes || [] === $old_cells;
+
+				// Plural forms the sanitiser leaves unencodable: nothing is linked or moved (they would carry as no forms).
+				$carried = \PerfLocale\Strings\CarriedCells::carry( $old_cells, $new_original );
+
+				if ( null === $carried ) {
+					$this->log_migration_abort( 'carrying the plural forms', $new_string_id, $all_old_ids );
+					return null;
+				}
+
+				$cells[ $old_id ] = $carried;
+			}
+
+			// Read provenance after the cells so a language saved before their read also gets its review link.
 			$sql  = $this->wpdb->prepare(
 				"SELECT DISTINCT st.string_id, st.language_id, l.group_id, l.source FROM %i st
 				INNER JOIN %i l ON l.language_id = st.language_id AND l.group_id IN ({$gid_ph})
@@ -3408,51 +3610,86 @@ final class StringRepository implements RepositoryInterface {
 
 			if ( ! is_int( $read ) ) {
 				$this->log_migration_abort( 'reading the languages to link', $new_string_id, $all_old_ids );
-				return false;
+				return null;
 			}
 
 			$sources = self::moved_link_sources( $grouped_ids, $old_strings, $this->wpdb->get_col( null, 0 ), $this->wpdb->get_col( null, 1 ), $this->wpdb->get_col( null, 2 ), $this->wpdb->get_col( null, 3 ) );
 
-			// One INSERT marks every migrated language needs_update; each link keeps the provenance its moved value had.
-			if ( $sources !== [] && false === $this->link_needs_update( $new_group_id, $new_string_id, $sources ) ) {
-				$this->log_migration_abort( 'linking the new string', $new_string_id, $all_old_ids );
-				return false;
-			}
+			if ( $resume ) {
+				$current = \PerfLocale\Strings\CarriedCells::read( $this->wpdb, $new_string_id, null );
 
-			// One UPDATE per old string. A failed move keeps that string's rows where they are, so every delete after this
-			// loop waits on $move_failed: those rows are the last copy.
-			foreach ( $grouped_ids as $old_id ) {
-				// The move's own cleanup DELETE reports no failure; last_error does (wpdb clears it on every query).
-				if ( $translations_repo->move_translations( $old_id, $new_string_id, $guarded ) < 0 || ( $stop_on_failure && '' !== $this->wpdb->last_error ) ) {
-					$move_failed = true;
+				if ( null === $current ) {
+					return null;
+				}
 
-					// phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log -- Diagnostic at a silent data-loss point.
-					error_log(
-						sprintf(
-							'PerfLocale StringRepository: moving translations from string %1$d to %2$d failed; the stale-string cleanup was skipped so the existing translations are not deleted. wpdb error: %3$s',
-							$old_id,
-							$new_string_id,
-							(string) $this->wpdb->last_error
-						)
-					);
+				// A later edit to either copy wins over retry cleanup.
+				$occupied = array_fill_keys( array_column( $current, 0 ), true );
+				$sources  = array_diff_key( $sources, $occupied );
 
-					break;
+				foreach ( $cells as $id => $moving ) {
+					$cells[ $id ] = array_values( array_filter( $moving, static fn( array $cell ): bool => ! isset( $occupied[ $cell[0] ] ) ) );
 				}
 			}
 		}
 
-		if ( $move_failed ) {
-			// Leave everything in place: a migration that did not happen is recoverable, a half-applied one is not.
-			return true;
-		}
-
 		// phpcs:enable WordPress.DB.PreparedSQL.NotPrepared, WordPress.DB.PreparedSQL.InterpolatedNotPrepared, WordPress.DB.PreparedSQLPlaceholders, WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, PluginCheck.Security.DirectDB.UnescapedDBParameter
 
-		// The old rows with their remaining values and the links and groups they leave empty.
-		$nested  = $stop_on_failure ? ( null === $this->tx_guard ? '' : $this->tx_guard->condition() ) : null;
-		$deleted = $this->delete_strings( $old_strings, seen_by: $seen_by, nested_guard: $nested );
+		return [
+			'original' => $new_original,
+			'group'    => $new_group_id,
+			'ids'      => $all_old_ids,
+			'moved'    => $moved,
+			'orphans'  => $orphans,
+			'cells'    => $cells,
+			'sources'  => $sources,
+			'carries'  => [] !== $sources || [] !== array_merge( ...array_values( $cells ) ),
+			'removes'  => $removes,
+		];
+	}
 
-		return $deleted->deleted() || ! $stop_on_failure;
+	/**
+	 * The writes of a planned migration ({@see migrate_stale_translations()}).
+	 *
+	 * @param array{original: string, group: int, ids: list<int>, moved: list<object>, orphans: list<object>, cells: array<int, list<array{0: int, 1: string, 2: string|null, 3: string, 4: string|null}>>, sources: array<int, string>, carries: bool, removes: bool} $plan The plan.
+	 * @param int    $new_string_id   New string's ID.
+	 * @param bool   $stop_on_failure Whether the caller's own transaction holds the migration.
+	 * @param string $seen_by         Database time read before the old rows were.
+	 * @return bool|null As migrate_stale_translations().
+	 */
+	private function apply_migration( array $plan, int $new_string_id, bool $stop_on_failure, string $seen_by ): ?bool {
+		// One INSERT marks every migrated language needs_update; each link keeps the provenance its moved value had.
+		if ( $plan['sources'] !== [] && false === $this->link_needs_update( $plan['group'], $new_string_id, $plan['sources'] ) ) {
+			$this->log_migration_abort( 'linking the new string', $new_string_id, $plan['ids'] );
+			return false;
+		}
+
+		// A failed move stops cleanup. The remaining source cells may be the only copies.
+		$guarded = $this->guarded();
+
+		foreach ( $plan['cells'] as $old_id => $moving ) {
+			if ( \PerfLocale\Strings\CarriedCells::write( $this->wpdb, $old_id, $new_string_id, $moving, true, $guarded ) < 0 ) {
+				// phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log -- Diagnostic at a silent data-loss point.
+				error_log(
+					sprintf(
+						'PerfLocale StringRepository: moving translations from string %1$d to %2$d failed; the stale-string cleanup was skipped so the existing translations are not deleted. wpdb error: %3$s',
+						$old_id,
+						$new_string_id,
+						(string) $this->wpdb->last_error
+					)
+				);
+
+				// The owner rolls back the entire move. A borrowed scope edit checks the surviving row itself.
+				return $stop_on_failure ? false : null;
+			}
+		}
+
+		// The old rows and the links and groups they leave empty, each only while the delete proves it (rule 23): a moved
+		// row while it holds no cell (H3), an orphan while it has no link (a save after the read links it and keeps it).
+		$nested  = $stop_on_failure ? ( null === $this->tx_guard ? '' : $this->tx_guard->condition() ) : null;
+		$deleted = ( [] === $plan['moved'] || $this->delete_strings( $plan['moved'], seen_by: $seen_by, nested_guard: $nested, untranslated: true )->deleted() )
+			&& ( [] === $plan['orphans'] || $this->delete_strings( $plan['orphans'], seen_by: $seen_by, nested_guard: $nested, unlinked: true )->deleted() );
+
+		return $deleted || ! $stop_on_failure;
 	}
 
 	/**
@@ -3507,7 +3744,7 @@ final class StringRepository implements RepositoryInterface {
 	}
 
 	/**
-	 * Remove the string register_setting_string() or a scope edit inserted after its migration moved nothing.
+	 * Remove the bare insert of a stopped scope edit only while it is still unused.
 	 *
 	 * @param int    $string_id String inserted by this request.
 	 * @param string $hash      Its original_hash.

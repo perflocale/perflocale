@@ -268,7 +268,7 @@ final class SendGate {
 			return [ 'protected', $policy[2] && ! $origin->quiet ? TranslationService::password_protected_skip_message() : '' ];
 		}
 
-		if ( 'post' === $origin->kind && $scope['raw'] && ! SourceTrust::trusted( $origin->post_id, null, $post ) ) {
+		if ( 'post' === $origin->kind && $scope['raw'] && ! SourceTrust::verdict( $origin->post_id, $post )->with_actor() ) {
 			/* translators: %d: post id. */
 			return [ 'writers', sprintf( __( 'Post %d was not translated: its author or last editor changed or could not be checked. Try again.', 'perflocale' ), $origin->post_id ) ];
 		}
@@ -503,7 +503,7 @@ final class SendGate {
 
 		$row = $origin->post_id > 0 ? self::post_row( $origin->post_id ) : null;
 
-		return null !== $row && SourceTrust::trusted( $origin->post_id, null, $row );
+		return null !== $row && SourceTrust::verdict( $origin->post_id, $row )->with_actor();
 	}
 
 	/**

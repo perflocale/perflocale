@@ -20,8 +20,6 @@ if ( ! defined( 'ABSPATH' ) ) {
  */
 final class MicrosoftProvider extends AbstractProvider {
 
-	private const API_URL = 'https://api.cognitive.microsofttranslator.com/translate?api-version=3.0';
-
 	/**
 	 * {@inheritDoc}
 	 */
@@ -60,18 +58,18 @@ final class MicrosoftProvider extends AbstractProvider {
 	 * @throws \RuntimeException When the Microsoft Translator API returns an unexpected response or all retries fail.
 	 */
 	public function translate( string $text, string $source_lang, string $target_lang, bool $fast_fail = false, string $format = 'html' ): string {
-		$text = $this->before_send( $text, 'microsoft', $target_lang );
+		$region   = (string) $this->settings->get( 'mt_microsoft_region', 'global' );
+		$endpoint = \PerfLocale\MachineTranslation\MicrosoftEndpoint::translate_url( $this->settings, $region );
+		$text     = $this->before_send( $text, 'microsoft', $target_lang );
 
 		$chars = \PerfLocale\Util\Utf8::length( \PerfLocale\Util\Scalar::str( $text ) );
 		$this->guard_send( $chars );
 
 		// BCP 47 codes, variants kept ('zh-hans', 'sr-latn'); 'en_US' becomes 'en-us'.
-		$url = self::API_URL
+		$url = $endpoint
 			. '&from=' . rawurlencode( $this->normalize_language_code( $source_lang ) )
 			. '&to=' . rawurlencode( $this->normalize_language_code( $target_lang ) )
 			. '&textType=' . ( 'text' === $format ? 'plain' : 'html' );
-
-		$region = (string) $this->settings->get( 'mt_microsoft_region', 'global' );
 
 		$response = $this->sized_request(
 			$url,
@@ -140,7 +138,9 @@ final class MicrosoftProvider extends AbstractProvider {
 			return [];
 		}
 
-		$values = array_values( $texts );
+		$region   = (string) $this->settings->get( 'mt_microsoft_region', 'global' );
+		$endpoint = \PerfLocale\MachineTranslation\MicrosoftEndpoint::translate_url( $this->settings, $region );
+		$values   = array_values( $texts );
 
 		$filtered = [];
 
@@ -151,12 +151,10 @@ final class MicrosoftProvider extends AbstractProvider {
 
 		$this->guard_send( (int) array_sum( array_map( [ \PerfLocale\Util\Utf8::class, 'length' ], $filtered ) ) );
 
-		$url = self::API_URL
+		$url = $endpoint
 			. '&from=' . rawurlencode( $this->normalize_language_code( $source_lang ) )
 			. '&to=' . rawurlencode( $this->normalize_language_code( $target_lang ) )
 			. '&textType=' . ( 'text' === $format ? 'plain' : 'html' );
-
-		$region = (string) $this->settings->get( 'mt_microsoft_region', 'global' );
 
 		// Chunks keep each text's index; an oversized text gets a chunk of its own (it fails on any path).
 		$chunks      = [];

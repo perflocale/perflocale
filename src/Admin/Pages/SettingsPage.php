@@ -229,6 +229,9 @@ final class SettingsPage {
 		$agency_url_refused = isset( $_GET['mt-agency-http'] );
 
 		// phpcs:ignore WordPress.Security.NonceVerification.Recommended -- Read-only message display.
+		$ms_endpoint_refused = isset( $_GET['mt-ms-endpoint'] );
+
+		// phpcs:ignore WordPress.Security.NonceVerification.Recommended -- Read-only message display.
 		$geo_path_refused = isset( $_GET['geo-path-refused'] );
 
 		// phpcs:ignore WordPress.Security.NonceVerification.Recommended -- Read-only message display.
@@ -255,7 +258,7 @@ final class SettingsPage {
 		}
 
 		// Read from the parsed lists, so a redirect argument that prints no refusal notice keeps the plain line.
-		$any_refused = [] !== $number_refused || [] !== $rate_refused || [] !== $sync_refused || $agency_url_refused || $address_refused || $geo_path_refused || '' !== $domain_shared;
+		$any_refused = [] !== $number_refused || [] !== $rate_refused || [] !== $sync_refused || $agency_url_refused || $ms_endpoint_refused || $address_refused || $geo_path_refused || '' !== $domain_shared;
 
 		?>
 		<div class="wrap perflocale-settings">
@@ -328,6 +331,12 @@ final class SettingsPage {
 			<?php if ( $agency_url_refused ) : ?>
 				<div class="notice notice-error is-dismissible">
 					<p><?php echo esc_html( sprintf( /* translators: %s: filter name */ __( 'Agency Endpoint URL not saved: it must start with https:// (http:// only for a host added to the %s filter). Enter an https:// address and save again; the stored URL and API key are unchanged.', 'perflocale' ), 'perflocale/mt/trusted_hosts' ) ); ?></p>
+				</div>
+			<?php endif; ?>
+
+			<?php if ( $ms_endpoint_refused ) : ?>
+				<div class="notice notice-error is-dismissible">
+					<p><?php echo esc_html__( 'Microsoft Endpoint not saved: it must be https://api.cognitive.microsofttranslator.com, a regional api-nam, api-apc or api-eur host, or https://<resource>.cognitiveservices.azure.com. The stored endpoint and API key are unchanged.', 'perflocale' ); ?></p>
 				</div>
 			<?php endif; ?>
 
@@ -1109,7 +1118,7 @@ final class SettingsPage {
 						$this->settings->get_translatable_taxonomies(),
 						array_map( 'strval', array_keys( get_taxonomies( [ 'public' => true ] ) ) )
 					),
-					'default_translation_status' => isset( $_POST['default_translation_status'] ) ? sanitize_text_field( wp_unslash( $_POST['default_translation_status'] ) ) : 'empty',
+					'default_translation_status' => isset( $_POST['default_translation_status'] ) && 'pending' === sanitize_key( \PerfLocale\Util\Scalar::str( wp_unslash( $_POST['default_translation_status'] ) ) ) ? 'pending' : 'draft', // phpcs:ignore WordPress.Security.ValidatedSanitizedInput.InputNotSanitized -- sanitize_key() on the string, compared with 'pending' only.
 					'auto_create_stubs'          => isset( $_POST['auto_create_stubs'] ),
 					'sync_fields'                => $this->merge_sync_fields(),
 					'translate_slugs'            => isset( $_POST['translate_slugs'] ),
@@ -1144,6 +1153,8 @@ final class SettingsPage {
 				'mt_google_api_key'            => isset( $_POST['mt_google_api_key'] ) ? sanitize_text_field( wp_unslash( $_POST['mt_google_api_key'] ) ) : '',
 				'mt_microsoft_api_key'         => isset( $_POST['mt_microsoft_api_key'] ) ? sanitize_text_field( wp_unslash( $_POST['mt_microsoft_api_key'] ) ) : '',
 				'mt_microsoft_region'          => isset( $_POST['mt_microsoft_region'] ) ? sanitize_text_field( wp_unslash( $_POST['mt_microsoft_region'] ) ) : 'global',
+				// Keep malformed input distinct from an explicit clear until MicrosoftEndpoint::canonical() checks it.
+				...array_map( static fn( mixed $v ): ?string => is_string( $v ) ? trim( wp_unslash( $v ) ) : null, array_intersect_key( $_POST, [ 'mt_microsoft_endpoint' => true ] ) ), // phpcs:ignore WordPress.Security.ValidatedSanitizedInput.InputNotSanitized -- Validated by MicrosoftEndpoint::canonical() under the lock.
 				'mt_libre_url'                 => isset( $_POST['mt_libre_url'] ) ? esc_url_raw( wp_unslash( $_POST['mt_libre_url'] ) ) : '',
 				'mt_libre_api_key'             => isset( $_POST['mt_libre_api_key'] ) ? sanitize_text_field( wp_unslash( $_POST['mt_libre_api_key'] ) ) : '',
 				'mt_agency_url'                => isset( $_POST['mt_agency_url'] ) ? esc_url_raw( wp_unslash( $_POST['mt_agency_url'] ) ) : '',
@@ -1193,7 +1204,6 @@ final class SettingsPage {
 				'seo_x_default'                  => isset( $_POST['seo_x_default'] ),
 				'seo_hreflang_include_fallbacks' => isset( $_POST['seo_hreflang_include_fallbacks'] ),
 				'seo_sitemap_enabled'            => isset( $_POST['seo_sitemap_enabled'] ),
-				'seo_plugin'                     => isset( $_POST['seo_plugin'] ) ? sanitize_text_field( wp_unslash( $_POST['seo_plugin'] ) ) : 'none',
 				'seo_og_locale'                  => isset( $_POST['seo_og_locale'] ),
 				'seo_schema_enrichment_enabled'  => isset( $_POST['seo_schema_enrichment_enabled'] ),
 
@@ -1213,7 +1223,8 @@ final class SettingsPage {
 				'switcher_flag_style'        => isset( $_POST['switcher_flag_style'] ) ? sanitize_text_field( wp_unslash( $_POST['switcher_flag_style'] ) ) : $this->stored_string( 'switcher_flag_style', 'rectangular' ),
 				'switcher_show_untranslated' => isset( $_POST['switcher_show_untranslated'] ),
 				'switcher_hide_current'      => isset( $_POST['switcher_hide_current'] ),
-				'switcher_untranslated_link' => isset( $_POST['switcher_untranslated_link'] ) ? sanitize_text_field( wp_unslash( $_POST['switcher_untranslated_link'] ) ) : 'homepage',
+				// 'hide' is kept only where it is stored (the tab offers it there alone), so an unchanged save keeps the pair.
+				'switcher_untranslated_link' => isset( $_POST['switcher_untranslated_link'] ) && in_array( $_POST['switcher_untranslated_link'], 'hide' === $this->stored_string( 'switcher_untranslated_link', 'homepage' ) ? [ 'homepage', 'no_link', 'hide' ] : [ 'homepage', 'no_link' ], true ) ? sanitize_key( \PerfLocale\Util\Scalar::str( wp_unslash( $_POST['switcher_untranslated_link'] ) ) ) : 'homepage', // phpcs:ignore WordPress.Security.ValidatedSanitizedInput.InputNotSanitized -- sanitize_key() on the string, then only the offered values are kept.
 				'switcher_arrow_style'       => isset( $_POST['switcher_arrow_style'] ) && in_array( $_POST['switcher_arrow_style'], [ 'single', 'double', 'none' ], true ) ? sanitize_key( wp_unslash( $_POST['switcher_arrow_style'] ) ) : 'single',
 				'switcher_trigger_format'    => isset( $_POST['switcher_trigger_format'] ) && in_array( $_POST['switcher_trigger_format'], [ 'inherit', 'native', 'english', 'both', 'slug' ], true ) ? sanitize_key( wp_unslash( $_POST['switcher_trigger_format'] ) ) : 'inherit',
 				'switcher_auto_insert'       => isset( $_POST['switcher_auto_insert'] ),
@@ -1234,8 +1245,6 @@ final class SettingsPage {
 				'admin_bar_switcher'         => isset( $_POST['admin_bar_switcher'] ),
 			],
 			'performance' => $values       = [
-				'cache_object_enabled'    => isset( $_POST['cache_object_enabled'] ),
-				'cache_preload_slugs'     => isset( $_POST['cache_preload_slugs'] ),
 				'string_translation_mode' => isset( $_POST['string_translation_mode'] ) ? sanitize_text_field( wp_unslash( $_POST['string_translation_mode'] ) ) : 'files',
 				// Whitelisted values: the string default alone would let any posted string through sanitising.
 				'background_processing'   => isset( $_POST['background_processing'] ) && in_array( $_POST['background_processing'], [ 'auto', 'always', 'never' ], true )
@@ -1278,8 +1287,18 @@ final class SettingsPage {
 			default => $values         = [],
 		};
 
-		// Each provider's characters per minute, printed only while machine translation is on (as the fields above).
+		// Provider fields are printed only while machine translation is on.
 		if ( 'machine-translation' === $tab && isset( $values['mt_provider'] ) ) {
+			// A blank password and an untouched endpoint can confirm that address, never restore it over a newer one.
+			if ( '' === $values['mt_microsoft_api_key'] && isset( $values['mt_microsoft_endpoint'], $_POST['mt_microsoft_endpoint_orig'] )
+				&& $values['mt_microsoft_endpoint'] === wp_unslash( $_POST['mt_microsoft_endpoint_orig'] ) ) { // phpcs:ignore WordPress.Security.ValidatedSanitizedInput.InputNotSanitized -- Compared only.
+				$values['_mt_microsoft_unchanged'] = true;
+
+				if ( isset( $_POST['mt_microsoft_region_orig'] ) && $values['mt_microsoft_region'] === wp_unslash( $_POST['mt_microsoft_region_orig'] ) ) { // phpcs:ignore WordPress.Security.ValidatedSanitizedInput.InputNotSanitized -- Compared only.
+					unset( $values['mt_microsoft_region'] );
+				}
+			}
+
 			require_once __DIR__ . '/../../MachineTranslation/ProviderPace.php';
 
 			foreach ( array_keys( self::PACE_FIELDS ) as $pace_key ) {
@@ -1989,7 +2008,7 @@ final class SettingsPage {
 					<?php echo esc_html__( 'Redirect first-time visitors based on their IP geolocation.', 'perflocale' ); ?>
 				</label>
 				<p class="description">
-				<?php echo esc_html__( 'Uses a GeoIP API to detect the visitor\'s country. When more than one redirect mechanism is enabled, the order set in "Redirect Priority" below decides which runs first.', 'perflocale' ); ?>
+				<?php echo esc_html__( 'Finds the visitor\'s country from a header your CDN or server sends, from a GeoIP database file (.mmdb) on this server, or from a GeoIP provider that another plugin registers. When more than one redirect method is on, the order set in "Redirect Priority" below decides which runs first.', 'perflocale' ); ?>
 				<a href="https://perflocale.com/docs/geo-redirect/#settings" target="_blank" rel="noopener" style="margin-left:4px;"><?php echo esc_html__( 'Provider comparison & setup', 'perflocale' ); ?> <span class="dashicons dashicons-external" style="font-size:11px;width:11px;height:11px;vertical-align:text-bottom;"></span></a>
 			</p>
 			</td>
@@ -2004,7 +2023,7 @@ final class SettingsPage {
 					<?php echo esc_html__( 'Redirect first-time visitors using a language already chosen at the edge.', 'perflocale' ); ?>
 				</label>
 				<p class="description">
-					<?php echo esc_html__( 'Trusts the X-PerfLocale-Lang header (or perflocale_edge_lang cookie) set by your edge worker. Free, fast alternative to the GeoIP API redirect - the country->language lookup happens at the edge instead of via a third-party API.', 'perflocale' ); ?>
+					<?php echo esc_html__( 'Trusts the X-PerfLocale-Lang header (or perflocale_edge_lang cookie) set by your edge worker. The language is picked at the edge, so this method needs no country lookup.', 'perflocale' ); ?>
 				</p>
 			</td>
 		</tr>
@@ -2198,7 +2217,7 @@ final class SettingsPage {
 				<?php endif; ?>
 				<p class="description" style="margin-bottom:8px;color:#50575e;"><?php echo esc_html__( 'Rows you leave blank are auto-derived from each language\'s locale (e.g. de_DE → DE). Languages without a country in their locale must be filled in explicitly.', 'perflocale' ); ?></p>
 				<table class="widefat fixed" style="max-width:500px;">
-					<caption class="screen-reader-text"><?php echo esc_html__( 'Accept-Language country codes per language.', 'perflocale' ); ?></caption>
+					<caption class="screen-reader-text"><?php echo esc_html__( 'GeoIP country codes per language.', 'perflocale' ); ?></caption>
 					<thead><tr><th scope="col" style="width:40%;padding-left:8px;"><?php echo esc_html__( 'Language', 'perflocale' ); ?></th><th scope="col"><?php echo esc_html__( 'Country Codes', 'perflocale' ); ?></th></tr></thead>
 					<tbody>
 					<?php
@@ -2652,8 +2671,7 @@ final class SettingsPage {
 			</th>
 			<td>
 				<select id="perflocale-default-status" name="default_translation_status">
-					<option value="empty" <?php selected( $default_status, 'empty' ); ?>><?php echo esc_html__( 'Empty', 'perflocale' ); ?></option>
-					<option value="draft" <?php selected( $default_status, 'draft' ); ?>><?php echo esc_html__( 'Draft', 'perflocale' ); ?></option>
+					<option value="draft" <?php selected( 'pending' !== $default_status ); ?>><?php echo esc_html__( 'Draft', 'perflocale' ); ?></option>
 					<option value="pending" <?php selected( $default_status, 'pending' ); ?>><?php echo esc_html__( 'Pending Review', 'perflocale' ); ?></option>
 				</select>
 			</td>
@@ -3090,6 +3108,7 @@ final class SettingsPage {
 		$google_key      = (string) $this->settings->get( 'mt_google_api_key' );
 		$ms_key          = (string) $this->settings->get( 'mt_microsoft_api_key' );
 		$ms_region       = (string) $this->settings->get( 'mt_microsoft_region' );
+		$ms_endpoint     = (string) $this->settings->get( 'mt_microsoft_endpoint' );
 		$libre_url       = (string) $this->settings->get( 'mt_libre_url' );
 		$libre_key       = (string) $this->settings->get( 'mt_libre_api_key' );
 		$agency_url      = (string) $this->settings->get( 'mt_agency_url' );
@@ -3375,6 +3394,17 @@ final class SettingsPage {
 				<p class="description"><?php echo esc_html__( 'Azure region for the Translator resource (e.g., "global", "eastus").', 'perflocale' ); ?></p>
 			</td>
 		</tr>
+		<tr>
+			<th scope="row">
+				<label for="perflocale-ms-endpoint"><?php echo esc_html__( 'Microsoft Endpoint', 'perflocale' ); ?></label>
+			</th>
+			<td>
+				<input type="hidden" name="mt_microsoft_endpoint_orig" value="<?php echo esc_attr( $ms_endpoint ); ?>">
+				<input type="hidden" name="mt_microsoft_region_orig" value="<?php echo esc_attr( $ms_region ); ?>">
+				<?php $this->render_api_key_field( 'mt_microsoft_endpoint', 'perflocale-ms-endpoint', $ms_endpoint, 'url' ); ?>
+				<p class="description"><?php echo esc_html__( 'Leave empty for the global endpoint. For an Azure AI Foundry or custom-domain Translator resource, enter its endpoint, e.g. https://<resource>.cognitiveservices.azure.com, and the key of that resource.', 'perflocale' ); ?></p>
+			</td>
+		</tr>
 		<?php $this->render_pace_row( 'mt_microsoft_chars_per_minute' ); ?>
 
 		<tr>
@@ -3505,7 +3535,6 @@ final class SettingsPage {
 		$x_default          = (bool) $this->settings->get( 'seo_x_default' );
 		$include_fallbacks  = (bool) $this->settings->get( 'seo_hreflang_include_fallbacks' );
 		$sitemap_enabled    = (bool) $this->settings->get( 'seo_sitemap_enabled' );
-		$seo_plugin         = (string) $this->settings->get( 'seo_plugin' );
 		$og_locale          = (bool) $this->settings->get( 'seo_og_locale' );
 		?>
 		<tr>
@@ -3555,33 +3584,19 @@ final class SettingsPage {
 			<td>
 				<label>
 					<input type="checkbox" name="seo_sitemap_enabled" value="1" <?php checked( $sitemap_enabled ); ?>>
-					<?php echo esc_html__( 'Generate language-aware XML sitemaps.', 'perflocale' ); ?>
+					<?php echo esc_html__( 'Add language links to sitemaps.', 'perflocale' ); ?>
 				</label>
+				<p class="description"><?php echo esc_html__( 'The sitemap lists the pages of every language. Where the sitemap supports it, each page also links to its translations that search engines may index. This applies to the WordPress sitemap and to the sitemap of a supported SEO plugin.', 'perflocale' ); ?></p>
 			</td>
 		</tr>
 		<tr>
-			<th scope="row">
-				<label for="perflocale-seo-plugin"><?php echo esc_html__( 'SEO Plugin Integration', 'perflocale' ); ?></label>
-			</th>
-			<td>
-				<select id="perflocale-seo-plugin" name="seo_plugin">
-					<option value="none" <?php selected( $seo_plugin, 'none' ); ?>><?php echo esc_html__( 'None', 'perflocale' ); ?></option>
-					<option value="yoast" <?php selected( $seo_plugin, 'yoast' ); ?>><?php echo esc_html__( 'Yoast SEO', 'perflocale' ); ?></option>
-					<option value="rankmath" <?php selected( $seo_plugin, 'rankmath' ); ?>><?php echo esc_html__( 'Rank Math', 'perflocale' ); ?></option>
-					<option value="aioseo" <?php selected( $seo_plugin, 'aioseo' ); ?>><?php echo esc_html__( 'All in One SEO', 'perflocale' ); ?></option>
-					<option value="seopress" <?php selected( $seo_plugin, 'seopress' ); ?>><?php echo esc_html__( 'SEOPress', 'perflocale' ); ?></option>
-					<option value="theseoframework" <?php selected( $seo_plugin, 'theseoframework' ); ?>><?php echo esc_html__( 'The SEO Framework', 'perflocale' ); ?></option>
-					<option value="slimseo" <?php selected( $seo_plugin, 'slimseo' ); ?>><?php echo esc_html__( 'Slim SEO', 'perflocale' ); ?></option>
-				</select>
-			</td>
-		</tr>
-		<tr>
-			<th scope="row"><?php echo esc_html__( 'Open Graph Locale', 'perflocale' ); ?></th>
+			<th scope="row"><?php echo esc_html__( 'Page Language Tags', 'perflocale' ); ?></th>
 			<td>
 				<label>
 					<input type="checkbox" name="seo_og_locale" value="1" <?php checked( $og_locale ); ?>>
-					<?php echo esc_html__( 'Localize the <html lang> attribute and add og:locale:alternate tags for translated versions when an SEO plugin is active. (Your SEO plugin already outputs the page\'s own og:locale in the right language automatically.)', 'perflocale' ); ?>
+					<?php echo esc_html__( 'Set the <html lang> attribute and add og:locale:alternate tags.', 'perflocale' ); ?>
 				</label>
+				<p class="description"><?php echo esc_html__( 'The lang attribute, and dir="rtl" for right-to-left languages, is set through your theme\'s language attributes, which almost every theme prints. The og:locale:alternate tags list the translated versions. They are added only when a supported SEO plugin is active, because that plugin usually prints the page\'s own og:locale.', 'perflocale' ); ?></p>
 			</td>
 		</tr>
 
@@ -3623,7 +3638,7 @@ final class SettingsPage {
 					<?php echo esc_html__( 'Tell search engines the page\'s language in the HTTP response (on top of the usual <html lang> attribute).', 'perflocale' ); ?>
 				</label>
 				<p class="description" style="margin-top:6px;">
-					<?php echo esc_html__( 'Adds a standard "Content-Language" header (e.g. de-DE) that Google, Yandex, and caches read. Harmless to leave on - recommended.', 'perflocale' ); ?>
+					<?php echo esc_html__( 'Adds a standard "Content-Language" header (e.g. de-DE) that names the language of the page. Harmless to leave on.', 'perflocale' ); ?>
 				</p>
 			</td>
 		</tr>
@@ -3678,9 +3693,9 @@ final class SettingsPage {
 	private function render_language_switcher_tab(): void {
 		$template          = (string) $this->settings->get( 'switcher_template' );
 		$flag_style        = (string) $this->settings->get( 'switcher_flag_style' );
-		$show_untranslated = (bool) $this->settings->get( 'switcher_show_untranslated' );
 		$hide_current      = (bool) $this->settings->get( 'switcher_hide_current' );
 		$untranslated_link = (string) $this->settings->get( 'switcher_untranslated_link' );
+		$show_untranslated = (bool) $this->settings->get( 'switcher_show_untranslated' );
 		$arrow_style       = (string) $this->settings->get( 'switcher_arrow_style' );
 		$trigger_format    = (string) $this->settings->get( 'switcher_trigger_format' );
 		$auto_insert       = (bool) $this->settings->get( 'switcher_auto_insert', false );
@@ -3871,7 +3886,9 @@ final class SettingsPage {
 				<select id="perflocale-untranslated-link" name="switcher_untranslated_link">
 					<option value="homepage" <?php selected( $untranslated_link, 'homepage' ); ?>><?php echo esc_html__( 'Language Homepage', 'perflocale' ); ?></option>
 					<option value="no_link" <?php selected( $untranslated_link, 'no_link' ); ?>><?php echo esc_html__( 'Show Without Link', 'perflocale' ); ?></option>
-					<option value="hide" <?php selected( $untranslated_link, 'hide' ); ?>><?php echo esc_html__( 'Hide Link', 'perflocale' ); ?></option>
+					<?php if ( 'hide' === $untranslated_link ) : // Not offered for a new choice; shown when stored so a save keeps it. ?>
+						<option value="hide" selected="selected"><?php echo esc_html__( 'Hide the language', 'perflocale' ); ?></option>
+					<?php endif; ?>
 				</select>
 				<p class="description"><?php echo esc_html__( 'Where to link when a translation does not exist for a given language.', 'perflocale' ); ?></p>
 			</td>
@@ -3904,9 +3921,7 @@ final class SettingsPage {
 	 * @return void
 	 */
 	private function render_performance_tab(): void {
-		$cache_object  = (bool) $this->settings->get( 'cache_object_enabled' );
-		$preload_slugs = (bool) $this->settings->get( 'cache_preload_slugs' );
-		$str_mode      = (string) $this->settings->get( 'string_translation_mode' );
+		$str_mode = (string) $this->settings->get( 'string_translation_mode' );
 		?>
 		<h2><?php echo esc_html__( 'Page speed', 'perflocale' ); ?></h2>
 		<table class="form-table" role="presentation">
@@ -3933,27 +3948,6 @@ final class SettingsPage {
 						<a href="https://perflocale.com/docs/production-tuning/#string-mode" target="_blank" rel="noopener"><?php echo esc_html__( 'Which storage mode to use', 'perflocale' ); ?> <span class="dashicons dashicons-external" style="font-size:11px;width:11px;height:11px;vertical-align:text-bottom;"></span></a>
 					</p>
 				</fieldset>
-			</td>
-		</tr>
-		<tr>
-			<th scope="row"><?php echo esc_html__( 'Object Cache', 'perflocale' ); ?></th>
-			<td>
-				<label>
-					<input type="checkbox" name="cache_object_enabled" value="1" <?php checked( $cache_object ); ?>>
-					<?php echo esc_html__( 'Use the WordPress object cache (Redis, Memcached, etc.) for persistent caching.', 'perflocale' ); ?>
-				</label>
-				<p class="description">
-					<?php echo esc_html__( 'Keeps languages, translation links and URL slugs in the object cache, so they are not looked up again on every page view. With Redis, Memcached or a similar object cache, this is the only place PerfLocale keeps them between page views, so leave it on. Turn it off only to check whether a faulty object cache is showing outdated or wrong pages.', 'perflocale' ); ?>
-				</p>
-			</td>
-		</tr>
-		<tr>
-			<th scope="row"><?php echo esc_html__( 'Preload Slugs', 'perflocale' ); ?></th>
-			<td>
-				<label>
-					<input type="checkbox" name="cache_preload_slugs" value="1" <?php checked( $preload_slugs ); ?>>
-					<?php echo esc_html__( 'Preload all translated slugs on each request for faster URL generation.', 'perflocale' ); ?>
-				</label>
 			</td>
 		</tr>
 		<?php if ( $str_mode === 'files' ) : ?>
@@ -4271,7 +4265,7 @@ final class SettingsPage {
 					<input type="checkbox" name="delete_data_on_uninstall" value="1" <?php checked( (bool) $this->settings->get( 'delete_data_on_uninstall' ) ); ?>>
 					<?php echo esc_html__( 'Delete all plugin data when uninstalling', 'perflocale' ); ?>
 				</label>
-				<p class="description"><?php echo wp_kses( __( 'When enabled, deleting the plugin removes all PerfLocale data from this site: languages, translation links, string translations, settings and every PerfLocale database table, including the versions of post text that Content ReSync stores (source versions, updates waiting for review, and the text an applied update replaced, kept for Undo). Translated posts and pages stay as ordinary content. When disabled, all of it stays in the database for a reinstall. The Translator role, PerfLocale\'s capabilities and its scheduled tasks are removed either way. Turn this on before you delete the plugin from <em>Plugins → Installed Plugins</em>.', 'perflocale' ), [ 'em' => [] ] ); ?> <?php echo esc_html__( 'On an object cache that cannot clear groups, PerfLocale\'s cached copies expire on their own within a day, or within the GeoIP cache time you set.', 'perflocale' ); ?></p>
+				<p class="description"><?php echo wp_kses( __( 'When enabled, deleting the plugin removes all PerfLocale data from this site: languages, translation links, string translations, settings and every PerfLocale database table, including the versions of post text that Content ReSync stores (source versions, updates waiting for review, and the text an applied update replaced, kept for Undo). Translated posts and pages stay as ordinary content. When disabled, all of it stays in the database for a reinstall, and by default Editors and Administrators keep their PerfLocale capabilities. Either way, the Translator role and PerfLocale\'s scheduled tasks are removed. Turn this on before you delete the plugin from <em>Plugins → Installed Plugins</em>.', 'perflocale' ), [ 'em' => [] ] ); ?> <?php echo esc_html__( 'On an object cache that cannot clear groups, PerfLocale\'s cached copies expire on their own within a day, or within the GeoIP cache time you set.', 'perflocale' ); ?></p>
 			</td>
 		</tr>
 		<?php

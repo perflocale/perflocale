@@ -9,6 +9,11 @@ declare( strict_types=1 );
 
 namespace PerfLocale\Background;
 
+use PerfLocale\Admin\Typed;
+use PerfLocale\Background\Jobs\DataImportJob;
+use PerfLocale\Database\Readback;
+use PerfLocale\Database\Schema;
+
 if ( ! defined( 'ABSPATH' ) ) {
 	exit;
 }
@@ -66,15 +71,11 @@ final class WebLimit {
 		$size = $job->estimated_size( $args, $cap < PHP_INT_MAX ? $cap + 1 : $cap );
 
 		if ( AbstractJob::SIZE_UNKNOWN === $size ) {
-			self::note( $type, $command, 'unread' );
-
 			if ( 'data_import' === $type ) {
-				return sprintf(
-					/* translators: %s: a WP-CLI command, which stays in English. */
-					__( 'Could not read the size of this file. Try again, or import it with WP-CLI: %s', 'perflocale' ),
-					$command
-				);
+				return self::unread_import( $command );
 			}
+
+			self::note( $type, $command, 'unread' );
 
 			return sprintf(
 				/* translators: %s: a WP-CLI command, which stays in English. */
@@ -84,6 +85,67 @@ final class WebLimit {
 		}
 
 		return $size <= $cap ? '' : self::refuse( $type, $cap, $limit, $command );
+	}
+
+	/**
+	 * Report an unread file size at dispatch or execution.
+	 *
+	 * @param string $command WP-CLI import command.
+	 * @return string
+	 */
+	private static function unread_import( string $command ): string {
+		self::note( 'data_import', $command, 'unread' );
+
+		/* translators: %s: a WP-CLI command, which stays in English. */
+		return sprintf( __( 'Could not read the size of this file. Try again, or import it with WP-CLI: %s', 'perflocale' ), $command );
+	}
+
+	/**
+	 * Budget a Merge's one possible identity pass at the export rate for reading live rows.
+	 *
+	 * @param string $file Staged import with strings.
+	 * @return string Refusal message, or an empty string when the work fits.
+	 */
+	public static function merge_strings_refusal( string $file ): string {
+		$limit = 0;
+		$cap   = self::cap( 'data_import', $limit );
+
+		if ( $cap < 0 ) {
+			return '';
+		}
+
+		$command = 'wp perflocale import <file>';
+		$units   = ( new DataImportJob() )->estimated_size( [ 'file_path' => $file ] );
+
+		if ( AbstractJob::SIZE_UNKNOWN === $units || ! is_readable( $file ) ) {
+			return self::unread_import( $command );
+		}
+
+		if ( $units > $cap ) {
+			return self::refuse( 'data_import', $cap, $limit, $command );
+		}
+
+		// Probe only the first excess row. A full COUNT or fetching originals would itself be unbounded.
+		$per_unit = (int) floor( self::SECONDS_PER_UNIT['data_import'] / self::SECONDS_PER_UNIT['data_export'] );
+		$offset   = min( $cap - $units, intdiv( PHP_INT_MAX, $per_unit ) ) * $per_unit;
+		$wpdb     = Typed::wpdb();
+		$excess   = Readback::select( $wpdb, $wpdb->prepare( 'SELECT 1 FROM %i LIMIT 1 OFFSET %d', Schema::table( 'strings' ), $offset ) );
+
+		if ( [] === $excess ) {
+			return '';
+		}
+
+		if ( null === $excess ) {
+			self::note( 'data_import', $command, 'unread' );
+
+			/* translators: %s: a WP-CLI command, which stays in English. */
+			return sprintf( __( 'Could not check the number of strings on this site. Retry the Merge or use WP-CLI: %s', 'perflocale' ), $command );
+		}
+
+		self::note( 'data_import', $command, 'size' );
+
+		/* translators: %s: a WP-CLI command, which stays in English. */
+		return sprintf( __( 'Checking the strings on this site could take too long for a web Merge. Import with WP-CLI: %s', 'perflocale' ), $command );
 	}
 
 	/**
@@ -130,7 +192,7 @@ final class WebLimit {
 		 * @since 1.0.7.4
 		 *
 		 * @param int    $cap   Default from the time limit and the type's seconds per unit; -1 with no time limit.
-		 * @param string $type  Job type: wpml_migration, polylang_migration, translatepress_migration, data_import (bytes / 200), data_export (table rows) or string_scan.
+		 * @param string $type  Job type: wpml_migration, polylang_migration, translatepress_migration, data_import (bytes / 200 plus the Merge identity pass), data_export (table rows) or string_scan.
 		 * @param int    $limit The time limit in seconds (0: none).
 		 */
 		return \PerfLocale\Admin\Typed::int( apply_filters( 'perflocale/jobs/web_unit_cap', $cap, $type, $limit ), $cap );

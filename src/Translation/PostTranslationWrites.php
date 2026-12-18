@@ -11,6 +11,7 @@ namespace PerfLocale\Translation;
 
 use PerfLocale\Cache\CacheManager;
 use PerfLocale\Database\DataRegistry;
+use PerfLocale\Database\Readback;
 use PerfLocale\Enum\ObjectType;
 use PerfLocale\Enum\SourceType;
 use PerfLocale\Enum\TranslationStatus;
@@ -354,22 +355,22 @@ final class PostTranslationWrites extends PostTranslationManager {
 		}
 
 		// Resolve post status from the Default Translation Status setting.
-		$status_setting = (string) $this->settings->get( 'default_translation_status', 'empty' );
-		$post_status    = match ( $status_setting ) {
-			'pending' => 'pending',
-			'draft' => 'draft',
-			default => 'draft', // 'empty' also creates a draft; the translation status tracks "empty".
-		};
+		$post_status = 'pending' === $this->settings->get( 'default_translation_status', 'draft' ) ? 'pending' : 'draft';
+
+		// Copied title, content and excerpt as the verdict of one row read leaves them (unreadable: undecided).
+		require_once __DIR__ . '/SourceTrust.php';
+		$read    = SourceTrust::read( (int) $content_source->ID );
+		$changed = array_fill_keys( [ 'post_title', 'post_content', 'post_excerpt' ], false );
 
 		// The source's password comes along even without content: it protects the same page.
 		$new_post_data = [
 			'post_type'     => $content_source->post_type,
 			'post_status'   => $post_status,
 			'post_author'   => $content_source->post_author,
-			'post_title'    => $content_source->post_title,
+			'post_title'    => $read->title( $changed['post_title'] ),
 			'post_name'     => $content_source->post_name,
-			'post_content'  => $copy_content ? $content_source->post_content : '',
-			'post_excerpt'  => $copy_content ? $content_source->post_excerpt : '',
+			'post_content'  => $copy_content ? $read->content( $changed['post_content'] ) : '',
+			'post_excerpt'  => $copy_content ? $read->excerpt( $changed['post_excerpt'] ) : '',
 			'post_password' => $content_source->post_password,
 		];
 
@@ -404,6 +405,17 @@ final class PostTranslationWrites extends PostTranslationManager {
 
 		/** @hook perflocale/translation/post_data Filter the new translation post data before insertion. */
 		$new_post_data = (array) apply_filters( 'perflocale/translation/post_data', $new_post_data, $source_id, $target_slug );
+
+		// The verdict again after the filter, so it can only narrow; a copy's cleaned columns are named in the copy warning.
+		$verdict = $read->verdict();
+
+		foreach ( array_keys( $changed ) as $column ) {
+			if ( is_scalar( $new_post_data[ $column ] ?? null ) ) {
+				$new_post_data[ $column ] = 'post_title' === $column ? $verdict->title( (string) $new_post_data[ $column ], $changed[ $column ] ) : $verdict->bytes( (string) $new_post_data[ $column ], null, $changed[ $column ] );
+			}
+		}
+
+		$cleaned = $copy_content ? array_keys( array_filter( $changed ) ) : [];
 
 		// After the filter: no password value in copied ACF block data. ACF's field API, add-on on or off: turning the
 		// integration off never widens a copy.
@@ -443,7 +455,7 @@ final class PostTranslationWrites extends PostTranslationManager {
 
 		// wp_slash(): get_post() values are unslashed and wp_insert_post() unslashes. The hint and
 		// auto-assign are restored in finally; CopiedContentSave keeps copied markup past the user's content filters.
-		$copied = $copy_content ? CopiedContentSave::for_insert( $new_post_data, (int) $content_source->ID, $source_id, $derive ) : null;
+		$copied = $copy_content ? CopiedContentSave::for_insert( $new_post_data, (int) $content_source->ID, $source_id, $verdict, $derive ) : null;
 
 		add_filter( 'wp_insert_post_empty_content', $not_empty, 1, 0 );
 
@@ -503,7 +515,7 @@ final class PostTranslationWrites extends PostTranslationManager {
 
 		$inserted = true;
 
-		$this->finish_new_translation( $content_source, $new_post_id, $target_slug, $source_id );
+		$this->finish_new_translation( $content_source, $new_post_id, $target_slug, $source_id, false, $cleaned );
 
 		// An empty translation records its given title, so a machine fill tells it from a typed one; an MT create writes
 		// its output right after.
@@ -584,9 +596,10 @@ final class PostTranslationWrites extends PostTranslationManager {
 	 * @param string   $target_slug    Target language slug.
 	 * @param int      $source_id      Post the translation was created from.
 	 * @param bool     $replace        A re-run: its result replaces an earlier run's warning (none left: deleted).
+	 * @param string[] $cleaned        Columns the source verdict cleaned (SourceVerdict), named in the copy warning.
 	 * @return void
 	 */
-	private function finish_new_translation( \WP_Post $content_source, int $new_post_id, string $target_slug, int $source_id, bool $replace = false ): void {
+	private function finish_new_translation( \WP_Post $content_source, int $new_post_id, string $target_slug, int $source_id, bool $replace = false, array $cleaned = [] ): void {
 		$copy_errors = [];
 		$stopped     = [];
 		$left_out    = [];
@@ -604,7 +617,7 @@ final class PostTranslationWrites extends PostTranslationManager {
 		}
 
 		// Rows or parts of rows the copy left out on purpose (writer trust, damaged data): named in the copy warning.
-		foreach ( $left_out as $step => $keys ) {
+		foreach ( ( [] === $cleaned ? [] : [ 'cleaned_content' => $cleaned ] ) + $left_out as $step => $keys ) {
 			$copy_errors[] = [
 				'step'    => $step,
 				'message' => '',
@@ -864,16 +877,38 @@ final class PostTranslationWrites extends PostTranslationManager {
 	 *                                                     out), 'damaged_rows' (damaged data), 'unreadable_rows' (an
 	 *                                                     object of a class not loaded), 'switched' (not copied across sites).
 	 * @return void
-	 * @throws \RuntimeException After the other keys, naming the keys a failed insert stopped.
+	 * @throws \RuntimeException On an unreadable source or, after the other keys, for stopped inserts.
 	 */
 	private function copy_post_meta( int $source_id, int $target_id, array &$stopped = [], array &$left_out = [] ): void {
+		global $wpdb;
+
 		$stopped  = [];
 		$left_out = [];
-		$all_meta = get_post_meta( $source_id );
 
-		if ( ! is_array( $all_meta ) ) {
-			return;
+		// Core can cache an empty array after a failed load. Keep its raw values and row order only on a proven read.
+		$stored = $wpdb instanceof \wpdb
+			? Readback::select( $wpdb, $wpdb->prepare( 'SELECT meta_key, meta_value FROM %i WHERE post_id = %d ORDER BY meta_id ASC', $wpdb->postmeta, $source_id ) )
+			: null;
+
+		if ( null === $stored ) {
+			throw new \RuntimeException( 'Source meta unreadable.' );
 		}
+
+		$all_meta = [];
+
+		foreach ( $stored as $row ) {
+			if ( ! is_string( $row['meta_key'] ?? null ) || ! array_key_exists( 'meta_value', $row ) ) {
+				throw new \RuntimeException( 'Source meta unreadable.' );
+			}
+
+			$all_meta[ $row['meta_key'] ][] = $row['meta_value'];
+		}
+
+		unset( $stored );
+
+		// The proven rows replace a stale core cache, in update_meta_cache()'s shape: the exclusions read get_post_meta().
+		// A day at most, as every cache write of the plugin; core refills it after.
+		wp_cache_set( $source_id, $all_meta, 'post_meta', DAY_IN_SECONDS );
 
 		// WordPress's own per-post bookkeeping, never copied.
 		$excluded = [
@@ -938,7 +973,7 @@ final class PostTranslationWrites extends PostTranslationManager {
 		// Least trust: rows of a post an author or last editor without unfiltered_html wrote are copied as such a user
 		// may store them (core never filters meta); the same rows every run, so a resumed copy matches.
 		require_once __DIR__ . '/SourceTrust.php';
-		$least = ! SourceTrust::trusted( $source_id );
+		$least = ! SourceTrust::verdict( $source_id )->with_actor();
 		// A builder document is copied whole or not at all: an emptied leaf could break the layout.
 		$documents = $least ? array_fill_keys( array_merge( [], ...array_column( \PerfLocale\MachineTranslation\BuilderLayout::declared(), 'keys' ) ), true ) : [];
 

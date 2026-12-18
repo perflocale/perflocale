@@ -9,6 +9,8 @@ declare( strict_types=1 );
 
 namespace PerfLocale\MachineTranslation;
 
+use PerfLocale\Database\Readback;
+
 if ( ! defined( 'ABSPATH' ) ) {
 	exit;
 }
@@ -125,27 +127,22 @@ final class BuilderLayout {
 	 * @return string The builder name, '', or unread() when the builder meta could not be read.
 	 */
 	public static function owner( int $post_id ): string {
-		$builders = self::declared();
-		$meta     = [];
+		return self::read_owner( $post_id ) ?? self::unread();
+	}
 
-		foreach ( self::meta_keys( $builders ) as $key ) {
-			$meta[ $key ] = get_post_meta( $post_id, $key, true );
-		}
+	/**
+	 * The owner() answer, or null when the builder meta could not be read: a count may not treat that as owned.
+	 *
+	 * @since 1.0.8.2
+	 *
+	 * @param int $post_id Post.
+	 * @return string|null
+	 */
+	public static function read_owner( int $post_id ): ?string {
+		// From the table, not core's meta cache: a failed meta read caches as "no meta", and Bricks renders without one.
+		$owners = self::read_owners( [ $post_id ] );
 
-		$name = [] === $builders ? '' : self::rendering( false, $meta, $builders );
-
-		// Core caches a failed meta read as "no meta", so "not owned" is confirmed from the table.
-		if ( '' === $name && [] !== $builders ) {
-			$heads = self::heads( [ $post_id ], $builders );
-
-			if ( null === $heads ) {
-				return self::unread();
-			}
-
-			$name = isset( $heads[ $post_id ] ) ? self::rendering( false, $heads[ $post_id ], $builders ) : '';
-		}
-
-		return self::owned( $post_id, $name );
+		return null === $owners ? null : ( $owners[ $post_id ] ?? '' );
 	}
 
 	/**
@@ -168,14 +165,26 @@ final class BuilderLayout {
 	 * @return array<int, string> Every post as unread() when the meta read failed.
 	 */
 	public static function owners_by_post( array $post_ids ): array {
+		// Not through the filter: a filter may not clear a post nothing could be read for.
+		return self::read_owners( $post_ids ) ?? array_fill_keys( array_values( array_unique( array_filter( array_map( 'intval', $post_ids ), static fn( int $i ): bool => $i > 0 ) ) ), self::unread() );
+	}
+
+	/**
+	 * The owners_by_post() answer, or null when the meta read failed: a count may not treat that as owned.
+	 *
+	 * @since 1.0.8.2
+	 *
+	 * @param array<int, int> $post_ids Post IDs.
+	 * @return array<int, string>|null
+	 */
+	public static function read_owners( array $post_ids ): ?array {
 		$builders = self::declared();
 		$post_ids = array_values( array_unique( array_filter( array_map( 'intval', $post_ids ), static fn( int $i ): bool => $i > 0 ) ) );
 		$heads    = self::heads( $post_ids, $builders );
 		$owners   = [];
 
-		// Not through the filter: a filter may not clear a post nothing could be read for.
 		if ( null === $heads ) {
-			return array_fill_keys( $post_ids, self::unread() );
+			return null;
 		}
 
 		foreach ( $post_ids as $id ) {
@@ -399,16 +408,16 @@ final class BuilderLayout {
 		$keyph = implode( ',', array_fill( 0, count( $keys ), '%s' ) );
 
 		// phpcs:disable WordPress.DB.PreparedSQL.NotPrepared, WordPress.DB.PreparedSQL.InterpolatedNotPrepared, WordPress.DB.PreparedSQLPlaceholders.UnfinishedPrepare, WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, PluginCheck.Security.DirectDB.UnescapedDBParameter, WordPress.DB.PreparedSQLPlaceholders.ReplacementsWrongNumber
-		$rows = $wpdb->get_results(
+		$rows = Readback::select(
+			$wpdb,
 			$wpdb->prepare(
 				"SELECT post_id, meta_key, CASE WHEN LENGTH( meta_value ) <= %d THEN meta_value ELSE LEFT( meta_value, 64 ) END AS head FROM %i WHERE post_id IN ({$idph}) AND meta_key IN ({$keyph}) ORDER BY meta_id ASC",
 				array_merge( [ self::ROOT_MAX, $wpdb->postmeta ], $post_ids, $keys )
-			),
-			ARRAY_A
+			)
 		);
 		// phpcs:enable
 
-		if ( ! is_array( $rows ) || '' !== $wpdb->last_error ) {
+		if ( null === $rows ) {
 			return null;
 		}
 

@@ -133,17 +133,19 @@ final class PerfLocaleAioseo implements \PerfLocale\Addon\AddonInterface {
 		// HreflangTags' permalink-equality test, not the call site, leaves it alone.
 		add_filter( 'aioseo_canonical_url', [ $this, 'pin_fallback_canonical' ] );
 
-		// Sitemap alternates. PHP_INT_MAX: after any URL rewriter, so `languages` matches the
-		// final entry. 4 args: post sitemaps pass 4, some callers 3 (the 4th has a default).
-		add_filter( 'aioseo_sitemap_post', [ $this, 'add_sitemap_alternates' ], PHP_INT_MAX, 4 );
+		if ( $plugin->settings()->get( 'seo_sitemap_enabled', true ) ) {
+			// Sitemap alternates. PHP_INT_MAX: after any URL rewriter, so `languages` matches the
+			// final entry. 4 args: post sitemaps pass 4, some callers 3 (the 4th has a default).
+			add_filter( 'aioseo_sitemap_post', [ $this, 'add_sitemap_alternates' ], PHP_INT_MAX, 4 );
 
-		// Inject alternate URLs into AIOSEO taxonomy sitemap entries.
-		add_filter( 'aioseo_sitemap_term', [ $this, 'add_taxonomy_sitemap_alternates' ], PHP_INT_MAX, 4 );
+			// Inject alternate URLs into AIOSEO taxonomy sitemap entries.
+			add_filter( 'aioseo_sitemap_term', [ $this, 'add_taxonomy_sitemap_alternates' ], PHP_INT_MAX, 4 );
 
-		// All languages' terms in taxonomy sitemaps; registered on sitemap requests only,
-		// because get_terms_args runs on every term query.
-		if ( $this->is_sitemap_request() ) {
-			add_filter( 'get_terms_args', [ $this, 'include_all_languages_in_sitemap' ] );
+			// All languages' terms in taxonomy sitemaps; registered on sitemap requests only,
+			// because get_terms_args runs on every term query.
+			if ( $this->is_sitemap_request() ) {
+				add_filter( 'get_terms_args', [ $this, 'include_all_languages_in_sitemap' ] );
+			}
 		}
 
 		// Schema inLanguage and translation siblings, registered only when enrichment is on.

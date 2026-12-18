@@ -188,6 +188,13 @@ final class WpmlImporter {
 	private int $strings_held = 0;
 
 	/**
+	 * String translations of this run left out: the theme's sprintf() would throw on them (Placeholders).
+	 *
+	 * @var int
+	 */
+	private int $strings_unprintable = 0;
+
+	/**
 	 * Originals of the first REJECTED_EXAMPLES rejected translations, cut to REJECTED_EXAMPLE_CHARS characters.
 	 *
 	 * @var list<string>
@@ -1525,6 +1532,9 @@ final class WpmlImporter {
 				'held_string' =>
 					/* translators: %d: number of WPML string translations */
 					_n( '%d WPML string translation was skipped: a different string holds its identity in PerfLocale.', '%d WPML string translations were skipped: different strings hold their identities in PerfLocale.', $count, 'perflocale' ),
+				'string_format' =>
+					/* translators: %d: number of WPML string translations */
+					_n( '%d WPML string translation was skipped: the pages that show it could not print it (for example a percent sign not written as %%%%, or a placeholder the original does not have).', '%d WPML string translations were skipped: the pages that show them could not print them (for example a percent sign not written as %%%%, or a placeholder the original does not have).', $count, 'perflocale' ),
 				'split_groups' =>
 					/* translators: %d: number of WPML rows */
 					_n( '%d WPML row was not linked: the items of its translation set belong to different PerfLocale translation groups that also hold other items.', '%d WPML rows were not linked: the items of their translation sets belong to different PerfLocale translation groups that also hold other items.', $count, 'perflocale' ),
@@ -1746,6 +1756,7 @@ final class WpmlImporter {
 
 		$this->string_lookup_failed = false;
 		$this->strings_held         = 0;
+		$this->strings_unprintable  = 0;
 
 		$last_id          = 0;
 		$read_failed      = false;
@@ -1852,6 +1863,10 @@ final class WpmlImporter {
 			$result['skipped']['held_string'] = $this->strings_held;
 		}
 
+		if ( $this->strings_unprintable > 0 ) {
+			$result['skipped']['string_format'] = $this->strings_unprintable;
+		}
+
 		if ( $this->strings_rejected > 0 ) {
 			$line = self::rejected_strings_note( $this->strings_rejected );
 
@@ -1942,7 +1957,7 @@ final class WpmlImporter {
 
 		// A lost transaction (Schema::transaction_lost()) must not go on: write_string_batch() stops at
 		// once, then the batch is rolled back and written again without a transaction.
-		$counters = [ $domains, $skipped_insert, $link_failures, $this->strings_sanitized, $this->strings_held ];
+		$counters = [ $domains, $skipped_insert, $link_failures, $this->strings_sanitized, $this->strings_held, $this->strings_unprintable ];
 		$errors   = Schema::query_error_count();
 		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- One transaction per batch.
 		$in_transaction = $this->wpdb->query( 'START TRANSACTION' ) !== false;
@@ -1971,7 +1986,7 @@ final class WpmlImporter {
 		}
 
 		$this->wpdb->query( 'ROLLBACK' ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
-		[ $domains, $skipped_insert, $link_failures, $this->strings_sanitized, $this->strings_held ] = $counters;
+		[ $domains, $skipped_insert, $link_failures, $this->strings_sanitized, $this->strings_held, $this->strings_unprintable ] = $counters;
 
 		return (int) $this->write_string_batch( $items, $originals, $str_trans, $domains, $skipped_insert, $link_failures, false, Schema::query_error_count() );
 	}
@@ -2066,7 +2081,8 @@ final class WpmlImporter {
 				$ids_by_lang[ $item['lang'] ][] = $string_id;
 				$group_ids[]                    = (int) $string->group_id;
 
-				if ( ! isset( $string->group_type ) || 'string' !== $string->group_type ) {
+				// The column's collation decides, as serving does ('String' is a string group on MySQL).
+				if ( 1 !== \PerfLocale\Util\Scalar::int( $string->is_string ?? 0 ) ) {
 					$not_string[ $string_id ] = true;
 				}
 			}
@@ -2117,6 +2133,14 @@ final class WpmlImporter {
 			// after an earlier import) is kept; only the link is checked.
 			// The first row of the batch for a string + language wins.
 			if ( ! isset( $have[ $lang_id ][ $string_id ] ) ) {
+				// Last, on the value as stored (L-8970): one the theme's sprintf() would throw on is left out, unlinked.
+				require_once __DIR__ . '/../Strings/Placeholders.php';
+
+				if ( '' !== \PerfLocale\Strings\Placeholders::refusal( \PerfLocale\Util\Scalar::str( $string->original ?? null ), (string) $item['value'], (int) $lang_id ) ) {
+					++$this->strings_unprintable;
+					continue;
+				}
+
 				$to_set[]                       = [ $string_id, $lang_id, $item['value'] ];
 				$have[ $lang_id ][ $string_id ] = $item['value'];
 				$is_new                         = true;
@@ -2304,7 +2328,7 @@ final class WpmlImporter {
 	 * PerfLocale strings by hash, for a batch.
 	 *
 	 * @param string[] $hashes original_hash values.
-	 * @return array<string, object|null>|null hash => row with id, group_id and group_type (null when the group is missing), or
+	 * @return array<string, object|null>|null hash => row with id, group_id, group_type (null when the group is missing) and is_string, or
 	 *         null when another tuple's row holds the hash (never written onto, never inserted); null when a read failed.
 	 */
 	private function strings_by_hash( array $hashes ): ?array {
@@ -2316,7 +2340,7 @@ final class WpmlImporter {
 			// phpcs:disable WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.InterpolatedNotPrepared, WordPress.DB.PreparedSQL.NotPrepared, WordPress.DB.PreparedSQLPlaceholders -- $placeholders is a generated %s list bound to $chunk.
 			$rows = $this->wpdb->get_results(
 				$this->wpdb->prepare(
-					"SELECT s.id, s.group_id, s.original_hash, s.domain, s.context, s.original, g.type AS group_type FROM %i s LEFT JOIN %i g ON g.id = s.group_id WHERE s.original_hash IN ({$placeholders})",
+					"SELECT s.id, s.group_id, s.original_hash, s.domain, s.context, s.original, g.type AS group_type, g.type = 'string' AS is_string FROM %i s LEFT JOIN %i g ON g.id = s.group_id WHERE s.original_hash IN ({$placeholders})",
 					array_merge( [ Schema::table( 'strings' ), Schema::table( 'translation_groups' ) ], $chunk )
 				)
 			);

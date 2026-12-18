@@ -86,7 +86,7 @@
 			var untranslatedLinkOptions = [
 				{ value: 'homepage', label: __( 'Language Homepage', 'perflocale' ) },
 				{ value: 'no_link', label: __( 'Show Without Link', 'perflocale' ) },
-				{ value: 'hide', label: __( 'Hide Link', 'perflocale' ) }
+				{ value: 'hide', label: __( 'Hide the language', 'perflocale' ) }
 			];
 
 			var arrowStyleOptions = [

@@ -128,21 +128,23 @@ final class PerfLocaleRankmath implements \PerfLocale\Addon\AddonInterface {
 		// rides Rank Math's filter; HreflangTags leaves an owner-set canonical alone.
 		add_filter( 'rank_math/frontend/canonical', [ $this, 'pin_fallback_canonical' ] );
 
-		// PHP_INT_MAX: capture after every URL rewriter, so the map key is the final URL
-		// add_sitemap_alternates() looks up.
-		add_filter( 'rank_math/sitemap/entry', [ $this, 'capture_sitemap_entry' ], PHP_INT_MAX, 3 );
+		if ( $plugin->settings()->get( 'seo_sitemap_enabled', true ) ) {
+			// PHP_INT_MAX: capture after every URL rewriter, so the map key is the final URL
+			// add_sitemap_alternates() looks up.
+			add_filter( 'rank_math/sitemap/entry', [ $this, 'capture_sitemap_entry' ], PHP_INT_MAX, 3 );
 
-		// Add alternate URLs to Rank Math's rendered sitemap entries.
-		add_filter( 'rank_math/sitemap/url', [ $this, 'add_sitemap_alternates' ], 10, 2 );
+			// Add alternate URLs to Rank Math's rendered sitemap entries.
+			add_filter( 'rank_math/sitemap/url', [ $this, 'add_sitemap_alternates' ], 10, 2 );
 
-		// All languages' terms in taxonomy sitemaps; registered on sitemap requests only,
-		// because get_terms_args runs on every term query.
-		if ( $this->is_sitemap_request() ) {
-			add_filter( 'get_terms_args', [ $this, 'include_all_languages_in_sitemap' ] );
+			// All languages' terms in taxonomy sitemaps; registered on sitemap requests only,
+			// because get_terms_args runs on every term query.
+			if ( $this->is_sitemap_request() ) {
+				add_filter( 'get_terms_args', [ $this, 'include_all_languages_in_sitemap' ] );
+			}
+
+			// Add xhtml namespace to sitemap urlsets.
+			add_action( 'wp_loaded', [ $this, 'register_sitemap_namespace' ] );
 		}
-
-		// Add xhtml namespace to sitemap urlsets.
-		add_action( 'wp_loaded', [ $this, 'register_sitemap_namespace' ] );
 
 		// Schema enrichment, only when on. Rank Math builds its graph on `rank_math/json_ld`
 		// (there is no `rank_math/schema/data` filter); priority 100 runs after its own

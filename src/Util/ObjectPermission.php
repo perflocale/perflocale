@@ -24,12 +24,26 @@ final class ObjectPermission {
 	 * @param string   $action     Semantic action: 'edit', 'delete', 'read' or 'create'.
 	 * @param string   $capability Core capability checked by default.
 	 * @param int      $post_id    Post ID.
-	 * @param int|null $user_id    User asked about; null for the current user. Another user gets core's answer only.
+	 * @param int|null $user_id    Named saver, or null for the current user.
 	 * @return bool
 	 */
 	public static function check( string $action, string $capability, int $post_id, ?int $user_id = null ): bool {
-		if ( null !== $user_id && get_current_user_id() !== $user_id ) {
-			return user_can( $user_id, $capability, $post_id );
+		if ( null !== $user_id ) {
+			if ( $user_id <= 0 ) {
+				return false;
+			}
+
+			$current = get_current_user_id();
+
+			if ( $current !== $user_id ) {
+				try {
+					wp_set_current_user( $user_id );
+
+					return get_current_user_id() === $user_id && self::check( $action, $capability, $post_id );
+				} finally {
+					wp_set_current_user( $current );
+				}
+			}
 		}
 
 		$can = current_user_can( $capability, $post_id );
@@ -79,7 +93,7 @@ final class ObjectPermission {
 		}
 
 		/**
-		 * Filter whether the current user may act on one translatable object.
+		 * Filter whether the current user may act on one translatable object. A named saver is temporarily current.
 		 *
 		 * Answer with the host's own authorization function for your own post type; return `$can` for others.
 		 * Returning true grants access; 'create' means a new post of this type. See docs-ai/11-code-rationale.md.

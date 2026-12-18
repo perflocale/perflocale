@@ -360,10 +360,10 @@ final class AddonUninstaller {
 		// Drop manifest + stored schema version, once the deferred targets are stored: the manifest is their only source.
 		if ( $defer_shared && null !== $journal && ! $journal( $shared ) ) {
 			$errors[] = self::JOURNAL_ERROR;
-		} elseif ( $tables_refused + $site_refused + $transient_refused + $meta_refused > 0 ) {
-			// Without the manifest nothing could find what is left; every step is a no-op when it runs again. LOST_ERROR says
-			// so for its tables: no DROP was sent, so none was refused.
-			if ( ! $lost || $site_refused + $transient_refused + $meta_refused > 0 ) {
+		} elseif ( $tables_refused + $site_refused + $transient_refused + $meta_refused + count( $cap_errors ) > 0 ) {
+			// Without the manifest nothing could find what is left (a role map step not stored too); every step is a no-op
+			// when it runs again. LOST_ERROR says so for its tables: no DROP was sent, so none was refused.
+			if ( ! $lost || $site_refused + $transient_refused + $meta_refused + count( $cap_errors ) > 0 ) {
 				$errors[] = self::LEFT_ERROR;
 			}
 		} else {
@@ -958,30 +958,47 @@ final class AddonUninstaller {
 	}
 
 	/**
-	 * Remove capabilities from all roles.
+	 * Remove capabilities from all roles, in one write of the stored role map (RoleMap).
 	 *
 	 * @param array<int, string> $caps Capability names.
 	 * @return array{0:int,1:array<int,string>}
 	 */
 	private static function remove_capabilities( array $caps ): array {
+		$caps = array_values( array_filter( $caps, static fn( $cap ): bool => is_string( $cap ) && str_starts_with( $cap, self::CAP_PREFIX ) ) );
+
+		if ( [] === $caps ) {
+			return [ 0, [] ];
+		}
+
 		$count  = 0;
-		$errors = [];
-		$roles  = wp_roles();
-		if ( null === $roles ) {
-			return [ 0, [ 'wp_roles() unavailable' ] ];
-		}
-		foreach ( $caps as $cap ) {
-			if ( ! is_string( $cap ) || ! str_starts_with( $cap, self::CAP_PREFIX ) ) {
-				continue;
-			}
-			foreach ( $roles->role_objects as $role ) {
-				if ( $role->has_cap( $cap ) ) {
-					$role->remove_cap( $cap );
-					++$count;
+		$result = \PerfLocale\Database\RoleMap::change(
+			static function ( array $stored ) use ( $caps, &$count ): array {
+				$count = 0;
+
+				foreach ( $stored as $slug => $entry ) {
+					if ( ! is_array( $entry ) || ! is_array( $entry['capabilities'] ?? null ) ) {
+						continue;
+					}
+
+					$have = $entry['capabilities'];
+
+					// As WP_Role::has_cap(): only a grant is removed.
+					foreach ( $caps as $cap ) {
+						if ( ! empty( $have[ $cap ] ) ) {
+							unset( $have[ $cap ] );
+							++$count;
+						}
+					}
+
+					$entry['capabilities'] = $have;
+					$stored[ $slug ]       = $entry;
 				}
+
+				return $stored;
 			}
-		}
-		return [ $count, $errors ];
+		);
+
+		return \PerfLocale\Database\RoleMap::stored( $result ) ? [ $count, [] ] : [ 0, [ 'role map ' . $result ] ];
 	}
 
 	/**

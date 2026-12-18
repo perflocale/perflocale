@@ -126,16 +126,18 @@ final class PerfLocaleSeopress implements \PerfLocale\Addon\AddonInterface {
 		// rides SEOPress's filter; HreflangTags leaves a `_seopress_robots_canonical` override alone.
 		add_filter( 'seopress_titles_canonical', [ $this, 'pin_fallback_canonical' ] );
 
-		// Inject alternate language URLs into SEOPress sitemap entries.
-		add_filter( 'seopress_sitemaps_url', [ $this, 'add_sitemap_alternates' ], 10, 2 );
+		if ( $plugin->settings()->get( 'seo_sitemap_enabled', true ) ) {
+			// Inject alternate language URLs into SEOPress sitemap entries.
+			add_filter( 'seopress_sitemaps_url', [ $this, 'add_sitemap_alternates' ], 10, 2 );
 
-		// Add xhtml namespace to SEOPress sitemap urlset.
-		add_filter( 'seopress_sitemaps_urlset', [ $this, 'add_urlset_xhtml_namespace' ] );
+			// Add xhtml namespace to SEOPress sitemap urlset.
+			add_filter( 'seopress_sitemaps_urlset', [ $this, 'add_urlset_xhtml_namespace' ] );
 
-		// All languages' terms in taxonomy sitemaps; registered on sitemap requests only,
-		// because get_terms_args runs on every term query.
-		if ( $this->is_sitemap_request() ) {
-			add_filter( 'get_terms_args', [ $this, 'include_all_languages_in_sitemap' ] );
+			// All languages' terms in taxonomy sitemaps; registered on sitemap requests only,
+			// because get_terms_args runs on every term query.
+			if ( $this->is_sitemap_request() ) {
+				add_filter( 'get_terms_args', [ $this, 'include_all_languages_in_sitemap' ] );
+			}
 		}
 
 		// Schema enrichment, only when on. SEOPress has no `seopress_schema_graph` filter:

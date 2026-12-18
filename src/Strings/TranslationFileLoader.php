@@ -371,7 +371,8 @@ final class TranslationFileLoader {
 			}
 		}
 
-		if ( is_array( $manifest ) && $manifest !== [] ) {
+		// An empty manifest lists no file; only an absent one (written before manifests) falls back to the folder.
+		if ( is_array( $manifest ) ) {
 			$files = [];
 
 			foreach ( $manifest as $name ) {

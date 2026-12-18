@@ -71,6 +71,11 @@ final class ImportStructure {
 				continue;
 			}
 
+			// What core's block-attribute kses changes for a low saver is no source byte the file may keep.
+			if ( ! $trusted && 'core/template-part' === $o['name'] && self::core_empties_tag( $o['decoded'] ?? [], 0 ) ) {
+				return true;
+			}
+
 			$a = self::attrs( $s, $source );
 			$b = self::attrs( $o, $text );
 
@@ -107,6 +112,32 @@ final class ImportStructure {
 		return self::adds_shortcode( $source, $text )
 			|| self::adds_shortcode( MarkupRemoval::decode( self::outside( $source, $src ) ), MarkupRemoval::decode( self::outside( $text, $out ) ) )
 			|| self::adds_shortcode( self::rendered( $source, $src ), self::rendered( $text, $out ) );
+	}
+
+	/**
+	 * Whether core empties a template part's `tagName` at any depth (filter_block_kses_value() with
+	 * filter_block_core_template_part_attributes(), 'post' allowlist); too deep counts as emptied.
+	 *
+	 * @param array<mixed> $attrs Decoded attributes.
+	 * @param int          $depth Nesting so far.
+	 * @return bool
+	 */
+	private static function core_empties_tag( array $attrs, int $depth ): bool {
+		if ( ! function_exists( 'filter_block_core_template_part_attributes' ) ) {
+			return false;
+		}
+
+		foreach ( $attrs as $key => $value ) {
+			if ( is_array( $value ) ) {
+				if ( $depth >= self::DEPTH || self::core_empties_tag( $value, $depth + 1 ) ) {
+					return true;
+				}
+			} elseif ( 'tagName' === $key && ! empty( $value ) && ( ! is_string( $value ) || '' === filter_block_core_template_part_attributes( $value, 'tagName', 'post' ) ) ) {
+				return true;
+			}
+		}
+
+		return false;
 	}
 
 	/**

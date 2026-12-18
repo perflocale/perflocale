@@ -99,14 +99,23 @@ final class CopiedContentSave {
 	private array $writes = [];
 
 	/**
+	 * Verdict on the copied post's writers: their bytes put back only when it keeps them.
+	 *
+	 * @var SourceVerdict
+	 */
+	private SourceVerdict $verdict;
+
+	/**
 	 * Constructor.
 	 *
 	 * @param int           $copy_id   Post whose content and excerpt were copied.
 	 * @param int           $source_id Post the translation is created from.
+	 * @param SourceVerdict $verdict   Verdict on the copied post's writers (SourceTrust::verdict()).
 	 * @param int           $target_id Post the save updates; 0 for an insert.
 	 * @param \Closure|null $derive    What the copy path made of a stored column ( string $value, string $column ): string.
 	 */
-	public function __construct( int $copy_id, int $source_id, int $target_id = 0, ?\Closure $derive = null ) {
+	public function __construct( int $copy_id, int $source_id, SourceVerdict $verdict, int $target_id = 0, ?\Closure $derive = null ) {
+		$this->verdict   = $verdict;
 		$this->copy_id   = $copy_id;
 		$this->source_id = $source_id;
 		$this->target_id = $target_id;
@@ -119,14 +128,15 @@ final class CopiedContentSave {
 	 * @param array<mixed>  $post_data The insert's post fields.
 	 * @param int           $copy_id   Post whose content and excerpt were copied.
 	 * @param int           $source_id Post the translation is created from.
+	 * @param SourceVerdict $verdict   Verdict on the copied post's writers.
 	 * @param \Closure|null $derive    What the copy path made of a stored column (see the constructor).
 	 * @return self|null
 	 */
-	public static function for_insert( array $post_data, int $copy_id, int $source_id, ?\Closure $derive = null ): ?self {
+	public static function for_insert( array $post_data, int $copy_id, int $source_id, SourceVerdict $verdict, ?\Closure $derive = null ): ?self {
 		$has_text = static fn( mixed $value ): bool => is_string( $value ) && '' !== $value;
 
 		return $has_text( $post_data['post_content'] ?? null ) || $has_text( $post_data['post_excerpt'] ?? null )
-			? new self( $copy_id, $source_id, 0, $derive )
+			? new self( $copy_id, $source_id, $verdict, 0, $derive )
 			: null;
 	}
 
@@ -249,7 +259,7 @@ final class CopiedContentSave {
 			}
 		}
 
-		if ( [] === $changed || ! \PerfLocale\MachineTranslation\ProtectedBlockSave::keep_markup( 'copy', $this->target_id, $this->copy_id ) ) {
+		if ( [] === $changed || ! $this->verdict->as_stored() || ! \PerfLocale\MachineTranslation\ProtectedBlockSave::keep_markup( 'copy', $this->target_id, $this->copy_id ) ) {
 			return $data;
 		}
 
@@ -274,7 +284,8 @@ final class CopiedContentSave {
 				$post_id,
 				$given,
 				wp_unslash( is_string( $data[ $column ] ?? null ) ? $data[ $column ] : '' ),
-				SourceBoundWrite::source_holds( $this->copy_id, $column, $source, $stored['post_status'], $this->copy_id === $this->source_id ? 0 : $this->source_id )
+				SourceBoundWrite::source_holds( $this->copy_id, $column, $source, $stored['post_status'], $this->copy_id === $this->source_id ? 0 : $this->source_id ),
+				$this->verdict
 			);
 			$write->arm();
 

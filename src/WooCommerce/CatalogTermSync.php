@@ -126,9 +126,9 @@ final class CatalogTermSync {
 		}
 
 		$siblings = array_filter( $siblings, static fn( int $sibling ): bool => ! $sync->is_sync_opted_out( $sibling, 0, $stored ) );
-		$source   = 'product_visibility' === $taxonomy ? array_keys( array_intersect( $flags, $new ) ) : wp_get_object_terms( $id, $taxonomy, [ 'fields' => 'ids' ] );
+		$source   = 'product_visibility' === $taxonomy ? array_keys( array_intersect( $flags, $new ) ) : self::terms_of( $id, $taxonomy, false );
 
-		if ( ! is_array( $source ) ) {
+		if ( null === $source ) {
 			return;
 		}
 
@@ -157,9 +157,9 @@ final class CatalogTermSync {
 	 */
 	private static function mirror( int $original, int $sibling, string $taxonomy, array $source, bool $blocked ): void {
 		$visibility = 'product_visibility' === $taxonomy;
-		$held       = wp_get_object_terms( $sibling, $taxonomy, [ 'fields' => $visibility ? 'slugs' : 'ids' ] );
+		$held       = self::terms_of( $sibling, $taxonomy, $visibility );
 
-		if ( ! is_array( $held ) || 'product' !== get_post_type( $sibling ) ) {
+		if ( null === $held || 'product' !== get_post_type( $sibling ) ) {
 			return;
 		}
 
@@ -183,7 +183,28 @@ final class CatalogTermSync {
 			return;
 		}
 
-		wp_set_object_terms( $sibling, $want, $taxonomy );
+		// Core's replace ignores a failed relationship INSERT and still removes the old terms: add, prove, then replace.
+		// Twice (an add of held terms writes nothing), so one lost write or proof read does not leave old and new held.
+		$add = array_values( array_diff( $want, $held ) );
+
+		foreach ( [ 1, 2 ] as $try ) {
+			$held = [] === $add || ! is_wp_error( wp_add_object_terms( $sibling, $add, $taxonomy ) ) ? self::terms_of( $sibling, $taxonomy, $visibility ) : null;
+			$held = null === $held ? null : ( $visibility ? $slugs( $held ) : wp_parse_id_list( $held ) );
+
+			if ( null !== $held && [] === array_diff( $add, $held ) ) {
+				break;
+			}
+		}
+
+		if ( null !== $held && [] === array_diff( $add, $held ) ) {
+			wp_set_object_terms( $sibling, $want, $taxonomy );
+			$held = [] === array_diff( $held, $want ) ? $held : self::terms_of( $sibling, $taxonomy, $visibility );
+			$held = null === $held ? null : ( $visibility ? $slugs( $held ) : wp_parse_id_list( $held ) );
+		}
+
+		if ( null === $held || [] !== array_diff( $want, $held ) || [] !== array_diff( $held, $want ) ) {
+			self::report( $sibling, $taxonomy );
+		}
 
 		// As WooCommerce's own product save: cached product data and the featured list.
 		if ( function_exists( 'wc_delete_product_transients' ) ) {
@@ -193,5 +214,40 @@ final class CatalogTermSync {
 		if ( class_exists( \WC_Cache_Helper::class ) ) {
 			\WC_Cache_Helper::invalidate_cache_group( 'product_' . $sibling );
 		}
+	}
+
+	/**
+	 * Log a translation the mirror could not give the original's terms; it may hold the old and the new ones (two
+	 * shipping classes), so the line is written without WP_DEBUG too.
+	 *
+	 * @param int    $sibling  Translation product ID.
+	 * @param string $taxonomy Taxonomy.
+	 * @return void
+	 */
+	private static function report( int $sibling, string $taxonomy ): void {
+		error_log( sprintf( 'PerfLocale CatalogTermSync: translation %2$d does not hold the original\'s %1$s terms: a write or its check failed. Check that translation\'s terms.', $taxonomy, $sibling ) ); // phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log
+	}
+
+	/**
+	 * A product's term ids (or slugs) in $taxonomy, read past the caches; null when the read failed.
+	 *
+	 * Core's WP_Term_Query answers a failed read with no terms (and caches that), which the mirror would copy as a removal.
+	 *
+	 * @param int    $object_id Product ID.
+	 * @param string $taxonomy  Taxonomy.
+	 * @param bool   $slugs     Slugs instead of ids.
+	 * @return array<int, int|string>|null
+	 */
+	private static function terms_of( int $object_id, string $taxonomy, bool $slugs ): ?array {
+		global $wpdb;
+
+		if ( ! $wpdb instanceof \wpdb ) {
+			return null;
+		}
+
+		$sql  = $wpdb->prepare( 'SELECT tt.term_id, t.slug FROM %i tr INNER JOIN %i tt ON tt.term_taxonomy_id = tr.term_taxonomy_id INNER JOIN %i t ON t.term_id = tt.term_id WHERE tr.object_id = %d AND tt.taxonomy = %s', $wpdb->term_relationships, $wpdb->term_taxonomy, $wpdb->terms, $object_id, $taxonomy );
+		$rows = \PerfLocale\Database\Readback::select( $wpdb, is_string( $sql ) ? $sql : null );
+
+		return null === $rows ? null : array_map( static fn( array $row ): int|string => $slugs ? \PerfLocale\Util\Scalar::str( $row['slug'] ?? null ) : \PerfLocale\Util\Scalar::int( $row['term_id'] ?? null ), $rows );
 	}
 }

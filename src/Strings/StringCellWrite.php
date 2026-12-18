@@ -109,10 +109,12 @@ final class StringCellWrite {
 			return [ $outcome, $string_id, $group_id ];
 		}
 
-		$to = 'ok' === $read ? self::survivor( $string_id, $tuple ) : false;
+		$to   = 'ok' === $read ? self::survivor( $string_id, $tuple ) : false;
+		$fits = is_array( $to ) ? $repo->is_string_group( $to[1] ) : false;
 
-		if ( null === $to || false === $to || ! $repo->is_string_group( $to[1] ) ) {
-			return [ false === $to ? 'failed' : 'gone', $string_id, $group_id ];
+		// An unread type of the survivor's group fails the cell, as a failed read of the survivor does.
+		if ( true !== $fits ) {
+			return [ false === $to || null === $fits ? 'failed' : 'gone', $string_id, $group_id ];
 		}
 
 		// The same as-read condition: the person saw the twin's cell, so a value the survivor holds is reported, not replaced.

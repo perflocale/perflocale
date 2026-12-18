@@ -233,10 +233,12 @@ final class PerfLocaleGravityForms implements \PerfLocale\Addon\AddonInterface {
 	 *
 	 * Same sanitizing as the apply path, so stored data stays safe if the apply side changes.
 	 *
+	 * @internal The import's whole-map write uses it too.
+	 *
 	 * @param array<string, mixed> $translations Raw translations payload.
 	 * @return array<string, mixed> Sanitized payload.
 	 */
-	private function sanitize_translations( array $translations ): array {
+	public function sanitize_translations( array $translations ): array {
 		$clean = [];
 
 		if ( ! empty( $translations['fields'] ) && is_array( $translations['fields'] ) ) {

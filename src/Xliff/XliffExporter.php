@@ -18,6 +18,9 @@ if ( ! defined( 'ABSPATH' ) ) {
  */
 final class XliffExporter {
 
+	/** Namespace of the export's own attributes; `pfl:target` on `<xliff>` holds the target language slug. */
+	public const STAMP_NS = 'urn:perflocale:xliff';
+
 	/**
 	 * Posts loaded per statement.
 	 *
@@ -82,6 +85,9 @@ final class XliffExporter {
 		// XLIFF 2.0 requires BCP 47 tags; the caller passes the lowercase slug (`en-gb`).
 		$writer->writeAttribute( 'srcLang', \PerfLocale\Helper::format_locale_as_bcp47( $source_lang ) );
 		$writer->writeAttribute( 'trgLang', \PerfLocale\Helper::format_locale_as_bcp47( $target_lang ) );
+		// The target slug itself: two languages can share one BCP 47 tag (slug de-de, locale de_DE).
+		$writer->writeAttribute( 'xmlns:pfl', self::STAMP_NS );
+		$writer->writeAttribute( 'pfl:target', $target_lang );
 
 		// Each post once: a repeated id would repeat its whole <file>.
 		$post_ids = array_values( array_unique( array_map( 'intval', $post_ids ) ) );

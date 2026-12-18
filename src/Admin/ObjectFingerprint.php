@@ -9,6 +9,8 @@ declare( strict_types=1 );
 
 namespace PerfLocale\Admin;
 
+use PerfLocale\Database\Readback;
+
 if ( ! defined( 'ABSPATH' ) ) {
 	exit;
 }
@@ -31,7 +33,7 @@ final class ObjectFingerprint {
 	 *
 	 * @param string          $kind   `post`, `term` or `order`.
 	 * @param array<int, int> $ids    Object IDs.
-	 * @param string          $unread Set to the table whose read failed (the rest unread; wpdb answers it as empty), else ''.
+	 * @param string          $unread Set to what was not read as sent (a table, or the order storage option; the rest unread), else ''.
 	 * @return array<int, array<int, string>>
 	 */
 	public static function for_ids( string $kind, array $ids, string &$unread = '' ): array {
@@ -49,45 +51,52 @@ final class ObjectFingerprint {
 			$placeholders = implode( ', ', array_fill( 0, count( $chunk ), '%d' ) );
 
 			if ( 'post' === $kind ) {
-				// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.InterpolatedNotPrepared, WordPress.DB.PreparedSQLPlaceholders.UnfinishedPrepare, WordPress.DB.PreparedSQLPlaceholders.ReplacementsWrongNumber -- Core table bound with %i; ids bound one %d each.
-				$rows = $wpdb->get_results( $wpdb->prepare( "SELECT ID, post_type, guid, post_name, post_date_gmt FROM %i WHERE ID IN ({$placeholders})", $wpdb->posts, ...$chunk ), ARRAY_A );
+				// phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared, WordPress.DB.PreparedSQLPlaceholders.UnfinishedPrepare, WordPress.DB.PreparedSQLPlaceholders.ReplacementsWrongNumber -- Core table bound with %i; ids bound one %d each.
+				$rows = Readback::select( $wpdb, $wpdb->prepare( "SELECT ID, post_type, guid, post_name, post_date_gmt FROM %i WHERE ID IN ({$placeholders})", $wpdb->posts, ...$chunk ) );
 
-				if ( '' !== Typed::str( $wpdb->last_error ) ) {
+				if ( null === $rows ) {
 					$unread = 'posts';
 					break;
 				}
 
-				foreach ( Typed::rows( $rows ) as $row ) {
+				foreach ( $rows as $row ) {
 					$out[ Typed::int( $row['ID'] ?? 0 ) ] = [ 'post', Typed::str( $row['post_type'] ?? '' ), self::part( $row['guid'] ?? '' ), self::part( $row['post_name'] ?? '' ), self::part( $row['post_date_gmt'] ?? '' ) ];
 				}
 			} elseif ( 'order' === $kind ) {
-				// Read from the active order store: HPOS keeps the posts table's date, so a storage switch still matches.
-				if ( ExportItems::hpos() ) {
-					// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.InterpolatedNotPrepared, WordPress.DB.PreparedSQLPlaceholders.UnfinishedPrepare, WordPress.DB.PreparedSQLPlaceholders.ReplacementsWrongNumber -- WooCommerce table bound with %i; ids bound one %d each.
-					$rows = $wpdb->get_results( $wpdb->prepare( "SELECT id, type, date_created_gmt AS created FROM %i WHERE id IN ({$placeholders})", $wpdb->prefix . 'wc_orders', ...$chunk ), ARRAY_A );
-				} else {
-					// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.InterpolatedNotPrepared, WordPress.DB.PreparedSQLPlaceholders.UnfinishedPrepare, WordPress.DB.PreparedSQLPlaceholders.ReplacementsWrongNumber -- Core table bound with %i; ids bound one %d each.
-					$rows = $wpdb->get_results( $wpdb->prepare( "SELECT ID AS id, post_type AS type, post_date_gmt AS created FROM %i WHERE ID IN ({$placeholders})", $wpdb->posts, ...$chunk ), ARRAY_A );
-				}
-
-				if ( '' !== Typed::str( $wpdb->last_error ) ) {
-					$unread = ExportItems::hpos() ? 'wc_orders' : 'posts';
+				try {
+					$hpos = ExportItems::hpos();
+				} catch ( \RuntimeException $e ) {
+					$unread = 'option woocommerce_custom_orders_table_enabled';
 					break;
 				}
 
-				foreach ( Typed::rows( $rows ) as $row ) {
+				// Read from the active order store: HPOS keeps the posts table's date, so a storage switch still matches.
+				if ( $hpos ) {
+					// phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared, WordPress.DB.PreparedSQLPlaceholders.UnfinishedPrepare, WordPress.DB.PreparedSQLPlaceholders.ReplacementsWrongNumber -- WooCommerce table bound with %i; ids bound one %d each.
+					$rows = Readback::select( $wpdb, $wpdb->prepare( "SELECT id, type, date_created_gmt AS created FROM %i WHERE id IN ({$placeholders})", $wpdb->prefix . 'wc_orders', ...$chunk ) );
+				} else {
+					// phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared, WordPress.DB.PreparedSQLPlaceholders.UnfinishedPrepare, WordPress.DB.PreparedSQLPlaceholders.ReplacementsWrongNumber -- Core table bound with %i; ids bound one %d each.
+					$rows = Readback::select( $wpdb, $wpdb->prepare( "SELECT ID AS id, post_type AS type, post_date_gmt AS created FROM %i WHERE ID IN ({$placeholders})", $wpdb->posts, ...$chunk ) );
+				}
+
+				if ( null === $rows ) {
+					$unread = $hpos ? 'wc_orders' : 'posts';
+					break;
+				}
+
+				foreach ( $rows as $row ) {
 					$out[ Typed::int( $row['id'] ?? 0 ) ] = [ 'order', Typed::str( $row['type'] ?? '' ), self::part( $row['created'] ?? '' ) ];
 				}
 			} elseif ( 'term' === $kind ) {
-				// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.InterpolatedNotPrepared, WordPress.DB.PreparedSQLPlaceholders.UnfinishedPrepare, WordPress.DB.PreparedSQLPlaceholders.ReplacementsWrongNumber -- Core tables bound with %i; ids bound one %d each.
-				$rows = $wpdb->get_results( $wpdb->prepare( "SELECT t.term_id, tt.taxonomy, t.slug, t.name FROM %i t INNER JOIN %i tt ON tt.term_id = t.term_id WHERE t.term_id IN ({$placeholders}) ORDER BY tt.term_taxonomy_id ASC", $wpdb->terms, $wpdb->term_taxonomy, ...$chunk ), ARRAY_A );
+				// phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared, WordPress.DB.PreparedSQLPlaceholders.UnfinishedPrepare, WordPress.DB.PreparedSQLPlaceholders.ReplacementsWrongNumber -- Core tables bound with %i; ids bound one %d each.
+				$rows = Readback::select( $wpdb, $wpdb->prepare( "SELECT t.term_id, tt.taxonomy, t.slug, t.name FROM %i t INNER JOIN %i tt ON tt.term_id = t.term_id WHERE t.term_id IN ({$placeholders}) ORDER BY tt.term_taxonomy_id ASC", $wpdb->terms, $wpdb->term_taxonomy, ...$chunk ) );
 
-				if ( '' !== Typed::str( $wpdb->last_error ) ) {
+				if ( null === $rows ) {
 					$unread = 'terms';
 					break;
 				}
 
-				foreach ( Typed::rows( $rows ) as $row ) {
+				foreach ( $rows as $row ) {
 					$out[ Typed::int( $row['term_id'] ?? 0 ) ] ??= [ 'term', Typed::str( $row['taxonomy'] ?? '' ), self::part( $row['slug'] ?? '' ), self::part( $row['name'] ?? '' ) ];
 				}
 			}

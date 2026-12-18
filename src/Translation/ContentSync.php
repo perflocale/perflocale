@@ -26,11 +26,15 @@ if ( ! defined( 'ABSPATH' ) ) {
 final class ContentSync {
 
 	/**
+	 * Sync policy for the current site.
+	 *
 	 * @var Settings
 	 */
 	private readonly Settings $settings;
 
 	/**
+	 * Resolves the other members of the saved post's translation group.
+	 *
 	 * @var PostTranslationManager
 	 */
 	private readonly PostTranslationManager $manager;
@@ -57,7 +61,7 @@ final class ContentSync {
 		}
 
 		require_once __DIR__ . '/SourceTrust.php';
-		$least ??= ! SourceTrust::trusted( $source_id );
+		$least ??= ! SourceTrust::verdict( $source_id )->with_actor();
 
 		if ( ! $least ) {
 			return $rows;
@@ -1377,10 +1381,14 @@ final class ContentSync {
 
 		$author = $entry['author'];
 		$by     = $entry['by'];
-		// No record (scheduled before 1.0.8.1): the author rule; an unreadable record offers the author, refused if kept.
-		$default = null === $by
-			? ( $author > 0 && \PerfLocale\Helper::user_can_edit_object( $post_id, $author ) ? $author : 0 )
-			: ( false === $by ? $author : $by );
+
+		if ( null === $by ) {
+			// Either source grant requires sibling checks. A host refusal must never turn a core grant into 0 (ungated).
+			$eligible = $author > 0 && ( user_can( $author, 'edit_post', $post_id ) || \PerfLocale\Helper::user_can_edit_object( $post_id, $author ) );
+			$default  = $eligible ? $author : 0;
+		} else {
+			$default = false === $by ? $author : $by;
+		}
 
 		/**
 		 * Filters the user whose rights gate the Sync Fields of a scheduled post WordPress publishes without a person.
@@ -1395,7 +1403,7 @@ final class ContentSync {
 		 * @since 1.0.7.1
 		 *
 		 * @param int $user_id User whose rights gate the publish, 0 for none. Default: the user who scheduled the post,
-		 *                     0 when none did; scheduled before 1.0.8.1: the author when the author may edit the post,
+		 *                     0 when none did. Before 1.0.8.1, the author if core or the host allows editing the post,
 		 *                     otherwise 0.
 		 * @param int $post_id Post being published.
 		 */
@@ -2817,7 +2825,11 @@ final class ContentSync {
 			$addon_keys  = $this->settings->get_translatable_meta_keys( $post->post_type );
 			$sync_fields = array_values( array_unique( array_merge( $user_fields, $addon_keys ) ) );
 
-			/** @hook perflocale/sync_fields Filter fields synced across translations. Includes built-in fields and custom meta keys. */
+			/**
+			 * Filter built-in fields and custom meta keys synced across translations.
+			 *
+			 * @hook perflocale/sync_fields
+			 */
 			$sync_fields = (array) apply_filters( 'perflocale/sync_fields', $sync_fields, $post->post_type );
 
 			if ( $only !== null ) {

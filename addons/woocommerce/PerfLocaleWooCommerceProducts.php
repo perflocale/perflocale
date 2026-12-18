@@ -305,20 +305,15 @@ final class PerfLocaleWooCommerceProducts {
 		$settings = $plugin->get( 'settings' );
 		$errors   = [];
 
-		/** This filter is documented in src/Translation/ContentSync.php */
-		$mirror_variation = (array) apply_filters( 'perflocale/sync/mirror_meta_keys', (array) $settings->get( 'sync_fields', [] ), 'product_variation' );
-		/** This filter is documented in src/Translation/ContentSync.php */
-		$mirror_product = (array) apply_filters( 'perflocale/sync/mirror_meta_keys', (array) $settings->get( 'sync_fields', [] ), 'product' );
+		[ $sends_descriptions, $sends_options ] = self::sends( $plugin->settings() );
 
-		$pairs        = $source instanceof \WC_Product_Variable && $target instanceof \WC_Product_Variable
+		$pairs        = $sends_descriptions && $source instanceof \WC_Product_Variable && $target instanceof \WC_Product_Variable
 			? $this->variation_pairs( $source, $target, (string) $target_slug )
 			: [];
-		$descriptions = in_array( '_variation_description', array_map( 'strval', $mirror_variation ), true )
+		$descriptions = [] === $pairs ? [] : $this->seeded_variation_descriptions( $pairs, self::source_descriptions( $source ) );
+		$options      = ! $sends_options || isset( \PerfLocale\Translation\ContentSync::seed_cleared_keys( $target_id )['_product_attributes'] )
 			? []
-			: $this->seeded_variation_descriptions( $pairs );
-		$options      = in_array( '_product_attributes', array_map( 'strval', $mirror_product ), true ) || isset( \PerfLocale\Translation\ContentSync::seed_cleared_keys( $target_id )['_product_attributes'] )
-			? []
-			: $this->seeded_local_options( $source, $target, $source_id, $target_id );
+			: $this->seeded_local_options( $target, $source_id, $target_id, self::source_local_options( $source ) );
 
 		if ( [] === $descriptions && [] === $options ) {
 			return;
@@ -344,6 +339,9 @@ final class PerfLocaleWooCommerceProducts {
 			}
 		}
 
+		// A run's character limit (AbstractProvider::with_send_cap()) covers both batches the same way.
+		$left = \PerfLocale\MachineTranslation\AbstractProvider::send_left();
+
 		if ( $service->would_exceed_limit( $needed ) ) {
 			$descriptions = [];
 			$options      = [];
@@ -352,6 +350,15 @@ final class PerfLocaleWooCommerceProducts {
 				__( 'Monthly character limit would be exceeded (~%1$s characters required, limit %2$s). Translation blocked to prevent overage charges.', 'perflocale' ),
 				number_format_i18n( $needed ),
 				number_format_i18n( (int) $settings->get( 'mt_monthly_char_limit', 500000 ) )
+			);
+		} elseif ( null !== $left && $needed > $left ) {
+			$descriptions = [];
+			$options      = [];
+			$errors[]     = sprintf(
+				/* translators: %1$s: Characters required, %2$s: Characters the run may still send */
+				__( 'This run\'s character limit would be exceeded (~%1$s characters required, %2$s left). Nothing was sent.', 'perflocale' ),
+				number_format_i18n( $needed ),
+				number_format_i18n( $left )
 			);
 		}
 
@@ -586,23 +593,18 @@ final class PerfLocaleWooCommerceProducts {
 	/**
 	 * Paired variations whose translation still holds the source's description, not emptied there.
 	 *
-	 * @param array<int, int> $pairs source variation id => target variation id.
+	 * @param array<int, int>    $pairs      source variation id => target variation id.
+	 * @param array<int, string> $candidates source_descriptions() of the source.
 	 * @return array<int, string> target variation id => source description.
 	 */
-	private function seeded_variation_descriptions( array $pairs ): array {
+	private function seeded_variation_descriptions( array $pairs, array $candidates ): array {
 		$out = [];
 
 		foreach ( $pairs as $source_vid => $target_vid ) {
-			$sv = wc_get_product( $source_vid );
-			$tv = wc_get_product( $target_vid );
+			$text = $candidates[ $source_vid ] ?? null;
+			$tv   = null === $text ? null : wc_get_product( $target_vid );
 
-			if ( ! $sv instanceof \WC_Product_Variation || ! $tv instanceof \WC_Product_Variation ) {
-				continue;
-			}
-
-			$text = (string) $sv->get_description( 'edit' );
-
-			if ( '' === trim( $text ) || (string) $tv->get_description( 'edit' ) !== $text ) {
+			if ( ! $tv instanceof \WC_Product_Variation || (string) $tv->get_description( 'edit' ) !== $text ) {
 				continue;
 			}
 
@@ -619,17 +621,62 @@ final class PerfLocaleWooCommerceProducts {
 	/**
 	 * Local attributes whose options the translation still holds as the source's copy.
 	 *
-	 * @param \WC_Product $source    Source product.
-	 * @param \WC_Product $target    Translated product.
-	 * @param int         $source_id Its id.
-	 * @param int         $target_id Its id.
+	 * @param \WC_Product                        $target     Translated product.
+	 * @param int                                $source_id  Source product id.
+	 * @param int                                $target_id  Its id.
+	 * @param array<string, array<int, string>> $candidates source_local_options() of the source.
 	 * @return array<string, array<int, string>> attribute key => source options.
 	 */
-	private function seeded_local_options( \WC_Product $source, \WC_Product $target, int $source_id, int $target_id ): array {
+	private function seeded_local_options( \WC_Product $target, int $source_id, int $target_id, array $candidates ): array {
+		if ( [] === $candidates ) {
+			return [];
+		}
+
 		$target_attrs = self::local_options( $target->get_attributes() );
 		$known        = self::local_map( $target_id );
 		$theirs       = self::local_map( $source_id );
 		$out          = [];
+
+		foreach ( $candidates as $key => $options ) {
+			if ( null !== self::extras( $target_attrs[ $key ] ?? null, $options, (string) $key, $known, $theirs ) ) {
+				$out[ $key ] = $options;
+			}
+		}
+
+		return $out;
+	}
+
+	/**
+	 * The source's non-blank variation descriptions: what a translation can still hold as its copy.
+	 *
+	 * @param \WC_Product $source Source product.
+	 * @return array<int, string> source variation id => description.
+	 */
+	private static function source_descriptions( \WC_Product $source ): array { // @phpstan-ignore class.notFound (WooCommerce is not stubbed for PHPStan.)
+		$out      = [];
+		$children = $source instanceof \WC_Product_Variable ? $source->get_children() : []; // @phpstan-ignore class.notFound, class.notFound (WooCommerce is not stubbed for PHPStan.)
+
+		foreach ( is_array( $children ) ? $children : [] as $vid ) {
+			$vid       = \PerfLocale\Util\Scalar::int( $vid );
+			$variation = wc_get_product( $vid );
+			$text      = $variation instanceof \WC_Product_Variation ? (string) $variation->get_description( 'edit' ) : '';
+
+			if ( '' !== trim( $text ) ) {
+				$out[ $vid ] = $text;
+			}
+		}
+
+		return $out;
+	}
+
+	/**
+	 * The source's local attribute options: what a translation can still hold as its copy.
+	 *
+	 * @param \WC_Product $source Source product.
+	 * @return array<string, array<int, string>> attribute key => options.
+	 */
+	private static function source_local_options( \WC_Product $source ): array { // @phpstan-ignore class.notFound (WooCommerce is not stubbed for PHPStan.)
+		$out = [];
 
 		foreach ( $source->get_attributes() as $attribute ) {
 			if ( ! $attribute instanceof \WC_Product_Attribute || $attribute->is_taxonomy() ) {
@@ -639,14 +686,100 @@ final class PerfLocaleWooCommerceProducts {
 			$key     = sanitize_title( $attribute->get_name() );
 			$options = array_values( array_map( 'strval', $attribute->get_options() ) );
 
-			if ( '' === $key || [] === $options || null === self::extras( $target_attrs[ $key ] ?? null, $options, $key, $known, $theirs ) ) {
-				continue;
+			if ( '' !== $key && [] !== $options ) {
+				$out[ $key ] = $options;
 			}
-
-			$out[ $key ] = $options;
 		}
 
 		return $out;
+	}
+
+	/**
+	 * Whether product MT sends variation descriptions and local options: Sync Fields copy a mirrored key instead.
+	 *
+	 * @param \PerfLocale\Settings $settings Settings.
+	 * @return array{0: bool, 1: bool} [descriptions, options].
+	 */
+	private static function sends( \PerfLocale\Settings $settings ): array {
+		/** This filter is documented in src/Translation/ContentSync.php */
+		$mirror_variation = (array) apply_filters( 'perflocale/sync/mirror_meta_keys', (array) $settings->get( 'sync_fields', [] ), 'product_variation' );
+		/** This filter is documented in src/Translation/ContentSync.php */
+		$mirror_product = (array) apply_filters( 'perflocale/sync/mirror_meta_keys', (array) $settings->get( 'sync_fields', [] ), 'product' );
+
+		return [
+			! in_array( '_variation_description', array_map( 'strval', $mirror_variation ), true ),
+			! in_array( '_product_attributes', array_map( 'strval', $mirror_product ), true ),
+		];
+	}
+
+	/**
+	 * Count the characters translate_variation_texts() can send with each product of a page: every candidate it selects
+	 * from, read in two queries for the page (`perflocale/mt/estimate_extra_chars`).
+	 *
+	 * An upper bound: the translation's own state only removes candidates, and its copy holds them on creation.
+	 *
+	 * @param array<int, string>|mixed $types Post type by source post ID.
+	 * @param callable|mixed           $add   add( int $post_id, ?int $chars ); null = unread.
+	 * @return void
+	 */
+	public function estimate_extra_chars( $types = [], $add = null ): void {
+		global $wpdb;
+
+		$ids = is_array( $types ) && is_callable( $add ) && function_exists( 'wc_get_text_attributes' ) ? array_keys( $types, 'product', true ) : [];
+
+		if ( [] === $ids || ! $wpdb instanceof \wpdb ) {
+			return;
+		}
+
+		[ $sends_descriptions, $sends_options ] = self::sends( \PerfLocale\Plugin::get_instance()->settings() );
+		$ph                                     = implode( ',', array_fill( 0, count( $ids ), '%d' ) );
+		$texts                                  = [];
+
+		// phpcs:disable WordPress.DB.PreparedSQL.InterpolatedNotPrepared, WordPress.DB.PreparedSQLPlaceholders.UnfinishedPrepare, WordPress.DB.PreparedSQLPlaceholders.ReplacementsWrongNumber -- One placeholder per id.
+		// The children get_children() lists (WooCommerce reads publish and private variations).
+		$descriptions = $sends_descriptions ? \PerfLocale\Database\Readback::select(
+			$wpdb,
+			$wpdb->prepare(
+				"SELECT p.post_parent AS product_id, m.meta_value AS text FROM %i p INNER JOIN %i m ON m.post_id = p.ID AND m.meta_key = '_variation_description'
+				 WHERE p.post_parent IN ({$ph}) AND p.post_type = 'product_variation' AND p.post_status IN ('publish', 'private')",
+				array_merge( [ $wpdb->posts, $wpdb->postmeta ], $ids )
+			)
+		) : [];
+		$attributes   = $sends_options ? \PerfLocale\Database\Readback::select(
+			$wpdb,
+			$wpdb->prepare( "SELECT post_id AS product_id, meta_value FROM %i WHERE meta_key = '_product_attributes' AND post_id IN ({$ph})", array_merge( [ $wpdb->postmeta ], $ids ) )
+		) : [];
+		// phpcs:enable
+
+		foreach ( $descriptions ?? [] as $row ) {
+			$text = \PerfLocale\Util\Scalar::str( $row['text'] ?? '' );
+
+			if ( '' !== trim( $text ) ) {
+				$texts[ \PerfLocale\Util\Scalar::int( $row['product_id'] ?? 0 ) ][] = $text;
+			}
+		}
+
+		// Local attributes as WooCommerce reads them (WC_Product_Data_Store_CPT::read_attributes()); taxonomy ones are terms.
+		foreach ( $attributes ?? [] as $row ) {
+			$meta = maybe_unserialize( \PerfLocale\Util\Scalar::str( $row['meta_value'] ?? '' ) );
+
+			foreach ( is_array( $meta ) ? $meta : [] as $attribute ) {
+				$attribute = (array) $attribute;
+
+				if ( ! empty( $attribute['is_taxonomy'] ) || '' === sanitize_title( \PerfLocale\Util\Scalar::str( $attribute['name'] ?? '' ) ) ) {
+					continue;
+				}
+
+				foreach ( \PerfLocale\Util\Scalar::strings( wc_get_text_attributes( $attribute['value'] ?? '' ) ) as $option ) {
+					$texts[ \PerfLocale\Util\Scalar::int( $row['product_id'] ?? 0 ) ][] = $option;
+				}
+			}
+		}
+
+		foreach ( $ids as $id ) {
+			// A failed read is unknown, never 0 (CODING-RULES A).
+			$add( $id, null === $descriptions || null === $attributes ? null : array_sum( array_map( [ \PerfLocale\Util\Utf8::class, 'length' ], $texts[ $id ] ?? [] ) ) );
+		}
 	}
 
 	/**

@@ -491,7 +491,7 @@ final class BootstrapMaintenance {
 	}
 
 	/**
-	 * Veto a bulk MT dispatch whose estimate exceeds the monthly cap (perflocale/jobs/should_dispatch).
+	 * Veto a bulk MT dispatch whose estimate exceeds the monthly cap or could not be read (Dispatcher, before its filter).
 	 *
 	 * @param mixed                  $proceed Verdict so far.
 	 * @param Background\AbstractJob $job     Job.
@@ -513,7 +513,8 @@ final class BootstrapMaintenance {
 			return $proceed;
 		}
 
-		$estimator = new MachineTranslation\CostEstimator( $settings );
+		$provider  = 'bulk_string_translate' === $type ? sanitize_key( Util\Scalar::str( $args['provider_id'] ?? '' ) ) : '';
+		$estimator = new MachineTranslation\CostEstimator( $settings, $provider );
 
 		if ( $type === 'bulk_translate' ) {
 			$estimate = $estimator->estimate_posts(
@@ -526,11 +527,15 @@ final class BootstrapMaintenance {
 			$string_job = $job instanceof Background\Jobs\BulkStringTranslateJob
 				? $job
 				: new Background\Jobs\BulkStringTranslateJob();
-			$estimate   = $estimator->estimate_strings(
-				$string_job->resolve_ids_for_estimate( $args ),
-				(array) ( $args['target_lang_ids'] ?? [] ),
-				! (bool) ( $args['skip_existing'] ?? true )
-			);
+			// A selection not read whole is unknown (null ids), never a short count.
+			$estimate = 'outdated' === ( $args['mode'] ?? '' )
+				? $string_job->outdated_estimate( $args, $estimator )
+				: $estimator->estimate_strings( $string_job->resolve_ids_for_admission( $args ), (array) ( $args['target_lang_ids'] ?? [] ), ! (bool) ( $args['skip_existing'] ?? true ) );
+		}
+
+		// A size that could not be read is never under the limit.
+		if ( ! empty( $estimate['unknown'] ) && 0 !== Util\Scalar::int( $estimate['monthly_limit'] ?? 0 ) ) {
+			return MachineTranslation\CostEstimator::chars_unread_text();
 		}
 
 		// Deny only when there is work to send: an all-translated selection (chars 0) is a no-op.
@@ -548,7 +553,7 @@ final class BootstrapMaintenance {
 	}
 
 	/**
-	 * Count a bulk MT dispatch against the user's hourly limit (perflocale/jobs/should_dispatch).
+	 * Count a bulk MT dispatch against the user's hourly limit (Dispatcher, after its filter).
 	 *
 	 * @param mixed                  $proceed Verdict so far.
 	 * @param Background\AbstractJob $job     Job.

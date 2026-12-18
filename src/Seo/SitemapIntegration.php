@@ -34,6 +34,13 @@ final class SitemapIntegration {
 	private ?SitemapRequest $request = null;
 
 	/**
+	 * Core's sitemap server, kept for the renderer swap on a sitemap request.
+	 *
+	 * @var \WP_Sitemaps|null
+	 */
+	private ?\WP_Sitemaps $sitemaps = null;
+
+	/**
 	 * Reset per-request caches when multisite switches blog context.
 	 *
 	 * @return void
@@ -63,8 +70,31 @@ final class SitemapIntegration {
 			return;
 		}
 
-		// Alternates go into one sitemap tree only: two trees can read as conflicting alternates.
-		if ( ! $this->should_inject_into_core_sitemap() ) {
+		/**
+		 * Filter whether PerfLocale adds hreflang alternates to WP core sitemaps; they get them only while core sitemaps run.
+		 *
+		 * @hook perflocale/sitemap/inject_into_core
+		 * @param bool $decision True (default) = add xhtml:link alternates to core sitemap entries; false = leave core
+		 *                       sitemaps unchanged.
+		 */
+		$decision = (bool) apply_filters( 'perflocale/sitemap/inject_into_core', true );
+
+		if ( ! $decision ) {
+			return;
+		}
+
+		add_action( 'wp_sitemaps_init', [ $this, 'hook_core_sitemaps' ] );
+	}
+
+	/**
+	 * Add the core sitemap filters when core sitemaps are enabled, as core registers its providers (WP_Sitemaps::init());
+	 * the renderer waits for a sitemap request. An SEO plugin turns core sitemaps off while its own sitemap is on.
+	 *
+	 * @param \WP_Sitemaps $sitemaps Core sitemap server instance.
+	 * @return void
+	 */
+	public function hook_core_sitemaps( \WP_Sitemaps $sitemaps ): void {
+		if ( ! $sitemaps->sitemaps_enabled() ) {
 			return;
 		}
 
@@ -79,43 +109,20 @@ final class SitemapIntegration {
 		// Core builds the blog-home entry outside wp_sitemaps_posts_entry; only this filter sees it.
 		add_filter( 'wp_sitemaps_posts_show_on_front_entry', [ $this, 'add_home_alternate_links' ] );
 
-		// Core's renderer drops the `xhtml:link` key, so it is replaced.
-		add_action( 'wp_sitemaps_init', [ $this, 'swap_renderer' ] );
+		// Before core's render_sitemaps() (template_redirect, 10), the only user of the renderer.
+		$this->sitemaps = $sitemaps;
+		add_action( 'template_redirect', [ $this, 'swap_renderer_on_sitemap_request' ], 9 );
 	}
 
 	/**
-	 * Whether to wire up the core sitemap hooks (`seo_sitemap_source`: core, plugin or auto).
+	 * Swap the renderer on a sitemap request only, the query var core's render_sitemaps() checks first.
 	 *
-	 * Auto skips core when an SEO plugin is set or detected: its add-on fills that plugin's sitemap.
+	 * @return void
 	 */
-	private function should_inject_into_core_sitemap(): bool {
-		$source = (string) $this->settings->get( 'seo_sitemap_source', 'auto' );
-
-		if ( $source === 'core' ) {
-			$decision = true;
-		} elseif ( $source === 'plugin' ) {
-			$decision = false;
-		} else {
-			// auto: skip core when a known SEO plugin is active.
-			$seo_plugin    = (string) $this->settings->get( 'seo_plugin', 'none' );
-			$plugin_active = (
-				$seo_plugin === 'yoast'
-				|| $seo_plugin === 'rankmath'
-				|| $seo_plugin === 'aioseo'
-				|| defined( 'WPSEO_VERSION' )
-				|| class_exists( 'RankMath' )
-				|| defined( 'AIOSEO_FILE' )
-			);
-			$decision = ! $plugin_active;
+	public function swap_renderer_on_sitemap_request(): void {
+		if ( null !== $this->sitemaps && get_query_var( 'sitemap' ) ) {
+			$this->swap_renderer( $this->sitemaps );
 		}
-
-		/**
-		 * Filter the decision to inject alternates into WP core sitemaps.
-		 *
-		 * @hook perflocale/sitemap/inject_into_core
-		 * @param bool $decision True = inject xhtml:link into WP core sitemap entries.
-		 */
-		return (bool) apply_filters( 'perflocale/sitemap/inject_into_core', $decision );
 	}
 
 	/**

@@ -1554,7 +1554,7 @@ final class SiteHealth {
 	}
 
 	/**
-	 * Multisite: a network-supplied LibreTranslate or agency key held back from this site's unconfirmed URL (MtAddressMark).
+	 * Multisite: a network-supplied LibreTranslate, agency or Microsoft key held back from this site's unconfirmed address (MtAddressMark).
 	 *
 	 * @return array<string, mixed>
 	 */
@@ -1580,7 +1580,11 @@ final class SiteHealth {
 			__( 'Machine translation with %s is stopped on this site', 'perflocale' ),
 			$name
 		);
-		$desc = sprintf(
+		$desc = '' === $constant ? sprintf(
+			/* translators: %1$s: provider name */
+			__( 'The network supplies the %1$s API key, but a network admin has not confirmed the %1$s endpoint saved on this site, so nothing is sent to it. This happens when a site admin changes the endpoint, and on every site at once when the AUTH_KEY or AUTH_SALT security keys in wp-config.php change. To fix it, a network admin opens Settings → Integrations → Machine Translation on this site and saves.', 'perflocale' ),
+			$name
+		) : sprintf(
 			/* translators: 1: provider name, 2: constant name */
 			__( 'The network supplies the %1$s API key, but a network admin has not confirmed the %1$s URL saved on this site, so nothing is sent to it. This happens when a site admin changes the URL, and on every site at once when the AUTH_KEY or AUTH_SALT security keys in wp-config.php change. To fix it, a network admin opens Settings → Integrations → Machine Translation on this site and saves, or the network defines %2$s.', 'perflocale' ),
 			$name,
@@ -2931,6 +2935,19 @@ final class SiteHealth {
 
 		$host = self::MT_PROVIDER_HOSTS[ $provider ] ?? '';
 
+		// The host the send uses: the Endpoint setting and its filter decide it.
+		if ( 'microsoft' === $provider ) {
+			$host = $settings instanceof \PerfLocale\Settings ? \PerfLocale\MachineTranslation\MicrosoftEndpoint::host( $settings ) : '';
+
+			if ( '' === $host ) {
+				return $this->critical(
+					'perflocale_mt_reachability',
+					__( 'The Microsoft Translator endpoint is refused', 'perflocale' ),
+					esc_html__( 'The Microsoft Translator Endpoint setting (or the perflocale/mt/microsoft/endpoint filter) is not a Microsoft Translator address, so every translation request stops before it is sent. Leave the setting empty, or enter the endpoint of your Azure resource.', 'perflocale' )
+				);
+			}
+		}
+
 		if ( $host === '' ) {
 			return $this->pass(
 				'perflocale_mt_reachability',
@@ -3046,54 +3063,35 @@ final class SiteHealth {
 	}
 
 	/**
-	 * The object cache setting against the backend: on without a backend is per-request only; a backend with the
-	 * setting off leaves no persistent caching at all (L2 and L3 both out).
+	 * PerfLocale's object caching against the backend: no backend is per-request only; a backend with the
+	 * perflocale/cache/use_object_cache filter returning false turns off CacheManager's L2 and its L3 fallback.
 	 *
 	 * @return array<string, mixed>
 	 */
 	public function test_object_cache(): array {
+		if ( ! wp_using_ext_object_cache() ) {
+			return $this->recommended(
+				'perflocale_object_cache',
+				__( 'No persistent object cache is active', 'perflocale' ),
+				__( 'WordPress is using its default per-request cache, so PerfLocale keeps its cached lookups in the database. A persistent object cache such as Redis or Memcached (an object-cache.php drop-in) makes them faster.', 'perflocale' )
+			);
+		}
+
 		$plugin = Plugin::get_instance();
 
-		if ( ! $plugin->has( 'settings' ) ) {
-			return $this->pass(
+		// With a drop-in, CacheManager writes no transient fallback: the filter off leaves its lookups per request.
+		if ( $plugin->has( 'cache' ) && ! $plugin->cache()->l2_enabled() ) {
+			return $this->recommended(
 				'perflocale_object_cache',
-				__( 'Object cache check skipped', 'perflocale' ),
-				__( 'Settings service not available.', 'perflocale' )
+				__( 'PerfLocale\'s object cache use is turned off', 'perflocale' ),
+				__( 'This site has a persistent object cache (Redis, Memcached or similar), but code on the site returns false from the perflocale/cache/use_object_cache filter. PerfLocale then keeps most of its cached lookups for one request only, so most language, translation and slug lookups run again on each request. Remove that filter unless you are checking whether the object cache serves outdated pages.', 'perflocale' )
 			);
 		}
 
-		$enabled = (bool) $plugin->get( 'settings' )->get( 'cache_object_enabled', true );
-
-		if ( ! $enabled ) {
-			// With a drop-in, CacheManager writes no L3 transient fallback (transients live in the backend's shared group):
-			// setting off plus a backend means no persistent caching at all. Reported, not green.
-			if ( wp_using_ext_object_cache() ) {
-				return $this->recommended(
-					'perflocale_object_cache',
-					__( 'PerfLocale is caching nothing between requests', 'perflocale' ),
-					__( 'This site has a persistent object cache (Redis, Memcached, or equivalent), but PerfLocale\'s "Object Cache" setting is unchecked. With a drop-in installed PerfLocale skips its database transient fallback entirely, so this setting is its only persistent layer - unchecking it leaves no persistent caching at all, and every language, translation and slug lookup is recomputed on each request. Re-enable it under Settings → Performance → Object Cache unless you are deliberately isolating PerfLocale from a misbehaving cache backend.', 'perflocale' )
-				);
-			}
-
-			return $this->pass(
-				'perflocale_object_cache',
-				__( 'PerfLocale object cache is disabled in settings', 'perflocale' ),
-				__( 'Object cache look-ups are skipped by configuration - no backend-compatibility warning applies. This site has no persistent object cache, so PerfLocale still caches to transients in the database.', 'perflocale' )
-			);
-		}
-
-		if ( wp_using_ext_object_cache() ) {
-			return $this->pass(
-				'perflocale_object_cache',
-				__( 'External object cache detected', 'perflocale' ),
-				__( 'PerfLocale\'s cached lookups are backed by a persistent object cache (Redis, Memcached, or equivalent).', 'perflocale' )
-			);
-		}
-
-		return $this->recommended(
+		return $this->pass(
 			'perflocale_object_cache',
-			__( 'Object cache is enabled in settings but no persistent backend is active', 'perflocale' ),
-			__( 'PerfLocale is set to use the object cache, but WordPress is using its default per-request cache. Install a persistent object cache such as Redis or Memcached (an object-cache.php drop-in), or turn off the setting under Settings > Performance.', 'perflocale' )
+			__( 'External object cache detected', 'perflocale' ),
+			__( 'PerfLocale\'s cached lookups are backed by a persistent object cache (Redis, Memcached, or equivalent).', 'perflocale' )
 		);
 	}
 
@@ -3659,13 +3657,13 @@ final class SiteHealth {
 		if ( $settings->mt_enabled() ) {
 			$budget     = \PerfLocale\MachineTranslation\MtBudget::of( Plugin::get_instance()->settings() );
 			$limit      = $budget->limit;
-			$usage      = (int) $budget->used();
+			$usage      = $budget->used();
 			$limit_text = $limit === 0 ? __( 'unlimited', 'perflocale' ) : number_format_i18n( $limit );
 
 			$fields['mt_usage']        = [
 				'label' => __( 'MT usage this month', 'perflocale' ),
 				/* translators: 1: used characters, 2: limit */
-				'value' => sprintf( __( '%1$s / %2$s characters', 'perflocale' ), number_format_i18n( $usage ), $limit_text ),
+				'value' => sprintf( __( '%1$s / %2$s characters', 'perflocale' ), null === $usage ? __( 'not available', 'perflocale' ) : number_format_i18n( $usage ), $limit_text ),
 			];
 			$fields['mt_auto_publish'] = [
 				'label' => __( 'Auto-translate on publish', 'perflocale' ),
@@ -3686,10 +3684,6 @@ final class SiteHealth {
 		$fields['seo_sitemap']   = [
 			'label' => __( 'Sitemap integration', 'perflocale' ),
 			'value' => (bool) $settings->get( 'seo_sitemap_enabled', true ) ? __( 'Enabled', 'perflocale' ) : __( 'Disabled', 'perflocale' ),
-		];
-		$fields['seo_plugin']    = [
-			'label' => __( 'SEO plugin preference', 'perflocale' ),
-			'value' => (string) $settings->get( 'seo_plugin', 'none' ),
 		];
 
 		// Integrations.
@@ -3810,14 +3804,6 @@ final class SiteHealth {
 		$fields['string_mode']      = [
 			'label' => __( 'String translation mode', 'perflocale' ),
 			'value' => (string) $settings->get( 'string_translation_mode', 'files' ),
-		];
-		$fields['cache_object']     = [
-			'label' => __( 'Object cache enabled in settings', 'perflocale' ),
-			'value' => (bool) $settings->get( 'cache_object_enabled', true ) ? __( 'Yes', 'perflocale' ) : __( 'No', 'perflocale' ),
-		];
-		$fields['cache_preload']    = [
-			'label' => __( 'Preload translated slugs', 'perflocale' ),
-			'value' => (bool) $settings->get( 'cache_preload_slugs', true ) ? __( 'Yes', 'perflocale' ) : __( 'No', 'perflocale' ),
 		];
 		$fields['wp_cron_disabled'] = [
 			'label' => __( 'WP-Cron disabled', 'perflocale' ),

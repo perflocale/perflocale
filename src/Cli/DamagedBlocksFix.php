@@ -78,8 +78,14 @@ final class DamagedBlocksFix {
 		}
 
 		$chars = ( new CostEstimator( $settings ) )->chars_by_post( array_values( array_unique( array_column( $plan, 'source_id' ) ) ) );
-		$todo  = array_values( array_filter( $plan, static fn ( array $p ): bool => self::FIX === $p['plan'] ) );
-		$sent  = 0;
+
+		if ( null === $chars ) {
+			\WP_CLI::error( 'The size of the listed sources could not be read, so nothing was changed. Try again.' );
+			return;
+		}
+
+		$todo = array_values( array_filter( $plan, static fn ( array $p ): bool => self::FIX === $p['plan'] ) );
+		$sent = 0;
 
 		foreach ( $plan as $p ) {
 			\WP_CLI::log( sprintf( 'Translation %d (%s) of post %d, %s: %s', $p['post_id'], $p['language'], $p['source_id'], $p['issue'], self::plan_text( $p['plan'], $p['edited'] ) ) );

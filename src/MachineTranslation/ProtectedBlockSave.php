@@ -14,6 +14,8 @@ use PerfLocale\Translation\BlockSkipFilter;
 use PerfLocale\Translation\ProtectedUnits;
 use PerfLocale\Translation\SaveScope;
 use PerfLocale\Translation\SourceBoundWrite;
+use PerfLocale\Translation\SourceTrust;
+use PerfLocale\Translation\SourceVerdict;
 
 if ( ! defined( 'ABSPATH' ) ) {
 	exit;
@@ -59,6 +61,13 @@ final class ProtectedBlockSave {
 	 * @var int
 	 */
 	private int $target_id;
+
+	/**
+	 * Verdict on the source's writers: units only when it keeps their bytes, writes bound to them.
+	 *
+	 * @var SourceVerdict
+	 */
+	private SourceVerdict $verdict;
 
 	/**
 	 * Blog the save runs in.
@@ -164,29 +173,6 @@ final class ProtectedBlockSave {
 	 * @var array<int, array{0: SourceBoundWrite, 1: int}>
 	 */
 	private static array $pending = [];
-
-	/**
-	 * Source id => [ author, last editor ] its kept bytes stay bound to (bind_writers()).
-	 *
-	 * @var array<int, array{int, int}>
-	 */
-	private static array $writers = [];
-
-	/**
-	 * Keep a source's blocks on save only while its author and last editor are still these (SourceTrust::writers());
-	 * null clears. For a caller whose check relied on the writers' trust (XLIFF import).
-	 *
-	 * @param int                $source_id Source post.
-	 * @param array{int, int}|null $writers Author and last editor (0: none), or null.
-	 * @return void
-	 */
-	public static function bind_writers( int $source_id, ?array $writers ): void {
-		if ( null === $writers ) {
-			unset( self::$writers[ $source_id ] );
-		} else {
-			self::$writers[ $source_id ] = $writers;
-		}
-	}
 
 	/**
 	 * Whether a save keeps the markup of its "Do not translate" blocks.
@@ -304,7 +290,10 @@ final class ProtectedBlockSave {
 			return $data;
 		}
 
-		$units             = ProtectedUnits::of_source( $source[1] );
+		// The kept bytes' writers decide, whoever saves (core filters for the saver only).
+		require_once __DIR__ . '/../Translation/SourceTrust.php';
+		$verdict           = SourceTrust::verdict( $source[0] );
+		$units             = ProtectedUnits::of_source( $source[1], $verdict );
 		[ $content, $map ] = ProtectedUnits::swap( wp_unslash( $raw ), $units, static fn(): string => self::token() );
 
 		if ( [] === $map ) {
@@ -321,7 +310,8 @@ final class ProtectedBlockSave {
 				$revision ? 0 : $post_id,
 				self::encode_like_core( $restored[0] ),
 				wp_unslash( $saved ),
-				( $source[0] === $post_id ? SourceBoundWrite::source_holds( $post_id, 'post_content', $source[1], $source[3] ) : SourceBoundWrite::source_holds( $source[0], 'post_content', $source[1], $source[3], $post_id, true ) . ( isset( self::$writers[ $source[0] ] ) ? ' AND ' . SourceBoundWrite::writers_hold( $source[0], ...self::$writers[ $source[0] ] ) : '' ) ),
+				$source[0] === $post_id ? SourceBoundWrite::source_holds( $post_id, 'post_content', $source[1], $source[3] ) : SourceBoundWrite::source_holds( $source[0], 'post_content', $source[1], $source[3], $post_id, true ),
+				$verdict,
 				$revision ? 0 : $post_id
 			);
 			$write->arm();
@@ -613,12 +603,14 @@ final class ProtectedBlockSave {
 	 * @param array<string, array{bytes: string, chain: string, context: string}> $map       Placeholder => unit.
 	 * @param int                                                                 $source_id Source post id.
 	 * @param int                                                                 $target_id Translation post id.
+	 * @param SourceVerdict                                                       $verdict   Verdict on the source's writers.
 	 */
-	private function __construct( string $content, array $map, int $source_id, int $target_id ) {
+	private function __construct( string $content, array $map, int $source_id, int $target_id, SourceVerdict $verdict ) {
 		$this->content   = $content;
 		$this->map       = $map;
 		$this->source_id = $source_id;
 		$this->target_id = $target_id;
+		$this->verdict   = $verdict;
 	}
 
 	/**
@@ -626,20 +618,21 @@ final class ProtectedBlockSave {
 	 *
 	 * Only blocks ProtectedUnits lets keep their markup; any other block goes through the save's filters as it is.
 	 *
-	 * @param string $content        Content as it would be saved.
-	 * @param string $source_content Source content the run read.
-	 * @param int    $source_id      Source post the run read.
-	 * @param int    $target_id      Translation post the content is saved to.
+	 * @param string        $content        Content as it would be saved.
+	 * @param string        $source_content Source content the run read.
+	 * @param int           $source_id      Source post the run read.
+	 * @param int           $target_id      Translation post the content is saved to.
+	 * @param SourceVerdict $verdict        Verdict on the source's writers.
 	 * @return self|null Null when no protected block is in the content.
 	 */
-	public static function prepare( string $content, string $source_content, int $source_id, int $target_id ): ?self {
+	public static function prepare( string $content, string $source_content, int $source_id, int $target_id, SourceVerdict $verdict ): ?self {
 		if ( '' === $content || '' === $source_content || $source_id <= 0 || $target_id <= 0 || ! self::keep_markup( 'mt', $target_id, $source_id ) ) {
 			return null;
 		}
 
-		[ $content, $map ] = ProtectedUnits::swap( $content, ProtectedUnits::of_source( $source_content ), static fn(): string => self::token() );
+		[ $content, $map ] = ProtectedUnits::swap( $content, ProtectedUnits::of_source( $source_content, $verdict ), static fn(): string => self::token() );
 
-		return [] === $map ? null : new self( $content, $map, $source_id, $target_id );
+		return [] === $map ? null : new self( $content, $map, $source_id, $target_id, $verdict );
 	}
 
 	/**
@@ -775,7 +768,8 @@ final class ProtectedBlockSave {
 				0,
 				self::encode_like_core( $restored ),
 				is_string( $data['post_content'] ?? null ) ? wp_unslash( $data['post_content'] ) : '',
-				SourceBoundWrite::source_holds( $this->source_id, 'post_content', (string) $this->last_verified, $this->last_status, $this->target_id )
+				SourceBoundWrite::source_holds( $this->source_id, 'post_content', (string) $this->last_verified, $this->last_status, $this->target_id ),
+				$this->verdict
 			);
 			$write->arm();
 
@@ -831,7 +825,8 @@ final class ProtectedBlockSave {
 			$this->target_id,
 			$kept,
 			null,
-			SourceBoundWrite::source_holds( $this->source_id, 'post_content', (string) $this->last_verified, $this->last_status, $this->target_id )
+			SourceBoundWrite::source_holds( $this->source_id, 'post_content', (string) $this->last_verified, $this->last_status, $this->target_id ),
+			$this->verdict
 		);
 		$write->arm();
 
@@ -925,7 +920,7 @@ final class ProtectedBlockSave {
 		$stored = $source[0];
 
 		$available = [];
-		$units     = ProtectedUnits::of_source( $stored );
+		$units     = ProtectedUnits::of_source( $stored, $this->verdict );
 
 		foreach ( $units as $unit ) {
 			$key               = ProtectedUnits::key( $unit['chain'], $unit['context'], $unit['bytes'] );

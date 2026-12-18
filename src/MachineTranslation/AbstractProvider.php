@@ -656,7 +656,8 @@ abstract class AbstractProvider implements ProviderInterface {
 
 	/**
 	 * The REST status for a machine translation failure: the provider's refusal of the item as its own 4xx (400, 413,
-	 * 422), a provider wait as 429, a timeout as 504, any other provider failure as 502; 500 for the site's own.
+	 * 422), a provider wait as 429, a timeout as 504, any other provider failure as 502; a send refused on an unread size
+	 * or usage as 503 (busy, try again); 500 for the site's own.
 	 *
 	 * @since 1.0.8
 	 * @param \Throwable $e The failure.
@@ -671,6 +672,7 @@ abstract class AbstractProvider implements ProviderInterface {
 
 		return match ( true ) {
 			! is_int( $code ) || $e instanceof NotSavedException => 500,
+			$e instanceof NotSentException && NotSentException::UNREAD === $code => 503,
 			in_array( $code, [ 400, 413, 422, 429, 504 ], true ) => $code,
 			$code >= 400 && $code < 600 => 502,
 			default => 500,
@@ -1263,6 +1265,13 @@ abstract class AbstractProvider implements ProviderInterface {
 	private int $prepaid = 0;
 
 	/**
+	 * Send attempts admit() counted in this request: MtAdmission::call()'s proof that a built-in's call sent something.
+	 *
+	 * @var int
+	 */
+	private static int $attempts = 0;
+
+	/**
 	 * The counter row the prepayment was admitted on (MtBudget::row()); another row draws nothing from it.
 	 *
 	 * @var string
@@ -1314,6 +1323,26 @@ abstract class AbstractProvider implements ProviderInterface {
 		} finally {
 			self::$send = $was;
 		}
+	}
+
+	/**
+	 * Characters the innermost with_send_cap() still admits; null when no cap is set.
+	 *
+	 * @since 1.0.8.2
+	 * @return int|null
+	 */
+	public static function send_left(): ?int {
+		return self::$send[0] > 0 ? self::$send[1] : null;
+	}
+
+	/**
+	 * Characters sent so far under the innermost with_send_cap(); 0 when no cap is set.
+	 *
+	 * @since 1.0.8.2
+	 * @return int
+	 */
+	public static function send_used(): int {
+		return self::$send[0] - self::$send[1];
 	}
 
 	/**
@@ -1407,6 +1436,17 @@ abstract class AbstractProvider implements ProviderInterface {
 		}
 
 		$this->prepaid -= $draw;
+		++self::$attempts;
+	}
+
+	/**
+	 * Send attempts admit() counted in this request so far.
+	 *
+	 * @since 1.0.8.2
+	 * @return int
+	 */
+	public static function attempts(): int {
+		return self::$attempts;
 	}
 
 	/**
@@ -1535,7 +1575,7 @@ abstract class AbstractProvider implements ProviderInterface {
 	 */
 	public static function refuse_unread( MtBudget $budget ): void {
 		if ( $budget->unread ) {
-			throw new NotSentException( $budget->network ? esc_html__( 'The network limit could not be read; nothing was sent. Try again.', 'perflocale' ) : esc_html__( 'The monthly character limit could not be read; nothing was sent. Try again.', 'perflocale' ) );
+			NotSentException::refuse_unread( $budget );
 		}
 	}
 

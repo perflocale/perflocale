@@ -125,7 +125,7 @@ final class Bootstrap {
 		// Cache manager: needed everywhere for the 3-layer cache.
 		$plugin->register(
 			'cache',
-			fn( Plugin $p ) => new Cache\CacheManager( $p->get( 'settings' ) ),
+			fn() => new Cache\CacheManager(),
 			true
 		);
 
@@ -601,13 +601,12 @@ final class Bootstrap {
 				'plugins_loaded',
 				static function (): void {
 					// Multisite: an event under a switched blog must reach that blog's subscribers, so
-					// fire_webhook() checks per blog.
-					if ( is_multisite() || get_option( 'perflocale_webhooks' ) ) {
+					// fire_webhook() checks per blog. A list outside alloptions that read empty is checked past the caches.
+					$listed = is_multisite() || get_option( 'perflocale_webhooks' );
+
+					if ( $listed || ! isset( wp_load_alloptions()['perflocale_webhooks'] ) ) {
 						require_once __DIR__ . '/Webhook/Events.php';
-						Webhook\Events::register();
-					} elseif ( ! isset( wp_load_alloptions()['perflocale_webhooks'] ) ) {
-						// An empty list outside alloptions is a query per request: autoload it.
-						Activator::seed_webhooks_row();
+						$listed ? Webhook\Events::register() : Webhook\Events::register_unlisted();
 					}
 				},
 				20
@@ -734,25 +733,6 @@ final class Bootstrap {
 			add_filter( 'pre_get_ready_cron_jobs', [ BootstrapRare::class, 'bind_jobs_in_page_cron' ] );
 		}
 		self::register_workers( self::LATE_WORKERS );
-
-		// Pre-dispatch MT budget gate: veto a bulk MT dispatch whose estimate (skip-existing aware,
-		// via CostEstimator) exceeds the monthly cap, before any provider spend. Opt-out setting.
-		add_filter(
-			'perflocale/jobs/should_dispatch',
-			[ BootstrapMaintenance::class, 'mt_budget_gate' ],
-			10,
-			3
-		);
-
-		// A bulk MT dispatch counts as one request of the user to the hourly limiter. Priority
-		// 1000: after the budget gate and other vetoes, so a refused dispatch is not counted. A
-		// site-wide chain's next chunk (after_id > 0) was already counted.
-		add_filter(
-			'perflocale/jobs/should_dispatch',
-			[ BootstrapMaintenance::class, 'mt_rate_gate' ],
-			1000,
-			3
-		);
 
 		// Addon registry - discovers and boots addons after all plugins load.
 		$plugin->register(

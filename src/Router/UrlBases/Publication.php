@@ -1223,19 +1223,10 @@ final class Publication {
 						break;
 					case 'yoast':
 						self::yoast_reset();
-						self::call( [ 'WPSEO_Sitemaps_Cache', 'clear' ] );
+						self::flush_sitemaps( $id );
 						break;
-					case 'rankmath':
-						self::call( [ 'RankMath\\Sitemap\\Cache', 'invalidate_storage' ] );
-						break;
-					case 'aioseo':
-						$aioseo  = self::fn( 'aioseo' );
-						$sitemap = is_object( $aioseo ) && property_exists( $aioseo, 'sitemap' ) ? $aioseo->sitemap : null;
-						self::call( [ $sitemap, 'scheduleRegeneration' ] );
-						break;
-					case 'tsf':
-						self::call( [ 'The_SEO_Framework\\Sitemap\\Cache', 'clear_sitemap_caches' ] );
-						break;
+					default:
+						self::flush_sitemaps( $id );
 				}
 			} catch ( \Throwable $e ) {
 				$failed[] = $id;
@@ -1243,6 +1234,46 @@ final class Publication {
 		}
 
 		return $failed;
+	}
+
+	/**
+	 * Drop the active SEO plugins' stored sitemaps (CacheInvalidator, after seo_sitemap_enabled changed).
+	 *
+	 * @return void
+	 */
+	public static function flush_seo_sitemaps(): void {
+		foreach ( self::adapters() as $id ) {
+			try {
+				self::flush_sitemaps( $id );
+			} catch ( \Throwable $e ) {
+				continue; // A throwing plugin must not fail the settings save or skip the others.
+			}
+		}
+	}
+
+	/**
+	 * One SEO plugin's stored sitemaps (see retire() for the confirmed APIs); PerfLocale's own entries go elsewhere.
+	 *
+	 * @param string $id Adapter id from adapters().
+	 * @return void
+	 */
+	private static function flush_sitemaps( string $id ): void {
+		switch ( $id ) {
+			case 'yoast':
+				self::call( [ 'WPSEO_Sitemaps_Cache', 'clear' ] );
+				break;
+			case 'rankmath':
+				self::call( [ 'RankMath\\Sitemap\\Cache', 'invalidate_storage' ] );
+				break;
+			case 'aioseo':
+				$aioseo  = self::fn( 'aioseo' );
+				$sitemap = is_object( $aioseo ) && property_exists( $aioseo, 'sitemap' ) ? $aioseo->sitemap : null;
+				self::call( [ $sitemap, 'scheduleRegeneration' ] );
+				break;
+			case 'tsf':
+				self::call( [ 'The_SEO_Framework\\Sitemap\\Cache', 'clear_sitemap_caches' ] );
+				break;
+		}
 	}
 
 	/**

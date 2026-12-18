@@ -96,7 +96,7 @@ final class XliffController extends RestController {
 	}
 
 	/**
-	 * Permission gate for `/xliff/export`: the import/export cap, then `edit_post` on every requested post.
+	 * Permission gate for `/xliff/export`: the import/export cap, then `edit_post` and `read_post` on every requested post.
 	 *
 	 * @param \WP_REST_Request $request
 	 * @return bool|\WP_Error
@@ -132,7 +132,7 @@ final class XliffController extends RestController {
 			}
 
 			foreach ( $chunk as $pid ) {
-				if ( $pid > 0 && ! \PerfLocale\Util\ObjectPermission::edit_narrowed( $pid ) ) {
+				if ( $pid > 0 && ! self::may_export( $pid ) ) {
 					return new \WP_Error(
 						'rest_forbidden',
 						__( 'You do not have permission to export one or more of the specified posts.', 'perflocale' ),
@@ -168,9 +168,9 @@ final class XliffController extends RestController {
 			return $too_many;
 		}
 
-		// Verify the user can edit each post before exporting its content.
+		// Verify the user can edit and read each post before exporting its content.
 		foreach ( $post_ids as $pid ) {
-			if ( ! \PerfLocale\Util\ObjectPermission::edit_narrowed( $pid ) ) {
+			if ( ! self::may_export( $pid ) ) {
 				return $this->error( 'rest_forbidden', __( 'You do not have permission to export one or more of the specified posts.', 'perflocale' ), 403 );
 			}
 		}
@@ -205,6 +205,16 @@ final class XliffController extends RestController {
 		}
 
 		return $this->success( $data );
+	}
+
+	/**
+	 * Whether the current user may export a post's text: edit and read it, as core's REST reader checks read_post.
+	 *
+	 * @param int $post_id Post ID.
+	 * @return bool
+	 */
+	private static function may_export( int $post_id ): bool {
+		return \PerfLocale\Util\ObjectPermission::edit_narrowed( $post_id ) && \PerfLocale\Util\ObjectPermission::read_narrowed( $post_id );
 	}
 
 	/**
@@ -255,8 +265,8 @@ final class XliffController extends RestController {
 		}
 
 		try {
-			( new XliffImporter() )->load( $xliff_content );
-			$file = XliffImportJob::stage( $xliff_content );
+			[ , $target ] = ( new XliffImporter() )->load( $xliff_content );
+			$file         = XliffImportJob::stage( $xliff_content );
 		} catch ( \PerfLocale\Xliff\XliffFormatException $e ) {
 			// A document that can never parse is the client's error (400, or 413 over a size or unit limit), not a 500.
 			return $this->error( 'invalid_xliff', $e->getMessage(), 413 === $e->getCode() ? 413 : 400 );
@@ -277,7 +287,13 @@ final class XliffController extends RestController {
 			return self::paced( new \WP_Error( 'import_failed', $e->getMessage(), $data ) );
 		}
 
-		$queued = Dispatcher::enqueue( new XliffImportJob(), [ 'file' => $file ] );
+		$queued = Dispatcher::enqueue(
+			new XliffImportJob(),
+			[
+				'file'   => $file,
+				'target' => $target,
+			]
+		);
 		$job_id = is_string( $queued['job_id'] ?? null ) ? $queued['job_id'] : '';
 
 		if ( 'async' !== $queued['mode'] || '' === $job_id ) {

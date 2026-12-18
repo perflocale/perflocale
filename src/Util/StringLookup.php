@@ -83,7 +83,15 @@ final class StringLookup {
 			$string = ( new StringRepository( $cache ) )->find_by_hash( $domain, $context, $text );
 			$sid    = self::int( $string->id ?? 0 );
 
-			self::$memo[ $key ] = $sid > 0 ? ( new StringTranslationRepository( $cache ) )->get( $sid, $id ) : '';
+			$value = $sid > 0 ? ( new StringTranslationRepository( $cache ) )->get( $sid, $id ) : '';
+
+			// A value the caller's sprintf() would throw on reads as none: the source is used (L-8970).
+			if ( str_contains( $value, '%' ) ) {
+				require_once dirname( __DIR__ ) . '/Strings/Placeholders.php';
+				$value = \PerfLocale\Strings\Placeholders::unsafe( $text, [ $value ] ) ? '' : $value;
+			}
+
+			self::$memo[ $key ] = $value;
 		}
 
 		$slug = $language->slug ?? '';

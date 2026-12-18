@@ -356,6 +356,8 @@ final class PerfLocaleWooCommerce implements \PerfLocale\Addon\AddonInterface {
 		// Product MT also translates variation descriptions and local attribute options.
 		if ( $settings->mt_enabled() ) {
 			add_action( 'perflocale/machine_translation/after', [ $this, 'translate_variation_texts' ], 10, 6 );
+			// Estimates and a run's character limit count those texts too.
+			add_action( 'perflocale/mt/estimate_extra_chars', [ $this, 'estimate_extra_chars' ], 10, 2 );
 		}
 
 		// Register WC non-gettext strings (attribute labels, email texts) on "Scan for Strings".
@@ -2012,8 +2014,9 @@ final class PerfLocaleWooCommerce implements \PerfLocale\Addon\AddonInterface {
 		$should_include = count( $attributes ) < 3;
 
 		if ( $should_include && count( $attributes ) > 1 ) {
-			foreach ( $attributes as $attr_name => $attr_val ) {
-				if ( str_contains( $attr_name, '-' ) ) {
+			foreach ( array_keys( (array) $attributes ) as $attr_name ) {
+				// A digits-only local attribute name ("2026") is an int key.
+				if ( str_contains( (string) $attr_name, '-' ) ) {
 					$should_include = false;
 					break;
 				}
@@ -2485,5 +2488,18 @@ final class PerfLocaleWooCommerce implements \PerfLocale\Addon\AddonInterface {
 	 */
 	public function translate_variation_texts( $source_id = 0, $provider_id = '', $result = [], $target_slug = '', $source_slug = '', $source_post = null ): void {
 		$this->products()->translate_variation_texts( $source_id, $provider_id, $result, $target_slug, $source_slug, $source_post );
+	}
+
+	/**
+	 * Count the characters translate_variation_texts() can send with a page's products (`perflocale/mt/estimate_extra_chars`).
+	 *
+	 * @param array<int, string>|mixed $types Post type by source post ID.
+	 * @param callable|mixed           $add   add( int $post_id, ?int $chars ).
+	 * @return void
+	 */
+	public function estimate_extra_chars( $types = [], $add = null ): void {
+		if ( is_array( $types ) && in_array( 'product', $types, true ) ) {
+			$this->products()->estimate_extra_chars( $types, $add );
+		}
 	}
 }

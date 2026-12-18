@@ -55,7 +55,7 @@ final class Settings {
 		'translatable_post_types'        => [ 'post', 'page' ],
 		'translatable_taxonomies'        => [ 'category', 'post_tag' ],
 		'translatable_meta_keys'         => [],
-		'default_translation_status'     => 'empty',
+		'default_translation_status'     => 'draft',
 		'auto_create_stubs'              => false,
 
 		// Abilities API: capability-gated reads on; writes off because translate-post spends MT budget.
@@ -81,6 +81,7 @@ final class Settings {
 		'mt_google_api_key'              => '',
 		'mt_microsoft_api_key'           => '',
 		'mt_microsoft_region'            => 'global',
+		'mt_microsoft_endpoint'          => '',
 		'mt_libre_url'                   => '',
 		'mt_libre_api_key'               => '',
 		'mt_agency_url'                  => '',
@@ -122,9 +123,6 @@ final class Settings {
 		// True lists every active language in hreflang, assuming each renders 200 via a fallback.
 		'seo_hreflang_include_fallbacks' => false,
 		'seo_sitemap_enabled'            => true,
-		// Sitemap tree for alternates: auto (SEO plugin's if detected, else core), core or plugin.
-		'seo_sitemap_source'             => 'auto',
-		'seo_plugin'                     => 'none',
 		'seo_og_locale'                  => true,
 
 		// Language Switcher.
@@ -162,8 +160,6 @@ final class Settings {
 		'delete_data_on_uninstall'       => false,
 
 		// Performance.
-		'cache_object_enabled'           => true,
-		'cache_preload_slugs'            => true,
 		'string_translation_mode'        => 'files',
 
 		// Background processing: see docs-ai/11-code-rationale.md, "Settings: background processing keys".
@@ -244,16 +240,17 @@ final class Settings {
 	private ?array $override_sources = null;
 
 	/**
-	 * Load settings from the database (once per request).
+	 * Load settings once from the database or from the locked row.
 	 *
+	 * @param array<string, mixed>|null $stored Settings from the locked read.
 	 * @return array<string, mixed>
 	 */
-	private function load(): array {
+	private function load( ?array $stored = null ): array {
 		if ( $this->settings !== null ) {
 			return $this->settings;
 		}
 
-		$stored = get_option( self::OPTION_KEY, [] );
+		$stored ??= get_option( self::OPTION_KEY, [] );
 
 		if ( ! is_array( $stored ) ) {
 			$stored = [];
@@ -547,7 +544,7 @@ final class Settings {
 	private function writer(): Util\SettingsWriter {
 		return new Util\SettingsWriter(
 			$this,
-			fn(): array => $this->load(),
+			fn( array $stored ): array => $this->load( $stored ),
 			function ( array $merged ): void {
 				$this->settings = $merged;
 			}

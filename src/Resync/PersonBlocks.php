@@ -595,15 +595,20 @@ final class PersonBlocks {
 	}
 
 	/**
-	 * Whether an output block keeps a person's text: it has no units and stands for a person's block, or one of its source
-	 * block's units reused or near-matched a person's text.
+	 * Whether an output block keeps a person's text: it carried T-only text from a person's block, it has no units and
+	 * stands for a person's block, or one of its source block's units reused or near-matched a person's text.
 	 *
-	 * @param string $origin The output block's source block path key.
+	 * @param string         $origin  The output block's source block path key.
+	 * @param BlockNode|null $carried The translation block it carried T-only text from; null when none.
 	 * @return bool
 	 */
-	public function keeps( string $origin ): bool {
+	public function keeps( string $origin, ?BlockNode $carried = null ): bool {
 		if ( $this->none() ) {
 			return false;
+		}
+
+		if ( null !== $carried && $this->has( $carried ) ) {
+			return true;
 		}
 
 		$n = $this->source_block( $origin );

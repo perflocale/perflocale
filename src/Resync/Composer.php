@@ -130,6 +130,13 @@ final class Composer {
 	private array $origins = [];
 
 	/**
+	 * The translation block each source block carried T-only text from, by source path key.
+	 *
+	 * @var array<string, BlockNode>
+	 */
+	private array $carried = [];
+
+	/**
 	 * Depth of the blocks being emitted.
 	 *
 	 * @var int
@@ -220,7 +227,7 @@ final class Composer {
 
 		$run->unplaced();
 
-		return new Composition( $content, $run->flags, $run->blocks, $run->units, $run->origins, $run->counts );
+		return new Composition( $content, $run->flags, $run->blocks, $run->units, $run->origins, $run->counts, $run->carried );
 	}
 
 	/**
@@ -1229,6 +1236,12 @@ final class Composer {
 					if ( $conflict ) {
 						$edits = [];
 						$this->flag( $n, self::FLAG_EXCEPTIONS );
+					} elseif ( $this->drops_own_text( $n, $t, $edits ) ) {
+						$this->flag( $n, self::FLAG_EXCEPTIONS );
+					}
+
+					if ( ( $edits['carry_json'] ?? [] ) !== [] || ( $edits['carry_range'] ?? [] ) !== [] ) {
+						$this->carried[ Segmentation::path_key( $n ) ] = $t;
 					}
 				}
 
@@ -1453,12 +1466,13 @@ final class Composer {
 	 * Emit a block from a carrier: its opener (JSON re-encoded when a leaf changed), its shell chunks with slots filled
 	 * and merged values applied, its children composed in the source's order, and its closer.
 	 *
-	 * @param BlockNode                                                                    $c     Carrier: the source block or its translation block.
-	 * @param BlockNode                                                                    $n     Source block.
-	 * @param BlockNode|null                                                               $b     Base partner.
-	 * @param BlockNode|null                                                               $t     Translation block.
-	 * @param array{json?: list<array{list<int|string>, mixed, bool}>, attrs?: list<Edit>} $edits Merged values, on the source's bytes: a JSON leaf's path, value and whether it is removed.
+	 * @param BlockNode            $c     Carrier: the source block or its translation block.
+	 * @param BlockNode            $n     Source block.
+	 * @param BlockNode|null       $b     Base partner.
+	 * @param BlockNode|null       $t     Translation block.
+	 * @param array<string, mixed> $edits Merged values, on the source's bytes: a JSON leaf's path, value and whether it is removed; carried T units ({@see self::three_way()}).
 	 * @return string
+	 * @phpstan-param array{json?: list<array{list<int|string>, mixed, bool}>, attrs?: list<Edit>, carry_json?: list<array{Unit, string, Unit|null}>, carry_range?: list<array{Unit, string, int}>} $edits
 	 */
 	private function emit( BlockNode $c, BlockNode $n, ?BlockNode $b, ?BlockNode $t, array $edits ): string {
 		$side  = $c === $n ? self::SIDE_N : self::SIDE_T;
@@ -1469,6 +1483,16 @@ final class Composer {
 		$json_slots  = [];
 		$range_edits = [];
 		$plan        = [];
+		$after       = [];
+
+		// Carried T-only units ({@see self::three_way()}) take their place in the plan as the segmenter reads them back.
+		foreach ( $edits['carry_json'] ?? [] as [ $unit, $text, $anchor ] ) {
+			if ( $anchor === null ) {
+				$plan[] = [ $unit, $text ];
+			} else {
+				$after[ spl_object_id( $anchor ) ][] = [ $unit, $text ];
+			}
+		}
 
 		foreach ( $slots as [ $slot, $text, $from ] ) {
 			foreach ( $this->slot_edits( $slot, $text, $from ) as $edit ) {
@@ -1478,10 +1502,19 @@ final class Composer {
 			if ( $slot->kind === Unit::KIND_JSON ) {
 				$json_slots[] = [ $slot, $text ];
 				$plan[]       = [ $slot, $text ];
+
+				foreach ( $after[ spl_object_id( $slot ) ] ?? [] as $carried ) {
+					$plan[] = $carried;
+				}
+
 				continue;
 			}
 
 			$plan[] = [ $slot, $this->planned_text( $slot, $text, $from ) ];
+		}
+
+		if ( ( $edits['carry_range'] ?? [] ) !== [] ) {
+			$plan = self::with_carried_ranges( $plan, $edits['carry_range'], $c );
 		}
 
 		foreach ( $edits['attrs'] ?? [] as $edit ) {
@@ -1599,6 +1632,49 @@ final class Composer {
 		}
 
 		return $open . $body . ( $c->close === null ? '' : $tree->slice( $c->close ) );
+	}
+
+	/**
+	 * A plan with carried T-only range units placed by their offset in the carrier, each as a zero-width slot there.
+	 *
+	 * @param list<array{Unit, string}>      $plan    The plan: JSON units first, then range units by offset.
+	 * @param list<array{Unit, string, int}> $carried T unit, the text written, its offset in the carrier.
+	 * @param BlockNode                      $c       Carrier.
+	 * @return list<array{Unit, string}>
+	 */
+	private static function with_carried_ranges( array $plan, array $carried, BlockNode $c ): array {
+		usort( $carried, static fn( array $x, array $y ): int => $x[2] <=> $y[2] );
+
+		$out = [];
+		$k   = 0;
+
+		foreach ( $plan as [ $slot, $text ] ) {
+			while ( isset( $carried[ $k ] ) && $slot->range !== null && $slot->range[0] > $carried[ $k ][2] ) {
+				$out[] = self::carried_slot( $carried[ $k ], $c );
+				++$k;
+			}
+
+			$out[] = [ $slot, $text ];
+		}
+
+		for ( ; isset( $carried[ $k ] ); $k++ ) {
+			$out[] = self::carried_slot( $carried[ $k ], $c );
+		}
+
+		return $out;
+	}
+
+	/**
+	 * A carried range unit as a zero-width slot at its offset in the carrier.
+	 *
+	 * @param array{Unit, string, int} $carried T unit, the text written, its offset.
+	 * @param BlockNode                $c       Carrier.
+	 * @return array{Unit, string}
+	 */
+	private static function carried_slot( array $carried, BlockNode $c ): array {
+		[ $unit, $text, $at ] = $carried;
+
+		return [ new Unit( Unit::KIND_RANGE, $unit->role, $unit->format, $text, $c, [ $at, $at ], $unit->path, '"', null, null ), $text ];
 	}
 
 	/**
@@ -1894,31 +1970,50 @@ final class Composer {
 	/**
 	 * Merge the non-text values of a block onto the source: comment JSON leaves and own-tag attributes, tags matched by
 	 * position. Per value: vN = vB -> vT; vT = vB or vT = vN -> vN; else a conflict; `class` merges per token. A value is
-	 * absent only when its side lacks the path or attribute ({@see self::merge_key()}).
+	 * absent only when its side lacks the path or attribute ({@see self::merge_key()}). Text units are N's slots, except
+	 * one only T holds (translator-added): it merges like a value and is carried into the unit plan.
 	 *
 	 * @param BlockNode $n Source block.
 	 * @param BlockNode $b Base block.
 	 * @param BlockNode $t Translation block.
-	 * @return array{array{json: list<array{list<int|string>, mixed, bool}>, attrs: list<Edit>}, bool} The edits on the source's bytes, and whether a conflict stops them.
+	 * @return array{array{json: list<array{list<int|string>, mixed, bool}>, attrs: list<Edit>, carry_json: list<array{Unit, string, Unit|null}>, carry_range: list<array{Unit, string, int}>}, bool} The edits on the source's bytes, the carried T units (JSON: the N unit they follow; range: their offset in N), and whether a conflict stops them.
 	 */
 	private function three_way( BlockNode $n, BlockNode $b, BlockNode $t ): array {
 		$edits = [
-			'json'  => [],
-			'attrs' => [],
+			'json'        => [],
+			'attrs'       => [],
+			'carry_json'  => [],
+			'carry_range' => [],
 		];
 
 		$json_n = self::attributes( $n, $this->n );
 		$json_b = self::attributes( $b, $this->b );
 		$json_t = self::attributes( $t, $this->t );
 		$skip   = [];
+		$fills  = [];
+		$order  = [
+			'n' => [],
+			't' => [],
+		];
 
-		foreach ( [ [ $n, $this->n, $json_n ], [ $b, $this->b, $json_b ], [ $t, $this->t, $json_t ] ] as [ $node, $seg, $json ] ) {
+		foreach ( [ [ 'n', $n, $this->n, $json_n ], [ 'b', $b, $this->b, $json_b ], [ 't', $t, $this->t, $json_t ] ] as [ $side, $node, $seg, $json ] ) {
 			foreach ( $seg->units_of( $node ) as $unit ) {
 				if ( $unit->kind === Unit::KIND_JSON ) {
-					$skip[ self::json_key( $json, $unit->path ) ] = true;
+					$key          = self::json_key( $json, $unit->path );
+					$skip[ $key ] = true;
+
+					if ( $side !== 't' ) {
+						$fills[ $key ] = true;
+					}
+
+					if ( $side !== 'b' ) {
+						$order[ $side ][] = [ $key, $unit ];
+					}
 				}
 			}
 		}
+
+		$carried = [];
 
 		$ln = self::leaves( $json_n );
 		$lb = self::leaves( $json_b );
@@ -1947,7 +2042,7 @@ final class Composer {
 		foreach ( array_keys( $ln + $lb + $lt ) as $key ) {
 			$key = (string) $key;
 
-			if ( isset( $skip[ $key ] ) || str_starts_with( $key, self::VOLATILE_PATH ) ) {
+			if ( isset( $fills[ $key ] ) || str_starts_with( $key, self::VOLATILE_PATH ) ) {
 				continue;
 			}
 
@@ -1962,8 +2057,37 @@ final class Composer {
 			}
 
 			if ( $merged === 't' ) {
-				$path            = $ln[ $key ][0] ?? $lb[ $key ][0] ?? $lt[ $key ][0] ?? [];
+				$path = $ln[ $key ][0] ?? $lb[ $key ][0] ?? $lt[ $key ][0] ?? [];
+
+				// A T-only text unit is carried only at the top level, where its place among N's JSON units is known.
+				if ( isset( $skip[ $key ] ) ) {
+					if ( count( $path ) !== 1 ) {
+						return [ $edits, true ];
+					}
+
+					$carried[ $key ] = true;
+				}
+
 				$edits['json'][] = isset( $lt[ $key ] ) ? [ $path, $lt[ $key ][1], false ] : [ $path, null, true ];
+			}
+		}
+
+		if ( $carried !== [] ) {
+			$carry = self::carry_order( $order['n'], $order['t'], $carried );
+
+			if ( $carry === null ) {
+				return [ $edits, true ];
+			}
+
+			$edits['carry_json'] = $carry;
+		}
+
+		// A carried unit's mirror must be written by the tag merge below, else the block's JSON and HTML disagree.
+		$mirrors = [];
+
+		foreach ( $edits['carry_json'] as [ $unit ] ) {
+			if ( $unit->mirror !== null ) {
+				$mirrors[ $unit->mirror['range'][0] . ':' . $unit->mirror['range'][1] ] = true;
 			}
 		}
 
@@ -1975,19 +2099,30 @@ final class Composer {
 			return [ $edits, true ];
 		}
 
+		$t_ranges = [];
+
+		foreach ( self::shell_units( $t, $this->t ) as $unit ) {
+			if ( $unit->range !== null ) {
+				$t_ranges[ $unit->range[0] . ':' . $unit->range[1] ] = $unit;
+			}
+		}
+
 		foreach ( $tags_n as $k => $tag_n ) {
 			$tag_b  = $tags_b[ $k ];
 			$tag_t  = $tags_t[ $k ];
 			$insert = '';
 
 			foreach ( array_keys( $tag_n['attrs'] + $tag_b['attrs'] + $tag_t['attrs'] ) as $name ) {
-				if ( ( $tag_n['attrs'][ $name ]['unit'] ?? false ) || ( $tag_b['attrs'][ $name ]['unit'] ?? false ) || ( $tag_t['attrs'][ $name ]['unit'] ?? false ) ) {
+				if ( ( $tag_n['attrs'][ $name ]['unit'] ?? false ) || ( $tag_b['attrs'][ $name ]['unit'] ?? false ) ) {
 					continue;
 				}
 
 				$an = $tag_n['attrs'][ $name ] ?? null;
 				$ab = $tag_b['attrs'][ $name ] ?? null;
 				$at = $tag_t['attrs'][ $name ] ?? null;
+
+				// A T-only text attribute merges as a value; a mirror of a JSON unit carries no unit of its own.
+				$own = $at !== null && $at['unit'] ? ( $t_ranges[ $at['value_start'] . ':' . $at['value_end'] ] ?? null ) : null;
 
 				if ( $name === 'class' && $an !== null && $ab !== null && $at !== null && $an['value'] !== $ab['value'] ) {
 					$value = self::merge_class( $ab['value'], $an['value'], $at['value'] );
@@ -2013,16 +2148,32 @@ final class Composer {
 					continue;
 				}
 
+				if ( $at !== null ) {
+					unset( $mirrors[ $at['value_start'] . ':' . $at['value_end'] ] );
+				}
+
 				if ( $at === null ) {
 					if ( $an !== null ) {
 						$edits['attrs'][] = [ $an['token_start'] - $an['space'], $an['token_end'], '' ];
 					}
 				} elseif ( $an === null ) {
 					$insert .= ' ' . $name . '="' . esc_attr( $at['value'] ) . '"';
+
+					if ( $own !== null ) {
+						$edits['carry_range'][] = [ $own, esc_attr( $at['value'] ), $tag_n['inner_end'] ];
+					}
 				} elseif ( $an['quote'] === '"' && $at['quote'] === '"' ) {
 					$edits['attrs'][] = [ $an['value_start'], $an['value_end'], $at['raw'] ];
+
+					if ( $own !== null ) {
+						$edits['carry_range'][] = [ $own, $at['raw'], $an['value_start'] ];
+					}
 				} else {
 					$edits['attrs'][] = [ $an['value_start'] - $an['pad'], $an['value_end'] + $an['pad'], '"' . esc_attr( $at['value'] ) . '"' ];
+
+					if ( $own !== null ) {
+						$edits['carry_range'][] = [ $own, esc_attr( $at['value'] ), $an['value_start'] ];
+					}
 				}
 			}
 
@@ -2031,7 +2182,88 @@ final class Composer {
 			}
 		}
 
-		return [ $edits, false ];
+		return [ $edits, $mirrors !== [] ];
+	}
+
+	/**
+	 * The carried T-only JSON units in T's order, each with the N JSON unit it follows (null: before N's first); null when
+	 * an N-only unit sits between the same neighbours, so its place in the segmenter's order is unknown.
+	 *
+	 * @param list<array{string, Unit}> $n_order N's JSON units by key, in segmenter order.
+	 * @param list<array{string, Unit}> $t_order T's JSON units by key, in segmenter order.
+	 * @param array<string, true>       $carried Keys of the carried units.
+	 * @return list<array{Unit, string, Unit|null}>|null
+	 */
+	private static function carry_order( array $n_order, array $t_order, array $carried ): ?array {
+		$n_index = [];
+
+		foreach ( $n_order as $i => [ $key ] ) {
+			$n_index[ $key ] = $i;
+		}
+
+		$out     = [];
+		$pending = [];
+		$prev    = -1;
+
+		foreach ( [ ...$t_order, [ '', null ] ] as [ $key, $unit ] ) {
+			if ( $unit !== null && isset( $carried[ $key ] ) ) {
+				$pending[] = $unit;
+				continue;
+			}
+
+			$next = $unit === null ? count( $n_order ) : ( $n_index[ $key ] ?? null );
+
+			if ( $next === null ) {
+				continue;
+			}
+
+			if ( $pending !== [] && $next !== $prev + 1 ) {
+				return null;
+			}
+
+			foreach ( $pending as $carry ) {
+				$out[] = [ $carry, $carry->text, $prev < 0 ? null : $n_order[ $prev ][1] ];
+			}
+
+			$pending = [];
+			$prev    = $next;
+		}
+
+		return $out;
+	}
+
+	/**
+	 * Whether the source carrier loses a text unit only the translation holds: one with no base unit that no source
+	 * slot reuses and three_way() did not carry (e.g. text the translator wrote into an element the source has empty).
+	 *
+	 * @param BlockNode            $n     Source block.
+	 * @param BlockNode            $t     Translation block.
+	 * @param array<string, mixed> $edits The merge's edits.
+	 * @return bool
+	 * @phpstan-param array{carry_json: list<array{Unit, string, Unit|null}>, carry_range: list<array{Unit, string, int}>} $edits
+	 */
+	private function drops_own_text( BlockNode $n, BlockNode $t, array $edits ): bool {
+		$kept = [];
+
+		foreach ( [ ...$edits['carry_json'], ...$edits['carry_range'] ] as [ $unit ] ) {
+			$kept[ spl_object_id( $unit ) ] = true;
+		}
+
+		foreach ( self::shell_units( $n, $this->n ) as $unit ) {
+			$from = $this->matching->match_of( $unit )?->translation;
+
+			if ( $from !== null ) {
+				$kept[ spl_object_id( $from ) ] = true;
+			}
+		}
+
+		foreach ( self::shell_units( $t, $this->t ) as $unit ) {
+			if ( ! isset( $kept[ spl_object_id( $unit ) ] ) && $this->alignment->base_unit_of( $unit ) === null ) {
+				return true;
+			}
+		}
+
+		return false;
 	}
 
 	/**

@@ -181,6 +181,10 @@ final class BulkTools {
 				continue;
 			}
 
+			// The title written when neither a local translation nor MT gives one, as the source verdict leaves it.
+			require_once __DIR__ . '/../Translation/SourceTrust.php';
+			$kept_title = \PerfLocale\Translation\SourceTrust::read( (int) $source_post->ID )->title();
+
 			// A created translation is published only when its source is and the user may publish.
 			$source_type = get_post_type_object( $source_post->post_type );
 			$may_publish = 'publish' === $source_post->post_status
@@ -241,7 +245,7 @@ final class BulkTools {
 				if ( $needs_title ) {
 					$local_translation = TermNames::local( $original_title, \PerfLocale\Util\Scalar::str( \PerfLocale\Util\Scalar::prop( $lang, 'locale' ) ) );
 					$title_hash        = md5( $original_title );
-					$translated_title  = $original_title;
+					$translated_title  = $kept_title;
 
 					if ( $local_translation !== '' ) {
 						$translated_title = $local_translation;
@@ -261,7 +265,7 @@ final class BulkTools {
 							}
 						} catch ( \Throwable $e ) {
 							// Keep the original title on failure, including a monthly-limit refusal.
-							$translated_title = $original_title;
+							$translated_title = $kept_title;
 						}
 					}
 				}

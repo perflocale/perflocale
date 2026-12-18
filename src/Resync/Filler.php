@@ -41,6 +41,9 @@ final class Filler {
 	/** Synced patterns and navigation menus. */
 	public const ROUTE_COPY = 'copy';
 
+	/** Busy reason of a machine fill whose character count could not be read: nothing was sent. */
+	public const CHARS_UNREAD = 'chars_read';
+
 	/** Types copied by the translation manager with their content. */
 	private const COPY_TYPES = [ 'wp_block', 'wp_navigation' ];
 
@@ -87,17 +90,54 @@ final class Filler {
 	}
 
 	/**
-	 * Whether an existing empty translation, read now, is still empty, not live and (given) still with `$title`.
+	 * Whether an existing empty translation, read now, is still empty, not live and (given) still with `$title` and `$excerpt`.
 	 *
 	 * @param int         $translation_id Translation id.
 	 * @param string|null $title          The title the fill's selection read; null: not checked.
+	 * @param string|null $excerpt        The excerpt the fill's selection read; null: not checked.
 	 * @return bool
 	 */
-	private static function still_empty( int $translation_id, ?string $title = null ): bool {
+	private static function still_empty( int $translation_id, ?string $title = null, ?string $excerpt = null ): bool {
 		wp_cache_delete( $translation_id, 'posts' );
 		$now = get_post( $translation_id );
 
-		return $now instanceof \WP_Post && '' === $now->post_content && self::fills_empty( $now->post_status ) && ( null === $title || $title === $now->post_title );
+		return $now instanceof \WP_Post && '' === $now->post_content && self::fills_empty( $now->post_status ) && ( null === $title || $title === $now->post_title )
+			&& ( null === $excerpt || $excerpt === $now->post_excerpt );
+	}
+
+	/**
+	 * Whether a machine fill keeps an existing empty translation's excerpt (a WooCommerce short description): one that
+	 * is not empty and not the source's or a source revision's is a person's, neither sent nor written.
+	 *
+	 * @param \WP_Post $translation The existing empty translation, as the selection read it.
+	 * @param \WP_Post $source      The source.
+	 * @return bool
+	 */
+	public static function keeps_excerpt( \WP_Post $translation, \WP_Post $source ): bool {
+		$excerpt = trim( (string) $translation->post_excerpt );
+
+		if ( '' === $excerpt || trim( (string) $source->post_excerpt ) === $excerpt ) {
+			return false;
+		}
+
+		global $wpdb;
+
+		if ( ! $wpdb instanceof \wpdb ) {
+			return true;
+		}
+
+		// A MySQL collation ignores letter case, so matches are compared again in PHP; a failed read keeps the excerpt.
+		$rows = $wpdb->get_col( // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- One read per fill decision, on an admin or job run only; the revisions change with every save.
+			$wpdb->prepare( "SELECT post_excerpt FROM %i WHERE post_parent = %d AND post_type = 'revision' AND TRIM( post_excerpt ) = %s", $wpdb->posts, (int) $source->ID, $excerpt )
+		);
+
+		foreach ( $rows as $row ) {
+			if ( is_string( $row ) && trim( $row ) === $excerpt ) {
+				return false;
+			}
+		}
+
+		return true;
 	}
 
 	/**
@@ -188,7 +228,7 @@ final class Filler {
 	 * @param int        $language_id The language.
 	 * @param string     $mode        `machine` or `empty`.
 	 * @param RunOptions $o           The run's options.
-	 * @return Outcome `filled` (reason `title_kept` when a title was kept), `created`, `linked` (a copy existed: a resync pair), `fill` (dry run), `stale`, or why not.
+	 * @return Outcome `filled` (reason `title_kept` or `excerpt_kept` when a person's title or excerpt was kept), `created`, `linked` (a copy existed: a resync pair), `fill` (dry run), `stale`, or why not.
 	 */
 	public static function fill( \WP_Post $source, int $language_id, string $mode, RunOptions $o ): Outcome {
 		if ( ! Store::available() ) {
@@ -218,7 +258,11 @@ final class Filler {
 		}
 
 		$manager      = new PostTranslationManager( $plugin->cache(), $plugin->settings() );
-		$translations = GroupLinks::of( $source->ID );
+		$translations = GroupLinks::read_of( $source->ID );
+
+		if ( null === $translations ) {
+			return new Outcome( 'busy', PairRunner::READ_UNREAD );
+		}
 
 		if ( ( $translations[ $def_slug ] ?? 0 ) !== $source->ID ) {
 			return new Outcome( 'no_source', 'not_default' );
@@ -240,6 +284,10 @@ final class Filler {
 
 		$translation_id = Scalar::int( $translations[ $slug ] ?? 0 );
 		$translation    = $translation_id > 0 ? get_post( $translation_id ) : null;
+
+		if ( $translation_id > 0 && ( ! $translation instanceof \WP_Post || $translation->ID !== $translation_id ) ) {
+			return new Outcome( 'busy', PostTarget::ROW_UNREADABLE, $translation_id );
+		}
 
 		if ( $translation instanceof \WP_Post && 'trash' === $translation->post_status ) {
 			return new Outcome( 'target_gone', '', $translation_id );
@@ -294,10 +342,24 @@ final class Filler {
 		}
 
 		// Decided before anything is sent: a person's title is neither sent nor written.
-		$keep_title = $translation instanceof \WP_Post && self::ROUTE_POST === $route && self::keeps_title( $translation, $source, $slug );
-		$fields     = Scope::fields_included( $scope_args );
-		$owned      = '' !== TranslationService::content_owner( $source->ID, $translation_id );
-		$chars      = self::chars( $source, $fields, $owned ) - ( $keep_title ? \PerfLocale\Util\Utf8::length( $source->post_title ) : 0 );
+		$keep_title   = $translation instanceof \WP_Post && self::ROUTE_POST === $route && self::keeps_title( $translation, $source, $slug );
+		$fields       = Scope::fields_included( $scope_args );
+		$owner        = TranslationService::read_content_owner( $source->ID, $translation_id );
+		$keep_excerpt = $translation instanceof \WP_Post && self::ROUTE_POST === $route && self::keeps_excerpt( $translation, $source );
+
+		// An unread builder owner is never "not owned" or 0: nothing is sent, the pair is left for the next run.
+		if ( null === $owner ) {
+			return new Outcome( 'busy', self::CHARS_UNREAD, $translation_id );
+		}
+
+		$owned    = '' !== $owner;
+		$estimate = ( new CostEstimator( $plugin->settings() ) )->fill_chars( $source->ID, $fields, $owned, $keep_title, $keep_excerpt );
+
+		if ( null === $estimate ) {
+			return new Outcome( 'busy', self::CHARS_UNREAD, $translation_id );
+		}
+
+		$chars = $estimate['total'];
 
 		if ( $o->dry_run ) {
 			return new Outcome( 'fill', '', $translation_id, 0, '', [ 'created' => $exists ? 0 : 1 ], [], $chars );
@@ -309,22 +371,30 @@ final class Filler {
 
 		$service = new TranslationService( $plugin->settings(), $plugin->cache() );
 
-		// translate_post() counts a kept title against the monthly limit too, so check its count before any request.
-		$limit_chars = $keep_title ? max( $chars, TranslationService::cap_chars( $source, $owned ) ) : $chars;
+		// translate_post() counts a kept title or excerpt against the monthly limit too, so check its count before any request.
+		$limit_chars = $keep_title || $keep_excerpt ? max( $chars, TranslationService::cap_chars( $source, $owned ) ) : $chars;
 
-		if ( $service->would_exceed_limit( $limit_chars ) ) {
+		if ( $service->would_exceed_limit( $limit_chars, '', $unread ) ) {
+			if ( $unread ) {
+				return new Outcome( 'busy', self::CHARS_UNREAD, $translation_id );
+			}
+
 			return new Outcome( 'limit', '', $translation_id, 0, '', [], [], $chars );
 		}
 
 		if ( self::ROUTE_POST === $route ) {
-			return self::machine_post( $source, $slug, $language_id, $translation_id, $fields, $chars, $o, $service, $import_generation, $translation instanceof \WP_Post ? $translation->post_title : null, $keep_title );
+			return self::machine_post( $source, $slug, $language_id, $translation_id, $fields, $chars, $estimate['post'], $o, $service, $import_generation, $translation instanceof \WP_Post ? $translation : null, $keep_title, $keep_excerpt );
 		}
 
 		$kept    = [
 			'key'    => '',
 			'chunks' => 0,
 		];
-		$outcome = self::machine_copy( $source, $slug, $language_id, $route, $translation_id, $o, $service, $manager, $kept, $import_generation );
+		$sent    = [
+			'chars'    => 0,
+			'requests' => 0,
+		];
+		$outcome = self::machine_copy( $source, $slug, $language_id, $route, $translation_id, $o, $service, $manager, $kept, $import_generation, $sent )->with_spend( $sent['chars'], $sent['requests'] );
 
 		UnitTranslator::settle( $kept, $outcome->status );
 
@@ -374,6 +444,25 @@ final class Filler {
 	}
 
 	/**
+	 * The `perflocale/mt/pre_translate` callback that does not send a kept title (slot 0) or excerpt (slot 2).
+	 *
+	 * @param array $slots Kept slots.
+	 * @phpstan-param list<int> $slots
+	 * @return \Closure
+	 */
+	private static function unsent_filter( array $slots ): \Closure {
+		return static function ( $texts ) use ( $slots ) {
+			foreach ( $slots as $slot ) {
+				if ( is_array( $texts ) && array_key_exists( $slot, $texts ) ) {
+					$texts[ $slot ] = '';
+				}
+			}
+
+			return $texts;
+		};
+	}
+
+	/**
 	 * A machine fill of a post-like type through whole-post translation, as the bulk job runs it. The job's clock
 	 * is asked once before translate_post(), which sends several requests, so the pair can overrun its slice.
 	 *
@@ -383,14 +472,16 @@ final class Filler {
 	 * @param int                $translation_id The existing empty translation, 0 when missing.
 	 * @param bool               $fields         Whether custom fields are in scope.
 	 * @param int                $chars          Characters it sends.
+	 * @param int                $post_chars     Post allowance excluding meta.
 	 * @param RunOptions         $o              Options.
 	 * @param TranslationService $service        The service.
 	 * @param int                $import_generation The fill's import_fence().
-	 * @param string|null        $title          The existing translation's title as the selection read it, null when missing.
-	 * @param bool               $keep_title     Whether the fill keeps that title.
+	 * @param \WP_Post|null      $existing       The existing translation as the selection read it, null when missing.
+	 * @param bool               $keep_title     Whether the fill keeps its title.
+	 * @param bool               $keep_excerpt   Whether the fill keeps its excerpt.
 	 * @return Outcome
 	 */
-	private static function machine_post( \WP_Post $source, string $slug, int $language_id, int $translation_id, bool $fields, int $chars, RunOptions $o, TranslationService $service, int $import_generation, ?string $title = null, bool $keep_title = false ): Outcome {
+	private static function machine_post( \WP_Post $source, string $slug, int $language_id, int $translation_id, bool $fields, int $chars, int $post_chars, RunOptions $o, TranslationService $service, int $import_generation, ?\WP_Post $existing = null, bool $keep_title = false, bool $keep_excerpt = false ): Outcome {
 		if ( null !== $o->before_request && ! ( $o->before_request )( 0 ) ) {
 			return new Outcome( 'deferred', '', $translation_id );
 		}
@@ -436,16 +527,17 @@ final class Filler {
 		$status  = 'failed';
 		$reason  = 'provider';
 		$unsent  = null;
-		$restore = null;
 		$wait    = null;
+		$title   = $existing?->post_title;
+		$excerpt = $existing?->post_excerpt;
 
 		// After the provider, before translate_post() creates or writes anything.
-		$guard = static function ( $translated ) use ( $translation_id, $title, $import_generation ) {
+		$guard = static function ( $translated ) use ( $translation_id, $title, $excerpt, $import_generation ) {
 			if ( ChangeService::import_moved( $import_generation ) ) {
 				throw new \RuntimeException( self::IMPORTED ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- A fixed marker, caught below.
 			}
 
-			if ( $translation_id > 0 && ! self::still_empty( $translation_id, $title ) ) {
+			if ( $translation_id > 0 && ! self::still_empty( $translation_id, $title, $excerpt ) ) {
 				throw new \RuntimeException( self::CHANGED ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- A fixed marker, caught below.
 			}
 
@@ -454,29 +546,39 @@ final class Filler {
 
 		add_filter( 'perflocale/mt/post_translate', $guard, PHP_INT_MAX );
 
-		// A kept title is not sent (an empty slot is skipped) and is written back as the guard just read it.
-		if ( $keep_title && null !== $title ) {
-			$unsent  = static function ( $texts ) {
-				if ( is_array( $texts ) && array_key_exists( 0, $texts ) ) {
-					$texts[0] = '';
-				}
+		// A kept title or excerpt is neither sent (an empty slot is skipped) nor written; the guard re-reads it before the write.
+		$kept = array_keys(
+			array_filter(
+				[
+					'title'   => $keep_title,
+					'excerpt' => $keep_excerpt,
+				]
+			)
+		);
 
-				return $texts;
-			};
-			$restore = static function ( $data, $postarr ) use ( $translation_id, $title ) {
-				if ( is_array( $data ) && is_array( $postarr ) && $translation_id === Scalar::int( $postarr['ID'] ?? 0 ) ) {
-					$data['post_title'] = wp_slash( $title );
-				}
-
-				return $data;
-			};
+		if ( [] !== $kept ) {
+			$unsent = self::unsent_filter( array_map( static fn( string $slot ): int => 'title' === $slot ? 0 : 2, $kept ) );
 
 			add_filter( 'perflocale/mt/pre_translate', $unsent, PHP_INT_MAX );
-			add_filter( 'wp_insert_post_data', $restore, PHP_INT_MAX, 2 );
 		}
 
+		// Check the exact row translate_post() will send, including any change in builder ownership.
+		$calls = \PerfLocale\MachineTranslation\MtAdmission::calls();
+		$used  = 0;
+		$send  = fn() => \PerfLocale\MachineTranslation\SendGate::within( \PerfLocale\MachineTranslation\SendOrigin::post( $source->ID, 'resync_fill' ), fn() => $service->translate_post( $source->ID, $slug, '', true, $fields, keep_slots: $kept, fill_chars: $post_chars ) );
+
 		try {
-			$result = \PerfLocale\MachineTranslation\SendGate::within( \PerfLocale\MachineTranslation\SendOrigin::post( $source->ID, 'resync_fill' ), fn() => $service->translate_post( $source->ID, $slug, '', true, $fields ) );
+			// The run's remaining characters cap every send of the pair, an add-on's texts after the post included.
+			$result = null === $o->mt_budget ? $send() : \PerfLocale\MachineTranslation\AbstractProvider::with_send_cap(
+				$o->mt_budget,
+				static function () use ( $send, &$used ) {
+					try {
+						return $send();
+					} finally {
+						$used = \PerfLocale\MachineTranslation\AbstractProvider::send_used();
+					}
+				}
+			);
 			$status = Scalar::int( $result['post_id'] ?? 0 ) > 0 ? 'filled' : 'failed';
 		} catch ( \PerfLocale\Concurrency\BreakerOpenException $e ) {
 			$error  = $e->getMessage();
@@ -486,7 +588,12 @@ final class Filler {
 			$error = $e->getMessage();
 			$wait  = Outcome::provider_wait( $e, $translation_id );
 
-			if ( self::CHANGED === $error ) {
+			if ( TranslationService::FILL_CHANGED === $error ) {
+				$status = 'needs_estimate';
+			} elseif ( $e instanceof \PerfLocale\MachineTranslation\NotSentException && \PerfLocale\MachineTranslation\NotSentException::UNREAD === $e->getCode() ) {
+				$status = 'busy';
+				$reason = self::CHARS_UNREAD;
+			} elseif ( self::CHANGED === $error ) {
 				$status = 'stale';
 				$reason = 'changed';
 			} elseif ( self::IMPORTED === $error || ChangeService::import_moved( $import_generation ) ) {
@@ -499,7 +606,6 @@ final class Filler {
 
 			if ( null !== $unsent ) {
 				remove_filter( 'perflocale/mt/pre_translate', $unsent, PHP_INT_MAX );
-				remove_filter( 'wp_insert_post_data', $restore, PHP_INT_MAX );
 			}
 		}
 
@@ -518,24 +624,33 @@ final class Filler {
 			)
 		);
 
+		// The fill's allowance, or more when the cap measured more, is spent once any call reached the provider; a refusal before that spends nothing.
+		$paid     = \PerfLocale\MachineTranslation\MtAdmission::calls() > $calls;
+		$spent    = $paid ? max( $chars, $used ) : 0;
+		$requests = $paid ? 1 : 0;
+
+		if ( 'needs_estimate' === $status ) {
+			return new Outcome( $status, '', $translation_id, 0, '', [], [], $spent, $requests );
+		}
+
 		// A provider or pacing wait in a job: translate_post() sends every part before it writes anything.
 		if ( null !== $wait ) {
-			return $wait;
+			return $wait->with_spend( $spent, $requests );
 		}
 
 		if ( 'stale' === $status || 'busy' === $status ) {
-			return new Outcome( $status, $reason, $translation_id, 0, '', [], [], $chars, 1 );
+			return new Outcome( $status, $reason, $translation_id, 0, '', [], [], $spent, $requests );
 		}
 
 		if ( 'filled' !== $status ) {
 			ChangeService::log( sprintf( 'the fill of source %d into %s failed: %s', $source->ID, $slug, $error ) );
 
-			return new Outcome( 'failed', $reason, $translation_id, 0, '', [], [], $chars, 1 );
+			return new Outcome( 'failed', $reason, $translation_id, 0, '', [], [], $spent, $requests );
 		}
 
 		$id = Scalar::int( $result['post_id'] ?? 0 );
 
-		return new Outcome( 'filled', ! empty( $result['created'] ) ? 'created' : ( $keep_title ? 'title_kept' : '' ), $id, 0, '', [ 'created' => ! empty( $result['created'] ) ? 1 : 0 ], [], $chars, 1 );
+		return new Outcome( 'filled', ! empty( $result['created'] ) ? 'created' : ( $keep_title ? 'title_kept' : ( $keep_excerpt ? 'excerpt_kept' : '' ) ), $id, 0, '', [ 'created' => ! empty( $result['created'] ) ? 1 : 0 ], [], $spent, $requests );
 	}
 
 	/**
@@ -553,9 +668,11 @@ final class Filler {
 	 * @param array                  $kept           Set to the fill's kept outputs, when any.
 	 * @phpstan-param array{key: string, chunks: int} $kept
 	 * @param int                    $import_generation The import generation read when the fill began.
+	 * @param array                  $sent           Set to the spend of the provider calls made (UnitTranslator::$sent).
+	 * @phpstan-param array{chars: int, requests: int} $sent
 	 * @return Outcome
 	 */
-	private static function machine_copy( \WP_Post $source, string $slug, int $language_id, string $route, int $translation_id, RunOptions $o, TranslationService $service, PostTranslationManager $manager, array &$kept, int $import_generation ): Outcome {
+	private static function machine_copy( \WP_Post $source, string $slug, int $language_id, string $route, int $translation_id, RunOptions $o, TranslationService $service, PostTranslationManager $manager, array &$kept, int $import_generation, array &$sent ): Outcome {
 		// Before anything is sent: a template with an orphan translation the save would take back is a resync pair.
 		$created   = false;
 		$was_empty = $translation_id > 0;
@@ -613,8 +730,10 @@ final class Filler {
 				// Every request asks the password policy again: a source protected meanwhile sends no more.
 				$ungate = \PerfLocale\MachineTranslation\SendGate::open( \PerfLocale\MachineTranslation\SendOrigin::post( $source->ID, 'resync_fill' ) );
 
+				$translator = new UnitTranslator();
+
 				try {
-					$result = ( new UnitTranslator() )->translate( $service, $reuse['pending'], $source_lang, $slug, $o->before_request, UnitTranslator::checkpoint( $store_key, $version, $requests, $reuse, $kept ) );
+					$result = $translator->translate( $service, $reuse['pending'], $source_lang, $slug, $o->before_request, UnitTranslator::checkpoint( $store_key, $version, $requests, $reuse, $kept ) );
 				} catch ( \PerfLocale\Concurrency\BreakerOpenException $e ) {
 					return Outcome::provider_wait( $e, $translation_id ) ?? new Outcome( 'failed', 'provider_unavailable', $translation_id );
 				} catch ( \Throwable $e ) {
@@ -630,6 +749,7 @@ final class Filler {
 					return new Outcome( 'failed', 'provider', $translation_id );
 				} finally {
 					$ungate();
+					$sent = $translator->sent;
 				}
 
 				$outputs     = $outputs + $result['texts'];
@@ -779,12 +899,12 @@ final class Filler {
 	 * @param \WP_Post $source        Source.
 	 * @param bool     $fields        Whether custom fields are in scope.
 	 * @param bool     $copy_not_sent Its content is a page builder's copy (TranslationService::content_owner()).
-	 * @return int
+	 * @return int|null Null when the count could not be read or the source has no row (it changed under the run).
 	 */
-	public static function chars( \WP_Post $source, bool $fields, bool $copy_not_sent = false ): int {
+	public static function chars( \WP_Post $source, bool $fields, bool $copy_not_sent = false ): ?int {
 		$by_post = ( new CostEstimator( \PerfLocale\Plugin::get_instance()->settings() ) )->chars_by_post( [ $source->ID ], $fields, $copy_not_sent ? [ $source->ID ] : [] );
 
-		return $by_post[ $source->ID ] ?? 0;
+		return $by_post[ $source->ID ] ?? null;
 	}
 
 	/**

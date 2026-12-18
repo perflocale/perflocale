@@ -59,7 +59,8 @@ final class ImportedOptionStrings {
 	 * @param int        $language_id Target language ID.
 	 * @param string     $value       Translation, plain text.
 	 * @param SourceType $source      Import source for the translation link.
-	 * @return bool|null True when stored and linked; false when nothing was stored (the language already has one);
+	 * @return bool|null True when stored and linked; false when nothing was stored (the language already has one, or
+	 *                   the pages could not print the value);
 	 *                   null when a write failed.
 	 */
 	public static function save( string $option, string $raw, int $language_id, string $value, SourceType $source ): ?bool {
@@ -86,6 +87,13 @@ final class ImportedOptionStrings {
 		$stored    = false;
 
 		if ( $translations->get( $string_id, $language_id ) === '' ) {
+			// Last, on the value as stored (L-8970): one the theme's sprintf() would throw on is left out, unlinked.
+			require_once __DIR__ . '/../Strings/Placeholders.php';
+
+			if ( '' !== \PerfLocale\Strings\Placeholders::refusal( $raw, $value, $language_id ) ) {
+				return false;
+			}
+
 			if ( ! $translations->set( $string_id, $language_id, $value ) ) {
 				return null;
 			}
@@ -97,8 +105,14 @@ final class ImportedOptionStrings {
 		/** @var \PerfLocale\Database\Repository\TranslationGroupRepository $groups */
 		$groups = $plugin->get( 'group_repo' );
 
-		// A string link goes only into a string group: one in a post or term group (or none) gets a new one.
-		$moved = ! $groups->is_string_group( $group_id );
+		// A string link goes only into a string group: one in a post or term group (or none) gets a new one. Unread: failed.
+		$fits = $groups->is_string_group( $group_id );
+
+		if ( null === $fits ) {
+			return null;
+		}
+
+		$moved = ! $fits;
 
 		if ( $moved ) {
 			$group_id = $groups->assign_new_string_group( $string_id );

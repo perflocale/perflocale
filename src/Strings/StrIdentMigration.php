@@ -54,6 +54,13 @@ final class StrIdentMigration {
 	private const KEYS = [ 'phase', 'max_id', 'checked_id', 'unverified_n', 'held_n' ];
 
 	/**
+	 * The last adopt() stopped on a read that did not run as sent (unread()).
+	 *
+	 * @var bool
+	 */
+	private static bool $unread = false;
+
+	/**
 	 * A tuple's other-form hash: what a row still to be moved carries.
 	 *
 	 * @param string $domain  Text domain.
@@ -73,10 +80,13 @@ final class StrIdentMigration {
 	 * writer's tuple, the pre-image it was stored for.
 	 *
 	 * @param array<array-key, array<mixed>> $members New hash => member (domain, context, original).
+	 * @param ConnectionGuard|null           $guard   The caller's open unit: every move carries its marker, and none is sent once its connection is gone.
 	 * @return bool False when a read or a move failed: the writer stops as on a failed read and retries later.
 	 */
-	public static function adopt( array $members ): bool {
+	public static function adopt( array $members, ?ConnectionGuard $guard = null ): bool {
 		global $wpdb;
+
+		self::$unread = false;
 
 		$old = [];
 
@@ -90,9 +100,9 @@ final class StrIdentMigration {
 
 		foreach ( array_chunk( array_values( array_unique( array_merge( array_keys( $old ), array_map( 'strval', array_keys( $members ) ) ) ) ), 500 ) as $chunk ) {
 			// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.NotPrepared, WordPress.DB.PreparedSQL.InterpolatedNotPrepared, WordPress.DB.PreparedSQLPlaceholders, PluginCheck.Security.DirectDB.UnescapedDBParameter -- One %s per hash.
-			$rows = $wpdb->get_results( $wpdb->prepare( 'SELECT id, domain, context, original, original_hash FROM %i WHERE original_hash IN (' . implode( ',', array_fill( 0, count( $chunk ), '%s' ) ) . ')', \PerfLocale\Database\Schema::table( 'strings' ), ...$chunk ), ARRAY_A );
+			$rows = self::rows( $wpdb, $wpdb->prepare( 'SELECT id, domain, context, original, original_hash FROM %i WHERE original_hash IN (' . implode( ',', array_fill( 0, count( $chunk ), '%s' ) ) . ')', \PerfLocale\Database\Schema::table( 'strings' ), ...$chunk ) );
 
-			if ( ! is_array( $rows ) || self::db_error( $wpdb ) ) {
+			if ( null === $rows ) {
 				return false;
 			}
 
@@ -110,7 +120,7 @@ final class StrIdentMigration {
 				// context or a changed text, never both), so 1.0.7.5's bar ambiguity cannot hand it to another tuple.
 				$fits   = $text === Scalar::str( $member['original'] ?? '' ) || $context === Scalar::str( $member['context'] ?? '' );
 				$to     = $own ? StringRepository::compute_hash( $domain, $context, $text ) : ( $fits ? ( $old[ $stored ] ?? '' ) : '' );
-				$moved  = '' === $to ? 'gone' : self::move_freeing( $wpdb, Scalar::int( $row['id'] ?? 0 ), $stored, $to );
+				$moved  = '' === $to ? 'gone' : self::move_freeing( $wpdb, Scalar::int( $row['id'] ?? 0 ), $stored, $to, $guard );
 
 				if ( 'failed' === $moved ) {
 					return false;
@@ -124,6 +134,16 @@ final class StrIdentMigration {
 		}
 
 		return true;
+	}
+
+	/**
+	 * Whether the last adopt() failed on a read that did not run as sent (cancelled or rewritten by a filter), not on a
+	 * database error: the caller cannot tell it from "nothing to move" by the error text.
+	 *
+	 * @return bool
+	 */
+	public static function unread(): bool {
+		return self::$unread;
 	}
 
 	/**
@@ -190,15 +210,19 @@ final class StrIdentMigration {
 	public static function move( \wpdb $wpdb, int $id, string $from, string $to, ?ConnectionGuard $guard = null ): string {
 		$table = \PerfLocale\Database\Schema::table( 'strings' );
 
-		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
-		$holder = $wpdb->get_var( $wpdb->prepare( 'SELECT id FROM %i WHERE original_hash = %s LIMIT 1', $table, $to ) );
+		$found = self::rows( $wpdb, $wpdb->prepare( 'SELECT id FROM %i WHERE original_hash = %s LIMIT 1', $table, $to ) );
 
-		if ( self::db_error( $wpdb ) ) {
+		if ( null === $found ) {
 			return 'failed';
 		}
 
-		if ( null !== $holder ) {
-			return (int) $holder === $id ? 'gone' : 'held';
+		if ( [] !== $found ) {
+			return Scalar::int( $found[0]['id'] ?? 0 ) === $id ? 'gone' : 'held';
+		}
+
+		// A reconnect since the guard began: the write would land outside the caller's lock or transaction.
+		if ( null !== $guard && ! $guard->holds() ) {
+			return 'failed';
 		}
 
 		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.NotPrepared -- Prepared; the marker is the guard's fixed text.
@@ -230,14 +254,14 @@ final class StrIdentMigration {
 			return $moved;
 		}
 
-		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
-		$holder = $wpdb->get_row( $wpdb->prepare( 'SELECT id, domain, context, original FROM %i WHERE original_hash = %s', \PerfLocale\Database\Schema::table( 'strings' ), $to ), ARRAY_A );
+		$found = self::rows( $wpdb, $wpdb->prepare( 'SELECT id, domain, context, original FROM %i WHERE original_hash = %s', \PerfLocale\Database\Schema::table( 'strings' ), $to ) );
 
-		if ( self::db_error( $wpdb ) ) {
+		if ( null === $found ) {
 			return 'failed';
 		}
 
-		$tuple = is_array( $holder ) ? [ Scalar::str( $holder['domain'] ?? '' ), Scalar::str( $holder['context'] ?? '' ), Scalar::str( $holder['original'] ?? '' ) ] : [];
+		$holder = $found[0] ?? null;
+		$tuple  = is_array( $holder ) ? [ Scalar::str( $holder['domain'] ?? '' ), Scalar::str( $holder['context'] ?? '' ), Scalar::str( $holder['original'] ?? '' ) ] : [];
 
 		if ( [] === $tuple || self::other_hash( ...$tuple ) !== $to ) {
 			return 'held';
@@ -1303,6 +1327,23 @@ final class StrIdentMigration {
 	 */
 	private static function kept( ?ConnectionGuard $guard ): bool {
 		return null === $guard || $guard->kept();
+	}
+
+	/**
+	 * The rows of a read that ran as sent (Readback), or null; a read that did not run as sent also sets unread().
+	 *
+	 * @param \wpdb       $wpdb Database.
+	 * @param string|null $sql  Prepared SELECT.
+	 * @return list<array<string, mixed>>|null
+	 */
+	private static function rows( \wpdb $wpdb, ?string $sql ): ?array {
+		$rows = \PerfLocale\Database\Readback::select( $wpdb, $sql );
+
+		if ( null === $rows && ( null === $sql || '' === $wpdb->last_error || ! \PerfLocale\Database\Readback::ran( $wpdb, $sql, $wpdb->last_query ) ) ) {
+			self::$unread = true;
+		}
+
+		return $rows;
 	}
 
 	/**

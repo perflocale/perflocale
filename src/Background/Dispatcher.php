@@ -44,9 +44,10 @@ final class Dispatcher {
 	 *
 	 * @param AbstractJob          $job  Job descriptor.
 	 * @param array<string, mixed> $args Worker args.
+	 * @param bool                 $async_only The caller already chose the queue and owns the synchronous response.
 	 * @return array{mode: string, job_id?: string, duplicate?: bool, status?: string, updated_at?: int, replaced?: string, result?: array<string,mixed>, error?: string, busy?: bool, elsewhere?: bool, unconfirmed?: bool}
 	 */
-	public static function dispatch( AbstractJob $job, array $args ): array {
+	public static function dispatch( AbstractJob $job, array $args, bool $async_only = false ): array {
 		// The worker re-checks as the stored `created_by`; failing here returns a clean error without enqueueing.
 		if ( ! current_user_can( $job->required_capability_for( $args ) ) || ! $job->holds_also_required() ) {
 			return [
@@ -55,11 +56,19 @@ final class Dispatcher {
 			];
 		}
 
+		// Fixed steps, not on the filter: a later callback returning true cannot clear a cost refusal.
+		$budget = \PerfLocale\BootstrapMaintenance::mt_budget_gate( true, $job, $args );
+
+		if ( true !== $budget ) {
+			return self::denied( $budget );
+		}
+
 		/**
 		 * Veto a job dispatch before it runs.
 		 *
 		 * False vetoes it (mode 'denied'); a string vetoes it with that message. Distinct from
-		 * `perflocale/jobs/threshold/<type>`, which only picks sync or async.
+		 * `perflocale/jobs/threshold/<type>`, which only picks sync or async. The monthly budget and hourly rate checks
+		 * of bulk machine translation run before and after it, not on it.
 		 *
 		 * @hook  perflocale/jobs/should_dispatch
 		 * @since 1.0.0
@@ -73,12 +82,18 @@ final class Dispatcher {
 		$proceed = apply_filters( 'perflocale/jobs/should_dispatch', true, $job, $args );
 
 		if ( $proceed === false || is_string( $proceed ) ) {
-			return [
-				'mode'  => 'denied',
-				'error' => is_string( $proceed ) && $proceed !== ''
-					? $proceed
-					: __( 'Job dispatch vetoed by filter.', 'perflocale' ),
-			];
+			return self::denied( $proceed );
+		}
+
+		// Last, so a dispatch another check refused is not counted.
+		$rate = \PerfLocale\BootstrapMaintenance::mt_rate_gate( true, $job, $args );
+
+		if ( true !== $rate ) {
+			return self::denied( $rate );
+		}
+
+		if ( $async_only ) {
+			return self::enqueue( $job, $args );
 		}
 
 		$settings = self::settings();
@@ -88,6 +103,19 @@ final class Dispatcher {
 		}
 
 		return self::enqueue( $job, $args );
+	}
+
+	/**
+	 * The `denied` result of a veto: its message, or the generic one.
+	 *
+	 * @param mixed $veto False or a message.
+	 * @return array{mode: string, error: string}
+	 */
+	private static function denied( mixed $veto ): array {
+		return [
+			'mode'  => 'denied',
+			'error' => is_string( $veto ) && $veto !== '' ? $veto : __( 'Job dispatch vetoed by filter.', 'perflocale' ),
+		];
 	}
 
 	/**

@@ -380,14 +380,14 @@ final class LanguageSwitcherBlock {
 
 		// Never add an opt-out: every call site echoes this unescaped. Widen the allowlist filter instead.
 		static $memo = [];
-		$key         = sha1( $html );
+		$key         = get_current_blog_id() . ':' . sha1( $html );
 
 		if ( isset( $memo[ $key ] ) ) {
 			return $memo[ $key ];
 		}
 
 		$allowed = self::kses_allowlist( $html );
-		$out     = wp_kses( $html, $allowed );
+		$out     = wp_kses( $html, $allowed ); // @phpstan-ignore argument.type (wp_kses_attr() reads true as the tag with no attributes)
 
 		if ( count( $memo ) >= 32 ) {
 			array_shift( $memo );
@@ -401,9 +401,10 @@ final class LanguageSwitcherBlock {
 	 * Build the wp_kses allowlist used by `kses_switcher()`.
 	 *
 	 * @param string $html The HTML being sanitized (exposed so filters can vary by content).
-	 * @return array<string, array<string, bool>>
+	 * @return array<string, array<string, mixed>|bool>
 	 */
 	private static function kses_allowlist( string $html ): array {
+		/** @var array<string, array<string, mixed>|bool> $allowed Core's shape: a tag's attributes, or true for none. */
 		$allowed        = wp_kses_allowed_html( 'post' );
 		$switcher_attrs = [
 			'class'           => true,
@@ -424,16 +425,28 @@ final class LanguageSwitcherBlock {
 			'dir'             => true,
 		];
 
-		$allowed['nav']    = ( $allowed['nav'] ?? [] ) + $switcher_attrs;
-		$allowed['button'] = ( $allowed['button'] ?? [] ) + $switcher_attrs + [ 'type' => true ];
-		$allowed['div']    = ( $allowed['div'] ?? [] ) + $switcher_attrs;
-		$allowed['span']   = ( $allowed['span'] ?? [] ) + $switcher_attrs;
-		$allowed['a']      = ( $allowed['a'] ?? [] ) + $switcher_attrs + [
-			'href'     => true,
-			'hreflang' => true,
-			'target'   => true,
-			'rel'      => true,
+		// Only the switcher's own tags are extended; every other site rule is kept as it is (core strips a tag set to null),
+		// and a tag the site sets to true or false (no attributes, wp_kses_attr()) stays so.
+		$own = [
+			'nav'    => [],
+			'button' => [ 'type' => true ],
+			'div'    => [],
+			'span'   => [],
+			'a'      => [
+				'href'     => true,
+				'hreflang' => true,
+				'target'   => true,
+				'rel'      => true,
+			],
 		];
+
+		foreach ( $own as $tag => $extra ) {
+			$rule = $allowed[ $tag ] ?? [];
+
+			if ( ! is_bool( $rule ) ) {
+				$allowed[ $tag ] = (array) $rule + $switcher_attrs + $extra;
+			}
+		}
 
 		$allowed['svg']  = [
 			'class'       => true,
@@ -457,7 +470,7 @@ final class LanguageSwitcherBlock {
 		/**
 		 * Filter the wp_kses allowlist that sanitizes switcher HTML.
 		 *
-		 * @param array<string, array<string, bool>> $allowed Current allowlist.
+		 * @param array<string, array<string, mixed>|bool> $allowed Current allowlist (true: the tag, no attributes).
 		 * @param string                             $html    The HTML being sanitized.
 		 */
 		return (array) apply_filters( 'perflocale/switcher/kses_allowed_html', $allowed, $html );

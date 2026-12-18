@@ -101,10 +101,12 @@ final class PerfLocaleTheSeoFramework implements \PerfLocale\Addon\AddonInterfac
 		// canonical guard rides the `canonical` entry of its head render-data map.
 		add_filter( 'the_seo_framework_meta_render_data', [ $this, 'pin_fallback_canonical' ] );
 
-		// TSF's optimized sitemap (default, replaces core's) uses plain WP_Query calls, which
-		// PerfLocale would limit to one language. hpt/nhpt: (non-)hierarchical post types.
-		add_filter( 'the_seo_framework_sitemap_hpt_query_args', [ $this, 'include_all_languages' ] );
-		add_filter( 'the_seo_framework_sitemap_nhpt_query_args', [ $this, 'include_all_languages' ] );
+		if ( $plugin->settings()->get( 'seo_sitemap_enabled', true ) ) {
+			// TSF's optimized sitemap (default, replaces core's) uses plain WP_Query calls, which
+			// PerfLocale would limit to one language. hpt/nhpt: (non-)hierarchical post types.
+			add_filter( 'the_seo_framework_sitemap_hpt_query_args', [ $this, 'include_all_languages' ] );
+			add_filter( 'the_seo_framework_sitemap_nhpt_query_args', [ $this, 'include_all_languages' ] );
+		}
 
 		// Schema inLanguage and translation siblings, registered only when enrichment is on.
 		if ( $plugin->has( 'settings' ) && $plugin->get( 'settings' )->seo_schema_enrichment_enabled() ) {

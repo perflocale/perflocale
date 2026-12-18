@@ -2,9 +2,9 @@
 Contributors: alexgeorgiev
 Tags: multilingual, translation, i18n, language, localization
 Requires at least: 6.4
-Tested up to: 7.1
+Tested up to: 7.2
 Requires PHP: 8.1
-Stable tag: 1.0.8.1
+Stable tag: 1.0.8.2
 License: GPL-2.0+
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
@@ -36,7 +36,7 @@ Each integration loads when the plugin or theme it is for is active: WooCommerce
 
 = For developers =
 
-More than 200 action and filter hooks, a REST API, WP-CLI commands and a documented addon system. A PHP helper API lets you translate a string or run a piece of your own code in a chosen language. Classes and methods marked @api do not change in a breaking way within 1.x. Works on multisite. Full docs at **[perflocale.com/docs](https://perflocale.com/docs/)**.
+400+ action and filter hooks, a REST API, WP-CLI commands and a documented addon system. A PHP helper API lets you translate a string or run a piece of your own code in a chosen language. Classes and methods marked @api do not change in a breaking way within 1.x. Works on multisite. Full docs at **[perflocale.com/docs](https://perflocale.com/docs/)**.
 
 **Try it without installing anything.** Open a throwaway WordPress site in your browser with PerfLocale already active: [Open PerfLocale in WordPress Playground](https://playground.wordpress.net/?blueprint-url=https://perflocale.com/blueprint.json)
 
@@ -109,6 +109,10 @@ Your original title and tagline are never overwritten. PerfLocale serves the tra
 
 Yes. PerfLocale includes built-in migration tools for all three plugins. PerfLocale refuses to run while WPML, Polylang or TranslatePress is active, so deactivate the old plugin first - its data stays in the database - then go to PerfLocale → Settings → Export & Import and use the Migration section. Migrations run in batches and leave the old plugin's data untouched. An import that stops part-way can be run again: translations already imported are reused, not duplicated. Back up your database before a large import.
 
+= Why did a copied translation lose some HTML, such as an embed? =
+
+A copy keeps the original's HTML as written only when both its author and its last editor may post unfiltered HTML (administrators and editors on a single site, super admins on a network). Otherwise the copy is cleaned as WordPress cleans that user's own posts, and the translation shows a notice. To keep the HTML, make someone with that right the original's author, open the original in Quick Edit as such a user and click Update, then create the translation again.
+
 = Does it support RTL languages? =
 
 Yes. PerfLocale detects the text direction from the language configuration and sets the correct `dir="rtl"` attribute on the HTML element. PerfLocale's own stylesheets, for the language switcher and the admin screens, have right-to-left versions for languages such as Arabic and Hebrew.
@@ -125,9 +129,13 @@ Yes. Each site in the network has its own languages and translations. PerfLocale
 
 Yes. PerfLocale reads each machine-translation API key from these sources, in this order, and uses the first one that has a value: an environment variable, a `wp-config.php` constant, a key saved under Settings → Connectors (WordPress 7.0 and later; DeepL, Google, Microsoft and LibreTranslate), then the PerfLocale setting. Set `PERFLOCALE_DEEPL_API_KEY`, `PERFLOCALE_GOOGLE_API_KEY`, `PERFLOCALE_MICROSOFT_API_KEY`, `PERFLOCALE_LIBRE_API_KEY`, `PERFLOCALE_LIBRE_URL`, `PERFLOCALE_AGENCY_URL` or `PERFLOCALE_AGENCY_API_KEY` in your container env or `wp-config.php` and the admin-side fields become read-only, showing which environment variable or `wp-config.php` constant supplies the value. With an environment variable or a constant, database backups, exports and SQL dumps do not contain the key.
 
+= Why did a background export fail with "can be read by other accounts"? =
+
+A background export (PerfLocale → Jobs) and `wp perflocale network-export` write files that only your site's server account can read. When new files in the folder would be readable by other accounts, no file is written and the message says so (your PHP error log names the folder). This happens when the folder has a default ACL, or when its disk sets one mode for every file, as some network shares, WSL and Docker Desktop folders do. For a background export, use Export under PerfLocale → Settings → Export & Import while Background Processing is not set to Always (a direct download), or run `wp perflocale export <file>` to a folder you choose: it writes the file and warns you if others can read it. For network-export, choose a folder on a disk that keeps file permissions.
+
 = What happens to my translations if I uninstall the plugin? =
 
-By default nothing is lost: uninstalling removes the plugin's roles, capabilities, and scheduled tasks, but keeps all translations, languages, and settings in the database so a later re-install picks up exactly where you left off. If you want a complete removal instead, enable "Delete all plugin data when uninstalling" in PerfLocale → Settings → Advanced before uninstalling - then every plugin table and option is deleted. On an object cache that cannot clear groups, PerfLocale's cached copies expire on their own within a day, or within the GeoIP cache time you set. Your posts and pages (including translated ones) are always preserved as normal WordPress content.
+By default nothing is lost: uninstalling removes the Translator role and the plugin's scheduled tasks, but keeps all translations, languages, settings and the PerfLocale capabilities of Editors and Administrators, so a later re-install picks up exactly where you left off. If you want a complete removal instead, enable "Delete all plugin data when uninstalling" in PerfLocale → Settings → Advanced before uninstalling - then every plugin table and option and, by default, every capability is deleted. On an object cache that cannot clear groups, PerfLocale's cached copies expire on their own within a day, or within the GeoIP cache time you set. Your posts and pages (including translated ones) are always preserved as normal WordPress content.
 
 On a multisite network each site's own choice is applied to that site, and your users' PerfLocale screen preferences, which every site shares, are removed only if no site chose to keep its data. Deleting the plugin from a very large network can run out of PHP execution time before every site is done: PerfLocale stops cleanly between sites, logs how many were purged and how many remain, and records where it stopped. Re-install the plugin and delete it again without activating it and the next pass carries on from there; from WP-CLI, `wp plugin uninstall perflocale` has no time limit and finishes the network in one pass. If a site fails, the log names it and the same steps retry it once the cause is fixed.
 
@@ -156,7 +164,7 @@ Please report security bugs found in the source code of the PerfLocale plugin th
 3. PerfLocale dashboard - per-language translation progress for every post type, with draft and outdated counts
 4. Settings - Export & Import: bring existing translations across from WPML, Polylang, or TranslatePress as a background job that is safe to re-run
 5. Languages screen - add languages, set the default, and mark text direction
-6. Settings - Performance: string-translation mode (files or database), object cache, and slug preloading
+6. Settings - Performance: string-translation mode (files or database)
 7. Strings screen - translate gettext strings from any plugin or theme, with PO export and import
 8. Settings - URL & Routing: missing-translation action and per-language fallback chains
 9. Jobs - bulk and whole-site translation runs in the background: chunked, resumable, with automatic retries and per-blog status
@@ -190,7 +198,7 @@ When you enable machine translation and configure an API key in PerfLocale → S
  [Terms of Service](https://www.deepl.com/en/pro-license) | [Privacy Policy](https://www.deepl.com/en/privacy)
 * **Google Cloud Translation** - translation.googleapis.com. Google's paid cloud translation API. Receives the text, language codes and API key described above.
  [Terms of Service](https://cloud.google.com/terms) | [Privacy Policy](https://policies.google.com/privacy)
-* **Microsoft Azure Translator** - api.cognitive.microsofttranslator.com. Microsoft's paid cloud translation API. Receives the text, language codes and API key described above.
+* **Microsoft Azure Translator** - api.cognitive.microsofttranslator.com, or the endpoint you set in its Endpoint field: a Microsoft geography host (api-nam.cognitive.microsofttranslator.com, api-apc.cognitive.microsofttranslator.com or api-eur.cognitive.microsofttranslator.com) or your own Azure resource (<resource>.cognitiveservices.azure.com). Microsoft's paid cloud translation API. Receives the text, language codes and API key described above.
  [Terms of Service](https://azure.microsoft.com/en-us/support/legal/) | [Privacy Policy](https://www.microsoft.com/en-us/privacy/privacystatement)
 * **LibreTranslate** - self-hosted or user-configured URL. Open-source translation server you host yourself or point at an instance you trust; the plugin calls no hard-coded LibreTranslate endpoint. Receives the text and language codes described above at the URL you configure. Terms of service and privacy policy are governed by the LibreTranslate instance you configure; the AGPL-3.0 linked below is the governing license of the software itself.
  [Terms (AGPL-3.0 License)](https://github.com/LibreTranslate/LibreTranslate/blob/main/LICENSE) | [Source Code](https://github.com/LibreTranslate/LibreTranslate)
@@ -221,6 +229,14 @@ PerfLocale can also publish a read-only public REST endpoint for edge runtimes (
 == Changelog ==
 
 Full release notes for every version: [perflocale.com/changelog](https://perflocale.com/changelog/)
+
+= 1.0.8.2 =
+* Security hardening.
+* Fixes: the language switcher and conditional content no longer break a page when a plugin or theme adds an HTML tag to the site's allowed list without listing its attributes; a string translation with a stray % cannot break the pages that print it; a page with the front page's slug under another parent keeps its own address; Bulk Update translations keeps an excerpt a person wrote; ReSync keeps a text attribute a translator added; a PO Replace import is all-or-nothing, and a Replace import keeps add-on settings the file does not mention; machine translation sends nothing when a cost or usage read fails; WooCommerce sales, shipping prices, coupons and attribute names are more reliable.
+* Exports: an export stops with a clear reason instead of writing an incomplete file. An export sent to the background that cannot be queued, or that matches one already running, shows the reason and does not also download, so one click never runs two exports.
+* XLIFF: a file without the PerfLocale export mark (from an older version or made by hand) no longer writes over an original post in the default language. Export the file again from this site to do that. An import also resolves the target language exactly.
+* Microsoft Translator: a new "Microsoft Endpoint" setting (empty = the global host; Microsoft hosts and your own Azure resource only) and the filter perflocale/mt/microsoft/endpoint.
+* Settings: "SEO Plugin Integration", "Object Cache" and "Preload Slugs" are gone. Sitemaps follow WordPress's own sitemap switch and the "Multilingual Sitemap" box, which also covers the six supported SEO plugins. The object cache stays on; the filter perflocale/cache/use_object_cache turns it off. After the update, a site that had Object Cache or Preload Slugs turned off uses them, and a site that chose an SEO plugin or sitemap source follows the "Multilingual Sitemap" box. "Default Translation Status" offers Draft and Pending Review; "Untranslated Link Target" offers Language Homepage and Show Without Link; "Open Graph Locale" is now "Page Language Tags".
 
 = 1.0.8.1 =
 * WordPress 7.2: PerfLocale works with the new block parser and the editor changes, and the random post address (/random/) stays the same in every language.
@@ -312,6 +328,9 @@ Full release notes for every version: [perflocale.com/changelog](https://perfloc
 * Many fixes, including previews of draft translations, synced patterns and menus, and the WPForms builder.
 
 == Upgrade Notice ==
+
+= 1.0.8.2 =
+Security hardening, more reliable pages, safer imports and bulk updates, and a simpler Settings screen.
 
 = 1.0.8.1 =
 WordPress 7.2 and Windows server support, PHP 8.6 fixes, security hardening, a block-by-block review of Content ReSync updates, a GeoIP database file as visitor country source and stricter language domains.

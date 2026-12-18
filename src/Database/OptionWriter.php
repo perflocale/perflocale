@@ -21,10 +21,15 @@ if ( ! defined( 'ABSPATH' ) ) {
 final class OptionWriter {
 
 	/**
+	 * DbErrorCode codes of a statement the server refused (rolled back or never applied).
+	 */
+	private const REFUSED = [ 'duplicate_key', 'too_long', 'bad_value', 'not_null', 'missing_table', 'missing_column', 'deadlock', 'lock_timeout', 'key_too_long', 'denied', 'syntax' ];
+
+	/**
 	 * Why the last compare_and_set() of each option wrote nothing (see last_failure()); per option, so a listener's
 	 * write of another option does not replace the cause a caller reads after its own write.
 	 *
-	 * @var array<string, array{option: string, reason: string, error: string}>
+	 * @var array<string, array{option: string, reason: string, error: string, unknown: bool}>
 	 */
 	private static array $failures = [];
 
@@ -231,9 +236,10 @@ final class OptionWriter {
 
 		if ( ( ! $keep && null === $value ) || $value === $old_value || maybe_serialize( $value ) === maybe_serialize( $old_value ) ) {
 			self::$failures[ $option ] = [
-				'option' => $option,
-				'reason' => 'unchanged',
-				'error'  => '',
+				'option'  => $option,
+				'reason'  => 'unchanged',
+				'error'   => '',
+				'unknown' => false,
 			];
 
 			return false;
@@ -510,13 +516,15 @@ final class OptionWriter {
 			return false;
 		}
 
-		$now = OptionRead::of( $option );
+		// The write's own error, before the re-read replaces it.
+		$code = self::code( $result );
+		$now  = OptionRead::of( $option );
 
 		if ( ! $now->failed && $now->bytes === $bytes ) {
 			return true;
 		}
 
-		self::failed( $option, $now->failed ? false : $result );
+		self::failed( $option, $now->failed ? false : $result, $now->failed ? null : $code );
 
 		return false;
 	}
@@ -524,36 +532,59 @@ final class OptionWriter {
 	/**
 	 * Why the last compare_and_set() of $option wrote nothing; null after a write. Reasons: 'unchanged' (the filtered
 	 * value is the stored one), 'changed' (the row no longer held the expected bytes), 'database' (the query failed).
+	 * `unknown`: a 'database' failure the write may still have landed with (see failed()).
 	 *
 	 * @param string $option Option name.
-	 * @return array{option: string, reason: string, error: string}|null The error is the database's text, for logs only.
+	 * @return array{option: string, reason: string, error: string, unknown: bool}|null The error is a fixed code, for logs only.
 	 */
 	public static function last_failure( string $option ): ?array {
 		return self::$failures[ $option ] ?? null;
 	}
 
 	/**
-	 * Record a write that changed no row; a database error goes to the debug log (it can name tables and values).
+	 * Forget the last failure of $option, so a save refused before its first compare_and_set() reports no earlier reason.
 	 *
 	 * @param string $option Option name.
-	 * @param mixed  $result The query's result.
 	 * @return void
 	 */
-	private static function failed( string $option, mixed $result ): void {
-		global $wpdb;
+	public static function clear_failure( string $option ): void {
+		unset( self::$failures[ $option ] );
+	}
 
-		// A fixed code, never the database's text (it can quote the value written).
-		$code                      = false === $result && $wpdb instanceof \wpdb && '' !== $wpdb->last_error ? \PerfLocale\Util\DbErrorCode::of( $wpdb->last_error ) : '';
+	/**
+	 * Record a write that changed no row; a database error goes to the debug log (it can name tables and values).
+	 *
+	 * @param string      $option Option name.
+	 * @param mixed       $result The query's result.
+	 * @param string|null $read   The write's error code when a successful re-read showed the row without it; else null.
+	 * @return void
+	 */
+	private static function failed( string $option, mixed $result, ?string $read = null ): void {
+		$code                      = $read ?? self::code( $result );
 		self::$failures[ $option ] = [
-			'option' => $option,
-			'reason' => false === $result ? 'database' : 'changed',
-			'error'  => $code,
+			'option'  => $option,
+			'reason'  => false === $result ? 'database' : 'changed',
+			'error'   => $code,
+			// Known not landed only when the server refused the statement: a lost reply may still commit after the re-read.
+			'unknown' => false === $result && ! in_array( null === $read ? '' : $code, self::REFUSED, true ),
 		];
 
 		if ( '' !== $code && defined( 'WP_DEBUG_LOG' ) && WP_DEBUG_LOG ) {
 			// phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log -- Diagnostic, only when WP_DEBUG_LOG is on.
 			error_log( '[PerfLocale] option ' . $option . ' not written: database error - code ' . $code );
 		}
+	}
+
+	/**
+	 * A fixed code for a failed query's error, never the database's text (it can quote the value written); '' otherwise.
+	 *
+	 * @param mixed $result The query's result.
+	 * @return string
+	 */
+	private static function code( mixed $result ): string {
+		global $wpdb;
+
+		return false === $result && $wpdb instanceof \wpdb && '' !== $wpdb->last_error ? \PerfLocale\Util\DbErrorCode::of( $wpdb->last_error ) : '';
 	}
 
 	/**

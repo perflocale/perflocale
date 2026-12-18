@@ -413,7 +413,6 @@ final class UrlConverter {
 	private static ?array $url_config_memo = null;
 
 
-
 	/**
 	 * Constructor.
 	 *
@@ -1763,7 +1762,8 @@ final class UrlConverter {
 		if ( self::$home_host === null ) {
 			$this->filtering = true;
 			try {
-				self::$home_host = wp_parse_url( home_url(), PHP_URL_HOST ) ?? '';
+				$parsed_home     = wp_parse_url( home_url(), PHP_URL_HOST );
+				self::$home_host = is_string( $parsed_home ) ? $parsed_home : '';
 			} finally {
 				$this->filtering = false;
 			}
@@ -1780,15 +1780,10 @@ final class UrlConverter {
 		// Default language uses the base domain (no subdomain).
 		$target_host = $is_default ? $home_host : $language->slug . '.' . $home_host;
 
-		// Replace the hostname in the URL.
-		$parsed = wp_parse_url( $url );
-		$host   = $parsed['host'] ?? '';
+		// The released host (wp_parse_url()), replaced only in the URL's own authority.
+		require_once __DIR__ . '/HostSwap.php';
 
-		if ( $host !== '' && $host !== $target_host ) {
-			$url = str_replace( '://' . $host, '://' . $target_host, $url );
-		}
-
-		return $url;
+		return HostSwap::swap( $url, $target_host, false );
 	}
 
 	/**
@@ -1824,18 +1819,10 @@ final class UrlConverter {
 			}
 		}
 
-		$parsed = wp_parse_url( $url );
-		$host   = $parsed['host'] ?? '';
+		// Host and port together, as released: wp_parse_url()'s host and integer port; the target may carry its own port.
+		require_once __DIR__ . '/HostSwap.php';
 
-		// Replace host and port together: wp_parse_url() returns the host without its port, so replacing the
-		// bare host would leave the source port after a target that carries its own.
-		$source = $host . ( isset( $parsed['port'] ) ? ':' . (int) $parsed['port'] : '' );
-
-		if ( $host !== '' && $source !== $target_domain ) {
-			$url = str_replace( '://' . $source, '://' . $target_domain, $url );
-		}
-
-		return $url;
+		return HostSwap::swap( $url, $target_domain, true );
 	}
 
 	/**
@@ -1936,13 +1923,22 @@ final class UrlConverter {
 			return $url;
 		}
 
-		$date = strtotime( $post->post_date ?: 'now' );
+		// Date tags from the stored local date string, as core does (link-template.php:278): no timestamp, so no
+		// 32-bit range limit. A needed date that is not a real full date (empty and zero dates too) keeps ?p=.
+		$ymd = [];
+		if ( preg_match( '/%(?:year|monthnum|day)%/', $struct )
+			&& ! ( preg_match( '/^(\d{4})-(\d{2})-(\d{2}) (?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d\z/', (string) $post->post_date, $ymd )
+				&& checkdate( (int) $ymd[2], (int) $ymd[3], (int) $ymd[1] ) )
+		) {
+			return $url;
+		}
+
 		$path = str_replace(
 			[ '%year%', '%monthnum%', '%day%', '%postname%', '%post_id%' ],
 			[
-				gmdate( 'Y', $date ),
-				gmdate( 'm', $date ),
-				gmdate( 'd', $date ),
+				$ymd[1] ?? '',
+				$ymd[2] ?? '',
+				$ymd[3] ?? '',
 				$post->post_name,
 				(string) $post->ID,
 			],
@@ -2834,7 +2830,7 @@ final class UrlConverter {
 	/**
 	 * Check if a page is the static front page or a translation of it.
 	 *
-	 * Falls back to a slug match for pages not linked in the front page's translation group.
+	 * By ID and translation group only, as core and the router identify it: a page sharing its slug is another page.
 	 *
 	 * @param int $post_id Page ID.
 	 * @return bool
@@ -2879,15 +2875,6 @@ final class UrlConverter {
 				self::$front_page_translation_memo[ $post_id ] = true;
 				return true;
 			}
-		}
-
-		// Fallback: check if the page shares the front page's slug.
-		$front_page = get_post( $front_page_id );
-		$page       = get_post( $post_id );
-
-		if ( $front_page && $page && $page->post_name === $front_page->post_name ) {
-			self::$front_page_translation_memo[ $post_id ] = true;
-			return true;
 		}
 
 		self::$front_page_translation_memo[ $post_id ] = false;

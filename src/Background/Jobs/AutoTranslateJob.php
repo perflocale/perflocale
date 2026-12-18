@@ -796,7 +796,7 @@ final class AutoTranslateJob extends AbstractJob {
 	 * @return bool
 	 */
 	private static function may_spend( int $actor, int $post_id ): bool {
-		return $actor > 0 && user_can( $actor, 'perflocale_use_mt' ) && user_can( $actor, 'edit_post', $post_id );
+		return \PerfLocale\Util\StoredUser::can( $actor, 'perflocale_use_mt' ) && \PerfLocale\Util\StoredUser::can( $actor, 'edit_post', $post_id );
 	}
 
 	/**
@@ -1056,7 +1056,7 @@ final class AutoTranslateJob extends AbstractJob {
 		$noted = MtCreateNotice::take_publisher( (int) $post->ID, $keep );
 
 		// A noted publisher who has left the site is no recipient.
-		return $noted > 0 && user_can( $noted, 'read' ) ? $noted : (int) $post->post_author;
+		return \PerfLocale\Util\StoredUser::can( $noted, 'read' ) ? $noted : (int) $post->post_author;
 	}
 
 	/**

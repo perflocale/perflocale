@@ -336,13 +336,13 @@ final class Policy {
 		}
 
 		if ( self::AREA_STRING === $area ) {
-			return user_can( $user_id, 'perflocale_manage_translations' );
+			return \PerfLocale\Util\StoredUser::can( $user_id, 'perflocale_manage_translations' );
 		}
 
 		if ( self::AREA_PUBLISHED_UPDATE === $area ) {
 			$object_id = Scalar::int( $change['object_id'] ?? 0 );
 
-			return $object_id > 0 && user_can( $user_id, 'edit_post', $object_id );
+			return $object_id > 0 && \PerfLocale\Util\StoredUser::can( $user_id, 'edit_post', $object_id );
 		}
 
 		if ( self::AREA_NEW_TRANSLATION === $area ) {
@@ -355,7 +355,7 @@ final class Policy {
 
 			$cap = isset( $object->cap->publish_posts ) && is_string( $object->cap->publish_posts ) ? $object->cap->publish_posts : 'publish_posts';
 
-			return user_can( $user_id, $cap );
+			return \PerfLocale\Util\StoredUser::can( $user_id, $cap );
 		}
 
 		return false;

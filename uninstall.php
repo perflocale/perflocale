@@ -32,6 +32,9 @@ $perflocale_includes = [
 	__DIR__ . '/src/Database/Readback.php',
 	// OptionRead's locking read takes its suffix from it.
 	__DIR__ . '/src/Database/ConnectionGuard.php',
+	// The role steps' one writer of the role map, and its compare-and-set write.
+	__DIR__ . '/src/Database/OptionWriter.php',
+	__DIR__ . '/src/Database/RoleMap.php',
 	__DIR__ . '/src/Database/SiteCleanup.php',
 	// SiteCleanup::consents() reads the delete choice as a strict boolean.
 	__DIR__ . '/src/Util/WriteText.php',

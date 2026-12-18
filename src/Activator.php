@@ -354,14 +354,8 @@ final class Activator {
 		// Seed English when no language exists.
 		$seeded = self::seed_default_language();
 
-		self::restore_translator_role();
-
 		// Caps now, not on the next admin_init: the first redirect after activation would 403 otherwise.
-		TranslatorRole::install_caps();
-
-		// WooCommerce's Shop Manager gets perflocale_translate once per site;
-		// after a preserve-mode uninstall this puts back what it took off.
-		TranslatorRole::install_shop_manager_caps();
+		self::install_roles();
 
 		// Put the site title and tagline on the Strings screen straight away: a fresh install is stamped above, so
 		// maybe_update() never runs for it.
@@ -520,9 +514,10 @@ final class Activator {
 	 * Autoload perflocale_webhooks only while it holds no webhook: no secret in alloptions, and no query per REST
 	 * request on a site without webhooks. The autoload change matches the row's bytes, so a concurrent write is kept.
 	 *
+	 * @param \PerfLocale\Database\OptionRead|null $row The row as the caller just read it past the caches, or null.
 	 * @return void
 	 */
-	public static function seed_webhooks_row(): void {
+	public static function seed_webhooks_row( ?\PerfLocale\Database\OptionRead $row = null ): void {
 		global $wpdb;
 
 		if ( ! $wpdb instanceof \wpdb ) {
@@ -530,7 +525,7 @@ final class Activator {
 		}
 
 		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- The row's bytes, past every cache.
-		$raw = $wpdb->get_var( $wpdb->prepare( 'SELECT option_value FROM %i WHERE option_name = %s', $wpdb->options, 'perflocale_webhooks' ) ?? '' );
+		$raw = null !== $row && ! $row->failed ? $row->bytes : $wpdb->get_var( $wpdb->prepare( 'SELECT option_value FROM %i WHERE option_name = %s', $wpdb->options, 'perflocale_webhooks' ) ?? '' );
 
 		if ( ! is_string( $raw ) ) {
 			\PerfLocale\Database\OptionWriter::compare_and_set( 'perflocale_webhooks', [], false, null, true );
@@ -630,37 +625,25 @@ final class Activator {
 	}
 
 	/**
-	 * Recreate the Translator role a keep-data uninstall removed, from its snapshot, once; install_caps() then applies
-	 * only the plugin's own changes. The snapshot is never exported, so an import cannot widen the role.
+	 * The role section: the Translator snapshot, the capability steps, then WooCommerce's Shop Manager grant (once per
+	 * site; after a preserve-mode uninstall it puts back what that took off). A step not stored stops the section: the
+	 * next would build on an unconfirmed map.
 	 *
 	 * @return void
 	 */
-	private static function restore_translator_role(): void {
-		$snapshot = get_option( TranslatorRole::ROLE_SNAPSHOT_OPTION, null );
-
-		if ( null === $snapshot ) {
-			return;
+	private static function install_roles(): void {
+		if ( self::restore_translator_role() && TranslatorRole::install_caps() ) {
+			TranslatorRole::install_shop_manager_caps();
 		}
+	}
 
-		delete_option( TranslatorRole::ROLE_SNAPSHOT_OPTION );
-
-		if ( null !== get_role( TranslatorRole::ROLE_SLUG ) || ! is_array( $snapshot ) || ! is_array( $snapshot['caps'] ?? null ) ) {
-			return;
-		}
-
-		$caps = [];
-
-		foreach ( $snapshot['caps'] as $cap => $grant ) {
-			$cap = is_string( $cap ) ? sanitize_key( $cap ) : '';
-
-			if ( '' !== $cap ) {
-				$caps[ $cap ] = (bool) $grant;
-			}
-		}
-
-		$name = is_string( $snapshot['name'] ?? null ) && '' !== $snapshot['name'] ? $snapshot['name'] : __( 'Translator', 'perflocale' );
-
-		add_role( TranslatorRole::ROLE_SLUG, $name, $caps );
+	/**
+	 * Recreate the Translator role a keep-data uninstall removed, from its snapshot (TranslatorRole::restore_snapshot()).
+	 *
+	 * @return bool False when it could not be read or stored: the snapshot stays for the next activation.
+	 */
+	private static function restore_translator_role(): bool {
+		return TranslatorRole::restore_snapshot();
 	}
 
 	/**

@@ -10,6 +10,7 @@ declare( strict_types=1 );
 namespace PerfLocale\Resync;
 
 use PerfLocale\MachineTranslation\AbstractProvider;
+use PerfLocale\MachineTranslation\MtAdmission;
 use PerfLocale\MachineTranslation\NotSavedException;
 use PerfLocale\MachineTranslation\ProviderInterface;
 use PerfLocale\MachineTranslation\ShortcodeMask;
@@ -62,6 +63,16 @@ final class UnitTranslator {
 
 	/** Bytes after which a checkpoint starts a new chunk instead of rewriting the current one. */
 	public const KEEP_CHUNK_BYTES = 65536;
+
+	/**
+	 * Characters and requests of translate()'s calls that reached the provider, also when it throws.
+	 *
+	 * @var array{chars: int, requests: int}
+	 */
+	public array $sent = [
+		'chars'    => 0,
+		'requests' => 0,
+	];
 
 	/** Bytes one kept entry counts besides its output (hash, index, framing). */
 	public const KEEP_ENTRY_BYTES = 128;
@@ -745,21 +756,36 @@ final class UnitTranslator {
 				$chars  += \PerfLocale\Util\Utf8::length( self::held( $masked[ $position ][0], $format, $elements ) ) + ( $billed ? \PerfLocale\Util\Utf8::length( $context ) : 0 );
 			}
 
+			$calls = MtAdmission::calls();
+
 			try {
 				$outputs = '' === $context
 					? $service->translate_batch_texts( $batch, $source_lang, $target_lang, $provider->get_id(), true, $format )
 					: $service->translate_batch_texts_with_context( $batch, array_fill( 0, count( $batch ), $context ), $source_lang, $target_lang, $provider->get_id(), true, $format );
 			} catch ( NotSavedException $e ) {
 				$outputs = null;
-			} catch ( \Exception $e ) {
-				if ( null !== $checkpoint && $unsaved > 0 ) {
+			} catch ( \Throwable $e ) {
+				// Only an Exception checkpoints; an Error still records the spend below.
+				if ( $e instanceof \Exception && null !== $checkpoint && $unsaved > 0 ) {
 					$checkpoint( $texts, $rejected );
+				}
+
+				// A failed call the provider received is spent; a refusal before it is not.
+				if ( MtAdmission::calls() > $calls ) {
+					$this->sent = [
+						'chars'    => $chars,
+						'requests' => $count + 1,
+					];
 				}
 
 				throw $e;
 			}
 
 			++$count;
+			$this->sent = [
+				'chars'    => $chars,
+				'requests' => $count,
+			];
 
 			foreach ( $positions as $i => $position ) {
 				$request = $requests[ $position ];

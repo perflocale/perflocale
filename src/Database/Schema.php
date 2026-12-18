@@ -101,7 +101,7 @@ final class Schema {
 	 * Whether a transaction the caller opened cannot commit as a whole, so the caller sends nothing more and rolls back.
 	 *
 	 * True when a caller statement failed, or a query since $errors (any plugin's) ended the transaction: any failure on
-	 * SQLite; on MySQL/MariaDB a deadlock (1213), or a lock wait timeout (1205) with innodb_rollback_on_timeout ON.
+	 * SQLite; on MySQL/MariaDB a deadlock (1213), or a lock wait timeout (1205) with innodb_rollback_on_timeout ON or unread.
 	 * See docs-ai/11-code-rationale.md, "Schema: transaction_lost".
 	 *
 	 * @param int  $errors     query_error_count() when the transaction started.

@@ -10,6 +10,8 @@ declare( strict_types=1 );
 namespace PerfLocale\Api;
 
 use PerfLocale\Concurrency\Lock;
+use PerfLocale\Database\OptionRead;
+use PerfLocale\Database\OptionWriter;
 use PerfLocale\Helper;
 use PerfLocale\Webhook\Delivery;
 use PerfLocale\Webhook\Dispatcher;
@@ -325,11 +327,14 @@ final class WebhookController extends RestController {
 			'webhooks_write',
 			10,
 			function () use ( $id, $url, $events, $secret ): array|string {
-				// Fresh DB read inside the lock: this request's cached copy (alloptions while empty) may predate another
-				// holder's write.
-				wp_cache_delete( self::OPTION_KEY, 'options' );
-				wp_cache_delete( 'alloptions', 'options' );
-				$webhooks = $this->get_stored_webhooks();
+				$stored = self::stored_for_write();
+
+				if ( is_string( $stored ) ) {
+					return $stored;
+				}
+
+				[ $webhooks, $bytes ] = $stored;
+				$old                  = $webhooks;
 
 				$webhooks[ $id ] = [
 					'id'         => $id,
@@ -339,10 +344,10 @@ final class WebhookController extends RestController {
 					'created_at' => gmdate( 'Y-m-d H:i:s' ),
 				];
 
-				// Not autoloaded: HMAC secrets stay out of `alloptions`. A new uuid always changes the value, so false is a
-				// refused write, not a no-op.
-				if ( ! update_option( self::OPTION_KEY, $webhooks, false ) ) {
-					return 'write_failed';
+				// Not autoloaded: HMAC secrets stay out of `alloptions`. Only over the list read: a writer without the lock
+				// (an import) is never overwritten. The new uuid makes the bytes this call's own (same_end).
+				if ( true !== OptionWriter::compare_and_set( self::OPTION_KEY, $webhooks, $old, $bytes, false, true ) ) {
+					return self::write_failure();
 				}
 
 				return $webhooks[ $id ];
@@ -353,7 +358,17 @@ final class WebhookController extends RestController {
 			return $this->error( 'lock_unavailable', __( 'Another webhook registration is in progress; please retry.', 'perflocale' ), 503 );
 		}
 
-		// Never hand out a secret for a webhook that was not stored.
+		$refusal = is_string( $response ) ? self::list_refusal( $response ) : null;
+
+		if ( null !== $refusal ) {
+			return $refusal;
+		}
+
+		// Never hand out a secret for a webhook that was not stored; unconfirmed: a retry would register a second one.
+		if ( $response === 'write_unknown' ) {
+			return $this->error( 'write_unknown', __( 'The database did not confirm the save. Check the webhook list before you register it again.', 'perflocale' ), 503 );
+		}
+
 		if ( $response === 'write_failed' ) {
 			return $this->error( 'create_failed', __( 'The webhook could not be saved; nothing was registered.', 'perflocale' ), 500 );
 		}
@@ -374,19 +389,23 @@ final class WebhookController extends RestController {
 		$webhooks = $this->get_stored_webhooks();
 		$full_url = self::user_can_register();
 
-		// No secrets; a user who may not register webhooks sees each address without its path and query.
-		$safe = array_map(
-			static function ( array $hook ) use ( $full_url ): array {
-				unset( $hook['secret'] );
+		// No secrets; a user who may not register webhooks sees each address without its path and query. A stored entry
+		// without a string id and address is no webhook: left out.
+		$safe = [];
 
-				if ( ! $full_url ) {
-					$hook['url'] = self::redacted_url( $hook['url'] );
-				}
+		foreach ( $webhooks as $hook ) {
+			if ( ! is_array( $hook ) || ! isset( $hook['id'], $hook['url'] ) || ! is_string( $hook['id'] ) || ! is_string( $hook['url'] ) || '' === $hook['id'] || '' === $hook['url'] ) {
+				continue;
+			}
 
-				return $hook;
-			},
-			array_values( $webhooks )
-		);
+			unset( $hook['secret'] );
+
+			if ( ! $full_url ) {
+				$hook['url'] = self::redacted_url( $hook['url'] );
+			}
+
+			$safe[] = $hook;
+		}
 
 		return $this->success( $safe );
 	}
@@ -411,20 +430,24 @@ final class WebhookController extends RestController {
 			'webhooks_write',
 			10,
 			function () use ( $id ): bool|string {
-				// Fresh DB read inside the lock - see register_webhook().
-				wp_cache_delete( self::OPTION_KEY, 'options' );
-				wp_cache_delete( 'alloptions', 'options' );
-				$webhooks = $this->get_stored_webhooks();
+				$stored = self::stored_for_write();
+
+				if ( is_string( $stored ) ) {
+					return $stored;
+				}
+
+				[ $webhooks, $bytes ] = $stored;
+				$old                  = $webhooks;
 
 				if ( ! isset( $webhooks[ $id ] ) ) {
 					return 'not_found';
 				}
 
 				unset( $webhooks[ $id ] );
-				// Autoloaded only once empty (no secret left). Removing a present key always changes the value, so false is
-				// a refused write; no re-read to confirm, as get_option() reads a failed SELECT as a missing option.
-				if ( ! update_option( self::OPTION_KEY, $webhooks, [] === $webhooks ) ) {
-					return 'write_failed';
+
+				// Autoloaded only once empty (no secret left); only over the list read, as register_webhook().
+				if ( true !== OptionWriter::compare_and_set( self::OPTION_KEY, $webhooks, $old, $bytes, [] === $webhooks, true ) ) {
+					return self::write_failure();
 				}
 
 				return true;
@@ -435,11 +458,21 @@ final class WebhookController extends RestController {
 			return $this->error( 'lock_unavailable', __( 'Another webhook write is in progress; please retry.', 'perflocale' ), 503 );
 		}
 
+		$refusal = is_string( $result ) ? self::list_refusal( $result ) : null;
+
+		if ( null !== $refusal ) {
+			return $refusal;
+		}
+
 		if ( $result === 'not_found' ) {
 			return $this->error( 'not_found', __( 'Webhook not found.', 'perflocale' ), 404 );
 		}
 
-		// Before clear_failure(): a webhook that is still registered keeps its failure history.
+		// Before clear_failure(): a webhook that may still be registered keeps its failure history.
+		if ( $result === 'write_unknown' ) {
+			return $this->error( 'write_unknown', __( 'The database did not confirm the delete. Check the webhook list before you try again.', 'perflocale' ), 503 );
+		}
+
 		if ( $result === 'write_failed' ) {
 			return $this->error( 'delete_failed', __( 'The webhook could not be deleted; it is still registered.', 'perflocale' ), 500 );
 		}
@@ -521,11 +554,69 @@ final class WebhookController extends RestController {
 	}
 
 	/**
+	 * The stored list and its row bytes (null: no row), read past every cache; 'read_failed' when the read failed,
+	 * 'list_damaged' when the row holds no list (e.g. serialized lengths broken by a site move).
+	 *
+	 * Core's get_option() answers both with a non-list (wp-includes/option.php), which a writer would take for an empty
+	 * list and store over every webhook and secret.
+	 *
+	 * @internal WebhookController and ExportItems' import.
+	 * @return array{0: array<mixed>, 1: ?string}|string
+	 */
+	public static function stored_for_write(): array|string {
+		$row = OptionRead::of( self::OPTION_KEY );
+
+		if ( $row->failed ) {
+			return 'read_failed';
+		}
+
+		$list = null === $row->bytes ? [] : maybe_unserialize( $row->bytes );
+
+		return is_array( $list ) ? [ $list, $row->bytes ] : 'list_damaged';
+	}
+
+	/**
+	 * The REST refusal for a stored_for_write() answer, or null for another one.
+	 *
+	 * @param string $reason 'read_failed' or 'list_damaged'.
+	 * @return \WP_Error|null
+	 */
+	private static function list_refusal( string $reason ): ?\WP_Error {
+		return match ( $reason ) {
+			'read_failed'  => new \WP_Error( 'read_failed', __( 'The webhook list could not be read; nothing was changed. Try again.', 'perflocale' ), [ 'status' => 503 ] ),
+			'list_damaged' => new \WP_Error( 'list_damaged', self::damaged_message(), [ 'status' => 500 ] ),
+			default        => null,
+		};
+	}
+
+	/**
+	 * The refusal for a stored webhook list that is not a list.
+	 *
+	 * @internal WebhookController and ExportItems' import.
+	 * @return string
+	 */
+	public static function damaged_message(): string {
+		return __( 'The saved webhook list is damaged, so nothing was changed. Repair or delete the perflocale_webhooks option, then try again.', 'perflocale' );
+	}
+
+	/**
+	 * Why the last compare_and_set() of the list wrote nothing: 'write_unknown' when the write may have landed,
+	 * 'write_failed' otherwise.
+	 *
+	 * @return string
+	 */
+	private static function write_failure(): string {
+		$failure = OptionWriter::last_failure( self::OPTION_KEY );
+
+		return null !== $failure && 'database' === $failure['reason'] && $failure['unknown'] ? 'write_unknown' : 'write_failed';
+	}
+
+	/**
 	 * Get all stored webhooks from options.
 	 *
-	 * @return array<string, array{id: string, url: string, events: array<int, string>, secret: string, created_at: string}>
+	 * @return array<mixed> As stored: an entry may be no webhook.
 	 */
 	private function get_stored_webhooks(): array {
-		return Events::stored();
+		return Events::stored() ?? [];
 	}
 }

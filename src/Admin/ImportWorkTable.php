@@ -295,14 +295,16 @@ final class ImportWorkTable {
 			$in = implode( ', ', array_fill( 0, count( $chunk ), '%d' ) );
 
 			// phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared, WordPress.DB.PreparedSQL.NotPrepared, WordPress.DB.PreparedSQLPlaceholders.ReplacementsWrongNumber -- The replacements arrive as one list. The table name is the site prefix and a constant; the values are bound with %d.
-			$sql  = $wpdb->prepare( 'SELECT old_id, new_id FROM %i WHERE kind = %d AND old_id IN (' . $in . ')', array_merge( [ $this->name(), $kind ], $chunk ) );
-			$rows = is_string( $sql ) ? $wpdb->get_results( $sql, ARRAY_A ) : null; // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.NotPrepared -- Prepared above.
+			$sql = $wpdb->prepare( 'SELECT old_id, new_id FROM %i WHERE kind = %d AND old_id IN (' . $in . ')', array_merge( [ $this->name(), $kind ], $chunk ) );
 
-			if ( ! is_array( $rows ) || '' !== (string) $wpdb->last_error ) {
+			// Only a read that ran: an unread one would answer "no entries" (a group move or an id map lost).
+			$rows = \PerfLocale\Database\Readback::select( $wpdb, is_string( $sql ) ? $sql : null );
+
+			if ( null === $rows ) {
 				throw new \RuntimeException( $this->lost_message ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Plain text for WP-CLI and the import report; the admin notice escapes it when it prints it.
 			}
 
-			foreach ( Typed::rows( $rows ) as $row ) {
+			foreach ( $rows as $row ) {
 				$out[ Typed::int( $row['old_id'] ?? null ) ] = Typed::int( $row['new_id'] ?? null );
 			}
 		}
@@ -339,13 +341,13 @@ final class ImportWorkTable {
 		do {
 			// phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared -- The table name is the site prefix and a constant; the values are bound with %d.
 			$sql  = $wpdb->prepare( 'SELECT old_id FROM %i WHERE kind = %d AND old_id > %d ORDER BY old_id LIMIT %d', $this->name(), $kind, $after, self::CHUNK );
-			$rows = is_string( $sql ) ? $wpdb->get_col( $sql ) : null; // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.NotPrepared -- Prepared above.
+			$rows = \PerfLocale\Database\Readback::select( $wpdb, is_string( $sql ) ? $sql : null );
 
-			if ( ! is_array( $rows ) || '' !== (string) $wpdb->last_error ) {
+			if ( null === $rows ) {
 				throw new \RuntimeException( $this->lost_message ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Plain text for WP-CLI and the import report; the admin notice escapes it when it prints it.
 			}
 
-			$page = Typed::ints( $rows );
+			$page = Typed::ints( array_column( $rows, 'old_id' ) );
 			$full = self::CHUNK === count( $page );
 
 			if ( [] !== $page ) {

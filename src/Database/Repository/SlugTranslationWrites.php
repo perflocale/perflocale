@@ -13,6 +13,7 @@ use PerfLocale\Admin\ImportLock;
 use PerfLocale\Admin\Typed;
 use PerfLocale\Cache\CacheManager;
 use PerfLocale\Database\ConnectionGuard;
+use PerfLocale\Database\Readback;
 use PerfLocale\Database\Schema;
 use PerfLocale\Database\Txn;
 use PerfLocale\Helper;
@@ -766,18 +767,45 @@ final class SlugTranslationWrites {
 		$table = self::table();
 		$have  = [];
 
-		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.InterpolatedNotPrepared
-		$existing = $wpdb->get_results( $wpdb->prepare( "SELECT st.object_id, st.object_type, st.slug, t.term_id AS live FROM %i st LEFT JOIN %i t ON t.term_id = st.object_id WHERE st.language_id = %d AND st.object_subtype = %s AND st.object_type IN ('term','term_h1','term_h2','term_h3','term_h4','term_h5') ORDER BY st.object_type", $table, $wpdb->terms, $language_id, $taxonomy ), ARRAY_A );
+		// Confirmed rows only: an unread answer taken for "no rows" would delete the stored history below (rule 23).
+		$existing = Readback::select( $wpdb, $wpdb->prepare( "SELECT st.object_id, st.object_type, st.slug, t.term_id AS live FROM %i st LEFT JOIN %i t ON t.term_id = st.object_id WHERE st.language_id = %d AND st.object_subtype = %s AND st.object_type IN ('term','term_h1','term_h2','term_h3','term_h4','term_h5') ORDER BY st.object_type", $table, $wpdb->terms, $language_id, $taxonomy ) );
 
-		if ( self::failed( $wpdb ) ) {
+		if ( null === $existing ) {
 			throw new \RuntimeException( 'restore_term_slugs: read failed' );
+		}
+
+		// A live term only of another taxonomy is not this namespace's: its file rows here are skipped (confirmed read).
+		$ids    = array_values( array_unique( array_column( $entries, 1 ) ) );
+		$placed = Readback::select( $wpdb, $wpdb->prepare( 'SELECT term_id, taxonomy FROM %i WHERE term_id IN (' . implode( ',', array_fill( 0, count( $ids ), '%d' ) ) . ')', array_merge( [ $wpdb->term_taxonomy ], $ids ) ) );
+
+		if ( null === $placed ) {
+			throw new \RuntimeException( 'restore_term_slugs: read failed' );
+		}
+
+		$elsewhere = [];
+
+		foreach ( Typed::rows( $placed ) as $r ) {
+			$id               = Typed::int( $r['term_id'] ?? 0 );
+			$elsewhere[ $id ] = ( $elsewhere[ $id ] ?? true ) && Typed::str( $r['taxonomy'] ?? '' ) !== $taxonomy;
+		}
+
+		// Slots are one per (type, term, language) whatever the taxonomy: a file term with rows of this language stored under
+		// another one (a deleted term's leftovers, a moved term) is skipped too; the insert would stop on the key every run.
+		$stored = Readback::select( $wpdb, $wpdb->prepare( "SELECT DISTINCT object_id FROM %i WHERE language_id = %d AND object_subtype <> %s AND object_type IN ('term','term_h1','term_h2','term_h3','term_h4','term_h5') AND object_id IN (" . implode( ',', array_fill( 0, count( $ids ), '%d' ) ) . ')', array_merge( [ $table, $language_id, $taxonomy ], $ids ) ) );
+
+		if ( null === $stored ) {
+			throw new \RuntimeException( 'restore_term_slugs: read failed' );
+		}
+
+		foreach ( Typed::rows( $stored ) as $r ) {
+			$elsewhere[ Typed::int( $r['object_id'] ?? 0 ) ] = true;
 		}
 
 		// The file's rows per term: current, and old slugs by slot.
 		$file = [];
 
 		foreach ( $entries as [ $slot, $term_id, $slug ] ) {
-			if ( isset( $file[ $term_id ][ $slot ] ) ) {
+			if ( isset( $file[ $term_id ][ $slot ] ) || ( $elsewhere[ $term_id ] ?? false ) ) {
 				++$result['skipped'];
 				continue;
 			}
@@ -824,8 +852,8 @@ final class SlugTranslationWrites {
 				$final[ $term_id ][0]       = $cur;
 			}
 
-			// Old slugs this site serves first (a replaced current, then its own old ones), then the file's: a repeated
-			// import gives the same rows and never drops a redirect this site has.
+			// Old slugs this site serves first (a replaced current, then its own old ones; both win in the first pass), then
+			// the file's: a repeated import gives the same rows and never drops a redirect this site has.
 			$list = [];
 
 			if ( isset( $have[ $term_id ][0] ) && self::key( $have[ $term_id ][0] ) !== self::key( (string) $cur ) ) {
@@ -834,7 +862,7 @@ final class SlugTranslationWrites {
 
 			foreach ( [ 1, 2, 3, 4, 5 ] as $slot ) {
 				if ( isset( $have[ $term_id ][ $slot ] ) ) {
-					$list[] = [ $have[ $term_id ][ $slot ], false ];
+					$list[] = [ $have[ $term_id ][ $slot ], false, true ];
 				}
 			}
 
@@ -943,14 +971,17 @@ final class SlugTranslationWrites {
 		}
 
 		// Rows of deleted terms outside the file still hold the unique keys: removed with the namespace's first write.
+		// No empty IN list: MySQL refuses `NOT IN ()` (every row of this namespace may have been skipped above).
 		$ids = array_keys( $file );
+		$out = [] === $ids ? '' : ' AND object_id NOT IN (' . implode( ',', array_fill( 0, count( $ids ), '%d' ) ) . ')';
 
-		if ( [] !== $changed && ! self::guarded( $wpdb, $guard, $wpdb->prepare( "DELETE FROM %i WHERE language_id = %d AND object_subtype = %s AND object_type IN ('term','term_h1','term_h2','term_h3','term_h4','term_h5') AND object_id NOT IN (" . implode( ',', array_fill( 0, count( $ids ), '%d' ) ) . ') AND NOT EXISTS ( SELECT 1 FROM %i t WHERE t.term_id = object_id )', array_merge( [ $table, $language_id, $taxonomy ], $ids, [ $wpdb->terms ] ) ) ) ) {
+		// phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared, WordPress.DB.PreparedSQLPlaceholders.ReplacementsWrongNumber -- $out is a generated %d list bound to $ids.
+		if ( [] !== $changed && ! self::guarded( $wpdb, $guard, $wpdb->prepare( "DELETE FROM %i WHERE language_id = %d AND object_subtype = %s AND object_type IN ('term','term_h1','term_h2','term_h3','term_h4','term_h5')" . $out . ' AND NOT EXISTS ( SELECT 1 FROM %i t WHERE t.term_id = object_id )', array_merge( [ $table, $language_id, $taxonomy ], $ids, [ $wpdb->terms ] ) ) ) ) {
 			throw new \RuntimeException( 'restore_term_slugs: delete failed' );
 		}
 
 		foreach ( array_keys( $changed ) as $term_id ) {
-			if ( ! self::guarded( $wpdb, $guard, $wpdb->prepare( "DELETE FROM %i WHERE object_id = %d AND language_id = %d AND object_type IN ('term','term_h1','term_h2','term_h3','term_h4','term_h5')", $table, $term_id, $language_id ) ) ) {
+			if ( ! self::guarded( $wpdb, $guard, $wpdb->prepare( "DELETE FROM %i WHERE object_id = %d AND language_id = %d AND object_subtype = %s AND object_type IN ('term','term_h1','term_h2','term_h3','term_h4','term_h5')", $table, $term_id, $language_id, $taxonomy ) ) ) {
 				throw new \RuntimeException( 'restore_term_slugs: delete failed' );
 			}
 		}

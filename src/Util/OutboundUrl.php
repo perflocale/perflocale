@@ -26,8 +26,9 @@ final class OutboundUrl {
 	 * Machine-translation provider address setting, mapped to the key setting sent to it.
 	 */
 	private const MT_KEY_FOR_URL = [
-		'mt_libre_url'  => 'mt_libre_api_key',
-		'mt_agency_url' => 'mt_agency_api_key',
+		'mt_libre_url'          => 'mt_libre_api_key',
+		'mt_agency_url'         => 'mt_agency_api_key',
+		'mt_microsoft_endpoint' => 'mt_microsoft_api_key',
 	];
 
 	/**
@@ -46,6 +47,13 @@ final class OutboundUrl {
 	 * @var bool
 	 */
 	private static bool $refused_plain_http = false;
+
+	/**
+	 * Set by provider_address_rules(); read by refused_microsoft_endpoint().
+	 *
+	 * @var bool
+	 */
+	private static bool $refused_ms_endpoint = false;
 
 	/**
 	 * True when `$ip` is a syntactically valid IPv6 literal.
@@ -255,15 +263,26 @@ final class OutboundUrl {
 	 * @since 1.0.7.5
 	 */
 	public static function forget_refusal(): void {
-		self::$refused_plain_http = false;
+		self::$refused_plain_http  = false;
+		self::$refused_ms_endpoint = false;
+	}
+
+	/**
+	 * Whether the last Settings::update() that took its lock refused a new Microsoft Translator endpoint.
+	 *
+	 * @since 1.0.8.2
+	 */
+	public static function refused_microsoft_endpoint(): bool {
+		return self::$refused_ms_endpoint;
 	}
 
 	/**
 	 * Settings::update()'s provider address rules, judged against the row read inside its lock.
 	 *
-	 * A new agency URL must be https, else it and the key typed with it are dropped. A changed address clears a stored
-	 * key unless the update carries one; on multisite only a super admin or WP-CLI may re-point an externally supplied key,
-	 * and only their saves mark an address for a network-supplied key (MtAddressMark).
+	 * A new agency URL must be https and a new Microsoft endpoint a Microsoft host, else it and the key typed with it are
+	 * dropped. A changed address clears a stored key unless the update carries one; on multisite only a super admin or
+	 * WP-CLI may re-point an externally supplied key, and only their saves mark an address for a network-supplied key
+	 * (MtAddressMark).
 	 *
 	 * @since 1.0.7.5
 	 *
@@ -284,6 +303,23 @@ final class OutboundUrl {
 			unset( $sanitized['mt_agency_url'], $sanitized['mt_agency_api_key'] );
 		}
 
+		// The Microsoft key goes only to a Microsoft host: a new endpoint is stored in its canonical form or refused.
+		self::$refused_ms_endpoint = false;
+
+		$unchanged = ! empty( $sanitized['_mt_microsoft_unchanged'] );
+		unset( $sanitized['_mt_microsoft_unchanged'] );
+
+		if ( array_key_exists( 'mt_microsoft_endpoint', $sanitized ) ) {
+			$endpoint = \PerfLocale\MachineTranslation\MicrosoftEndpoint::canonical( $sanitized['mt_microsoft_endpoint'] );
+
+			if ( null === $endpoint || ( $unchanged && $endpoint !== ( $current['mt_microsoft_endpoint'] ?? '' ) ) ) {
+				self::$refused_ms_endpoint = null === $endpoint;
+				unset( $sanitized['mt_microsoft_endpoint'], $sanitized['mt_microsoft_api_key'], $sanitized['mt_microsoft_region'] );
+			} else {
+				$sanitized['mt_microsoft_endpoint'] = $endpoint;
+			}
+		}
+
 		foreach ( self::MT_KEY_FOR_URL as $url_key => $secret_key ) {
 			if ( ! array_key_exists( $url_key, $sanitized ) || $sanitized[ $url_key ] === ( $current[ $url_key ] ?? '' ) ) {
 				continue;
@@ -293,6 +329,13 @@ final class OutboundUrl {
 				if ( is_multisite() && ! ( defined( 'WP_CLI' ) && WP_CLI ) && ! is_super_admin() ) {
 					unset( $sanitized[ $url_key ] );
 					$refused[] = $url_key;
+
+					if ( 'mt_microsoft_endpoint' === $url_key ) {
+						unset( $sanitized['mt_microsoft_region'] );
+					}
+				} elseif ( 'mt_microsoft_endpoint' === $url_key ) {
+					// Removing the override must not send the old resource's database key to the new host.
+					$sanitized[ $secret_key ] = '';
 				}
 
 				continue;

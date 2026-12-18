@@ -103,9 +103,9 @@ final class MetaTranslator {
 		$keys = array_values( array_unique( array_filter( $keys, static fn( $k ): bool => is_string( $k ) && trim( $k ) !== '' ) ) );
 
 		if ( $keys !== [] ) {
-			// A credential-named key is never sent to a provider or overwritten.
+			// A credential-named key or WooCommerce product data is never sent to a provider or overwritten.
 			$patterns = PostTranslationManager::mt_sensitive_meta_patterns();
-			$keys     = array_values( array_filter( $keys, static fn( string $k ): bool => ! PostTranslationManager::is_sensitive_meta_key( $k, $patterns ) ) );
+			$keys     = array_values( array_filter( $keys, static fn( string $k ): bool => ! PostTranslationManager::is_sensitive_meta_key( $k, $patterns ) && ! \PerfLocale\Translation\Fields\HardExclusions::is_product_data_key( $k, $post_type ) ) );
 		}
 
 		if ( $keys === [] ) {
@@ -298,10 +298,13 @@ final class MetaTranslator {
 			}
 		}
 
-		if ( $estimated > 0 && $this->service->would_exceed_limit( $estimated, $provider_id ) ) {
+		$usage_unread = false;
+		if ( $estimated > 0 && $this->service->would_exceed_limit( $estimated, $provider_id, $usage_unread ) ) {
 			$result['failed']   = count( $to_translate ) - count( $verbatim );
 			$result['skipped'] += count( $verbatim );
-			$msg                = __( 'Meta fields skipped: monthly machine-translation character limit reached.', 'perflocale' );
+			$msg                = $usage_unread
+				? __( 'Meta fields skipped because monthly usage could not be read. Try again.', 'perflocale' )
+				: __( 'Meta fields skipped: monthly machine-translation character limit reached.', 'perflocale' );
 			$result['errors'][] = $msg;
 			$this->record_errors( $translation_id, [ $msg ], $open, $start );
 

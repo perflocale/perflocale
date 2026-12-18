@@ -494,11 +494,16 @@ final class MachineTranslateController extends RestController {
 
 		$target_lang_ids = array_map( 'intval', (array) $request->get_param( 'target_lang_ids' ) );
 
-		// Clients that know only slugs may pass target_langs.
+		// Clients that know only slugs may pass target_langs; an unknown slug counts nothing, an unread one refuses.
 		foreach ( (array) $request->get_param( 'target_langs' ) as $slug ) {
-			$lang = \PerfLocale\Plugin::get_instance()->get( 'lang_repo' )->find_by_slug( sanitize_key( (string) $slug ) );
-			if ( $lang ) {
-				$target_lang_ids[] = (int) $lang->id;
+			$id = self::slug_id( sanitize_key( (string) $slug ) );
+
+			if ( null === $id ) {
+				return $this->error( 'estimate_unread', CostEstimator::unread_text(), 503 );
+			}
+
+			if ( $id > 0 ) {
+				$target_lang_ids[] = $id;
 			}
 		}
 
@@ -510,27 +515,51 @@ final class MachineTranslateController extends RestController {
 				return $this->error( 'rest_forbidden', __( 'You cannot access one of the requested posts.', 'perflocale' ), 403 );
 			}
 
-			return $this->success(
-				$estimator->estimate_posts( $post_ids, $target_lang_ids, (bool) $request->get_param( 'include_meta' ), true )
-			);
+			$estimate = $estimator->estimate_posts( $post_ids, $target_lang_ids, (bool) $request->get_param( 'include_meta' ), true );
+
+			return empty( $estimate['unknown'] ) ? $this->success( $estimate ) : $this->error( 'estimate_unread', CostEstimator::unread_text(), 503 );
 		}
 
 		$string_ids = array_map( 'intval', (array) $request->get_param( 'string_ids' ) );
 
 		// The job's own selection, cut at its per-dispatch cap and without the domains the user may not see.
-		$selected = ( new \PerfLocale\Background\Jobs\BulkStringTranslateJob() )->resolve_ids_for_estimate(
+		$selected = ( new \PerfLocale\Background\Jobs\BulkStringTranslateJob() )->resolve_ids_for_admission(
 			[
 				'mode'            => 'ids',
 				'string_ids'      => $string_ids,
 				'exclude_domains' => \PerfLocale\Strings\Domains::restricted_for_current_user(),
 			]
 		);
-		$estimate = $estimator->estimate_strings( $selected, $target_lang_ids, in_array( $request->get_param( 'overwrite' ), [ true, 1, '1', 'true' ], true ) );
+		$estimate = null === $selected ? [ 'unknown' => true ] : $estimator->estimate_strings( $selected, $target_lang_ids, in_array( $request->get_param( 'overwrite' ), [ true, 1, '1', 'true' ], true ) );
+
+		if ( null === $selected || ! empty( $estimate['unknown'] ) ) {
+			return $this->error( 'estimate_unread', CostEstimator::unread_text(), 503 );
+		}
 
 		// The ids left out: over the cap, or (with a restricted domain) hidden or missing alike.
 		$estimate['capped'] = max( 0, count( array_filter( $string_ids, static fn( int $id ): bool => $id > 0 ) ) - count( $selected ) );
 
 		return $this->success( $estimate );
+	}
+
+	/**
+	 * A language id by slug: 0 when no such language, null when it could not be read (the repository's miss is read again, checked).
+	 *
+	 * @param string $slug Language slug.
+	 * @return int|null
+	 */
+	private static function slug_id( string $slug ): ?int {
+		$lang = \PerfLocale\Plugin::get_instance()->get( 'lang_repo' )->find_by_slug( $slug );
+
+		if ( $lang ) {
+			return (int) $lang->id;
+		}
+
+		global $wpdb;
+
+		$rows = $wpdb instanceof \wpdb ? \PerfLocale\Database\Readback::select( $wpdb, $wpdb->prepare( 'SELECT id FROM %i WHERE slug = %s', \PerfLocale\Database\Schema::table( 'languages' ), $slug ) ) : null;
+
+		return null === $rows ? null : \PerfLocale\Util\Scalar::int( $rows[0]['id'] ?? 0 );
 	}
 
 	/**

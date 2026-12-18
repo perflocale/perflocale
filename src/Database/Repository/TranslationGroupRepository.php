@@ -11,6 +11,7 @@ namespace PerfLocale\Database\Repository;
 
 use PerfLocale\Cache\CacheManager;
 use PerfLocale\Contract\RepositoryInterface;
+use PerfLocale\Database\ConnectionGuard;
 use PerfLocale\Database\Schema;
 use PerfLocale\Enum\ObjectType;
 
@@ -813,41 +814,14 @@ class TranslationGroupRepository implements RepositoryInterface {
 	 */
 	/**
 	 * Whether a group id exists and is a string group: strings.group_id is an unenforced FK, and a dangling id matching a
-	 * post or term group would let a string write repoint that group's link. Memoised per request and blog.
+	 * post or term group would let a string write repoint that group's link. The column's collation compares, as serving
+	 * does (MapBuilder). Memoised per request and blog, true only. Write paths only: the read is in TranslationGroupWrites.
 	 *
 	 * @param int $group_id Group id to test.
-	 * @return bool True when the group exists and its type is 'string'.
+	 * @return bool|null True for a string group, false for another type or none, null when the read failed (refuse).
 	 */
-	public function is_string_group( int $group_id ): bool {
-		if ( $group_id <= 0 ) {
-			return false;
-		}
-
-		// Blog-prefixed (another blog's type after switch_to_blog() otherwise), on a class static so reset_static_caches()
-		// reaches it (Replace imports).
-		$memo_key = get_current_blog_id() . ':' . $group_id;
-
-		if ( isset( self::$is_string_group_memo[ $memo_key ] ) ) {
-			return self::$is_string_group_memo[ $memo_key ];
-		}
-
-		// phpcs:disable WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.NotPrepared, WordPress.DB.PreparedSQLPlaceholders -- Memoised above; a type read has no repository cache of its own. The identifier is bound with %i; WPCS cannot follow prepare() called on a property.
-		$type = (string) $this->wpdb->get_var(
-			$this->wpdb->prepare(
-				'SELECT type FROM %i WHERE id = %d',
-				$this->groups_table(),
-				$group_id
-			)
-		);
-		// phpcs:enable WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.NotPrepared, WordPress.DB.PreparedSQLPlaceholders
-
-		if ( 'string' !== $type ) {
-			return false;
-		}
-
-		self::$is_string_group_memo[ $memo_key ] = true;
-
-		return true;
+	public function is_string_group( int $group_id ): ?bool {
+		return $this->writes()->is_string_group( $group_id );
 	}
 
 	/**
@@ -1515,7 +1489,7 @@ class TranslationGroupRepository implements RepositoryInterface {
 
 	/**
 	 * Add a language to a string group with an upsert, other languages untouched (for posts and terms use link_object()).
-	 * A stale link in another group colliding on object_lang is reaped (type-scoped) and the write retried once.
+	 * A colliding link of the string in a group no string names is reaped, then the write retried once.
 	 * Docs: docs-ai/11-code-rationale.md, "TranslationGroupRepository: upsert_link() and the two keys".
 	 *
 	 * @param int                         $group_id Group ID.
@@ -1526,7 +1500,10 @@ class TranslationGroupRepository implements RepositoryInterface {
 	 * @param bool                        $in_transaction True when the caller runs this inside its own
 	 *                                                    transaction (one it did not mark with
 	 *                                                    set_in_transaction()): a failed write is then
-	 *                                                    returned at once, with no further statement.
+	 *                                                    returned at once, with no further statement, and
+	 *                                                    the caller fires the linked action after its COMMIT.
+	 * @param bool                        $preserve_owner Refuse a link belonging to another string.
+	 * @param ConnectionGuard|null        $guard The caller's open unit: every write carries its marker.
 	 * @return int|false Link ID or false on failure.
 	 * @throws \InvalidArgumentException When $object_id <= 0 and WP_DEBUG is on (mirrors link_object() guard).
 	 */
@@ -1536,9 +1513,11 @@ class TranslationGroupRepository implements RepositoryInterface {
 		int $language_id,
 		string $status = 'translated',
 		\PerfLocale\Enum\SourceType $source = \PerfLocale\Enum\SourceType::Manual,
-		bool $in_transaction = false
+		bool $in_transaction = false,
+		bool $preserve_owner = false,
+		?ConnectionGuard $guard = null
 	): int|false {
-		return $this->writes()->upsert_link( $group_id, $object_id, $language_id, $status, $source, $in_transaction );
+		return $this->writes()->upsert_link( $group_id, $object_id, $language_id, $status, $source, $in_transaction, $preserve_owner, $guard );
 	}
 
 	/**

@@ -56,7 +56,7 @@ final class SettingsWriter {
 	private bool $auto_sync = false;
 
 	/**
-	 * The URL mode and domain map the last write_row() stored after the filters; null when it settled none.
+	 * The URL mode and domain map the last write stored after the filters; null when it settled none.
 	 *
 	 * @var array<string, mixed>|null
 	 */
@@ -68,7 +68,7 @@ final class SettingsWriter {
 	 * @param Settings $settings Settings instance.
 	 * @param \Closure $load     Settings::load() on that instance.
 	 * @param \Closure $remember Stores the saved settings as the instance memo.
-	 * @phpstan-param \Closure(): array<string, mixed> $load
+	 * @phpstan-param \Closure(array<string, mixed>): array<string, mixed> $load
 	 * @phpstan-param \Closure(array<string, mixed>): void $remember
 	 */
 	public function __construct( private Settings $settings, private \Closure $load, private \Closure $remember ) {}
@@ -87,20 +87,40 @@ final class SettingsWriter {
 			'settings_update',
 			10,
 			function () use ( $sanitized ): array {
-				// Fresh read plus compare-and-set: see docs-ai/11-code-rationale.md, "Settings: update read and write".
-				$expected = false;
+				// A save refused before its first write reports no reason an earlier save left.
+				\PerfLocale\Database\OptionWriter::clear_failure( self::OPTION_KEY );
 
+				// Fresh read plus compare-and-set: see docs-ai/11-code-rationale.md, "Settings: update read and write".
 				for ( $attempt = 0; ; $attempt++ ) {
 					$this->settings->reset_cache();
 					wp_cache_delete( self::OPTION_KEY, 'options' );
 					wp_cache_delete( 'alloptions', 'options' );
 
-					$current = ( $this->load )();
+					$pending              = class_exists( \PerfLocale\Admin\DomainRows::class, false ) ? \PerfLocale\Admin\DomainRows::pending() : [];
+					self::$domain_refusal = [];
 
-					// A retry merges onto the row it compares against: a filtered URL mode or domain map is never written.
-					if ( false !== $expected ) {
-						$current = $this->with_row_host_keys( $current, $expected );
+					// The merge and comparison must use the same read, including after a lost write.
+					$read   = \PerfLocale\Database\OptionRead::of( self::OPTION_KEY );
+					$stored = null === $read->bytes ? false : maybe_unserialize( $read->bytes );
+
+					// A row that reads but is no array is overwritten, as update_option() does.
+					$row = is_array( $stored ) ? $stored : [];
+
+					if ( $read->failed ) {
+						if ( isset( $sanitized['url_mode'] ) || isset( $sanitized['language_domains'] ) || [] !== $pending ) {
+							self::$domain_refusal = [ 'busy' ];
+						}
+
+						return [
+							'ok'      => false,
+							'noop'    => false,
+							'merged'  => [],
+							'current' => [],
+							'refused' => [],
+						];
 					}
+
+					$current = $this->from_row( $row );
 
 					[ $applied, $refused ] = \PerfLocale\Util\OutboundUrl::provider_address_rules( $this->settings, $current, $sanitized );
 
@@ -111,24 +131,17 @@ final class SettingsWriter {
 					}
 
 					// A changed domain map or URL mode (any caller), or the form's rows: judged on what is stored now.
-					$pending              = class_exists( \PerfLocale\Admin\DomainRows::class, false ) ? \PerfLocale\Admin\DomainRows::pending() : [];
-					self::$domain_refusal = [];
-
 					if ( [] !== $pending || self::host_change( $current, $applied ) ) {
 						require_once __DIR__ . '/../Admin/DomainGuard.php';
 						[ $applied, self::$domain_refusal ] = \PerfLocale\Admin\DomainGuard::at_write( $current, $applied, $pending );
 					}
 
-					$merged = array_merge( $current, $applied );
-
-					// Later attempts compare against the row itself: a filtered value costs one attempt only.
-					$written = $this->write_row( $merged, $expected, $current );
+					$merged  = array_merge( $current, $applied );
+					$written = $this->write_row( $merged, $read->bytes, $stored, $current );
 
 					if ( null !== $written || $attempt + 1 >= self::WRITE_ATTEMPTS ) {
 						break;
 					}
-
-					$expected = self::stored_row();
 				}
 
 				$saved = true === $written;
@@ -233,61 +246,32 @@ final class SettingsWriter {
 	}
 
 	/**
-	 * These settings with url_mode and language_domains as these row bytes hold them (absent: the default).
+	 * Apply the option filter as get_option() does, keeping the stored host settings for DomainGuard.
 	 *
-	 * @param array<string, mixed> $current Settings as loaded.
-	 * @param string|null          $bytes   The row's bytes; null: no row.
+	 * @param array<mixed> $row Stored settings.
 	 * @return array<string, mixed>
 	 */
-	private function with_row_host_keys( array $current, ?string $bytes ): array {
-		$row      = null === $bytes ? [] : maybe_unserialize( $bytes );
-		$row      = is_array( $row ) ? $row : [];
-		$defaults = $this->settings->get_defaults();
+	private function from_row( array $row ): array {
+		// phpcs:ignore WordPress.NamingConventions.PrefixAllGlobals.NonPrefixedHooknameFound -- Core's option filter.
+		$filtered = apply_filters( 'option_perflocale_settings', $row, self::OPTION_KEY );
+		$values   = \PerfLocale\Admin\Typed::map( is_array( $filtered ) ? array_replace( $row, $filtered ) : $row );
 
-		foreach ( [ 'url_mode', 'language_domains' ] as $key ) {
-			$current[ $key ] = array_key_exists( $key, $row ) ? $row[ $key ] : ( $defaults[ $key ] ?? null );
-		}
-
-		return $current;
+		return ( $this->load )( array_replace( $values, $this->host_pair( $row ) ) );
 	}
 
 	/**
-	 * The settings row's bytes read from the database, past any cache; null when there is no row.
-	 *
-	 * @return string|null
-	 */
-	private static function stored_row(): ?string {
-		global $wpdb;
-
-		if ( ! $wpdb instanceof \wpdb ) {
-			return null;
-		}
-
-		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- The row itself, past any cached copy.
-		$row = $wpdb->get_var( $wpdb->prepare( 'SELECT option_value FROM %i WHERE option_name = %s LIMIT 1', $wpdb->options, self::OPTION_KEY ) );
-
-		return is_string( $row ) ? $row : null;
-	}
-
-	/**
-	 * Write the merged settings as update_option() would, but only while the row still holds $expected.
+	 * Write only while the row still holds the bytes used for this merge.
 	 *
 	 * @param array<string, mixed> $merged   Settings to store.
-	 * @param string|false|null    $expected The row's bytes the merge was built from; false: the
-	 *                                       value get_option() serves, serialized; null: no row.
-	 * @param array<string, mixed> $current  Settings the merge was built on.
-	 * @return bool|null True when written; false when there was nothing to write; null when the
-	 *                   row did not hold $expected (or the write failed).
+	 * @param string|null          $expected Row bytes, null for a confirmed absence.
+	 * @param mixed                $stored   Stored option before defaults, as get_option() gives it (false when absent).
+	 * @param array<string, mixed> $current  Settings before the merge.
+	 * @return bool|null True on success, false for no change, null to retry.
 	 */
-	private function write_row( array $merged, $expected, array $current ): ?bool {
-		$old_value     = get_option( self::OPTION_KEY );
+	private function write_row( array $merged, ?string $expected, mixed $stored, array $current ): ?bool {
 		$this->settled = null;
 
-		if ( false === $expected ) {
-			$expected = false === $old_value ? null : \PerfLocale\Database\OptionWriter::bytes( $old_value );
-		}
-
-		return \PerfLocale\Database\OptionWriter::compare_and_set( self::OPTION_KEY, $merged, $old_value, $expected, true, false, '', fn( mixed $value ): ?array => $this->settle( $value, $merged, $current ) );
+		return \PerfLocale\Database\OptionWriter::compare_and_set( self::OPTION_KEY, $merged, $stored, $expected, true, false, '', fn( mixed $value ): ?array => $this->settle( $value, $merged, $current ) );
 	}
 
 	/**
@@ -382,6 +366,12 @@ final class SettingsWriter {
 		$defaults        = $this->settings->get_defaults();
 		$this->auto_sync = (bool) ( array_key_exists( 'wc_exchange_rate_auto', $values ) && is_scalar( $values['wc_exchange_rate_auto'] ) ? $values['wc_exchange_rate_auto'] : $this->settings->get( 'wc_exchange_rate_auto', false ) );
 
+		// Form intent only. The locked address rules consume it before the merge.
+		if ( true === ( $values['_mt_microsoft_unchanged'] ?? false ) ) {
+			$sanitized['_mt_microsoft_unchanged'] = true;
+			unset( $values['_mt_microsoft_unchanged'] );
+		}
+
 		foreach ( $values as $key => $value ) {
 			// Only allow known keys.
 			if ( ! array_key_exists( $key, $defaults ) ) {
@@ -401,6 +391,12 @@ final class SettingsWriter {
 
 			// An overridden key is not stored: the override would win on the next read.
 			if ( $this->settings->is_overridden( $key ) ) {
+				continue;
+			}
+
+			// The locked address rule must see invalid endpoints too. Text cleanup could turn one into another host.
+			if ( 'mt_microsoft_endpoint' === $key ) {
+				$sanitized[ $key ] = is_string( $value ) ? $value : null;
 				continue;
 			}
 

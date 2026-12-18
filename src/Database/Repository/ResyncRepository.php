@@ -1410,14 +1410,11 @@ final class ResyncRepository {
 	 * How many intents are open, with a locking read in the caller's transaction: an intent set after it waits. Every
 	 * object type, as open_intents().
 	 *
-	 * @return int|null Null when the read failed.
+	 * @return int|null Null when the read did not run as sent (Readback).
 	 */
 	public function open_intents_for_update(): ?int {
-		// phpcs:disable WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, PluginCheck.Security.DirectDB.UnescapedDBParameter, WordPress.DB.PreparedSQL.NotPrepared
-		$open = $this->wpdb->get_var( $this->wpdb->prepare( 'SELECT COUNT(*) FROM %i WHERE intent_at IS NOT NULL' . ( self::locking_reads() ? ' FOR UPDATE' : '' ), self::state_table() ) );
-		// phpcs:enable WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, PluginCheck.Security.DirectDB.UnescapedDBParameter, WordPress.DB.PreparedSQL.NotPrepared
-
-		return null === $open ? null : Scalar::int( $open );
+		// phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared -- The locking clause is a fixed literal.
+		return Readback::count( $this->wpdb, $this->wpdb->prepare( 'SELECT COUNT(*) FROM %i WHERE intent_at IS NOT NULL' . ( self::locking_reads() ? ' FOR UPDATE' : '' ), self::state_table() ) );
 	}
 
 	/**

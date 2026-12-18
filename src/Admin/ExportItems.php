@@ -9,6 +9,9 @@ declare( strict_types=1 );
 
 namespace PerfLocale\Admin;
 
+use PerfLocale\Database\OptionRead;
+use PerfLocale\Database\Readback;
+
 if ( ! defined( 'ABSPATH' ) ) {
 	exit;
 }
@@ -48,6 +51,14 @@ final class ExportItems {
 	 * An option helper's answer for a value the database did not save.
 	 */
 	private const NOT_SAVED = 'not_saved';
+
+	/** Exception code of stored(): this site's row could not be read. */
+	private const READ_FAILED = 7101;
+
+	/**
+	 * An option helper's answer when it already reported why the value was not imported.
+	 */
+	private const REPORTED = 'reported';
 
 	/**
 	 * A machine translation's pending mark (TranslationService::PENDING_META_KEY): "<time>", or "<time>:c" while created,
@@ -95,17 +106,13 @@ final class ExportItems {
 			$names = [ $item[1] ];
 
 			if ( self::has_placeholder( $item[1] ) ) {
-				// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- Export read of option names by prefix; one query per pattern.
-				$found = $wpdb->get_col( $wpdb->prepare( 'SELECT option_name FROM %i WHERE option_name LIKE %s ORDER BY option_name ASC', $wpdb->options, $wpdb->esc_like( self::like_prefix( $item[1] ) ) . '%' ) );
-
-				self::fail_on_db_error( 'options' );
-
-				$names = array_values( array_filter( Typed::strs( $found ), static fn( string $n ): bool => 1 === preg_match( self::item_regex( $item ), $n ) ) );
+				$found = self::confirmed( $wpdb->prepare( 'SELECT option_name FROM %i WHERE option_name LIKE %s ORDER BY option_name ASC', $wpdb->options, $wpdb->esc_like( self::like_prefix( $item[1] ) ) . '%' ), 'options' );
+				$names = array_values( array_filter( Typed::strs( array_column( $found, 'option_name' ) ), static fn( string $n ): bool => 1 === preg_match( self::item_regex( $item ), $n ) ) );
 			}
 
 			foreach ( $names as $name ) {
 				$missing = new \stdClass();
-				$value   = get_option( $name, $missing );
+				$value   = self::option( $name, $missing );
 
 				// An empty redirect map is the row every site keeps, not data: a replace import must not clear the target's.
 				if ( $value === $missing || ( [] === $value && 'perflocale_slug_redirects' === $name ) ) {
@@ -167,6 +174,7 @@ final class ExportItems {
 	 * @param string                                                                                                $pseudo `post_meta`, `term_meta` or `order_meta`.
 	 * @param array<int, array{0: string, 1: string, 2: string|null, 3: string|null, 4: callable|null, 5?: string}> $items  Items of that kind.
 	 * @return \Generator<int, array<string, mixed>>
+	 * @throws \RuntimeException When a page or fingerprint read does not run (an unread page is not the list's end).
 	 */
 	private static function export_meta( string $pseudo, array $items ): \Generator {
 		$wpdb = Typed::wpdb();
@@ -182,9 +190,11 @@ final class ExportItems {
 				$key_arg = $placeholder ? $wpdb->esc_like( self::like_prefix( $item[1] ) ) . '%' : $item[1];
 				$rows    = self::meta_page( $wpdb, $table, $id_col, $object_col, $join, $placeholder, $key_arg, $last );
 
-				self::fail_on_db_error( $pseudo );
+				// An unread page is not the end of the list.
+				if ( null === $rows ) {
+					self::read_failed( $pseudo );
+				}
 
-				$rows  = Typed::rows( $rows );
 				$count = count( $rows );
 
 				if ( 0 === $count ) {
@@ -202,7 +212,12 @@ final class ExportItems {
 					}
 				}
 
-				$fps = ObjectFingerprint::for_ids( self::object_kind( $pseudo ), array_map( static fn( array $r ): int => Typed::int( $r['object_id'] ?? 0 ), $keep ) );
+				$unread = '';
+				$fps    = ObjectFingerprint::for_ids( self::object_kind( $pseudo ), array_map( static fn( array $r ): int => Typed::int( $r['object_id'] ?? 0 ), $keep ), $unread );
+
+				if ( '' !== $unread ) {
+					self::read_failed( $unread );
+				}
 
 				foreach ( $keep as $row ) {
 					$object_id = Typed::int( $row['object_id'] ?? 0 );
@@ -232,16 +247,11 @@ final class ExportItems {
 	public static function object_max_ids(): array {
 		$wpdb = Typed::wpdb();
 
-		// phpcs:disable WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- One aggregate per table, export header only.
-		$post = Typed::int( $wpdb->get_var( $wpdb->prepare( 'SELECT MAX(ID) FROM %i', $wpdb->posts ) ) );
-		self::fail_on_db_error( 'the highest post id' );
-		$term = Typed::int( $wpdb->get_var( $wpdb->prepare( 'SELECT MAX(term_id) FROM %i', $wpdb->terms ) ) );
-		self::fail_on_db_error( 'the highest term id' );
-		$order = self::hpos() ? Typed::int( $wpdb->get_var( $wpdb->prepare( 'SELECT MAX(id) FROM %i', $wpdb->prefix . 'wc_orders' ) ) ) : $post;
-		self::fail_on_db_error( 'the highest order id' );
-		$menus = Typed::rows( $wpdb->get_results( $wpdb->prepare( 'SELECT t.term_id, t.slug FROM %i t INNER JOIN %i tt ON tt.term_id = t.term_id AND tt.taxonomy = %s LIMIT %d', $wpdb->terms, $wpdb->term_taxonomy, 'nav_menu', self::MENUS_MAX + 1 ), ARRAY_A ) );
-		self::fail_on_db_error( 'the classic menus' );
-		// phpcs:enable WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
+		$max   = static fn( string $sql, string $what ): int => Typed::int( array_values( self::confirmed( $sql, $what )[0] ?? [] )[0] ?? null );
+		$post  = $max( (string) $wpdb->prepare( 'SELECT MAX(ID) FROM %i', $wpdb->posts ), 'the highest post id' );
+		$term  = $max( (string) $wpdb->prepare( 'SELECT MAX(term_id) FROM %i', $wpdb->terms ), 'the highest term id' );
+		$order = self::hpos() ? $max( (string) $wpdb->prepare( 'SELECT MAX(id) FROM %i', $wpdb->prefix . 'wc_orders' ), 'the highest order id' ) : $post;
+		$menus = self::confirmed( $wpdb->prepare( 'SELECT t.term_id, t.slug FROM %i t INNER JOIN %i tt ON tt.term_id = t.term_id AND tt.taxonomy = %s LIMIT %d', $wpdb->terms, $wpdb->term_taxonomy, 'nav_menu', self::MENUS_MAX + 1 ), 'the classic menus' );
 
 		return [
 			'post'     => $post,
@@ -277,24 +287,22 @@ final class ExportItems {
 	 * @param bool                                        $prefix     Match the key by LIKE prefix (true) or exactly.
 	 * @param string                                      $key_arg    The LIKE pattern or the exact key.
 	 * @param int                                         $last       Last meta id read.
-	 * @return mixed What get_results() returned (ARRAY_A).
+	 * @return list<array<string, mixed>>|null The page's rows; null when the read did not run (Readback).
 	 */
-	private static function meta_page( \wpdb $wpdb, string $table, string $id_col, string $object_col, ?array $join, bool $prefix, string $key_arg, int $last ) {
-		// phpcs:disable WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- Export read in meta id batches.
+	private static function meta_page( \wpdb $wpdb, string $table, string $id_col, string $object_col, ?array $join, bool $prefix, string $key_arg, int $last ): ?array {
 		if ( null === $join ) {
-			$rows = $prefix
-				? $wpdb->get_results( $wpdb->prepare( 'SELECT m.%i AS mid, m.%i AS object_id, m.meta_key, m.meta_value FROM %i m WHERE m.meta_key LIKE %s AND m.%i > %d ORDER BY m.%i ASC LIMIT %d', $id_col, $object_col, $table, $key_arg, $id_col, $last, $id_col, self::EXPORT_BATCH ), ARRAY_A )
-				: $wpdb->get_results( $wpdb->prepare( 'SELECT m.%i AS mid, m.%i AS object_id, m.meta_key, m.meta_value FROM %i m WHERE m.meta_key = %s AND m.%i > %d ORDER BY m.%i ASC LIMIT %d', $id_col, $object_col, $table, $key_arg, $id_col, $last, $id_col, self::EXPORT_BATCH ), ARRAY_A );
+			$sql = $prefix
+				? $wpdb->prepare( 'SELECT m.%i AS mid, m.%i AS object_id, m.meta_key, m.meta_value FROM %i m WHERE m.meta_key LIKE %s AND m.%i > %d ORDER BY m.%i ASC LIMIT %d', $id_col, $object_col, $table, $key_arg, $id_col, $last, $id_col, self::EXPORT_BATCH )
+				: $wpdb->prepare( 'SELECT m.%i AS mid, m.%i AS object_id, m.meta_key, m.meta_value FROM %i m WHERE m.meta_key = %s AND m.%i > %d ORDER BY m.%i ASC LIMIT %d', $id_col, $object_col, $table, $key_arg, $id_col, $last, $id_col, self::EXPORT_BATCH );
 		} else {
 			[ $orders, $order_id, $order_type ] = $join;
 
-			$rows = $prefix
-				? $wpdb->get_results( $wpdb->prepare( 'SELECT m.%i AS mid, m.%i AS object_id, m.meta_key, m.meta_value FROM %i m INNER JOIN %i o ON o.%i = m.%i AND o.%i = %s WHERE m.meta_key LIKE %s AND m.%i > %d ORDER BY m.%i ASC LIMIT %d', $id_col, $object_col, $table, $orders, $order_id, $object_col, $order_type, 'shop_order', $key_arg, $id_col, $last, $id_col, self::EXPORT_BATCH ), ARRAY_A )
-				: $wpdb->get_results( $wpdb->prepare( 'SELECT m.%i AS mid, m.%i AS object_id, m.meta_key, m.meta_value FROM %i m INNER JOIN %i o ON o.%i = m.%i AND o.%i = %s WHERE m.meta_key = %s AND m.%i > %d ORDER BY m.%i ASC LIMIT %d', $id_col, $object_col, $table, $orders, $order_id, $object_col, $order_type, 'shop_order', $key_arg, $id_col, $last, $id_col, self::EXPORT_BATCH ), ARRAY_A );
+			$sql = $prefix
+				? $wpdb->prepare( 'SELECT m.%i AS mid, m.%i AS object_id, m.meta_key, m.meta_value FROM %i m INNER JOIN %i o ON o.%i = m.%i AND o.%i = %s WHERE m.meta_key LIKE %s AND m.%i > %d ORDER BY m.%i ASC LIMIT %d', $id_col, $object_col, $table, $orders, $order_id, $object_col, $order_type, 'shop_order', $key_arg, $id_col, $last, $id_col, self::EXPORT_BATCH )
+				: $wpdb->prepare( 'SELECT m.%i AS mid, m.%i AS object_id, m.meta_key, m.meta_value FROM %i m INNER JOIN %i o ON o.%i = m.%i AND o.%i = %s WHERE m.meta_key = %s AND m.%i > %d ORDER BY m.%i ASC LIMIT %d', $id_col, $object_col, $table, $orders, $order_id, $object_col, $order_type, 'shop_order', $key_arg, $id_col, $last, $id_col, self::EXPORT_BATCH );
 		}
-		// phpcs:enable WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
 
-		return $rows;
+		return Readback::select( $wpdb, is_string( $sql ) ? $sql : null );
 	}
 
 	/**
@@ -302,6 +310,7 @@ final class ExportItems {
 	 *
 	 * @param string $pseudo `post_meta`, `term_meta` or `order_meta`.
 	 * @return array{0: string, 1: string, 2: string, 3: array{0: string, 1: string, 2: string}|null}
+	 * @throws \RuntimeException When WooCommerce's order storage option could not be read.
 	 */
 	private static function meta_storage( string $pseudo ): array {
 		$wpdb = Typed::wpdb();
@@ -325,10 +334,11 @@ final class ExportItems {
 	 * Whether WooCommerce stores orders in its own tables (HPOS).
 	 *
 	 * @return bool
+	 * @throws \RuntimeException When its option could not be read.
 	 */
 	public static function hpos(): bool {
-		return class_exists( \Automattic\WooCommerce\Utilities\OrderUtil::class )
-			&& \Automattic\WooCommerce\Utilities\OrderUtil::custom_orders_table_usage_is_enabled();
+		// A blog switch changes the tables and options without loading that blog's WooCommerce classes.
+		return 'yes' === self::option( 'woocommerce_custom_orders_table_enabled' );
 	}
 
 	/**
@@ -342,18 +352,93 @@ final class ExportItems {
 	}
 
 	/**
-	 * Throw when the last query failed.
+	 * The rows of an export read that ran as sent (Readback); a backup is never written from any other answer.
 	 *
-	 * @param string $what What was being read.
-	 * @return void
-	 * @throws \RuntimeException When the last query failed.
+	 * @internal Also DataExporter's.
+	 *
+	 * @param string|null $sql  Prepared SELECT.
+	 * @param string      $what What is read, for the error.
+	 * @return list<array<string, mixed>>
+	 * @throws \RuntimeException When the read did not run, was changed or failed.
 	 */
-	private static function fail_on_db_error( string $what ): void {
-		$error = Typed::wpdb()->last_error;
+	public static function confirmed( ?string $sql, string $what ): array {
+		return Readback::select( Typed::wpdb(), $sql ) ?? self::read_failed( $what );
+	}
 
-		if ( '' !== $error ) {
-			throw new \RuntimeException( esc_html( sprintf( 'PerfLocale export: reading %1$s failed (%2$s) - refusing to emit a partial export.', $what, $error ) ) );
+	/**
+	 * Stop an export at a read that did not run as sent.
+	 *
+	 * @internal Also DataExporter's.
+	 *
+	 * @param string $what What was read.
+	 * @return never
+	 * @throws \RuntimeException Always.
+	 */
+	public static function read_failed( string $what ): never {
+		$error = (string) Typed::wpdb()->last_error;
+
+		throw new \RuntimeException( esc_html( sprintf( 'PerfLocale export: reading %1$s failed (%2$s) - refusing to emit a partial export.', $what, '' !== $error ? $error : 'the database did not run the read as sent' ) ) );
+	}
+
+	/**
+	 * As get_option() for an export: core's filters in core's order (option.php); a value not in alloptions from its row.
+	 *
+	 * A backup holds proven data, so a not-autoloaded option is a checked row read, never a cached value or "absent".
+	 *
+	 * @internal Also DataExporter's, ObjectFingerprint's and network-export's.
+	 *
+	 * @param string $option        Option name.
+	 * @param mixed  $default_value As get_option().
+	 * @return mixed
+	 * @throws \RuntimeException When the row read did not run as sent.
+	 */
+	public static function option( string $option, mixed $default_value = false ): mixed {
+		// phpcs:disable WordPress.NamingConventions.PrefixAllGlobals.DynamicHooknameFound, WordPress.NamingConventions.PrefixAllGlobals.NonPrefixedHooknameFound -- Core's hooks.
+		/** This filter is documented in wp-includes/option.php */
+		$pre = apply_filters( "pre_option_{$option}", false, $option, $default_value );
+		/** This filter is documented in wp-includes/option.php */
+		$pre = apply_filters( 'pre_option', $pre, $option, $default_value );
+
+		if ( false !== $pre ) {
+			return $pre;
 		}
+
+		// A cold load that does not run must give core an empty list, not the previous statement's rows.
+		if ( ! wp_cache_get( 'alloptions', 'options' ) ) {
+			Typed::wpdb()->flush();
+		}
+
+		$all = wp_load_alloptions();
+
+		if ( isset( $all[ $option ] ) ) {
+			$value = $all[ $option ];
+		} else {
+			// Neither the options cache nor notoptions is trusted: an earlier cancelled read can leave either wrong.
+			$row = OptionRead::of( $option );
+
+			if ( $row->failed ) {
+				self::read_failed( 'option ' . $option );
+			}
+
+			if ( null === $row->bytes ) {
+				/** This filter is documented in wp-includes/option.php */
+				return apply_filters( "default_option_{$option}", $default_value, $option, func_num_args() > 1 );
+			}
+
+			$value = $row->bytes;
+		}
+
+		if ( 'home' === $option && '' === $value ) {
+			return self::option( 'siteurl' );
+		}
+
+		if ( is_string( $value ) && in_array( $option, [ 'siteurl', 'home', 'category_base', 'tag_base', 'wp_random_base' ], true ) ) {
+			$value = untrailingslashit( $value );
+		}
+
+		/** This filter is documented in wp-includes/option.php */
+		return apply_filters( "option_{$option}", is_string( $value ) ? maybe_unserialize( $value ) : $value, $option );
+		// phpcs:enable
 	}
 
 	/* ------------------------------------------------------------------ import */
@@ -414,7 +499,7 @@ final class ExportItems {
 			$out['errors']   = array_slice( $out['errors'], 0, self::ERRORS_NAMED );
 			$out['errors'][] = sprintf(
 				/* translators: %d: number of further values */
-				_n( 'And %d more value was not saved. Run the import again.', 'And %d more values were not saved. Run the import again.', $failed - self::ERRORS_NAMED, 'perflocale' ),
+				_n( 'And %d more value could not be saved or confirmed. Run the import again.', 'And %d more values could not be saved or confirmed. Run the import again.', $failed - self::ERRORS_NAMED, 'perflocale' ),
 				$failed - self::ERRORS_NAMED
 			);
 		}
@@ -481,7 +566,18 @@ final class ExportItems {
 		$kind    = self::object_kind( $pseudo );
 		$ids     = array_column( $rows, 0 );
 		$objects = self::object_types( $kind, $ids );
-		$fps     = ObjectFingerprint::for_ids( $kind, $ids );
+		$unread  = '';
+		$fps     = null === $objects ? [] : ObjectFingerprint::for_ids( $kind, $ids, $unread );
+
+		// Which objects exist is unknown: nothing is written, and the rows are not "object changed".
+		if ( null === $objects || '' !== $unread ) {
+			foreach ( $rows as [ $id, $key ] ) {
+				/* translators: 1: meta key, 2: post, term or order, 3: its ID */
+				$out['errors'][] = sprintf( __( 'Not imported: %1$s of %2$s %3$d. The database could not be read. Run the import again.', 'perflocale' ), $key, $kind, $id );
+			}
+
+			return;
+		}
 
 		foreach ( $rows as [ $id, $key, $row, $item ] ) {
 			if ( ! self::object_fits( $item[2], $objects[ $id ] ?? null ) ) {
@@ -517,6 +613,9 @@ final class ExportItems {
 				++$out['imported'];
 			} elseif ( 0 === $written ) {
 				++$out['skipped'];
+			} elseif ( -2 === $written ) {
+				/* translators: 1: meta key, 2: post, term or order, 3: its ID */
+				$out['errors'][] = sprintf( __( 'Could not confirm %1$s of %2$s %3$d: the database could not be read after the save. Run the import again.', 'perflocale' ), $key, self::object_kind( $pseudo ), $id );
 			} else {
 				$out['errors'][] = self::not_saved( $pseudo, $id, $key );
 			}
@@ -549,12 +648,16 @@ final class ExportItems {
 	private static function stored_values( string $pseudo, int $id, string $key ): ?array {
 		$wpdb = Typed::wpdb();
 
-		[ $table, , $object_col ] = self::meta_storage( $pseudo );
+		try {
+			[ $table, , $object_col ] = self::meta_storage( $pseudo );
+		} catch ( \RuntimeException $e ) {
+			return null;
+		}
 
-		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- The check of an import write: the stored rows, not a cache.
-		$values = $wpdb->get_col( $wpdb->prepare( 'SELECT meta_value FROM %i WHERE %i = %d AND meta_key = %s', $table, $object_col, $id, $key ) );
+		$sql  = $wpdb->prepare( 'SELECT meta_value FROM %i WHERE %i = %d AND meta_key = %s', $table, $object_col, $id, $key );
+		$rows = Readback::select( $wpdb, is_string( $sql ) ? $sql : null );
 
-		return '' === $wpdb->last_error ? array_map( static fn( $v ): string => is_scalar( $v ) ? (string) $v : '', array_values( (array) $values ) ) : null;
+		return null === $rows ? null : array_map( static fn( array $r ): string => is_scalar( $r['meta_value'] ?? null ) ? (string) $r['meta_value'] : '', $rows );
 	}
 
 	/**
@@ -584,37 +687,25 @@ final class ExportItems {
 
 		$value = $row['value'];
 
-		switch ( true ) {
-			case 'perflocale_slug_redirects' === $name:
-				// Another site's old language codes are not this site's: its own redirects stay.
-				$written = $same_site ? self::import_slug_redirects( $value, $replace ) : false;
-				break;
-			case 'perflocale_webhooks' === $name:
-				$written = self::import_webhooks( $value, $out );
-				break;
-			case \PerfLocale\Router\UrlBases\Values::OPTION === $name:
-				$written = self::urlbases_import_option( $value, $out, $same_site );
-				break;
-			case 'perflocale_translator_caps' === $name:
-				$written = self::import_translator_ledger( $value );
-				break;
-			case 'perflocale_shop_manager_caps' === $name:
-				$written = self::import_shop_manager_record( $value );
-				break;
-			case 'gf_form' === $item[2]:
-				$written = self::import_gf_translations( (int) substr( $name, strlen( self::like_prefix( $item[1] ) ) ), $value, $replace, $out );
-				break;
-			case is_callable( $item[4] ?? null ):
-				$written = self::import_extension_option( $name, $value, $item[4], $item, $replace );
-				break;
-			default:
-				$written = null;
+		// An unread stored value is never "none": a merge would drop this site's keys, a replace its webhook secrets.
+		try {
+			$written = self::write_option( $name, $value, $item, $replace, $out, $same_site );
+		} catch ( \RuntimeException $e ) {
+			$out['errors'][] = self::READ_FAILED === $e->getCode()
+				/* translators: %s: option name */
+				? sprintf( __( 'Not imported: option %s. The database could not be read. Run the import again.', 'perflocale' ), $name )
+				/* translators: %s: option name */
+				: sprintf( __( 'Not imported: option %s. It could not be saved. Check its value in the file, then run the import again.', 'perflocale' ), $name );
+
+			return;
 		}
 
 		if ( true === $written ) {
 			++$out['imported'];
 		} elseif ( false === $written ) {
 			++$out['skipped'];
+		} elseif ( self::REPORTED === $written ) {
+			return;
 		} elseif ( self::NOT_SAVED === $written ) {
 			$out['errors'][] = \PerfLocale\Router\UrlBases\Values::OPTION === $name
 				/* translators: %s: option name */
@@ -623,6 +714,61 @@ final class ExportItems {
 				: sprintf( __( 'Not imported: option %s. The database did not save it. Run the import again.', 'perflocale' ), $name );
 		} else {
 			self::skip( $out, 'bad_value' );
+		}
+	}
+
+
+	/**
+	 * Write one option row by its item's rule.
+	 *
+	 * @param string                                                                                                                                              $name      Option name.
+	 * @param mixed                                                                                                                                               $value     File value.
+	 * @param array{0: string, 1: string, 2: string|null, 3: string|null, 4: callable|null, 5?: string}                                                           $item      Registry item.
+	 * @param bool                                                                                                                                                $replace   Replace mode.
+	 * @param array{imported: int, skipped: int, reasons: array<string, int>, notes: array<int, string>, matched: array<string, int>, errors: array<int, string>} $out       Result (updated).
+	 * @param bool                                                                                                                                                $same_site The file matched this site.
+	 * @return bool|string|null As save_option(); null when the value is refused.
+	 * @throws \RuntimeException When this site's stored value could not be read.
+	 */
+	private static function write_option( string $name, $value, array $item, bool $replace, array &$out, bool $same_site ) {
+		switch ( true ) {
+			case 'perflocale_slug_redirects' === $name:
+				// Another site's old language codes are not this site's: its own redirects stay.
+				return $same_site ? self::import_slug_redirects( $value, $replace, $out ) : false;
+			case 'perflocale_webhooks' === $name:
+				return self::import_webhooks( $value, $out );
+			case \PerfLocale\Router\UrlBases\Values::OPTION === $name:
+				return self::urlbases_import_option( $value, $out, $same_site );
+			case 'perflocale_translator_caps' === $name:
+				return self::import_translator_ledger( $value );
+			case 'perflocale_shop_manager_caps' === $name:
+				return self::import_shop_manager_record( $value );
+			case 'gf_form' === $item[2]:
+				$form_id = (int) substr( $name, strlen( self::like_prefix( $item[1] ) ) );
+
+				// Only the add-on's own spelling is form N's row (`_07` is another row): any other is refused.
+				return self::like_prefix( $item[1] ) . $form_id === $name ? self::import_gf_translations( $name, $form_id, $value, $replace, $out ) : null;
+			case is_callable( $item[4] ?? null ):
+				return self::import_extension_option( $name, $value, $item[4], $item, $replace );
+			default:
+				return null;
+		}
+	}
+
+	/**
+	 * This site's stored value of an option for an import write: as option(), an unread row thrown with READ_FAILED so
+	 * the report names the cause.
+	 *
+	 * @param string $name          Option name.
+	 * @param mixed  $default_value Default.
+	 * @return mixed
+	 * @throws \RuntimeException With code READ_FAILED when the row could not be read.
+	 */
+	private static function stored( string $name, mixed $default_value ): mixed {
+		try {
+			return self::option( $name, $default_value );
+		} catch ( \RuntimeException $e ) {
+			throw new \RuntimeException( esc_html( $e->getMessage() ), self::READ_FAILED ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Escaped.
 		}
 	}
 
@@ -640,12 +786,9 @@ final class ExportItems {
 			return true;
 		}
 
-		$wpdb = Typed::wpdb();
+		$raw = OptionRead::of( $name )->bytes;
 
-		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- The check of an import write: the stored row, not a cache.
-		$raw = $wpdb->get_var( $wpdb->prepare( 'SELECT option_value FROM %i WHERE option_name = %s', $wpdb->options, $name ) );
-
-		return is_string( $raw ) && '' === $wpdb->last_error && ( maybe_serialize( $value ) === $raw || maybe_unserialize( $raw ) === $value ) ? false : self::NOT_SAVED;
+		return null !== $raw && ( maybe_serialize( $value ) === $raw || maybe_unserialize( $raw ) === $value ) ? false : self::NOT_SAVED;
 	}
 
 	/**
@@ -659,6 +802,7 @@ final class ExportItems {
 	 * @param array{0: string, 1: string, 2: string|null, 3: string|null, 4: callable|null, 5?: string} $item      Registry item.
 	 * @param bool                                                                                      $replace   Replace mode.
 	 * @return bool|string|null True when written, false when nothing changed, null when the sanitizer refused the value. NOT_SAVED when the database did not save it.
+	 * @throws \RuntimeException When the stored value could not be read.
 	 */
 	private static function import_extension_option( string $name, $value, callable $sanitizer, array $item, bool $replace ) {
 		$clean = call_user_func( $sanitizer, $value, $name );
@@ -668,7 +812,7 @@ final class ExportItems {
 		}
 
 		$missing = new \stdClass();
-		$current = get_option( $name, $missing );
+		$current = self::stored( $name, $missing );
 
 		if ( ! $replace ) {
 			if ( 'union_keys' === $item[3] && is_array( $clean ) ) {
@@ -688,11 +832,13 @@ final class ExportItems {
 	/**
 	 * The language-code redirect map (old code => new code): a merge adds the codes this site lacks, a replace writes the file's.
 	 *
-	 * @param mixed $value   File value.
-	 * @param bool  $replace Replace mode.
+	 * @param mixed                                                                                                                                               $value   File value.
+	 * @param bool                                                                                                                                                $replace Replace mode.
+	 * @param array{imported: int, skipped: int, reasons: array<string, int>, notes: array<int, string>, matched: array<string, int>, errors: array<int, string>} $out     Result (updated).
 	 * @return bool|string|null True when written, false when nothing changed, null when the value is not a map. NOT_SAVED when the database did not save it.
+	 * @throws \RuntimeException When the stored value could not be read.
 	 */
-	private static function import_slug_redirects( $value, bool $replace ) {
+	private static function import_slug_redirects( $value, bool $replace, array &$out ) {
 		if ( ! is_array( $value ) ) {
 			return null;
 		}
@@ -709,11 +855,27 @@ final class ExportItems {
 			}
 		}
 
-		$current = (array) get_option( \PerfLocale\Database\Repository\LanguageRepository::REDIRECTS_OPTION, [] );
-		$next    = $replace ? $clean : $current + $clean;
+		$current = (array) self::stored( \PerfLocale\Database\Repository\LanguageRepository::REDIRECTS_OPTION, [] );
 
 		// Read on every front-end request: at most 50 codes, newest last, as LanguageRepository keeps it.
-		$next = array_slice( $next, -50, null, true );
+		if ( $replace ) {
+			$next = array_slice( $clean, -50, null, true );
+		} else {
+			// A merge never evicts this site's codes: the file's newest new codes fill the room left.
+			$new     = array_diff_key( $clean, $current );
+			$room    = max( 0, 50 - count( $current ) );
+			$keep    = $room > 0 ? array_slice( $new, -$room, null, true ) : [];
+			$next    = $current + $keep;
+			$dropped = count( $new ) - count( $keep );
+
+			if ( $dropped > 0 ) {
+				$out['notes'][] = sprintf(
+					/* translators: %d: number of redirects */
+					_n( '%d language-code redirect was not imported: this site already has the maximum of 50.', '%d language-code redirects were not imported: this site already has the maximum of 50.', $dropped, 'perflocale' ),
+					$dropped
+				);
+			}
+		}
 
 		if ( $next === $current ) {
 			return false;
@@ -930,7 +1092,8 @@ final class ExportItems {
 	/**
 	 * The webhooks (replace only), for a user who may register them.
 	 *
-	 * The file carries no secrets: a known address keeps this site's secret, any other gets a new random one.
+	 * The file carries no secrets: a known address keeps this site's secret, any other gets a new random one. A refusal
+	 * adds its own line and answers REPORTED.
 	 *
 	 * @param mixed                                                                                                                                                             $value File value.
 	 * @param array{imported: int, skipped: int, reasons: array<string, int>, notes: array<int, string>, matched: array<string, int>, errors: array<int, string>} $out   Result (updated).
@@ -947,10 +1110,54 @@ final class ExportItems {
 			return false;
 		}
 
-		$current = get_option( 'perflocale_webhooks', [] );
+		// Under the REST writers' lock, written only over the list read: a registration since the read is never lost.
+		$written = \PerfLocale\Concurrency\Lock::with(
+			'webhooks_write',
+			10,
+			static function () use ( $value, &$out ) {
+				return self::replace_webhooks( $value, $out );
+			}
+		);
+
+		// Lock::with() answers null when busy.
+		if ( ! is_bool( $written ) && ! is_string( $written ) ) {
+			/* translators: %s: option name */
+			$out['errors'][] = sprintf( __( 'Not imported: option %s. A webhook was being registered or deleted at the same time. Run the import again.', 'perflocale' ), 'perflocale_webhooks' );
+
+			return self::REPORTED;
+		}
+
+		return $written;
+	}
+
+	/**
+	 * The webhooks replace, run under the `webhooks_write` lock.
+	 *
+	 * @param array<mixed>                                                                                                                                        $value File value.
+	 * @param array{imported: int, skipped: int, reasons: array<string, int>, notes: array<int, string>, matched: array<string, int>, errors: array<int, string>} $out   Result (updated).
+	 * @return bool|string
+	 */
+	private static function replace_webhooks( array $value, array &$out ) {
+		// Unread or damaged is not empty: the import would replace every secret (rule A).
+		$stored = \PerfLocale\Api\WebhookController::stored_for_write();
+
+		if ( 'list_damaged' === $stored ) {
+			$out['errors'][] = \PerfLocale\Api\WebhookController::damaged_message();
+
+			return self::REPORTED;
+		}
+
+		if ( is_string( $stored ) ) {
+			/* translators: %s: option name */
+			$out['errors'][] = sprintf( __( 'Not imported: option %s. The saved webhook list could not be read. Run the import again.', 'perflocale' ), 'perflocale_webhooks' );
+
+			return self::REPORTED;
+		}
+
+		$current = $stored[0];
 		$secrets = [];
 
-		foreach ( is_array( $current ) ? $current : [] as $hook ) {
+		foreach ( $current as $hook ) {
 			if ( is_array( $hook ) && is_string( $hook['url'] ?? null ) && is_string( $hook['secret'] ?? null ) && '' !== $hook['secret'] ) {
 				$secrets[ $hook['url'] ] = $hook['secret'];
 			}
@@ -1000,7 +1207,17 @@ final class ExportItems {
 		}
 
 		// As WebhookController stores it: autoloaded only while empty, so the secrets stay out of alloptions.
-		return self::save_option( 'perflocale_webhooks', $next, [] === $next );
+		$written = \PerfLocale\Database\OptionWriter::compare_and_set( 'perflocale_webhooks', $next, $current, $stored[1], [] === $next, true );
+
+		// The file's list differs, so 'unchanged' is a pre_update_option filter that kept the stored list.
+		if ( false === $written ) {
+			/* translators: %s: option name */
+			$out['errors'][] = sprintf( __( 'Not imported: option %s. A plugin on this site kept the saved webhook list.', 'perflocale' ), 'perflocale_webhooks' );
+
+			return self::REPORTED;
+		}
+
+		return null === $written ? self::NOT_SAVED : $written;
 	}
 
 	/**
@@ -1104,15 +1321,18 @@ final class ExportItems {
 	}
 
 	/**
-	 * One form's Gravity Forms translations, through the add-on's own save, which sanitizes every value.
+	 * One form's Gravity Forms translations: the whole map written once from one confirmed read, each language through
+	 * the add-on's sanitizer (its own save is a get_option() read-modify-write that takes an unread row for none).
 	 *
-	 * @param int                                                                                                                                                               $form_id Form ID.
-	 * @param mixed                                                                                                                                                             $value   Language code => translations.
-	 * @param bool                                                                                                                                                              $replace Replace mode.
+	 * @param string                                                                                                                                              $name    Option name.
+	 * @param int                                                                                                                                                 $form_id Form ID.
+	 * @param mixed                                                                                                                                               $value   Language code => translations.
+	 * @param bool                                                                                                                                                $replace Replace mode.
 	 * @param array{imported: int, skipped: int, reasons: array<string, int>, notes: array<int, string>, matched: array<string, int>, errors: array<int, string>} $out     Result (updated).
-	 * @return bool|null
+	 * @return bool|string|null True when written, false when nothing changed, null when the value is not a map. NOT_SAVED when the database did not save it.
+	 * @throws \RuntimeException When the stored value could not be read.
 	 */
-	private static function import_gf_translations( int $form_id, $value, bool $replace, array &$out ): ?bool {
+	private static function import_gf_translations( string $name, int $form_id, $value, bool $replace, array &$out ) {
 		if ( ! is_array( $value ) || $form_id <= 0 ) {
 			return null;
 		}
@@ -1121,7 +1341,7 @@ final class ExportItems {
 		$registry = $plugin->has( 'addon_registry' ) ? $plugin->get( 'addon_registry' ) : null;
 		$addon    = $registry instanceof \PerfLocale\Addon\AddonRegistry ? ( $registry->get_addons()['gravity-forms'] ?? null ) : null;
 
-		if ( ! is_object( $addon ) || ! method_exists( $addon, 'save_translations' ) || ! method_exists( $addon, 'get_translations' ) || ! method_exists( $addon, 'delete_translations' ) || ! class_exists( 'GFAPI' ) ) {
+		if ( ! is_object( $addon ) || ! method_exists( $addon, 'sanitize_translations' ) || ! method_exists( $addon, 'delete_translations' ) || ! class_exists( 'GFAPI' ) ) {
 			self::skip( $out, 'addon_inactive', false );
 			return false;
 		}
@@ -1131,25 +1351,39 @@ final class ExportItems {
 			return false;
 		}
 
-		if ( $replace ) {
-			$addon->delete_translations( $form_id );
-		}
-
-		$written = false;
+		$raw    = self::stored( $name, [] );
+		$stored = is_array( $raw ) ? $raw : [];
+		$map    = $replace ? [] : $stored;
 
 		foreach ( $value as $slug => $translations ) {
-			if ( ! is_array( $translations ) || ! is_string( $slug ) ) {
+			$slug = is_string( $slug ) ? sanitize_key( $slug ) : '';
+
+			if ( '' === $slug || ! is_array( $translations ) ) {
 				continue;
 			}
 
-			if ( ! $replace && [] !== $addon->get_translations( $form_id, $slug ) ) {
+			// Merge: a language this form already has stays this site's.
+			if ( ! $replace && is_array( $stored[ $slug ] ?? null ) && [] !== $stored[ $slug ] ) {
 				continue;
 			}
 
-			$written = (bool) $addon->save_translations( $form_id, $slug, $translations ) || $written;
+			$clean = $addon->sanitize_translations( $translations );
+
+			if ( is_array( $clean ) && [] !== $clean ) {
+				$map[ $slug ] = $clean;
+			}
 		}
 
-		return $written;
+		if ( $map === $raw ) {
+			return false;
+		}
+
+		// The add-on deletes its own row (one statement).
+		if ( [] === $map ) {
+			return $addon->delete_translations( $form_id ) ? true : self::NOT_SAVED;
+		}
+
+		return self::save_option( $name, $map, false );
 	}
 
 	/**
@@ -1226,7 +1460,7 @@ final class ExportItems {
 	 * @param string $key     Meta key.
 	 * @param string $value   Value.
 	 * @param bool   $replace Replace mode.
-	 * @return int 1 written, 0 nothing to write (same value, merge conflict, no WooCommerce), -1 not saved.
+	 * @return int 1 written, 0 nothing to write (same value, merge conflict, no WooCommerce), -1 not saved, -2 unknown (the check could not read).
 	 */
 	private static function write_meta( string $pseudo, int $id, string $key, string $value, bool $replace ): int {
 		if ( 'order_meta' === $pseudo ) {
@@ -1247,7 +1481,9 @@ final class ExportItems {
 			$order->update_meta_data( $key, $value );
 			$order->save_meta_data();
 
-			return self::saved( $pseudo, $id, $key, $value ) ? 1 : -1;
+			$saved = self::saved( $pseudo, $id, $key, $value );
+
+			return null === $saved ? -2 : ( $saved ? 1 : -1 );
 		}
 
 		$type = 'term_meta' === $pseudo ? 'term' : 'post';
@@ -1267,22 +1503,28 @@ final class ExportItems {
 		}
 
 		// False is also core's answer for a value already stored: only a value not stored is a failure.
-		return $done ? 1 : ( self::saved( $pseudo, $id, $key, $value ) ? 0 : -1 );
+		if ( $done ) {
+			return 1;
+		}
+
+		$saved = self::saved( $pseudo, $id, $key, $value );
+
+		return null === $saved ? -2 : ( $saved ? 0 : -1 );
 	}
 
 	/**
-	 * Whether every stored row of one meta key of one object holds $value (and one does).
+	 * Whether every stored row of one meta key of one object holds $value (and one does); null when the read failed.
 	 *
 	 * @param string $pseudo Meta kind.
 	 * @param int    $id     Object ID.
 	 * @param string $key    Meta key.
 	 * @param string $value  Value.
-	 * @return bool
+	 * @return bool|null
 	 */
-	private static function saved( string $pseudo, int $id, string $key, string $value ): bool {
+	private static function saved( string $pseudo, int $id, string $key, string $value ): ?bool {
 		$stored = self::stored_values( $pseudo, $id, $key );
 
-		return null !== $stored && [ $value ] === array_values( array_unique( $stored ) );
+		return null === $stored ? null : [ $value ] === array_values( array_unique( $stored ) );
 	}
 
 	/**
@@ -1290,29 +1532,41 @@ final class ExportItems {
 	 *
 	 * @param string          $kind `post`, `term` or `order`.
 	 * @param array<int, int> $ids  Object IDs.
-	 * @return array<int, string>
+	 * @return array<int, string>|null Null when a read did not run (unknown, never "gone").
 	 */
-	private static function object_types( string $kind, array $ids ): array {
+	private static function object_types( string $kind, array $ids ): ?array {
 		$wpdb = Typed::wpdb();
 
 		$ids = array_values( array_unique( array_filter( array_map( 'intval', $ids ) ) ) );
 		$out = [];
 
+		try {
+			$hpos = 'order' === $kind && self::hpos();
+		} catch ( \RuntimeException $e ) {
+			return null;
+		}
+
 		foreach ( array_chunk( $ids, 500 ) as $chunk ) {
 			$placeholders = implode( ', ', array_fill( 0, count( $chunk ), '%d' ) );
 
 			if ( 'term' === $kind ) {
-				// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.InterpolatedNotPrepared, WordPress.DB.PreparedSQLPlaceholders.UnfinishedPrepare, WordPress.DB.PreparedSQLPlaceholders.ReplacementsWrongNumber -- Core table bound with %i; ids bound one %d each.
-				$rows = $wpdb->get_results( $wpdb->prepare( "SELECT term_id AS id, taxonomy AS type FROM %i WHERE term_id IN ({$placeholders})", $wpdb->term_taxonomy, ...$chunk ), ARRAY_A );
-			} elseif ( 'order' === $kind && self::hpos() ) {
-				// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.InterpolatedNotPrepared, WordPress.DB.PreparedSQLPlaceholders.UnfinishedPrepare, WordPress.DB.PreparedSQLPlaceholders.ReplacementsWrongNumber -- WooCommerce table bound with %i; ids bound one %d each.
-				$rows = $wpdb->get_results( $wpdb->prepare( "SELECT id, type FROM %i WHERE id IN ({$placeholders})", $wpdb->prefix . 'wc_orders', ...$chunk ), ARRAY_A );
+				// phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared, WordPress.DB.PreparedSQLPlaceholders.UnfinishedPrepare, WordPress.DB.PreparedSQLPlaceholders.ReplacementsWrongNumber -- Core table bound with %i; ids bound one %d each.
+				$sql = $wpdb->prepare( "SELECT term_id AS id, taxonomy AS type FROM %i WHERE term_id IN ({$placeholders})", $wpdb->term_taxonomy, ...$chunk );
+			} elseif ( 'order' === $kind && $hpos ) {
+				// phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared, WordPress.DB.PreparedSQLPlaceholders.UnfinishedPrepare, WordPress.DB.PreparedSQLPlaceholders.ReplacementsWrongNumber -- WooCommerce table bound with %i; ids bound one %d each.
+				$sql = $wpdb->prepare( "SELECT id, type FROM %i WHERE id IN ({$placeholders})", $wpdb->prefix . 'wc_orders', ...$chunk );
 			} else {
-				// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.InterpolatedNotPrepared, WordPress.DB.PreparedSQLPlaceholders.UnfinishedPrepare, WordPress.DB.PreparedSQLPlaceholders.ReplacementsWrongNumber -- Core table bound with %i; ids bound one %d each.
-				$rows = $wpdb->get_results( $wpdb->prepare( "SELECT ID AS id, post_type AS type FROM %i WHERE ID IN ({$placeholders})", $wpdb->posts, ...$chunk ), ARRAY_A );
+				// phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared, WordPress.DB.PreparedSQLPlaceholders.UnfinishedPrepare, WordPress.DB.PreparedSQLPlaceholders.ReplacementsWrongNumber -- Core table bound with %i; ids bound one %d each.
+				$sql = $wpdb->prepare( "SELECT ID AS id, post_type AS type FROM %i WHERE ID IN ({$placeholders})", $wpdb->posts, ...$chunk );
 			}
 
-			foreach ( Typed::rows( $rows ) as $row ) {
+			$rows = Readback::select( $wpdb, is_string( $sql ) ? $sql : null );
+
+			if ( null === $rows ) {
+				return null;
+			}
+
+			foreach ( $rows as $row ) {
 				$out[ Typed::int( $row['id'] ?? 0 ) ] ??= Typed::str( $row['type'] ?? '' );
 			}
 		}

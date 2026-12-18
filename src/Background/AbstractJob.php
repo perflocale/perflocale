@@ -80,7 +80,7 @@ abstract class AbstractJob {
 	 */
 	final public function holds_also_required( ?int $user_id = null ): bool {
 		foreach ( $this->also_requires() as $capability ) {
-			if ( ! ( null === $user_id ? current_user_can( $capability ) : user_can( $user_id, $capability ) ) ) {
+			if ( ! ( null === $user_id ? current_user_can( $capability ) : \PerfLocale\Util\StoredUser::can( $user_id, $capability ) ) ) {
 				return false;
 			}
 		}

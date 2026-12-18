@@ -292,40 +292,29 @@ final class MtBudget {
 			return null;
 		}
 
-		if ( ! $this->network && self::site_table() === $this->table ) {
-			return Typed::int( get_option( $this->month_key(), 0 ) );
-		}
+		// The row itself, not get_option(): a failed option read gives the default, which would read as 0 used.
+		$values = self::stored( 'SELECT option_value FROM %i WHERE option_name = %s', $this->table, $this->month_key() );
 
-		$wpdb = Typed::wpdb();
-		$sql  = $wpdb->prepare( 'SELECT option_value FROM %i WHERE option_name = %s', $this->table, $this->month_key() );
-
-		if ( null === $sql ) {
-			return null;
-		}
-
-		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.NotPrepared, PluginCheck.Security.DirectDB.UnescapedDBParameter -- The counter row, uncached on purpose; prepared above.
-		$value = $wpdb->get_var( $sql );
-
-		// wpdb clears last_error at every query: an error here is this read's.
-		if ( '' !== $wpdb->last_error ) {
-			return null;
-		}
-
-		return Typed::int( $value );
+		return null === $values ? null : Typed::int( $values[0] ?? 0 );
 	}
 
 	/**
-	 * Whether sending $chars more would pass the cap (a failed read counts as passing).
+	 * Refuse both an overage and an unread counter, distinguishing them for reporting.
 	 *
-	 * @param int $chars Characters.
+	 * @param int       $chars  Characters.
+	 * @param bool|null $unread Set when the counter or limit was unavailable.
+	 * @param-out bool $unread
 	 * @return bool
 	 */
-	public function would_exceed( int $chars ): bool {
+	public function would_exceed( int $chars, ?bool &$unread = null ): bool {
+		$unread = false;
+
 		if ( 0 === $this->limit ) {
 			return false;
 		}
 
-		$used = $this->used();
+		$used   = $this->used();
+		$unread = null === $used;
 
 		return null === $used || $used >= $this->limit || ( $used + max( 0, $chars ) ) > $this->limit;
 	}

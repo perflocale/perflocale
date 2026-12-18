@@ -13,7 +13,8 @@ defined( 'ABSPATH' ) || exit;
 
 /**
  * Stopgap (L-9224) for core printing some translations raw in a double-quoted attribute (admin-bar.php `value="'
- * . __( 'Search' )`); REMOVE it when MUST #10 lands (L-9225). Loaded by save and import paths only.
+ * . __( 'Search' )`); REMOVE it when MUST #10 lands (L-9225). Loaded by writers, and by map and file builds for a value
+ * with a raw `"` (L-10896).
  *
  * @since 1.0.8.1
  */
@@ -61,5 +62,32 @@ final class UntrustedTranslation {
 
 		// A failed split escapes every tag.
 		return str_replace( '"', '&quot;', $out ?? strtr( $value, [ '<' => '&lt;', '>' => '&gt;' ] ) );
+	}
+
+	/**
+	 * A cell a source-text change carries (moved or copied), as it may be stored under the new original: its writer is
+	 * unknown, so quotes() applies, and clean() when the actor lacks unfiltered_html (the least trusted of the two).
+	 *
+	 * @since 1.0.8.2
+	 *
+	 * @param string      $value    The carried translation.
+	 * @param string|null $forms    Its extra_forms JSON, or null.
+	 * @param string      $original The destination's stored original.
+	 * @param bool        $trusted  Whether the actor keeps its bytes ({@see self::trusted()}).
+	 * @return array{0: string, 1: string|false|null} The value and the forms JSON to store; forms that are not a JSON list
+	 *                                                of strings carry as null; false: sanitised forms cannot be encoded.
+	 */
+	public static function carried( string $value, ?string $forms, string $original, bool $trusted ): array {
+		$safe = static fn( string $text ): string => $trusted ? self::quotes( $text, $original ) : self::clean( $text, $original );
+		$list = null === $forms ? null : json_decode( $forms, true );
+
+		// Not array_is_list(): Plugin Check flags it as WordPress 6.5.
+		if ( ! is_array( $list ) || array_values( $list ) !== $list || array_filter( $list, 'is_string' ) !== $list ) {
+			return [ $safe( $value ), null ];
+		}
+
+		$safe_list = array_map( $safe, $list );
+
+		return [ $safe( $value ), $safe_list === $list ? $forms : \PerfLocale\Database\Repository\StringTranslationRepository::normalize_extra_forms( $safe_list ) ];
 	}
 }

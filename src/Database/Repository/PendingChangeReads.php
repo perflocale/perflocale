@@ -9,6 +9,7 @@ declare( strict_types=1 );
 
 namespace PerfLocale\Database\Repository;
 
+use PerfLocale\Database\Readback;
 use PerfLocale\Database\Schema;
 use PerfLocale\Util\Scalar;
 
@@ -176,12 +177,15 @@ final class PendingChangeReads {
 			$values = [ $table, $pending, 'string', max( 1, $limit ) ];
 		} else {
 			$sql    = 'SELECT p.id, p.object_id, p.language_id, p.payload, p.reason, p.created_at FROM %i p INNER JOIN %i s ON s.id = p.object_id'
-				. ' WHERE p.status = %s AND p.decided_at IS NULL AND p.object_type = %s AND s.domain NOT IN (' . implode( ',', array_fill( 0, count( $exclude ), '%s' ) ) . ') ORDER BY p.id DESC LIMIT %d';
+				. ' WHERE p.status = %s AND p.decided_at IS NULL AND p.object_type = %s AND CAST(s.domain AS BINARY) NOT IN (' . implode( ',', array_fill( 0, count( $exclude ), 'CAST(%s AS BINARY)' ) ) . ') ORDER BY p.id DESC LIMIT %d';
 			$values = array_merge( [ $table, Schema::table( 'strings' ), $pending, 'string' ], $exclude, [ max( 1, $limit ) ] );
 		}
 
 		// phpcs:disable WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, PluginCheck.Security.DirectDB.UnescapedDBParameter, WordPress.DB.PreparedSQL.NotPrepared, WordPress.DB.PreparedSQLPlaceholders -- The domain list is placeholders only.
-		$rows = $wpdb->get_results( $wpdb->prepare( $sql, $values ), ARRAY_A );
+		$prepared = $wpdb->prepare( $sql, $values );
+
+		// The domain exclusion counts only when this SELECT ran: a cancelled one leaves another query's rows.
+		$rows = [] === $exclude ? $wpdb->get_results( $prepared, ARRAY_A ) : Readback::select( $wpdb, is_string( $prepared ) ? $prepared : null );
 		// phpcs:enable WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, PluginCheck.Security.DirectDB.UnescapedDBParameter, WordPress.DB.PreparedSQL.NotPrepared, WordPress.DB.PreparedSQLPlaceholders
 
 		$out = [];

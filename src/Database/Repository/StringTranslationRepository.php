@@ -110,6 +110,47 @@ final class StringTranslationRepository {
 	}
 
 	/**
+	 * get_many() through a checked read: null when the statement failed or did not run as sent (never "no text").
+	 *
+	 * @since 1.0.8.2
+	 *
+	 * @param int[] $string_ids  String IDs.
+	 * @param int   $language_id Language ID.
+	 * @return array<int, string>|null Map of string_id => non-empty translation.
+	 */
+	public function read_many( array $string_ids, int $language_id ): ?array {
+		$string_ids = array_values( array_filter( array_map( 'intval', $string_ids ), static fn( int $i ): bool => $i > 0 ) );
+
+		if ( $string_ids === [] || $language_id <= 0 ) {
+			return [];
+		}
+
+		$placeholders = implode( ',', array_fill( 0, count( $string_ids ), '%d' ) );
+
+		// phpcs:disable WordPress.DB.PreparedSQL.InterpolatedNotPrepared, WordPress.DB.PreparedSQL.NotPrepared, WordPress.DB.PreparedSQLPlaceholders
+		$rows = \PerfLocale\Database\Readback::select(
+			$this->wpdb,
+			$this->wpdb->prepare(
+				"SELECT string_id, translation FROM %i
+				WHERE string_id IN ({$placeholders}) AND language_id = %d AND translation <> ''",
+				array_merge( [ $this->table() ], $string_ids, [ $language_id ] )
+			)
+		);
+		// phpcs:enable WordPress.DB.PreparedSQL.InterpolatedNotPrepared, WordPress.DB.PreparedSQL.NotPrepared, WordPress.DB.PreparedSQLPlaceholders
+
+		if ( null === $rows ) {
+			return null;
+		}
+
+		$map = [];
+		foreach ( $rows as $row ) {
+			$map[ \PerfLocale\Util\Scalar::int( $row['string_id'] ?? 0 ) ] = \PerfLocale\Util\Scalar::str( $row['translation'] ?? '' );
+		}
+
+		return $map;
+	}
+
+	/**
 	 * Upsert one translation while its string row exists; an empty value deletes the row (no row is "no translation").
 	 *
 	 * The write reads the string row in the same statement, locked on MySQL/MariaDB: a StringDeletion holding that row
@@ -187,7 +228,7 @@ final class StringTranslationRepository {
 	 * @param int                        $string_id   String ID.
 	 * @param int                        $language_id Language ID.
 	 * @param array<int, string>|null    $forms       Forms 2..N, or null to clear.
-	 * @return bool
+	 * @return bool False when refused (nothing stored), including forms that cannot be encoded.
 	 */
 	public function set_extra_forms( int $string_id, int $language_id, ?array $forms ): bool {
 		if ( $string_id <= 0 || $language_id <= 0 ) {
@@ -195,6 +236,10 @@ final class StringTranslationRepository {
 		}
 
 		$json = self::normalize_extra_forms( $forms );
+
+		if ( false === $json ) {
+			return false;
+		}
 
 		// A clear stores SQL NULL, not '': prepare() binds a null %s as '', which would pass the IS NOT NULL guards.
 		// phpcs:disable WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, PluginCheck.Security.DirectDB.UnescapedDBParameter, WordPress.DB.PreparedSQL.NotPrepared, WordPress.DB.PreparedSQLPlaceholders.ReplacementsWrongNumber -- The replacements arrive as one array (a second binding on SQLite only).
@@ -227,9 +272,10 @@ final class StringTranslationRepository {
 	 * value. Positional (form 2 at index 0): only trailing empties are dropped, a middle '' keeps later CLDR indexes.
 	 *
 	 * @param array<int, string>|null $forms Forms 2..N, or null.
-	 * @return string|null Stored JSON, or null when there are no forms.
+	 * @return string|false|null Stored JSON, null when there are no forms, false when they cannot be encoded (a non-UTF-8
+	 *                           blog without mbstring); false never means "no forms".
 	 */
-	public static function normalize_extra_forms( ?array $forms ): ?string {
+	public static function normalize_extra_forms( ?array $forms ): string|false|null {
 		if ( ! is_array( $forms ) ) {
 			return null;
 		}

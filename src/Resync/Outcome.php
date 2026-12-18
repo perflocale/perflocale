@@ -54,6 +54,22 @@ final class Outcome {
 	) {}
 
 	/**
+	 * This outcome carrying at least a spend already made ({@see UnitTranslator::$sent}): a paid call is counted on every exit.
+	 *
+	 * @since 1.0.8.2
+	 * @param int $chars    Characters sent.
+	 * @param int $requests Requests made.
+	 * @return self
+	 */
+	public function with_spend( int $chars, int $requests ): self {
+		if ( $chars <= $this->mt_chars && $requests <= $this->mt_requests ) {
+			return $this;
+		}
+
+		return new self( $this->status, $this->reason, $this->translation_id, $this->change_id, $this->decision, $this->counts, $this->flags, max( $chars, $this->mt_chars ), max( $requests, $this->mt_requests ), $this->mt_unavailable, $this->retry_at );
+	}
+
+	/**
 	 * A provider failure a resumable job waits out (open breaker, rate-limit or pacing wait) as `deferred` /
 	 * `provider_wait`; null when it is a failure (no such job, or the breaker opened for a refused key).
 	 *

@@ -168,7 +168,9 @@ final class ConditionalContent {
 		}
 
 		// The return value is echoed: escape it rather than trust the saved content.
-		return self::kses_content( $content );
+		require_once __DIR__ . '/ConditionalContentKses.php';
+
+		return ConditionalContentKses::kses_content( $content );
 	}
 
 	/**
@@ -208,157 +210,9 @@ final class ConditionalContent {
 		$out = do_blocks( $out );
 		$out = do_shortcode( $out );
 
-		return self::kses_content( $out );
-	}
+		require_once __DIR__ . '/ConditionalContentKses.php';
 
-	/**
-	 * Escape wrapped content on output with the post allowlist extended for core block output.
-	 *
-	 * Not wp_kses_post(): it strips iframes (oEmbeds), inline SVG and srcset.
-	 * See docs-ai/11-code-rationale.md, "ConditionalContent: output allowlist".
-	 *
-	 * @param string $content Rendered inner content.
-	 * @return string Escaped content.
-	 */
-	private static function kses_content( string $content ): string {
-		if ( $content === '' ) {
-			return '';
-		}
-
-		$allowed = wp_kses_allowed_html( 'post' );
-
-		// Attributes core puts on block wrappers; wp_kses() allows data-* on its own.
-		$common = [
-			'class'           => true,
-			'id'              => true,
-			'style'           => true,
-			'title'           => true,
-			'role'            => true,
-			'lang'            => true,
-			'dir'             => true,
-			'hidden'          => true,
-			'tabindex'        => true,
-			'aria-label'      => true,
-			'aria-labelledby' => true,
-			'aria-describedby' => true,
-			'aria-hidden'     => true,
-		];
-
-		// oEmbed / embed block output.
-		$allowed['iframe'] = [
-			'src'             => true,
-			'width'           => true,
-			'height'          => true,
-			'frameborder'     => true,
-			'marginwidth'     => true,
-			'marginheight'    => true,
-			'scrolling'       => true,
-			'allow'           => true,
-			'allowfullscreen' => true,
-			'loading'         => true,
-			'name'            => true,
-			'referrerpolicy'  => true,
-			'sandbox'         => true,
-		] + $common;
-
-		// Responsive images and modern loading hints.
-		$allowed['img'] = ( $allowed['img'] ?? [] ) + [
-			'srcset'        => true,
-			'sizes'         => true,
-			'decoding'      => true,
-			'fetchpriority' => true,
-			'loading'       => true,
-		] + $common;
-
-		// <picture>/<source> and media tracks.
-		$allowed['picture'] = $common;
-		$allowed['source']  = [
-			'src'     => true,
-			'srcset'  => true,
-			'sizes'   => true,
-			'type'    => true,
-			'media'   => true,
-		] + $common;
-		$allowed['track'] = [
-			'src'     => true,
-			'kind'    => true,
-			'srclang' => true,
-			'label'   => true,
-			'default' => true,
-		] + $common;
-
-		// Inline SVG (icons in custom HTML / theme blocks).
-		$svg_common = [
-			'xmlns'           => true,
-			'viewbox'         => true,
-			'width'           => true,
-			'height'          => true,
-			'fill'            => true,
-			'stroke'          => true,
-			'stroke-width'    => true,
-			'stroke-linecap'  => true,
-			'stroke-linejoin' => true,
-			'opacity'         => true,
-			'transform'       => true,
-			'focusable'       => true,
-			'preserveaspectratio' => true,
-		] + $common;
-
-		foreach ( [ 'svg', 'g', 'defs', 'title', 'desc', 'use', 'symbol', 'mask', 'clippath' ] as $tag ) {
-			$allowed[ $tag ] = $svg_common + [ 'href' => true, 'xlink:href' => true ];
-		}
-
-		$allowed['path']     = $svg_common + [ 'd' => true, 'fill-rule' => true, 'clip-rule' => true ];
-		$allowed['circle']   = $svg_common + [ 'cx' => true, 'cy' => true, 'r' => true ];
-		$allowed['ellipse']  = $svg_common + [ 'cx' => true, 'cy' => true, 'rx' => true, 'ry' => true ];
-		$allowed['rect']     = $svg_common + [ 'x' => true, 'y' => true, 'rx' => true, 'ry' => true ];
-		$allowed['line']     = $svg_common + [ 'x1' => true, 'y1' => true, 'x2' => true, 'y2' => true ];
-		$allowed['polyline'] = $svg_common + [ 'points' => true ];
-		$allowed['polygon']  = $svg_common + [ 'points' => true ];
-
-		/**
-		 * Filter the allowlist that escapes conditional-content output.
-		 *
-		 * @hook perflocale/conditional_content/allowed_html
-		 *
-		 * @param array<string, array<string, bool>> $allowed Allowed HTML, wp_kses() shape.
-		 * @param string                             $content Content being escaped.
-		 */
-		$allowed = (array) apply_filters( 'perflocale/conditional_content/allowed_html', $allowed, $content );
-
-		// Core does not list `xlink:href` as a URI attribute, so wp_kses() would keep `javascript:` in it.
-		$uri_attributes = [ self::class, 'with_xlink_href' ];
-		$listed_here    = false === has_filter( 'wp_kses_uri_attributes', $uri_attributes );
-
-		if ( $listed_here ) {
-			add_filter( 'wp_kses_uri_attributes', $uri_attributes );
-		}
-
-		try {
-			return wp_kses( $content, $allowed );
-		} finally {
-			if ( $listed_here ) {
-				remove_filter( 'wp_kses_uri_attributes', $uri_attributes );
-			}
-		}
-	}
-
-	/**
-	 * Adds `xlink:href` to `wp_kses_uri_attributes` while kses_content() runs.
-	 *
-	 * @internal
-	 *
-	 * @param mixed $attributes URI attribute names.
-	 * @return array<int, string>
-	 */
-	public static function with_xlink_href( mixed $attributes ): array {
-		$attributes = is_array( $attributes ) ? array_values( array_filter( $attributes, 'is_string' ) ) : [];
-
-		if ( ! in_array( 'xlink:href', $attributes, true ) ) {
-			$attributes[] = 'xlink:href';
-		}
-
-		return $attributes;
+		return ConditionalContentKses::kses_content( $out );
 	}
 
 	/**

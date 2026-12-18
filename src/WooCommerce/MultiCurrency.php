@@ -80,6 +80,8 @@ final class MultiCurrency {
 		add_filter( 'woocommerce_product_variation_get_price', [ $this, 'convert_price' ], 10, 2 );
 		add_filter( 'woocommerce_product_variation_get_regular_price', [ $this, 'convert_price' ], 10, 2 );
 		add_filter( 'woocommerce_product_variation_get_sale_price', [ $this, 'convert_price' ], 10, 2 );
+		// A sale both of whose prices round to one amount stays on sale (coupons that exclude sale items).
+		add_filter( 'woocommerce_product_is_on_sale', [ $this, 'keep_sale_state' ], 10, 2 );
 
 		// WC caches variation prices in a transient keyed by this hash: without the language all languages share one.
 		add_filter( 'woocommerce_get_variation_prices_hash', [ $this, 'add_language_to_prices_hash' ], 10, 3 );
@@ -374,6 +376,31 @@ final class MultiCurrency {
 	}
 
 	/**
+	 * WooCommerce's base-price answer for a sale whose converted regular and sale prices rounded to one amount.
+	 *
+	 * Rounding is monotonic, so that is the only wrong answer it can cause; variable and grouped products decide from
+	 * their children.
+	 *
+	 * @param mixed $on_sale WooCommerce's view answer.
+	 * @param mixed $product Product.
+	 * @return mixed
+	 */
+	public function keep_sale_state( mixed $on_sale, mixed $product ): mixed {
+		if ( false !== $on_sale || ! $product instanceof \WC_Product || $product instanceof \WC_Product_Variable || $product instanceof \WC_Product_Grouped || 1.0 === $this->get_exchange_rate() ) { // @phpstan-ignore class.notFound, class.notFound, class.notFound (WooCommerce is not stubbed for PHPStan.)
+			return $on_sale;
+		}
+
+		$sale    = $product->get_sale_price(); // @phpstan-ignore class.notFound (WooCommerce is not stubbed for PHPStan.)
+		$regular = $product->get_regular_price(); // @phpstan-ignore class.notFound (WooCommerce is not stubbed for PHPStan.)
+
+		if ( ! is_numeric( $sale ) || ! is_numeric( $regular ) || (float) $sale !== (float) $regular ) {
+			return $on_sale;
+		}
+
+		return $product->is_on_sale( 'edit' ); // @phpstan-ignore class.notFound (WooCommerce is not stubbed for PHPStan.)
+	}
+
+	/**
 	 * A price in the active currency: any number, also an int or float another plugin's filter returned.
 	 *
 	 * Anything else ('' or null for an unset price) passes through as text.
@@ -399,7 +426,7 @@ final class MultiCurrency {
 	 * Convert flat-rate shipping costs (and their tax) to the active currency.
 	 *
 	 * WC caches the computed rates per package, so this converts once per currency and package (no
-	 * accumulation); add_currency_to_shipping_packages() keys that cache by language.
+	 * accumulation); add_currency_to_shipping_packages() keys that cache by language, rate and decimals.
 	 *
 	 * @param array<string, \WC_Shipping_Rate> $rates Calculated package rates.
 	 * @return array<string, \WC_Shipping_Rate>
@@ -557,7 +584,8 @@ final class MultiCurrency {
 	}
 
 	/**
-	 * Key WC's per-session shipping-rate cache by language, so a switch never reuses another currency's rates.
+	 * Key WC's per-session shipping-rate cache (it hashes the package) by language and by every input of
+	 * convert_shipping_rates() (rate and price decimals), so a changed rate re-prices shipping.
 	 *
 	 * @param array<int, array<string, mixed>> $packages Shipping packages.
 	 * @return array<int, array<string, mixed>>
@@ -567,11 +595,13 @@ final class MultiCurrency {
 			return $packages;
 		}
 
-		$slug = $this->get_current_language_slug();
+		$slug    = $this->get_current_language_slug();
+		$pricing = $this->pricing_key();
 
 		foreach ( $packages as $key => $package ) {
 			if ( is_array( $package ) ) {
 				$packages[ $key ]['perflocale_currency'] = $slug;
+				$packages[ $key ]['perflocale_rate']     = $pricing;
 			}
 		}
 
@@ -602,6 +632,11 @@ final class MultiCurrency {
 			return 1.0 === $bound[0] || ! is_numeric( $num ) ? $amount : round( (float) $num * $bound[0], $bound[1] );
 		}
 
+		// Unconverted while WooCommerce builds the coupon, as convert_coupon_threshold().
+		if ( ! $coupon->get_object_read() && ! $coupon->get_virtual( 'edit' ) ) {
+			return $amount;
+		}
+
 		if ( is_admin() && ! wp_doing_ajax() ) {
 			return $amount;
 		}
@@ -629,10 +664,23 @@ final class MultiCurrency {
 			return $amount;
 		}
 
+		// WooCommerce compares raw limits through view getters, even on a read or virtual coupon.
+		// phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_debug_backtrace -- Identify the setter on this coupon without collecting arguments.
+		foreach ( debug_backtrace( DEBUG_BACKTRACE_PROVIDE_OBJECT | DEBUG_BACKTRACE_IGNORE_ARGS, 10 ) as $frame ) {
+			if ( ( $frame['object'] ?? null ) === $coupon && in_array( $frame['function'], [ 'set_minimum_amount', 'set_maximum_amount' ], true ) ) {
+				return $amount;
+			}
+		}
+
 		$bound = class_exists( OrderCouponRate::class, false ) ? OrderCouponRate::rate_for( $coupon ) : null;
 
 		if ( null !== $bound ) {
 			return 1.0 === $bound[0] ? $amount : round( (float) $amount * $bound[0], $bound[1] );
+		}
+
+		// Unconverted while WooCommerce builds the coupon: its setters compare minimum and maximum (set_maximum_amount()).
+		if ( ! $coupon->get_object_read() && ! $coupon->get_virtual( 'edit' ) ) {
+			return $amount;
 		}
 
 		if ( is_admin() && ! wp_doing_ajax() ) {
@@ -659,14 +707,22 @@ final class MultiCurrency {
 	 * @return array<int, string>
 	 */
 	public function add_language_to_prices_hash( array $hash, \WC_Product $product, bool $for_display ): array {
-		$slug = $this->get_current_language_slug();
-		$rate = $this->get_exchange_rate();
-
-		// Decimals too: a pay frame can round at the store setting under the same language and rate.
-		$dp     = function_exists( 'wc_get_price_decimals' ) ? wc_get_price_decimals() : '';
-		$hash[] = $slug . '_' . $rate . '_' . ( is_numeric( $dp ) ? (int) $dp : '' );
+		$hash[] = $this->pricing_key();
 
 		return $hash;
+	}
+
+	/**
+	 * What a converted amount depends on, for WooCommerce's cache keys: language, rate and price decimals.
+	 *
+	 * Decimals too: a pay frame can round at the store setting under the same language and rate.
+	 *
+	 * @return string slug_rate_decimals.
+	 */
+	private function pricing_key(): string {
+		$dp = function_exists( 'wc_get_price_decimals' ) ? wc_get_price_decimals() : '';
+
+		return $this->get_current_language_slug() . '_' . $this->get_exchange_rate() . '_' . ( is_numeric( $dp ) ? (int) $dp : '' );
 	}
 
 	/**

@@ -69,21 +69,24 @@ final class ImportStringTwins {
 	}
 
 	/**
-	 * The id of the row holding a hash, 0 for none. Only during a strings Replace: the table was cleared, so every row
-	 * holds the hash this import computed and no other-form row can be missed (no StrIdentMigration::adopt() needed).
+	 * The id of the row holding a hash, 0 for none, null when the read did not run. Only during a strings Replace: the
+	 * table was cleared, so every row holds the hash this import computed (no StrIdentMigration::adopt() needed).
 	 *
 	 * @param string $table The strings table.
 	 * @param string $hash  The computed hash.
-	 * @return int
+	 * @return int|null
 	 */
-	public static function holder( string $table, string $hash ): int {
+	public static function holder( string $table, string $hash ): ?int {
 		$wpdb = Typed::wpdb();
+		$rows = \PerfLocale\Database\Readback::select( $wpdb, $wpdb->prepare( 'SELECT id FROM %i WHERE original_hash = %s LIMIT 1', $table, $hash ) );
 
-		return Typed::int( $wpdb->get_var( $wpdb->prepare( 'SELECT id FROM %i WHERE original_hash = %s LIMIT 1', $table, $hash ) ) ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- Inside the import transaction.
+		return null === $rows ? null : Typed::int( $rows[0]['id'] ?? null );
 	}
 
 	/**
 	 * Move a twin's rows to the kept row: a language the kept row lacks moves; in one both have, a served twin's value wins.
+	 * The link left in each language carries the winning value's review state, or needs_update/manual when that value had
+	 * no link (as the orphan repair: an unknown state is never published).
 	 *
 	 * @param int  $twin   The twin's (file) id.
 	 * @param int  $kept   The kept row's id.
@@ -94,9 +97,14 @@ final class ImportStringTwins {
 		$st    = Schema::table( 'string_translations' );
 		$links = Schema::table( 'translation_links' );
 		$have  = [];
+		$won   = [];
 
 		foreach ( self::read( 'SELECT string_id, language_id, translation, extra_forms FROM %i WHERE string_id IN (%d, %d)', [ $st, $twin, $kept ] ) as $row ) {
 			$have[ Typed::int( $row['string_id'] ?? null ) ][ Typed::int( $row['language_id'] ?? null ) ] = $row;
+		}
+
+		foreach ( $have[ $kept ] ?? [] as $lang => $row ) {
+			$won[ $lang ] = $kept;
 		}
 
 		foreach ( $have[ $twin ] ?? [] as $lang => $row ) {
@@ -104,6 +112,7 @@ final class ImportStringTwins {
 				// SQLite ignores ON UPDATE CURRENT_TIMESTAMP: Schema::touch_write_time() moves updated_at there ('' elsewhere).
 				$touch = Schema::touch_write_time( [ [ 'string_id', '%d', 'int' ] ] );
 				self::write( 'UPDATE %i SET string_id = %d' . $touch . ' WHERE string_id = %d AND language_id = %d', array_merge( [ $st, $kept ], '' === $touch ? [] : [ $kept ], [ $twin, $lang ] ) );
+				$won[ $lang ] = $twin;
 			} elseif ( $served ) {
 				$text  = Typed::str( $row['translation'] ?? '' );
 				$forms = $row['extra_forms'] ?? null;
@@ -112,6 +121,7 @@ final class ImportStringTwins {
 				$args  = is_string( $forms ) ? [ $st, $text, $forms ] : [ $st, $text ];
 
 				self::write( 'UPDATE %i SET ' . $set . $touch . ' WHERE string_id = %d AND language_id = %d', array_merge( $args, '' === $touch ? [] : [ $text ], [ $kept, $lang ] ) );
+				$won[ $lang ] = $twin;
 			}
 		}
 
@@ -120,14 +130,32 @@ final class ImportStringTwins {
 		$linked = [];
 		$group  = Typed::int( self::read( 'SELECT group_id FROM %i WHERE id = %d', [ Schema::table( 'strings' ), $kept ] )[0]['group_id'] ?? null );
 
-		foreach ( self::read( 'SELECT id, language_id, object_id FROM %i WHERE type = %s AND object_id IN (%d, %d)', [ $links, 'string', $twin, $kept ] ) as $row ) {
-			$linked[ Typed::int( $row['object_id'] ?? null ) ][ Typed::int( $row['language_id'] ?? null ) ] = Typed::int( $row['id'] ?? null );
+		foreach ( self::read( 'SELECT id, language_id, object_id, status, source FROM %i WHERE type = %s AND object_id IN (%d, %d)', [ $links, 'string', $twin, $kept ] ) as $row ) {
+			$linked[ Typed::int( $row['object_id'] ?? null ) ][ Typed::int( $row['language_id'] ?? null ) ] = $row;
 		}
 
-		foreach ( $linked[ $twin ] ?? [] as $lang => $id ) {
-			if ( ! isset( $linked[ $kept ][ $lang ] ) && $group > 0 ) {
+		foreach ( array_keys( ( $linked[ $twin ] ?? [] ) + ( $linked[ $kept ] ?? [] ) ) as $lang ) {
+			$left = $linked[ $kept ][ $lang ] ?? null;
+
+			if ( null === $left && $group > 0 ) {
+				$left  = $linked[ $twin ][ $lang ];
 				$touch = Schema::touch_write_time( [ [ 'object_id', '%d', 'int' ], [ 'group_id', '%d', 'int' ] ] );
-				self::write( 'UPDATE %i SET object_id = %d, group_id = %d' . $touch . ' WHERE id = %d', array_merge( [ $links, $kept, $group ], '' === $touch ? [] : [ $kept, $group ], [ $id ] ) );
+				self::write( 'UPDATE %i SET object_id = %d, group_id = %d' . $touch . ' WHERE id = %d', array_merge( [ $links, $kept, $group ], '' === $touch ? [] : [ $kept, $group ], [ Typed::int( $left['id'] ?? null ) ] ) );
+			}
+
+			if ( null === $left || ! isset( $won[ $lang ] ) ) {
+				continue;
+			}
+
+			$from  = $linked[ $won[ $lang ] ][ $lang ] ?? [
+				'status' => 'needs_update',
+				'source' => 'manual',
+			];
+			$state = [ Typed::str( $from['status'] ?? '' ), Typed::str( $from['source'] ?? '' ) ];
+
+			if ( [ Typed::str( $left['status'] ?? '' ), Typed::str( $left['source'] ?? '' ) ] !== $state ) {
+				$touch = Schema::touch_write_time( [ [ 'status', '%s', 'text' ], [ 'source', '%s', 'text' ] ] );
+				self::write( 'UPDATE %i SET status = %s, source = %s' . $touch . ' WHERE id = %d', array_merge( [ $links, $state[0], $state[1] ], '' === $touch ? [] : $state, [ Typed::int( $left['id'] ?? null ) ] ) );
 			}
 		}
 
@@ -167,7 +195,7 @@ final class ImportStringTwins {
 	}
 
 	/**
-	 * Rows of a read; a failed read stops the import (inside its transaction, the caller rolls back).
+	 * Rows of a read that ran (Readback); any other stops the import (inside its transaction, the caller rolls back).
 	 *
 	 * @param literal-string    $sql  SQL with placeholders.
 	 * @param array<int, mixed> $args Values.
@@ -176,13 +204,13 @@ final class ImportStringTwins {
 	 */
 	private static function read( string $sql, array $args ): array {
 		$wpdb = Typed::wpdb();
-		$rows = $wpdb->get_results( $wpdb->prepare( $sql, $args ), ARRAY_A ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.NotPrepared, PluginCheck.Security.DirectDB.UnescapedDBParameter -- Prepared from placeholders.
+		$rows = \PerfLocale\Database\Readback::select( $wpdb, $wpdb->prepare( $sql, $args ) ); // phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared -- Prepared from placeholders.
 
-		if ( ! is_array( $rows ) || '' !== (string) $wpdb->last_error ) {
+		if ( null === $rows ) {
 			throw new \RuntimeException( self::$failed ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Plain text for WP-CLI and the import report; the admin notice escapes it when it prints it.
 		}
 
-		return Typed::rows( $rows );
+		return $rows;
 	}
 
 	/**

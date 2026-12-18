@@ -65,11 +65,59 @@ final class OptionRead {
 	}
 
 	/**
+	 * get_option(), with its default confirmed past the caches: core answers a failed read with the default too
+	 * (wp-includes/option.php get_option()).
+	 *
+	 * @param string $option  Option name.
+	 * @param mixed  $default Value for an absent row.
+	 * @return mixed The value, $default when the row is absent, null when the read failed.
+	 */
+	public static function value_or_null( string $option, mixed $default ): mixed {
+		$value = get_option( $option, $default );
+
+		if ( $value !== $default ) {
+			return $value;
+		}
+
+		$row = self::of( $option );
+
+		if ( $row->failed ) {
+			return null;
+		}
+
+		return null === $row->bytes ? $default : maybe_unserialize( $row->bytes );
+	}
+
+	/**
 	 * Whether the row is proven absent (false when the read failed).
 	 *
 	 * @return bool
 	 */
 	public function absent(): bool {
 		return ! $this->failed && null === $this->bytes;
+	}
+
+	/**
+	 * The current blog's stored role map past every cache: [] when the row is absent, null when it is unread or not an
+	 * array. Core's WP_Roles has no unread state (class-wp-roles.php get_roles_data()).
+	 *
+	 * @return array<mixed>|null
+	 */
+	public static function role_map(): ?array {
+		global $wpdb;
+
+		if ( ! $wpdb instanceof \wpdb ) {
+			return null;
+		}
+
+		$row = self::of( $wpdb->get_blog_prefix( get_current_blog_id() ) . 'user_roles' );
+
+		if ( $row->failed ) {
+			return null;
+		}
+
+		$map = null === $row->bytes ? [] : maybe_unserialize( $row->bytes );
+
+		return is_array( $map ) ? $map : null;
 	}
 }

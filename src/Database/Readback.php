@@ -67,6 +67,20 @@ final class Readback {
 	}
 
 	/**
+	 * The one value of a single-row COUNT(*) that ran as sent (select()), or null.
+	 *
+	 * @param \wpdb       $db  Database.
+	 * @param string|null $sql Prepared COUNT(*).
+	 * @return int|null
+	 */
+	public static function count( \wpdb $db, ?string $sql ): ?int {
+		$rows  = self::select( $db, $sql );
+		$value = null !== $rows && 1 === count( $rows ) ? ( array_values( $rows[0] )[0] ?? null ) : null;
+
+		return is_numeric( $value ) ? (int) $value : null;
+	}
+
+	/**
 	 * Whether the one row $sql reads is this call's own and, with $expires, still live by a clock read after the reply.
 	 *
 	 * @param \wpdb         $db      Database.

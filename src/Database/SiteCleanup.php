@@ -1072,20 +1072,27 @@ final class SiteCleanup {
 	 * @return bool False if a table drop, a post/term/order meta DELETE, the
 	 *     Action Scheduler history DELETE or (single site) the user-meta DELETE
 	 *     failed; the settings row is then kept, so the next pass finishes the
-	 *     job in the same mode. In preserve mode false only when a scheduled action could not be cancelled.
+	 *     job in the same mode. In preserve mode false only when a scheduled action could not be cancelled or the role
+	 *     map is unread (the blog is then left untouched).
 	 */
 	public static function purge_current_site( bool $delete_data, bool $single_site_teardown = false, bool $network_sweep = false ): bool {
+		// An unread role map leaves the blog untouched, so the next pass still finds every role and add-on capability. A
+		// deleted site goes whole.
+		if ( ! $single_site_teardown && self::roles_unread_here() ) {
+			return false;
+		}
+
 		// Blogs this request purged: core's wp_uninitialize_site() (priority 10, after our 5) then fires
 		// remove_user_from_blog per member, and Bootstrap::anonymize_jobs_on_blog() skips these dropped tables.
 		self::$purged_blogs[ get_current_blog_id() ] = true;
-		self::$held_locks                             = [];
+		self::$held_locks                            = [];
 
 		$clean = true;
 
 		if ( $delete_data ) {
 			$clean = self::full_purge( $single_site_teardown, $network_sweep );
 		} else {
-			self::preserve_purge();
+			$clean = self::preserve_purge();
 		}
 
 		// Scheduled events always go, data kept or not: their callbacks are leaving disk.
@@ -1119,7 +1126,7 @@ final class SiteCleanup {
 		// logged in full_purge().
 		if ( ! $clean && ! $single_site_teardown ) {
 			// phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log -- Diagnostic on the uninstall path.
-			error_log( '[PerfLocale] uninstall could not delete all of site ' . get_current_blog_id() . "'s PerfLocale tables, meta, scheduled actions or their history" . self::held_locks_note() . '; its settings are kept so deleting the plugin again finishes the job.' );
+			error_log( '[PerfLocale] uninstall could not delete all of site ' . get_current_blog_id() . "'s PerfLocale tables, meta, roles, scheduled actions or their history" . self::held_locks_note() . '; its settings are kept so deleting the plugin again finishes the job.' );
 		}
 
 		return $clean;
@@ -1132,8 +1139,8 @@ final class SiteCleanup {
 	 *     network-global stores when only one subsite is being deleted.
 	 * @param bool $network_sweep See {@see purge_current_site()}: leave the
 	 *     user-meta sweep and the shared cache flush to the caller.
-	 * @return bool False if a table drop, a post/term/order meta DELETE or
-	 *     (single site) the user-meta DELETE failed.
+	 * @return bool False if a table drop, a post/term/order meta DELETE,
+	 *     (single site) the user-meta DELETE or the role step failed.
 	 */
 	private static function full_purge( bool $single_site_teardown = false, bool $network_sweep = false ): bool {
 		global $wpdb;
@@ -1303,7 +1310,9 @@ final class SiteCleanup {
 		}
 
 		// 7. Roles and caps; `true`: the full path also removes the Translator role assignment (sweep_orphan_user_caps()).
-		self::strip_role_and_caps( false, true );
+		if ( ! self::strip_role_and_caps( false, true ) ) {
+			$clean = false;
+		}
 
 		// 8. PerfLocale's own folders and guard files in uploads/perflocale.
 		self::delete_translation_files();
@@ -2271,13 +2280,14 @@ final class SiteCleanup {
 	}
 
 	/**
-	 * Preserve-mode cleanup: roles and caps go (they live in roles and users), all plugin data stays for a reinstall.
+	 * Preserve-mode cleanup: the Translator role and the caps PerfLocale cannot give back go; the other roles keep theirs
+	 * with `perflocale_caps_version` (unless perflocale/roles/cap_roles names them), and all plugin data stays.
 	 *
-	 * @return void
+	 * @return bool False when the role step must run again (see strip_role_and_caps()).
 	 */
-	private static function preserve_purge(): void {
+	private static function preserve_purge(): bool {
 		// `true`: may skip blogs that never had our caps; the full purge cannot (its sweep already deleted the flag).
-		self::strip_role_and_caps( true );
+		return self::strip_role_and_caps( true );
 	}
 
 	/**
@@ -2384,7 +2394,6 @@ final class SiteCleanup {
 				if ( [] !== $shared ) {
 					self::note_addon_shared( $addon_id, $shared );
 				}
-
 
 				// Kept by the filter, or no decision (a failed read or a held lock never grants): it stays on the keep list, its
 				// theme mods too.
@@ -2904,8 +2913,9 @@ final class SiteCleanup {
 	}
 
 	/**
-	 * Remove the perflocale_translator role and strip PerfLocale's caps from the cap roles (perflocale/roles/cap_roles
-	 * narrows them).
+	 * Remove the perflocale_translator role and strip PerfLocale's caps from the cap roles (perflocale/roles/cap_roles).
+	 * A keep-data uninstall leaves the other roles and `perflocale_caps_version` as they are, so the reinstall grants
+	 * nothing over the owner's removals and denies (core never strips caps on plugin removal).
 	 *
 	 * @param bool $allow_skip When true (preserve path only), a blog that has
 	 *     neither `perflocale_caps_version` nor the Translator role is left
@@ -2914,25 +2924,125 @@ final class SiteCleanup {
 	 * @param bool $drop_role_assignment Full-data path only - see
 	 *     {@see sweep_orphan_user_caps()}. Also deletes Oxygen's access
 	 *     option for the Translator role.
-	 * @return void
+	 * @return bool False when a required role read or snapshot fails and the next pass must retry the blog.
 	 */
-	private static function strip_role_and_caps( bool $allow_skip = false, bool $drop_role_assignment = false ): void {
-		// A blog that never had our caps (no flag, no role): nothing to strip, otherwise every blog of a large network pays
-		// role writes and a usermeta scan. Preserve path only (the full path already deleted the flag).
-		if ( $allow_skip
-			&& false === get_option( 'perflocale_caps_version', false )
-			&& null === get_role( \PerfLocale\Admin\TranslatorRole::ROLE_SLUG )
-		) {
-			return;
+	private static function strip_role_and_caps( bool $allow_skip = false, bool $drop_role_assignment = false ): bool {
+		// The Shop Manager grant has its own record, independent of the Translator role and version.
+		if ( ! $drop_role_assignment && ! \PerfLocale\Admin\TranslatorRole::strip_shop_manager_caps() ) {
+			return false;
 		}
 
-		// Preserve mode: the ledger, and the role as the owner left it (Activator restores it on the next activation).
-		if ( ! $drop_role_assignment && class_exists( \PerfLocale\Admin\TranslatorRole::class ) ) {
-			\PerfLocale\Admin\TranslatorRole::record_translator_ledger();
-			self::snapshot_translator_role();
+		$slug     = \PerfLocale\Admin\TranslatorRole::ROLE_SLUG;
+		$no_flag  = $allow_skip && false === get_option( 'perflocale_caps_version', false );
+		$skip     = false;
+		$no_copy  = false;
+
+		// One write of the stored map: the ledger and the role's copy are taken from the bytes the write replaces.
+		$result = RoleMap::change(
+			static function ( array $stored ) use ( $slug, $no_flag, $drop_role_assignment, &$skip, &$no_copy ): ?array {
+				$entry    = $stored[ $slug ] ?? null;
+				$had_role = array_key_exists( $slug, $stored );
+				$no_copy  = false;
+
+				// A blog that never had our caps (no flag, no role): nothing to strip, otherwise every blog of a large network
+				// pays a usermeta scan. Preserve path only (the full path already deleted the flag). A keep-data uninstall keeps
+				// the flag, so a second one before the next activation runs again: idempotent, the snapshot stays.
+				$skip = $no_flag && ! $had_role;
+
+				if ( $skip ) {
+					return $stored;
+				}
+
+				// Preserve mode: the ledger, and the role as the owner left it (activation restores it). The role goes only
+				// once its copy is stored: the reinstall has no other way to give it back.
+				if ( ! $drop_role_assignment && is_array( $entry ) ) {
+					$caps     = is_array( $entry['capabilities'] ?? null ) ? $entry['capabilities'] : [];
+					$snapshot = [
+						'name' => is_string( $entry['name'] ?? null ) ? $entry['name'] : '',
+						'caps' => $caps,
+					];
+
+					if ( ! \PerfLocale\Admin\TranslatorRole::record_translator_ledger( $caps ) ) {
+						return null;
+					}
+
+					update_option( \PerfLocale\Admin\TranslatorRole::ROLE_SNAPSHOT_OPTION, $snapshot, false );
+					$row = OptionRead::of( \PerfLocale\Admin\TranslatorRole::ROLE_SNAPSHOT_OPTION );
+
+					if ( $row->failed || $row->bytes !== (string) maybe_serialize( $snapshot ) ) {
+						$no_copy = true;
+
+						return null;
+					}
+				}
+
+				unset( $stored[ $slug ] );
+
+				/**
+				 * Filter which WordPress roles have PerfLocale capabilities removed on uninstall.
+				 *
+				 * Add a role slug to strip its PerfLocale capabilities too; remove one to keep them. On keep-data the roles
+				 * listed here keep their denies. DataExporter::grant_roles() also applies it, default [administrator, editor],
+				 * for the roles an export carries.
+				 *
+				 * @hook perflocale/roles/cap_roles
+				 *
+				 * @param string[] $roles Role slugs. Uninstall default: [] on keep-data (roles keep their capabilities with the
+				 *                        kept capability version); every role on delete-data.
+				 */
+				$cap_roles = (array) apply_filters( 'perflocale/roles/cap_roles', $drop_role_assignment ? array_keys( $stored ) : [] );
+
+				foreach ( $cap_roles as $role_slug ) {
+					$role_slug = sanitize_key( (string) $role_slug );
+					$entry     = $stored[ $role_slug ] ?? null;
+					$have      = is_array( $entry ) ? $entry['capabilities'] ?? null : null;
+
+					if ( ! is_array( $entry ) || ! is_array( $have ) ) {
+						continue;
+					}
+
+					$left = $have;
+
+					// Keep-data keeps a deny: removing it lets another role's grant win.
+					foreach ( self::canonical_caps() as $cap ) {
+						if ( array_key_exists( $cap, $have ) && ( $drop_role_assignment || ! empty( $have[ $cap ] ) ) ) {
+							unset( $left[ $cap ] );
+						}
+					}
+
+					$entry['capabilities'] = $left;
+					$stored[ $role_slug ]  = $entry;
+				}
+
+				return $stored;
+			}
+		);
+
+		if ( RoleMap::UNREAD === $result || RoleMap::DIFFERS === $result ) {
+			// phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log -- Diagnostic on the uninstall path.
+			error_log( '[PerfLocale] uninstall could not read the user roles of site ' . get_current_blog_id() . ': its PerfLocale data, roles and capabilities are left as they are.' );
+
+			return false;
 		}
 
-		remove_role( \PerfLocale\Admin\TranslatorRole::ROLE_SLUG );
+		if ( $no_copy ) {
+			// phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log -- Diagnostic on the uninstall path.
+			error_log( '[PerfLocale] uninstall could not store a copy of the Translator role of site ' . get_current_blog_id() . ': the role is kept.' );
+		}
+
+		if ( ! RoleMap::stored( $result ) ) {
+			return false;
+		}
+
+		if ( $skip ) {
+			return true;
+		}
+
+		// As core's remove_role() (class-wp-roles.php): new users no longer get a removed role. Stored here means the map
+		// lacks the Translator, also on a retry (SAME) after a lost reply.
+		if ( get_option( 'default_role' ) === $slug ) {
+			update_option( 'default_role', 'subscriber' );
+		}
 
 		// Oxygen's per-role access option (`oxygen_vsb_access_role_<role>`, never deleted by Oxygen) goes with a role a
 		// full-data uninstall removed for good; deactivation and preserve keep both.
@@ -2940,82 +3050,31 @@ final class SiteCleanup {
 			delete_option( 'oxygen_vsb_access_role_perflocale_translator' );
 		}
 
-		// Preserve mode: the Shop Manager grant comes off by its record, which stays for a reinstall's grant pass. The full
-		// path deleted the record already and its every-role loop below removes the capability.
-		if ( ! $drop_role_assignment ) {
-			\PerfLocale\Admin\TranslatorRole::strip_shop_manager_caps();
-		}
-
-		$caps = self::canonical_caps();
-
-		// Full-data uninstall: every role (caps may have been granted to authors, shop managers). Elsewhere editor and
-		// administrator only, which install_caps() re-grants, or custom roles lose caps on every reactivation.
-		$default_roles = [ 'editor', 'administrator' ];
-
-		if ( $drop_role_assignment && function_exists( 'wp_roles' ) ) {
-			$default_roles = array_keys( wp_roles()->roles );
-		}
-
-		/**
-		 * Filter which WordPress roles have PerfLocale capabilities removed on uninstall.
-		 *
-		 * Remove a role slug from this array to keep its PerfLocale capabilities after an uninstall.
-		 *
-		 * @hook perflocale/roles/cap_roles
-		 *
-		 * @param string[] $roles Role slugs to strip. Default: ['editor', 'administrator']; every role on a delete-data uninstall.
-		 */
-		$cap_roles = (array) apply_filters( 'perflocale/roles/cap_roles', $default_roles );
-
-		foreach ( $cap_roles as $role_slug ) {
-			$role = get_role( sanitize_key( (string) $role_slug ) );
-
-			if ( ! $role ) {
-				continue;
-			}
-
-			foreach ( $caps as $cap ) {
-				// remove_cap() rewrites the whole roles array even for a cap the role lacks: skip those.
-				if ( ! isset( $role->capabilities[ $cap ] ) ) {
-					continue;
-				}
-
-				$role->remove_cap( $cap );
-			}
-		}
-
 		// Orphaned direct grants on users.
 		self::sweep_orphan_user_caps( $drop_role_assignment );
 
-		// The install flag goes with the caps, or install_caps() would skip them on a reinstall; a no-op on the full path.
-		delete_option( 'perflocale_caps_version' );
+		// Full path only (its sweep deleted it already): a keep-data reinstall finds the version and grants nothing again.
+		if ( $drop_role_assignment ) {
+			delete_option( 'perflocale_caps_version' );
+		}
+
+		return true;
 	}
 
 	/**
-	 * Store the Translator role's name and full capability map before a keep-data uninstall removes it; none when gone.
+	 * Whether this blog's role map cannot be read now (logged): its role step would refuse, so the blog is left whole.
 	 *
-	 * @return void
+	 * @return bool
 	 */
-	private static function snapshot_translator_role(): void {
-		$slug = \PerfLocale\Admin\TranslatorRole::ROLE_SLUG;
-		$role = get_role( $slug );
-
-		if ( null === $role ) {
-			delete_option( \PerfLocale\Admin\TranslatorRole::ROLE_SNAPSHOT_OPTION );
-
-			return;
+	private static function roles_unread_here(): bool {
+		if ( RoleMap::readable() ) {
+			return false;
 		}
 
-		$name = wp_roles()->roles[ $slug ]['name'] ?? '';
+		// phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log -- Diagnostic on the uninstall path.
+		error_log( '[PerfLocale] uninstall could not read the user roles of site ' . get_current_blog_id() . ': its PerfLocale data, roles and capabilities are left as they are.' );
 
-		update_option(
-			\PerfLocale\Admin\TranslatorRole::ROLE_SNAPSHOT_OPTION,
-			[
-				'name' => is_string( $name ) ? $name : '',
-				'caps' => $role->capabilities,
-			],
-			false
-		);
+		return true;
 	}
 
 	/**

@@ -313,8 +313,14 @@ final class TranslationsController extends RestController {
 				$room = 10000;
 				while ( true ) {
 					// phpcs:disable WordPress.DB.PreparedSQL.NotPrepared, WordPress.DB.PreparedSQL.InterpolatedNotPrepared, WordPress.DB.PreparedSQLPlaceholders.UnfinishedPrepare, WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, PluginCheck.Security.DirectDB.UnescapedDBParameter
-					$page = array_map( 'intval', (array) $wpdb->get_col( $wpdb->prepare( "SELECT ID FROM {$wpdb->posts} WHERE post_type IN ({$tph}) AND post_status = 'publish' AND ID > %d ORDER BY ID ASC LIMIT 2000", array_merge( $post_types, [ $after ] ) ) ) );
+					$db   = \PerfLocale\Admin\Typed::wpdb();
+					$rows = \PerfLocale\Database\Readback::select( $db, $db->prepare( "SELECT ID FROM %i WHERE post_type IN ({$tph}) AND post_status = 'publish' AND ID > %d ORDER BY ID ASC LIMIT 2000", array_merge( [ $db->posts ], $post_types, [ $after ] ) ) );
 					// phpcs:enable
+					// An unread page is unknown: an empty one would end the estimate short.
+					if ( null === $rows ) {
+						return $this->error( 'estimate_unread', \PerfLocale\MachineTranslation\CostEstimator::unread_text(), 503 );
+					}
+					$page = array_map( static fn( array $row ): int => \PerfLocale\Util\Scalar::int( $row['ID'] ?? 0 ), $rows );
 					if ( $page === [] ) {
 						$next = 0;
 						break;
@@ -326,7 +332,10 @@ final class TranslationsController extends RestController {
 					$room -= $seen;
 					$next  = $filled;
 					$est   = $estimator->estimate_posts( $editable, $lang_ids, $include_meta, true );
-					$add   = [
+					if ( ! empty( $est['unknown'] ) ) {
+						return $this->error( 'estimate_unread', \PerfLocale\MachineTranslation\CostEstimator::unread_text(), 503 );
+					}
+					$add = [
 						'checked'          => count( $editable ),
 						'chars'            => (int) $est['chars'],
 						'items'            => (int) $est['items'],
@@ -344,8 +353,14 @@ final class TranslationsController extends RestController {
 					}
 				}
 
+				$summary = $estimator->summarize( $totals['chars'], $totals['items'], $totals['skipped_existing'] );
+
+				if ( ! empty( $summary['unknown'] ) ) {
+					return $this->error( 'estimate_unread', \PerfLocale\MachineTranslation\CostEstimator::unread_text(), 503 );
+				}
+
 				return $this->success(
-					$estimator->summarize( $totals['chars'], $totals['items'], $totals['skipped_existing'] )
+					$summary
 					+ \PerfLocale\MachineTranslation\CostEstimator::builder_fields( $totals['builder_layouts'] )
 					+ [
 						'checked'       => $totals['checked'],
@@ -360,7 +375,9 @@ final class TranslationsController extends RestController {
 				return $this->error( 'rest_forbidden', __( 'You cannot access one of the requested posts.', 'perflocale' ), 403 );
 			}
 
-			return $this->success( $estimator->estimate_posts( $post_ids, $lang_ids, $include_meta, true ) );
+			$est = $estimator->estimate_posts( $post_ids, $lang_ids, $include_meta, true );
+
+			return empty( $est['unknown'] ) ? $this->success( $est ) : $this->error( 'estimate_unread', \PerfLocale\MachineTranslation\CostEstimator::unread_text(), 503 );
 		}
 
 		if ( $site_wide ) {
@@ -396,7 +413,10 @@ final class TranslationsController extends RestController {
 		}
 
 		$status = 202;
-		if ( 'denied' === $outcome['mode'] ) {
+		// The budget gate's veto for a size not read is temporary: 503, not a permission answer.
+		if ( 'denied' === $outcome['mode'] && \PerfLocale\MachineTranslation\CostEstimator::chars_unread_text() === ( $outcome['error'] ?? '' ) ) {
+			$status = 503;
+		} elseif ( 'denied' === $outcome['mode'] ) {
 			$status = 403;
 		} elseif ( ! empty( $outcome['busy'] ) ) {
 			$status = 409;
@@ -977,7 +997,9 @@ final class TranslationsController extends RestController {
 		}
 
 		if ( $request->has_param( 'content' ) ) {
-			$update_data['post_content'] = \PerfLocale\Translation\ProtectedUnits::sanitize_around( is_scalar( $request->get_param( 'content' ) ) ? (string) $request->get_param( 'content' ) : '', $id, 'wp_kses_post' );
+			require_once __DIR__ . '/../Translation/SourceTrust.php';
+			$content = is_scalar( $request->get_param( 'content' ) ) ? (string) $request->get_param( 'content' ) : '';
+			$update_data['post_content'] = \PerfLocale\Translation\ProtectedUnits::sanitize_around( $content, \PerfLocale\Translation\SourceTrust::read( $id ), 'wp_kses_post' );
 		}
 
 		if ( $request->has_param( 'excerpt' ) ) {

@@ -29,6 +29,13 @@ final class Deactivator {
 	private const NETWORK_SWEEP_TIME_SHARE = 0.7;
 
 	/**
+	 * Seconds of execution each swept blog may start with (core's value for long admin steps).
+	 *
+	 * @var int
+	 */
+	private const BLOG_TIME_LIMIT = 300;
+
+	/**
 	 * Run deactivation tasks.
 	 *
 	 * @param bool $network_deactivating True on "Network Deactivate" of a multisite install.
@@ -63,6 +70,7 @@ final class Deactivator {
 		$deadline       = self::sweep_deadline();
 		$network_id     = get_current_network_id();
 		$offset         = 0;
+		$listed         = 0;
 		$entered        = 0;
 		$swept          = 0;
 		$out_of_time    = false;
@@ -80,6 +88,7 @@ final class Deactivator {
 				]
 			);
 			$site_ids = (array) $site_ids;
+			$listed  += count( $site_ids );
 
 			foreach ( $site_ids as $site_id ) {
 				$site_id = (int) $site_id;
@@ -87,9 +96,9 @@ final class Deactivator {
 					continue;
 				}
 
-				// At least one blog is swept even when the budget is already spent; checked before switch_to_blog(), so no
-				// blog is left half-cleaned. Counts blogs entered, not cleaned: if every blog throws, the deadline still engages.
-				if ( $entered > 0 && null !== $deadline && microtime( true ) >= $deadline ) {
+				// Each blog gets a fresh execution limit, as core's long admin steps do; the deadline applies only where PHP
+				// refuses that. Checked before switch_to_blog(), so no blog is left half-cleaned; at least one blog is swept.
+				if ( null !== $deadline && ! self::extend_time_limit() && $entered > 0 && microtime( true ) >= $deadline ) {
 					$out_of_time = true;
 					break 2;
 				}
@@ -112,15 +121,28 @@ final class Deactivator {
 			$got_full_chunk = ( count( $site_ids ) === $chunk );
 		} while ( $got_full_chunk );
 
-		if ( $out_of_time ) {
-			// Always logged: the plugin is off by now, so no screen can show it.
-			$total = (int) get_sites(
-				[
-					'network_id' => $network_id,
-					'count'      => true,
-				]
-			);
+		// Always logged: the plugin is off by now, so no screen can show it.
+		$total = (int) get_sites(
+			[
+				'network_id' => $network_id,
+				'count'      => true,
+			]
+		);
 
+		// A failed page read answers like the last page: fewer sites listed than counted (or no count) is an incomplete sweep.
+		if ( ! $out_of_time && ( $total <= 0 || $listed < $total ) ) {
+			// phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log -- Diagnostic on the incomplete-cleanup path.
+			error_log(
+				sprintf(
+					'[PerfLocale] network deactivation could read only %d of %s sites and swept %d; the remaining sites keep their perflocale rewrite rules, scheduled events and Translator role. Re-activate and network-deactivate again to finish the sweep.',
+					$listed,
+					$total > 0 ? (string) $total : 'an unknown number of',
+					$swept
+				)
+			);
+		}
+
+		if ( $out_of_time ) {
 			// phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log -- Diagnostic on the incomplete-cleanup path.
 			error_log(
 				sprintf(
@@ -130,6 +152,16 @@ final class Deactivator {
 				)
 			);
 		}
+	}
+
+	/**
+	 * Restart the execution clock for one more blog (core: update-core.php, class-wp-upgrader.php).
+	 *
+	 * @return bool False where set_time_limit() is disabled or refused.
+	 */
+	private static function extend_time_limit(): bool {
+		// phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged, Squiz.PHP.DiscouragedFunctions.Discouraged -- A host may forbid it; false keeps the deadline.
+		return function_exists( 'set_time_limit' ) && false !== @set_time_limit( self::BLOG_TIME_LIMIT );
 	}
 
 	/**

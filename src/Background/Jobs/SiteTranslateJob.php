@@ -334,7 +334,7 @@ final class SiteTranslateJob extends AbstractJob {
 		// a re-dispatch after raising the limit resumes at this cursor.
 		$settings = new Settings();
 		$service  = new \PerfLocale\MachineTranslation\TranslationService( $settings, \PerfLocale\Plugin::get_instance()->get( 'cache' ) );
-		if ( $service->would_exceed_limit( 1 ) ) {
+		if ( $service->would_exceed_limit( 1, '', $unread ) ) {
 			return [
 				'created'       => (int) ( $chunk_result['created'] ?? 0 ),
 				'skipped'       => (int) ( $chunk_result['skipped'] ?? 0 ),
@@ -344,7 +344,9 @@ final class SiteTranslateJob extends AbstractJob {
 				'first_error'   => $first_error,
 				'cursor'        => $cursor,
 				'done'          => true,
-				'error'         => __( 'Stopped: monthly machine-translation character limit reached. Re-run after raising the limit to resume from this cursor.', 'perflocale' ),
+				'error'         => $unread
+					? __( 'Could not read monthly machine translation usage. Re-run to resume from this cursor.', 'perflocale' )
+					: __( 'Stopped: monthly machine-translation character limit reached. Re-run after raising the limit to resume from this cursor.', 'perflocale' ),
 			] + array_intersect_key( $chunk_result, self::NOTE_KEYS );
 		}
 
