@@ -960,7 +960,8 @@ final class StrIdentMigration {
 			$kept = array_values( array_filter( $manifest, static fn( $name ): bool => ! str_starts_with( Scalar::str( $name ), TranslationFileGenerator::COMBINED_PREFIX ) ) );
 
 			if ( $kept !== $manifest ) {
-				update_option( TranslationFileGenerator::MANIFEST_OPTION, $kept, true );
+				// No autoload argument: the string mode's own flag stays.
+				update_option( TranslationFileGenerator::MANIFEST_OPTION, $kept );
 			}
 		}
 
@@ -1168,7 +1169,9 @@ final class StrIdentMigration {
 	}
 
 	/**
-	 * From admin_init (a user who may queue it): queue the full string scan a batch asked for, then clear the ask.
+	 * From admin_init (a user who may queue it): queue the full string scan a batch asked for, then clear the ask. A scan
+	 * too large for a web request is refused as the Strings screen's button refuses it; the ask stays, checked daily,
+	 * until a scan fits or no row is unverified any more (WP-CLI scans repair them too).
 	 *
 	 * @return void
 	 */
@@ -1179,8 +1182,29 @@ final class StrIdentMigration {
 			return;
 		}
 
-		if ( isset( self::state( self::raw( $wpdb ) )['scan'] ) ) {
-			self::enqueue_scan( $wpdb );
+		$state = self::state( self::raw( $wpdb ) );
+
+		if ( ! isset( $state['scan'] ) ) {
+			return;
+		}
+
+		if ( $state['unverified_n'] < 1 ) {
+			self::clear_ask( $wpdb, true );
+
+			return;
+		}
+
+		// refusal() counts files, so one noted in the last day (here or by the button) stands.
+		$scan  = new \PerfLocale\Background\Jobs\StringScanJob();
+		$notes = get_option( \PerfLocale\Background\WebLimit::NOTE, [] );
+		$note  = is_array( $notes ) ? ( $notes[ $scan->get_type() ] ?? null ) : null;
+
+		if ( is_array( $note ) && Scalar::int( $note[1] ?? 0 ) > time() - DAY_IN_SECONDS ) {
+			return;
+		}
+
+		if ( '' === \PerfLocale\Background\WebLimit::refusal( $scan, [ 'mode' => 'all' ], 'wp perflocale strings scan --dir=<theme or plugin directory>' ) ) {
+			self::enqueue_scan( $wpdb, true );
 		}
 	}
 
@@ -1196,29 +1220,42 @@ final class StrIdentMigration {
 			return '';
 		}
 
-		return self::enqueue_scan( $wpdb );
+		return self::enqueue_scan( $wpdb, false );
 	}
 
 	/**
 	 * Queue StringScanJob(all), then clear the state's scan ask.
 	 *
-	 * @param \wpdb $wpdb Database.
-	 * @return string The job id, '' when the dispatcher refused it.
+	 * @param \wpdb $wpdb       Database.
+	 * @param bool  $unattended No person waits for the answer (Dispatcher::enqueue()).
+	 * @return string The job id, '' when the dispatcher or the scheduler refused it.
 	 */
-	private static function enqueue_scan( \wpdb $wpdb ): string {
-		// Queued first, so a stop before the clear leaves the ask (a second scan at worst, never none); the
-		// clear is a compare-and-set retried while P1 moves the state, so a lost CAS does not queue the scan again.
-		$queued = \PerfLocale\Background\Dispatcher::enqueue( new \PerfLocale\Background\Jobs\StringScanJob(), [ 'mode' => 'all' ] );
+	private static function enqueue_scan( \wpdb $wpdb, bool $unattended ): string {
+		// Queued first, so a stop before the clear leaves the ask (a second scan at worst, never none).
+		$queued = \PerfLocale\Background\Dispatcher::enqueue( new \PerfLocale\Background\Jobs\StringScanJob(), [ 'mode' => 'all' ], unattended: $unattended );
 
 		if ( ! isset( $queued['job_id'] ) ) {
 			return '';
 		}
 
+		self::clear_ask( $wpdb, false );
+
+		return Scalar::str( $queued['job_id'] );
+	}
+
+	/**
+	 * Drop the state's scan ask: a compare-and-set, retried while P1 moves the state.
+	 *
+	 * @param \wpdb $wpdb     Database.
+	 * @param bool  $repaired Only while no row is unverified (P1 can count a new one meanwhile).
+	 * @return void
+	 */
+	private static function clear_ask( \wpdb $wpdb, bool $repaired ): void {
 		for ( $try = 0; $try < 5; $try++ ) {
 			$raw   = self::raw( $wpdb );
 			$state = self::state( $raw );
 
-			if ( ! isset( $state['scan'] ) ) {
+			if ( ! isset( $state['scan'] ) || ( $repaired && $state['unverified_n'] > 0 ) ) {
 				break;
 			}
 
@@ -1228,8 +1265,6 @@ final class StrIdentMigration {
 				break;
 			}
 		}
-
-		return Scalar::str( $queued['job_id'] );
 	}
 
 	/**
@@ -1288,7 +1323,7 @@ final class StrIdentMigration {
 		$cache = self::cache();
 
 		if ( null !== $cache ) {
-			$cache->delete_many( array_map( static fn( $id ): string => 'all_str2_translations_' . Scalar::int( $id ), $ids ), 'perflocale_strings' );
+			$cache->delete_many( array_map( static fn( $id ): string => 'all_str3_translations_' . Scalar::int( $id ), $ids ), 'perflocale_strings' );
 			require_once __DIR__ . '/../Cache/CacheDiagnostics.php';
 			\PerfLocale\Cache\CacheDiagnostics::forget_map_sizes( $cache, $ids );
 		}

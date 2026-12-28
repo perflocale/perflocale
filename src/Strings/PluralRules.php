@@ -66,13 +66,38 @@ final class PluralRules {
 		// it is also the exact CLDR rule (one = i=0 or n=1).
 		'tr'  => array( 2, '(n > 1)' ),
 		'fa'  => array( 2, '(n > 1)' ),
+		'oci' => array( 2, '(n > 1)' ),
+		'pa'  => array( 2, '(n > 1)' ),
+		'kab' => array( 2, '(n > 1)' ),
+		'tah' => array( 2, '(n > 1)' ),
+		'bre' => array( 2, '(n > 1)' ),
+		'frp' => array( 2, '(n > 1)' ),
+		'gax' => array( 2, '(n > 1)' ),
+		'lin' => array( 2, '(n > 1)' ),
+		'ln'  => array( 2, '(n > 1)' ),
+		'mri' => array( 2, '(n > 1)' ),
+		'mi'  => array( 2, '(n > 1)' ),
+		'pcd' => array( 2, '(n > 1)' ),
+		'tuk' => array( 2, '(n > 1)' ),
+		'tk'  => array( 2, '(n > 1)' ),
+		'tzm' => array( 2, '(n > 1)' ),
+		// India only: Bengali of Bangladesh (bn_BD) is n != 1.
+		'bn_in' => array( 2, '(n > 1)' ),
 
-		// 3 forms - Slavic (Russian/Ukrainian/Serbian/Croatian family).
+		// 2 forms, singular for 1, 21, 31, ... (Icelandic, Macedonian).
+		'is'  => array( 2, '(n%10!=1 || n%100==11)' ),
+		'mk'  => array( 2, '(n%10!=1 || n%100==11)' ),
+
+		// 3 forms - Slavic (Russian/Ukrainian/Serbian/Croatian/Bosnian/Montenegrin family).
 		'ru'  => array( 3, '(n%10==1 && n%100!=11 ? 0 : n%10>=2 && n%10<=4 && (n%100<10 || n%100>=20) ? 1 : 2)' ),
 		'uk'  => array( 3, '(n%10==1 && n%100!=11 ? 0 : n%10>=2 && n%10<=4 && (n%100<10 || n%100>=20) ? 1 : 2)' ),
 		'sr'  => array( 3, '(n%10==1 && n%100!=11 ? 0 : n%10>=2 && n%10<=4 && (n%100<10 || n%100>=20) ? 1 : 2)' ),
 		'hr'  => array( 3, '(n%10==1 && n%100!=11 ? 0 : n%10>=2 && n%10<=4 && (n%100<10 || n%100>=20) ? 1 : 2)' ),
 		'be'  => array( 3, '(n%10==1 && n%100!=11 ? 0 : n%10>=2 && n%10<=4 && (n%100<10 || n%100>=20) ? 1 : 2)' ),
+		// WordPress's code for Belarusian.
+		'bel' => array( 3, '(n%10==1 && n%100!=11 ? 0 : n%10>=2 && n%10<=4 && (n%100<10 || n%100>=20) ? 1 : 2)' ),
+		'bs'  => array( 3, '(n%10==1 && n%100!=11 ? 0 : n%10>=2 && n%10<=4 && (n%100<10 || n%100>=20) ? 1 : 2)' ),
+		'me'  => array( 3, '(n%10==1 && n%100!=11 ? 0 : n%10>=2 && n%10<=4 && (n%100<10 || n%100>=20) ? 1 : 2)' ),
 
 		// 3 forms - Czech/Slovak.
 		'cs'  => array( 3, '((n==1) ? 0 : (n>=2 && n<=4) ? 1 : 2)' ),
@@ -84,14 +109,23 @@ final class PluralRules {
 		// 3 forms - Lithuanian.
 		'lt'  => array( 3, '(n%10==1 && n%100!=11 ? 0 : n%10>=2 && (n%100<10 || n%100>=20) ? 1 : 2)' ),
 
-		// 4 forms - Slovenian.
+		// 4 forms - Slovenian, Upper and Lower Sorbian.
 		'sl'  => array( 4, '(n%100==1 ? 0 : n%100==2 ? 1 : n%100==3 || n%100==4 ? 2 : 3)' ),
+		'hsb' => array( 4, '(n%100==1 ? 0 : n%100==2 ? 1 : n%100==3 || n%100==4 ? 2 : 3)' ),
+		'dsb' => array( 4, '(n%100==1 ? 0 : n%100==2 ? 1 : n%100==3 || n%100==4 ? 2 : 3)' ),
 
 		// 4 forms - Scottish Gaelic.
 		'gd'  => array( 4, '((n==1 || n==11) ? 0 : (n==2 || n==12) ? 1 : (n > 2 && n < 20) ? 2 : 3)' ),
 
 		// 6 forms - Arabic.
 		'ar'  => array( 6, '(n==0 ? 0 : n==1 ? 1 : n==2 ? 2 : n%100>=3 && n%100<=10 ? 3 : n%100>=11 ? 4 : 5)' ),
+
+		// 5 forms - Irish.
+		'ga'  => array( 5, '(n==1 ? 0 : n==2 ? 1 : n>=3 && n<=6 ? 2 : n>=7 && n<=10 ? 3 : 4)' ),
+
+		// 4 forms - Maltese (mlt: WordPress's code).
+		'mt'  => array( 4, '(n==1 ? 0 : n==0 || n%100>=2 && n%100<=10 ? 1 : n%100>=11 && n%100<=19 ? 2 : 3)' ),
+		'mlt' => array( 4, '(n==1 ? 0 : n==0 || n%100>=2 && n%100<=10 ? 1 : n%100>=11 && n%100<=19 ? 2 : 3)' ),
 
 		// 4 forms - Welsh.
 		'cy'  => array( 4, '((n==1) ? 0 : (n==2) ? 1 : (n != 8 && n != 11) ? 2 : 3)' ),
@@ -208,6 +242,25 @@ final class PluralRules {
 		}
 
 		return max( 0, min( $index, $nplurals - 1 ) );
+	}
+
+	/**
+	 * What _nx() may print for form 0: null for a text its caller's sprintf() would misread with the count. The map could
+	 * not tell, as _x() asks for the same row.
+	 *
+	 * @param string|null $form     Served text.
+	 * @param string      $original The singular original.
+	 * @return string|null
+	 */
+	public static function counted( ?string $form, string $original ): ?string {
+		// Placeholders loads only for a percent sign that is no plain `%s` or `%d` (those the map has judged).
+		if ( null === $form || ! str_contains( $form, '%' ) || 1 !== preg_match( '/%(?!(?:\d+\$)?[sd])/', str_replace( '%%', '', $form ) ) ) {
+			return $form;
+		}
+
+		require_once __DIR__ . '/Placeholders.php';
+
+		return Placeholders::unsafe( $original, [ $form ], true ) ? null : $form;
 	}
 
 	/**

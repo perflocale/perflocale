@@ -183,6 +183,11 @@ final class MediaTranslationAdmin {
 			return $post;
 		}
 
+		// Core checked edit_post; the host may still refuse.
+		if ( \PerfLocale\Util\ObjectPermission::saver( $post_id ) < 0 ) {
+			return $post;
+		}
+
 		$lang_repo = \PerfLocale\Plugin::get_instance()->get( 'lang_repo' );
 		$languages = $lang_repo->get_active();
 
@@ -463,7 +468,7 @@ final class MediaTranslationAdmin {
 			return;
 		}
 
-		if ( ! current_user_can( 'edit_post', $post_id ) ) {
+		if ( ! \PerfLocale\Util\ObjectPermission::edit_narrowed( $post_id ) ) {
 			return;
 		}
 

@@ -22,6 +22,12 @@ if ( ! defined( 'ABSPATH' ) ) {
 final class BootstrapWrites {
 
 	/**
+	 * wp_insert_term() argument naming the translation PerfLocale inserts and links itself:
+	 * "<blog>/<taxonomy>/<source>/<language>". Core passes it to the term hooks and stores nothing of it.
+	 */
+	public const TERM_TRANSLATION = 'perflocale_translation';
+
+	/**
 	 * Posts whose first publish asks for translation stubs, per blog, until
 	 * their save has finished writing terms, meta and the featured image.
 	 *
@@ -317,7 +323,11 @@ final class BootstrapWrites {
 
 		// Its Content ReSync rows (as a translation; as a source its bases, which copy its text) and the pending changes
 		// proposed from it or for it, ReSync on or off and on every driver; a trashed post keeps them. has_tables() reads an autoloaded option.
-		if ( Resync\Store::has_tables() ) {
+		// Skipped only on Util\ResyncUnused's proof, read from alloptions, with ReSync off now; its off marker there means it was
+		// on since. 1.0.8.2 turns it on and writes rows without dropping the proof.
+		$all = wp_load_alloptions();
+
+		if ( ( '1' !== ( $all['perflocale_resync_unused'] ?? null ) || isset( $all['perflocale_resync_off_at'] ) || Util\ResyncSwitch::on() ) && Resync\Store::has_tables() ) {
 			( new Database\Repository\ResyncRepository() )->forget_post( $post_id );
 
 			$pending = new Database\Repository\PendingChangeRepository();
@@ -430,6 +440,18 @@ final class BootstrapWrites {
 	}
 
 	/**
+	 * Whether posts of this type take their parent's language (PostQueryFilter::child_post_types()): never a source.
+	 *
+	 * @since 1.0.8.3
+	 *
+	 * @param string $post_type Post type.
+	 * @return bool
+	 */
+	public static function inherits_parent_language( string $post_type ): bool {
+		return in_array( $post_type, \PerfLocale\Translation\PostQueryFilter::child_post_types(), true );
+	}
+
+	/**
 	 * Auto-assign the default language to new translatable posts (save_post:5, every context).
 	 *
 	 * @param int      $post_id Post ID.
@@ -447,8 +469,7 @@ final class BootstrapWrites {
 			return;
 		}
 
-		// Child types inherit the parent's language (product_variation).
-		if ( $post->post_type === 'product_variation' ) {
+		if ( self::inherits_parent_language( $post->post_type ) ) {
 			return;
 		}
 
@@ -475,7 +496,8 @@ final class BootstrapWrites {
 		$lang_repo    = new Database\Repository\LanguageRepository( $cache );
 		$default_lang = $lang_repo->get_default();
 
-		if ( ! $default_lang ) {
+		// "No language" is also what a failed or outdated read says: only a post proven to have no link gets one.
+		if ( ! $default_lang || ! self::has_no_link( $post_id ) ) {
 			return;
 		}
 
@@ -504,6 +526,30 @@ final class BootstrapWrites {
 	}
 
 	/**
+	 * Whether the links table, read past every cache, holds no language for a post; false also when it was not read.
+	 *
+	 * @param int $post_id Post ID.
+	 * @return bool
+	 */
+	private static function has_no_link( int $post_id ): bool {
+		global $wpdb;
+
+		if ( ! $wpdb instanceof \wpdb ) {
+			return false;
+		}
+
+		$sql = $wpdb->prepare(
+			'SELECT l.id FROM %i l INNER JOIN %i g ON g.id = l.group_id AND g.type = %s WHERE l.object_id = %d LIMIT 1',
+			Database\Schema::table( 'translation_links' ),
+			Database\Schema::table( 'translation_groups' ),
+			Enum\ObjectType::Post->value,
+			$post_id
+		);
+
+		return [] === Database\Readback::select( $wpdb, is_string( $sql ) ? $sql : null );
+	}
+
+	/**
 	 * Whether a post was inserted in this request (and got the default language then).
 	 *
 	 * @param int $post_id Post ID.
@@ -514,20 +560,64 @@ final class BootstrapWrites {
 	}
 
 	/**
+	 * A publish whose post core could not read after its UPDATE: the transition names no post, that save's save_post does.
+	 *
+	 * @param string $new_status New post status.
+	 * @param string $old_status Previous post status.
+	 * @param string $callback   Method that does the work of the transition.
+	 * @return void
+	 */
+	private static function publish_at_save_post( string $new_status, string $old_status, string $callback ): void {
+		if ( 'publish' !== $new_status || 'publish' === $old_status ) {
+			return;
+		}
+
+		$run = static function ( mixed $post_id = 0, mixed $post = null ) use ( &$run, $new_status, $old_status, $callback ): void {
+			// A post saved inside this save comes with its own; some plugins pass one argument.
+			if ( func_num_args() < 2 || null !== $post || ! is_numeric( $post_id ) ) {
+				return;
+			}
+
+			remove_action( 'save_post', $run, PHP_INT_MIN );
+			$post = Translation\ContentSync::read_post( (int) $post_id );
+
+			if ( $post instanceof \WP_Post && $new_status === $post->post_status ) {
+				self::$callback( $new_status, $old_status, $post );
+			} elseif ( false === $post ) {
+				// phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log -- No later save makes up for it, and nothing else reports it.
+				error_log( sprintf( '[PerfLocale] Post %d was published, but could not be read, so %s. Translate it from its editor.', (int) $post_id, 'auto_translate_on_publish' === $callback ? 'it was not machine-translated' : 'no draft translations were created' ) );
+			}
+		};
+
+		add_action( 'save_post', $run, PHP_INT_MIN, 2 );
+	}
+
+	/**
 	 * Auto-create empty translation stubs when a post is first published.
 	 *
 	 * The transition fires before REST and WooCommerce write terms, meta and product data, so
 	 * this only records the post; stubs are made once its save completes
 	 * ({@see self::create_stubs_after_insert()}, the WooCommerce hooks, a shutdown fallback).
 	 *
-	 * @param string   $new_status New post status.
-	 * @param string   $old_status Previous post status.
-	 * @param \WP_Post $post Post object.
+	 * @param string        $new_status New post status.
+	 * @param string        $old_status Previous post status.
+	 * @param \WP_Post|null $post       Post object.
 	 * @return void
 	 */
-	public static function auto_create_translation_stubs( string $new_status, string $old_status, \WP_Post $post ): void {
+	public static function auto_create_translation_stubs( string $new_status, string $old_status, ?\WP_Post $post ): void {
+		if ( null === $post ) {
+			self::publish_at_save_post( $new_status, $old_status, __FUNCTION__ );
+
+			return;
+		}
+
 		// No empty stubs for templates: a published empty translation renders a blank header.
 		if ( \PerfLocale\Translation\BlockTemplateSupport::is_template_type( $post->post_type ) ) {
+			return;
+		}
+
+		// Nor for a variation: it has its product's language and is cloned with the product's translation.
+		if ( self::inherits_parent_language( $post->post_type ) ) {
 			return;
 		}
 
@@ -676,7 +766,13 @@ final class BootstrapWrites {
 		// Only create stubs for default-language posts.
 		$post_lang = $manager->detect_post_language( $post->ID );
 
-		if ( $post_lang && $post_lang->slug !== $default->slug ) {
+		// None: only when the links table says so too.
+		if ( $post_lang ? $post_lang->slug !== $default->slug : ! self::has_no_link( $post->ID ) ) {
+			return;
+		}
+
+		// The host refuses this user the post: no translation of it, as by hand.
+		if ( Util\ObjectPermission::saver( $post->ID ) < 0 ) {
 			return;
 		}
 
@@ -827,12 +923,18 @@ final class BootstrapWrites {
 	/**
 	 * transition_post_status: queue auto-translation of a newly published post (Background\Jobs\AutoTranslateJob).
 	 *
-	 * @param string   $new_status New post status.
-	 * @param string   $old_status Previous post status.
-	 * @param \WP_Post $post       Post object.
+	 * @param string        $new_status New post status.
+	 * @param string        $old_status Previous post status.
+	 * @param \WP_Post|null $post       Post object.
 	 * @return void
 	 */
-	public static function auto_translate_on_publish( string $new_status, string $old_status, \WP_Post $post ): void {
+	public static function auto_translate_on_publish( string $new_status, string $old_status, ?\WP_Post $post ): void {
+		if ( null === $post ) {
+			self::publish_at_save_post( $new_status, $old_status, __FUNCTION__ );
+
+			return;
+		}
+
 		if ( 'publish' === $new_status && 'publish' !== $old_status ) {
 			Background\Jobs\AutoTranslateJob::on_publish( $post, $old_status );
 		}
@@ -852,14 +954,20 @@ final class BootstrapWrites {
 	/**
 	 * Auto-assign the default language to new translatable terms.
 	 *
-	 * @param int    $term_id Term ID.
-	 * @param int    $tt_id Term taxonomy ID.
-	 * @param string $taxonomy Taxonomy slug.
+	 * @param int                  $term_id  Term ID.
+	 * @param int                  $tt_id    Term taxonomy ID.
+	 * @param string               $taxonomy Taxonomy slug.
+	 * @param array<string, mixed> $args     Arguments of wp_insert_term().
 	 * @return void
 	 */
 	public static function auto_assign_default_term_language( int $term_id, int $tt_id, string $taxonomy, array $args = [] ): void {
 		// Skip WP-internal taxonomies.
 		if ( in_array( $taxonomy, [ 'nav_menu', 'link_category', 'post_format', 'wp_theme', 'wp_template_part_area' ], true ) ) {
+			return;
+		}
+
+		// Linked by its creator. Blog and taxonomy too: a hook may pass these arguments on for a term of its own.
+		if ( str_starts_with( Util\Scalar::str( $args[ self::TERM_TRANSLATION ] ?? '' ), get_current_blog_id() . '/' . $taxonomy . '/' ) ) {
 			return;
 		}
 
@@ -972,13 +1080,17 @@ final class BootstrapWrites {
 					}
 					break;
 				case 'cleaned_values':
-					// The kept rows hold values, so a value says nothing about the part left out: kept until dismissed.
-					break;
 				case 'damaged_rows':
 				case 'unreadable_rows':
+					// The kept rows hold values, so a value says nothing about the part left out: kept until the field is changed
+					// (ContentSync::end_copy_gaps()) or the warning dismissed.
+					break;
 				case 'switched':
+				case 'unchecked_keys':
 				case 'unresolved_fields':
-					// Custom fields "+ Create" left out (definition not loaded, damaged, unreadable, other site): addressed once each holds a value.
+				case 'limited_relations':
+				case 'unread_relations':
+					// Custom fields "+ Create" left out whole (definition not loaded, not checked, other site): addressed once each holds a value.
 					$missing = array_filter( (array) ( $err['keys'] ?? [] ), static fn ( mixed $key ): bool => ! is_string( $key ) || '' === get_post_meta( $post_id, $key, true ) );
 
 					if ( [] === $missing ) {
@@ -996,28 +1108,7 @@ final class BootstrapWrites {
 						break;
 					}
 
-					// Without named keys, a proxy: any non-internal meta key counts as addressed (_thumbnail_id belongs
-					// to featured_image).
-					$meta_keys     = get_post_meta( $post_id );
-					$has_user_meta = false;
-					if ( is_array( $meta_keys ) ) {
-						foreach ( array_keys( $meta_keys ) as $key ) {
-							if ( ! is_string( $key ) ) {
-								continue;
-							}
-							if ( $key === '_perflocale_meta_copy_errors' ) {
-								continue;
-							}
-							if ( str_starts_with( $key, '_' ) ) {
-								continue;
-							}
-							$has_user_meta = true;
-							break;
-						}
-					}
-					if ( $has_user_meta ) {
-						continue 2;
-					}
+					// Without named keys no field can answer for the others: kept until dismissed.
 					break;
 				default:
 					// Unknown step: keep it rather than drop a signal.
@@ -1073,5 +1164,48 @@ final class BootstrapWrites {
 		if ( method_exists( $settings, 'reset_cache' ) ) {
 			$settings->reset_cache();
 		}
+	}
+
+	/**
+	 * Settings naming each built-in provider's account or endpoint, by provider id.
+	 */
+	private const CREDENTIAL_SETTINGS = [
+		'deepl'           => [ 'mt_deepl_api_key' ],
+		'google'          => [ 'mt_google_api_key' ],
+		'microsoft'       => [ 'mt_microsoft_api_key', 'mt_microsoft_region', 'mt_microsoft_endpoint' ],
+		'libretranslate'  => [ 'mt_libre_url', 'mt_libre_api_key' ],
+		'external_agency' => [ 'mt_agency_url', 'mt_agency_api_key' ],
+	];
+
+	/**
+	 * Close the breaker of each provider whose key or endpoint a settings save changed, so a fixed key is tried at once.
+	 *
+	 * @since 1.0.8.3
+	 * @param mixed $old_value Previous settings.
+	 * @param mixed $new_value Saved settings.
+	 * @return void
+	 */
+	public static function reset_changed_breakers( mixed $old_value, mixed $new_value ): void {
+		$old = is_array( $old_value ) ? $old_value : [];
+		$new = is_array( $new_value ) ? $new_value : [];
+
+		foreach ( self::CREDENTIAL_SETTINGS as $id => $keys ) {
+			foreach ( $keys as $key ) {
+				if ( ( $old[ $key ] ?? null ) !== ( $new[ $key ] ?? null ) ) {
+					Concurrency\Breaker::reset( 'mt_' . $id );
+					break;
+				}
+			}
+		}
+	}
+
+	/**
+	 * Whether a site's own filter may make a key a Sync Field that the setting does not list. Not asked for a page view, which starts no sync.
+	 *
+	 * @param string $meta_key Meta key about to be written.
+	 * @return bool
+	 */
+	public static function a_filter_may_sync( string $meta_key ): bool {
+		return [] !== (array) Plugin::get_instance()->settings()->get( 'sync_fields', [] ) && ! Translation\SyncMeta::is_never_synced( $meta_key ) && ! Translation\SyncMeta::is_page_view();
 	}
 }

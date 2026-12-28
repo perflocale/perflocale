@@ -18,9 +18,12 @@ use PerfLocale\Database\RowCas;
 use PerfLocale\Database\Repository\ResyncRepository;
 use PerfLocale\Enum\ObjectType;
 use PerfLocale\Enum\TranslationStatus;
+use PerfLocale\Resync\FieldDrift;
+use PerfLocale\Resync\HeldSave;
 use PerfLocale\Resync\OwnershipProof;
 use PerfLocale\Resync\Store;
 use PerfLocale\Resync\SyncRecorder;
+use PerfLocale\Translation\Fields\FieldMap;
 use PerfLocale\Util\Scalar;
 use PerfLocale\Util\StateHash;
 
@@ -44,8 +47,24 @@ final class KeepDecision {
 	/** Most held updates one bulk call decides. */
 	public const BATCH = 100;
 
+	/**
+	 * The outcome of a bulk Keep without stored proof that a person saved the translation after the update.
+	 *
+	 * @since 1.0.8.3
+	 */
+	public const UNPROVEN = 'keep_unproven';
+
+	/** Most pages of held() one admin request walks. */
+	public const PAGES = 5;
+
+	/** Seconds after which held_pages() starts no further page, so a slow host does not cut the request. */
+	private const SECONDS = 10.0;
+
 	/** The state columns a Keep's intent records (`before`, `after`) and its put-back restores and guards. */
 	private const IMAGE = [ 'source_id', 'language_id', 'base_id', 'prev_base_id', 'source_hash', 'fields_hash', 'translation_hash', 'translation_fields_hash', 'how', 'base_quality', 'complete', 'fields_owned', 'fields_unknown', 'block_map', 'synced_at' ];
+
+	/** How a state row records a text it found, not one a machine wrote. */
+	private const HOW_FOUND = [ SyncRecorder::HOW_CONFIRMED, SyncRecorder::HOW_BOOTSTRAP, SyncRecorder::HOW_UNCHANGED ];
 
 	/** Rows a bulk read walks per update it returns, at most (holds the user may not review cost reads, not results). */
 	private const SCAN = 10;
@@ -98,8 +117,22 @@ final class KeepDecision {
 			return ChangeService::outcome( $refused );
 		}
 
-		// A guarded row leaves out source changes: kept one by one after review; an unreadable guard refuses.
-		if ( ! $reviewed && 0 !== OwnershipProof::guard( $fresh['payload'], $fresh['summary'] ) ) {
+		// As core's bulk actions (wp_check_post_lock()): a translation another person has open is left; a failed read is no answer.
+		if ( ! $reviewed ) {
+			global $wpdb;
+
+			$open = PostTarget::post_locked( $translation_id, get_current_user_id(), true );
+
+			if ( $open || ( $wpdb instanceof \wpdb && '' !== $wpdb->last_error ) ) {
+				return ChangeService::outcome( $open ? 'post_locked' : 'busy' );
+			}
+		}
+
+		// Null after a review: nothing is left out then.
+		$guard = $reviewed ? null : OwnershipProof::guard( $fresh['payload'], $fresh['summary'] );
+
+		// Whether the row leaves out source changes cannot be read: nothing is kept or closed.
+		if ( false === $guard ) {
 			return ChangeService::outcome( 'unplaced' );
 		}
 
@@ -132,8 +165,23 @@ final class KeepDecision {
 			return ChangeService::outcome( self::close( $repo, $owner, $id, 'target_gone' ) ?? 'target_gone' );
 		}
 
-		if ( ! self::source_is( $source, $keys, $was_source, $was_fields ) ) {
+		// What the run compared; a Keep records nothing else as seen.
+		$compared = self::compared( $fresh['payload'], $keys );
+		$same     = null === $compared ? null : self::source_same( $source, $keys, $was_source, $was_fields, $compared, $translation_id );
+
+		if ( null === $compared || null === $same ) {
+			return ChangeService::outcome( 'busy' );
+		}
+
+		if ( ! $same ) {
 			return ChangeService::outcome( self::close( $repo, $owner, $id, 'source_changed' ) ?? 'keep_changed' );
+		}
+
+		// Bulk drops a held update only on stored proof; checked again on the row the CAS guards.
+		$left = null === $guard ? '' : self::left( $guard, $fresh['summary'], $read['hash'] );
+
+		if ( '' !== $left ) {
+			return ChangeService::outcome( $left );
 		}
 
 		$translation = $read['post'];
@@ -150,9 +198,23 @@ final class KeepDecision {
 		}
 
 		$state = null === $seen ? null : $seen->row;
+
+		$left  = null === $guard ? '' : self::left( $guard, $fresh['summary'], $read['hash'], $state );
+
+		if ( '' !== $left ) {
+			return ChangeService::outcome( $left );
+		}
+
+		// Fields the update did not compare (switched off for ReSync, an add-on that is back) are not recorded as seen today.
+		$older = SyncRecorder::recorded_values( $state, $keys, Scalar::strings( $summary['fields_open'] ?? [] ), $source['post'], $translation_id );
+
+		if ( null === $older ) {
+			return ChangeService::outcome( 'busy' );
+		}
+
 		$marks = self::marks( $state, $fresh['payload'] );
 		$lock  = ChangeService::lock_name( 'post', $translation_id, $language_id );
-		$plan  = SyncRecorder::confirm_plan( $translation, $source['post'], $language_id, $marks, OwnershipProof::keep_donor( $fresh['payload'] ) );
+		$plan  = SyncRecorder::confirm_plan( $translation, $source['post'], $language_id, $marks, OwnershipProof::keep_donor( $fresh['payload'] ), $state, $older );
 
 		if ( SyncRecorder::READ_FAILED === $plan ) {
 			return ChangeService::outcome( 'busy' );
@@ -202,7 +264,13 @@ final class KeepDecision {
 			return self::refuse( $lock, $ttl, $translation_id, $intent, $seen, 'busy' );
 		}
 
-		if ( null === $again || ! self::source_is( $again, $keys, $was_source, $was_fields ) ) {
+		$same = null === $again ? false : self::source_same( $again, $keys, $was_source, $was_fields, $compared, $translation_id );
+
+		if ( null === $same ) {
+			return self::refuse( $lock, $ttl, $translation_id, $intent, $seen, 'busy' );
+		}
+
+		if ( ! $same ) {
 			if ( ! self::put_back( $lock, $ttl, $translation_id, $intent, $seen ) ) {
 				return ChangeService::outcome( 'busy' );
 			}
@@ -214,6 +282,13 @@ final class KeepDecision {
 
 		if ( false === $now || null === $now || Repo::STATUS_PENDING !== $now->value( 'status' ) ) {
 			return self::refuse( $lock, $ttl, $translation_id, $intent, $seen, $now instanceof CasSeen ? 'not_pending' : 'busy' );
+		}
+
+		$summary = Scalar::str( $now->value( 'summary' ) );
+		$left    = null === $guard ? '' : self::left( OwnershipProof::guard( Scalar::str( $now->value( 'payload' ) ), $summary ), $summary, $read['hash'], $state );
+
+		if ( '' !== $left ) {
+			return self::refuse( $lock, $ttl, $translation_id, $intent, $seen, $left );
 		}
 
 		// Previous is the translation as it is: an Undo where Keep is unknown (a downgrade) writes back the same text.
@@ -272,9 +347,11 @@ final class KeepDecision {
 	 * @phpstan-param list<int> $language_ids
 	 * @param int             $limit        Most decisions in this call.
 	 * @param string          $next         The `next` of the previous call with the same scope, unchanged ('' = start).
-	 * @return array{kept: int, outdated: int, refused: array<string, int>, other: bool, next: string}|'invalid_cursor'|null
-	 *         Null when a read failed; KeepCursor::INVALID when `$next` does not open. `other`: other holds wait in scope;
-	 *         `next`: an opaque token to continue with, '' when nothing is left.
+	 * @return array{kept: int, outdated: int, refused: array<string, int>, unproven: list<int>, unplaced: int, skipped: int, other: bool, next: string, ids: array<string, list<int>>}|'invalid_cursor'|null
+	 *         Null when a read failed; KeepCursor::INVALID when `$next` does not open. `unproven`: ids kept for review
+	 *         (UNPROVEN); `unplaced`: how many of those leave out source changes, counted apart; `skipped`: ticked sources
+	 *         (counted by a walk's first call) and holds the user may not edit; `other`: other holds wait in scope; `next`: an
+	 *         opaque token to continue with, '' when nothing is left; `ids`: those of `refused` and `unplaced`, per code.
 	 */
 	public static function held( array $source_ids, array $language_ids, int $limit = self::BATCH, string $next = '' ): array|string|null {
 		$limit = max( 1, $limit );
@@ -285,17 +362,25 @@ final class KeepDecision {
 			return KeepCursor::INVALID;
 		}
 
+		$skipped = 0;
+
 		// Ticked sources the user may not edit are dropped before any read, so nothing about their holds shows.
 		if ( [] !== $source_ids ) {
+			$ticked     = count( array_unique( $source_ids ) );
 			$source_ids = array_values( array_filter( $source_ids, static fn ( int $source ): bool => \PerfLocale\Helper::user_can_edit_object( $source ) ) );
+			$skipped    = '' === $next ? $ticked - count( array_unique( $source_ids ) ) : 0;
 
 			if ( [] === $source_ids ) {
 				return [
 					'kept'     => 0,
 					'outdated' => 0,
 					'refused'  => [],
+					'unproven' => [],
+					'unplaced' => 0,
+					'skipped'  => $skipped,
 					'other'    => false,
 					'next'     => '',
+					'ids'      => [],
 				];
 			}
 		}
@@ -318,11 +403,63 @@ final class KeepDecision {
 		$guarded = $out['refused']['unplaced'] ?? 0;
 		unset( $out['refused']['unplaced'] );
 
-		// Guarded holds wait for review one by one, as other holds do.
 		return $out + [
-			'other' => [] !== $other['ids'] || $guarded > 0,
-			'next'  => $token,
+			'unplaced' => $guarded,
+			'skipped'  => $skipped + $rows['skipped'],
+			'other'    => [] !== $other['ids'],
+			'next'     => $token,
 		];
+	}
+
+	/**
+	 * held() for one admin request: up to PAGES pages through its `next` token, summed. It stops only between pages: the
+	 * token names a page's end. The first always runs.
+	 *
+	 * @since 1.0.8.3
+	 *
+	 * @param array<int, int> $source_ids   Sources ([] = every source).
+	 * @phpstan-param list<int> $source_ids
+	 * @param array<int, int> $language_ids Languages ([] = every language).
+	 * @phpstan-param list<int> $language_ids
+	 * @param string          $next         The `next` of the previous request with the same scope ('' = start).
+	 * @param float           $seconds      The time budget.
+	 * @return array{kept: int, outdated: int, refused: array<string, int>, unproven: list<int>, unplaced: int, skipped: int, other: bool, next: string, ids: array<string, list<int>>}|'invalid_cursor'|null As held().
+	 */
+	public static function held_pages( array $source_ids, array $language_ids, string $next = '', float $seconds = self::SECONDS ): array|string|null {
+		$out  = null;
+		$stop = microtime( true ) + $seconds;
+
+		// A token of another selection or user, or an expired one, starts the walk over (the screen keeps no other state).
+		if ( '' !== $next && null === KeepCursor::open( $next, KeepCursor::scope( $source_ids, $language_ids ) ) ) {
+			$next = '';
+		}
+
+		for ( $i = 0; $i < self::PAGES && ( null === $out || ( '' !== $out['next'] && microtime( true ) < $stop ) ); $i++ ) {
+			$page = self::held( $source_ids, $language_ids, self::BATCH, null === $out ? $next : $out['next'] );
+
+			if ( ! is_array( $page ) ) {
+				return null === $out ? $page : $out;
+			}
+
+			if ( null !== $out ) {
+				foreach ( $out['refused'] as $code => $n ) {
+					$page['refused'][ $code ] = ( $page['refused'][ $code ] ?? 0 ) + $n;
+				}
+
+				$page['kept']     += $out['kept'];
+				$page['outdated'] += $out['outdated'];
+				$page['unproven']  = array_merge( $out['unproven'], $page['unproven'] );
+				$page['ids']       = array_merge_recursive( $out['ids'], $page['ids'] );
+				$page['unplaced'] += $out['unplaced'];
+				$page['skipped']  += $out['skipped'];
+				$page['other']     = $out['other'] || $page['other'];
+			}
+
+			/** @var array{kept: int, outdated: int, refused: array<string, int>, unproven: list<int>, unplaced: int, skipped: int, other: bool, next: string, ids: array<string, list<int>>} $page The merged `ids` stay lists of ids. */
+			$out = $page;
+		}
+
+		return $out;
 	}
 
 	/**
@@ -333,11 +470,13 @@ final class KeepDecision {
 	 * @param int       $limit        Most ids.
 	 * @param int       $after        Only ids above this one.
 	 * @param string    $reason       PendingChangeReads::post_holds()'s reason filter.
-	 * @return array{ids: list<int>, next: int}|null `next`: the id to continue after (0: none left); null when a read failed.
+	 * @return array{ids: list<int>, next: int, skipped: int}|null `next`: the id to continue after (0: none left);
+	 *         `skipped`: rows read that the user may not review; null when a read failed.
 	 */
 	private static function visible_holds( array $source_ids, array $language_ids, int $limit, int $after, string $reason ): ?array {
-		$ids  = [];
-		$read = 0;
+		$ids     = [];
+		$read    = 0;
+		$skipped = 0;
 
 		do {
 			$rows = \PerfLocale\Database\Repository\PendingChangeReads::post_holds( $source_ids, $language_ids, $limit + 1, $after, $reason );
@@ -349,8 +488,9 @@ final class KeepDecision {
 			foreach ( $rows as $held ) {
 				if ( count( $ids ) === $limit || self::SCAN * $limit === $read ) {
 					return [
-						'ids'  => $ids,
-						'next' => $after,
+						'ids'     => $ids,
+						'next'    => $after,
+						'skipped' => $skipped,
 					];
 				}
 
@@ -359,13 +499,16 @@ final class KeepDecision {
 
 				if ( ChangeService::reviewable( $held ) ) {
 					$ids[] = $held['id'];
+				} else {
+					++$skipped;
 				}
 			}
 		} while ( count( $rows ) > $limit );
 
 		return [
-			'ids'  => $ids,
-			'next' => 0,
+			'ids'     => $ids,
+			'next'    => 0,
+			'skipped' => $skipped,
 		];
 	}
 
@@ -376,13 +519,16 @@ final class KeepDecision {
 	 *
 	 * @param array<int, int> $ids Change ids.
 	 * @phpstan-param list<int> $ids
-	 * @return array{kept: int, outdated: int, refused: array<string, int>} Refusals counted by outcome code.
+	 * @return array{kept: int, outdated: int, refused: array<string, int>, unproven: list<int>, ids: array<string, list<int>>}
+	 *         Refusals counted by outcome code, `ids` names them; UNPROVEN ones listed by id instead.
 	 */
 	public static function keep_ids( array $ids ): array {
 		$out = [
 			'kept'     => 0,
 			'outdated' => 0,
 			'refused'  => [],
+			'unproven' => [],
+			'ids'      => [],
 		];
 
 		foreach ( array_chunk( $ids, self::BATCH ) as $page ) {
@@ -392,12 +538,17 @@ final class KeepDecision {
 				if ( 'kept' === $code || 'kept_outdated' === $code ) {
 					++$out['kept'];
 					$out['outdated'] += 'kept_outdated' === $code ? 1 : 0;
+				} elseif ( self::UNPROVEN === $code ) {
+					$out['unproven'][] = $id;
 				} else {
 					$out['refused'][ $code ] = ( $out['refused'][ $code ] ?? 0 ) + 1;
+					$out['ids'][ $code ][]   = $id;
 				}
 			}
 
 			ChangeService::end_batch();
+			// The posts read stay in the runtime cache otherwise: a walk of the whole site grows without limit.
+			\PerfLocale\Background\MigrationCacheHelper::release_batch_memory( true );
 		}
 
 		return $out;
@@ -461,6 +612,115 @@ final class KeepDecision {
 		}
 
 		return \PerfLocale\Database\Readback::select( $wpdb, $wpdb->prepare( 'SELECT id FROM %i WHERE id = %d', \PerfLocale\Database\Schema::table( 'languages' ), $language_id ) );
+	}
+
+	/**
+	 * Why a bulk Keep leaves a held update for review: '' when it may drop it, `unplaced` for a guarded row (or an
+	 * unreadable guard), else UNPROVEN.
+	 *
+	 * @param int|false                 $guard     {@see OwnershipProof::guard()}.
+	 * @param mixed                     $summary   The row's summary JSON.
+	 * @param string                    $live      The translation's text hash now.
+	 * @param array<string, mixed>|null $state     The state row, once read: text a recorded machine write left is no person's (R3).
+	 * @return string
+	 */
+	private static function left( int|false $guard, mixed $summary, string $live, ?array $state = null ): string {
+		$machine = null !== $state && Scalar::str( $state['translation_hash'] ?? '' ) === $live && ! in_array( $state['how'] ?? '', self::HOW_FOUND, true );
+
+		if ( false !== $guard && ! $machine && self::proven( $summary, $live ) && ! self::fields_wait( $summary ) ) {
+			return '';
+		}
+
+		return 0 === $guard ? self::UNPROVEN : 'unplaced';
+	}
+
+	/**
+	 * Whether a field of the original changed that the translation has not caught up with (ChangeBuilder's `fields_open`):
+	 * the proof of a saved text says nothing about it. No list (an older hold, an unread summary) is no answer: it waits.
+	 *
+	 * @param mixed $summary The row's summary JSON.
+	 * @return bool
+	 */
+	private static function fields_wait( mixed $summary ): bool {
+		return [] !== ( Repo::decode( $summary )['fields_open'] ?? null );
+	}
+
+	/**
+	 * Whether stored data proves a bulk Keep drops nothing unseen: a person saved the translation's text as it is now
+	 * (HeldSave), changed or only checked, and the hold was not made while it was open (HELD_WHILE_OPEN is 0). Fields are
+	 * not proof: PerfLocale's own meta writes move their digest.
+	 *
+	 * @param mixed  $summary   The row's summary JSON.
+	 * @param string $live      The translation's text hash now.
+	 * @return bool
+	 */
+	private static function proven( mixed $summary, string $live ): bool {
+		$decoded = Repo::decode_strict( $summary );
+
+		return is_array( $decoded ) && 0 === ( $decoded[ ChangeService::HELD_WHILE_OPEN ] ?? null ) && HeldSave::proves( $decoded, $live );
+	}
+
+	/**
+	 * The fields the held update's run knew: its base's key list and `seen` map, under the hold's own map (the base row may be
+	 * an older run's). Without that row (an import) or a map, a filled field outside the update's own list counts as new.
+	 *
+	 * @param string             $payload The row's payload JSON.
+	 * @param array<int, string> $keys    The update's keys.
+	 * @phpstan-param list<string> $keys
+	 * @return array{keys: list<string>, seen: array<string, string>|null}|null Null when the read failed.
+	 */
+	private static function compared( string $payload, array $keys ): ?array {
+		$held  = Repo::decode( $payload );
+		$id    = Scalar::int( $held['base_id'] ?? 0 );
+		$bases = ( new ResyncRepository() )->base_keys_of( [ $id ] );
+
+		if ( null === $bases ) {
+			return null;
+		}
+
+		$base = $bases[ $id ] ?? [
+			'keys' => $keys,
+			'seen' => [],
+		];
+
+		// No map past SEEN_CAP: with no list either (fields not compared) every key would count as new at every press.
+		$base['seen'] ??= [] === $base['keys'] ? null : [];
+
+		foreach ( null !== $base['seen'] && is_array( $held['seen'] ?? null ) ? $held['seen'] : [] as $key => $digest ) {
+			$base['seen'][ (string) $key ] = Scalar::str( $digest );
+		}
+
+		return $base;
+	}
+
+	/**
+	 * Whether the source is what the update was computed from: its text, the update's fields, and no other field that
+	 * appeared or changed since. Null when that could not be read.
+	 *
+	 * @param array<string, mixed> $source         The source's read.
+	 * @phpstan-param LiveRead $source
+	 * @param array<int, string>   $keys           The update's keys.
+	 * @phpstan-param list<string> $keys
+	 * @param string               $was_source     Its source hash.
+	 * @param string               $was_fields     Its source field digest.
+	 * @param array                $compared       compared()'s answer.
+	 * @phpstan-param array{keys: list<string>, seen: array<string, string>|null} $compared
+	 * @param int                  $translation_id The translation.
+	 * @return bool|null
+	 */
+	private static function source_same( array $source, array $keys, string $was_source, string $was_fields, array $compared, int $translation_id ): ?bool {
+		if ( ! self::source_is( $source, $keys, $was_source, $was_fields ) ) {
+			return false;
+		}
+
+		// Without keys the checked read above loaded no meta.
+		if ( FieldMap::definitions_unavailable() || ( [] === $keys && false === PostTarget::rowless_keys( $source['post']->ID, [] ) ) ) {
+			return null;
+		}
+
+		$added = FieldDrift::pair_added( $compared['keys'], $compared['seen'], $source['post'], $translation_id );
+
+		return null === $added ? null : ! $added;
 	}
 
 	/**

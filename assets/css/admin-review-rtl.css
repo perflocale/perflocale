@@ -1,4 +1,4 @@
-/* Review update screen: the block-by-block Content section (ReviewBlocks.php, review-visual.js). */
+/* Review update screen (Pages/ReviewUpdatePage.php, Review/ContentView.php, ReviewBlocks.php, review-visual.js). */
 .perflocale-review-blocks__links {
 	display: flex;
 	flex-wrap: wrap;
@@ -6,74 +6,133 @@
 	margin: 8px 0 16px;
 }
 
-.perflocale-review-blocks__summary {
-	font-size: 14px;
-}
-
-.perflocale-review-blocks__tabs {
-	display: flex;
-	flex-wrap: wrap;
-	border-bottom: 1px solid #c3c4c7;
-	margin: 12px 0 16px;
-}
-
-.perflocale-review-blocks__tabs[hidden],
-.perflocale-review-blocks__panel[hidden] {
-	display: none;
-}
-
-.perflocale-review-blocks__tab {
-	background: none;
-	border: 0;
-	border-bottom: 3px solid transparent;
-	color: #1d2327;
-	cursor: pointer;
-	font-size: 14px;
-	margin-bottom: -1px;
-	min-height: 40px;
-	padding: 8px 16px;
-}
-
-.perflocale-review-blocks__tab[aria-selected="true"] {
-	border-bottom-color: var(--wp-admin-theme-color, #2271b1);
-	font-weight: 600;
-}
-
-.perflocale-review-blocks__tab:focus-visible,
-.perflocale-review-blocks__panel:focus-visible,
 .perflocale-review-block:focus-visible {
 	outline: 2px solid var(--wp-admin-theme-color, #2271b1);
 	outline-offset: 2px;
 }
 
 .perflocale-review-badge {
-	border-radius: 2px;
+	border-radius: 10px;
 	display: inline-block;
 	font-size: 12px;
 	font-weight: 600;
-	line-height: 1.6;
+	line-height: 20px;
 	padding: 0 8px;
 }
 
-.perflocale-review-badge.is-added {
-	background: #007017;
-	color: #fff;
-}
-
-.perflocale-review-badge.is-removed {
-	background: #b32d2e;
-	color: #fff;
-}
-
 .perflocale-review-badge.is-changed {
-	background: #dba617;
-	color: #1d2327;
+	background: #dcf1fd;
+	color: #0a4b78;
 }
 
-.perflocale-review-badge.is-machine {
-	background: #f0f6fc;
-	border: 1px solid #72aee6;
-	color: #0a4b78;
+.perflocale-review-badge.is-added {
+	background: #edfaef;
+	color: #005c12;
+}
+
+.perflocale-review-badge.is-removed,
+.perflocale-review-badge.is-person-replaced {
+	background: #fcf0f1;
+	color: #8a2424;
+}
+
+.perflocale-review-badge.is-person {
+	background: #fcf9e8;
+	color: #614d05;
+}
+
+.perflocale-review-badge.is-machine,
+.perflocale-review-badge.is-fuzzy,
+.perflocale-review-badge.is-source,
+.perflocale-review-badge.is-untranslated {
+	background: #f0f0f1;
+	color: #3c434a;
+}
+
+/* What changed in a Preview column, under its block. */
+.perflocale-review-visual__changes {
+	margin: 8px 0 0;
+}
+
+.perflocale-review-visual__changes-title {
+	font-weight: 600;
+	margin: 0 0 4px;
+}
+
+/* One listed part: its line colour wraps only the text; the pill keeps a gap after it. */
+.perflocale-review-visual__part {
+	margin: 0 0 2px;
+	overflow-wrap: anywhere;
+}
+
+.perflocale-review-visual__changes .perflocale-review-line {
+	display: inline;
+	-webkit-box-decoration-break: clone;
+	box-decoration-break: clone;
+	unicode-bidi: plaintext;
+}
+
+.perflocale-review-visual__part .perflocale-review-badge {
+	margin-inline-start: 8px;
+}
+
+/* The Preview's "Show changes" switch, drawn as core's toggle; the button carries the pressed state. */
+.perflocale-review-visual__toggle {
+	align-items: center;
+	background: none;
+	border: 0;
+	color: #1d2327;
+	cursor: pointer;
+	display: inline-flex;
+	font-size: 13px;
+	gap: 8px;
+	margin: 0 0 12px;
+	padding: 4px 0;
+}
+
+.perflocale-review-visual__toggle:focus-visible {
+	border-radius: 2px;
+	outline: 2px solid var(--wp-admin-theme-color, #2271b1);
+	outline-offset: 2px;
+}
+
+.perflocale-review-visual__switch {
+	background: #fff;
+	border: 1px solid #1e1e1e;
+	border-radius: 9px;
+	box-sizing: border-box;
+	flex: none;
+	height: 18px;
+	position: relative;
+	width: 36px;
+}
+
+.perflocale-review-visual__switch::after {
+	background: #1e1e1e;
+	border-radius: 50%;
+	content: "";
+	height: 12px;
+	position: absolute;
+	right: 2px;
+	top: 2px;
+	transition: transform 0.1s ease;
+	width: 12px;
+}
+
+.perflocale-review-visual__toggle[aria-pressed="true"] .perflocale-review-visual__switch {
+	background: var(--wp-admin-theme-color, #2271b1);
+	border-color: var(--wp-admin-theme-color, #2271b1);
+}
+
+.perflocale-review-visual__toggle[aria-pressed="true"] .perflocale-review-visual__switch::after {
+	background: #fff;
+	transform: translateX(-18px);
+}
+
+@media (prefers-reduced-motion: reduce) {
+	.perflocale-review-visual__switch::after {
+		transition: none;
+	}
 }
 
 /* The original's text behind a new or changed block. */
@@ -95,22 +154,21 @@
 .perflocale-review-block {
 	background: #fff;
 	border: 1px solid #dcdcde;
-	border-inline-start: 4px solid #dcdcde;
 	margin: 0 0 12px;
 	min-width: 0;
 	padding: 8px 12px;
 }
 
 .perflocale-review-block.is-added {
-	border-inline-start-color: #00a32a;
+	border-color: #00a32a;
 }
 
 .perflocale-review-block.is-removed {
-	border-inline-start-color: #d63638;
+	border-color: #d63638;
 }
 
 .perflocale-review-block.is-changed {
-	border-inline-start-color: #dba617;
+	border-color: #dba617;
 }
 
 .perflocale-review-block .perflocale-review-blocks__list {
@@ -130,6 +188,24 @@
 	margin: 8px 0 4px;
 }
 
+/* In a head: the name's line box matches the pill's, so both centre on one line; a long name wraps beside the pill. */
+.perflocale-review-block__head .perflocale-review-block__name,
+.perflocale-review-visual__head .perflocale-review-block__name {
+	flex: 1 1 8em;
+	line-height: 20px;
+	margin: 0;
+	min-width: 0;
+	overflow-wrap: anywhere;
+}
+
+/* Pills keep their size; the name beside them wraps instead. */
+.perflocale-review-block__head .perflocale-review-badge,
+.perflocale-review-visual__head .perflocale-review-badge,
+.perflocale-review-visual__head .perflocale-review-visual__side,
+.perflocale-review-row__head .perflocale-review-badge {
+	flex: none;
+}
+
 .perflocale-review-block summary {
 	cursor: pointer;
 	padding: 4px 0;
@@ -143,7 +219,13 @@
 	padding: 8px;
 	unicode-bidi: plaintext;
 	white-space: pre-wrap;
-	word-break: break-word;
+	overflow-wrap: anywhere;
+}
+
+/* Core breaks a diff inside any word on phones; here only where nothing else fits. */
+.perflocale-review table.diff {
+	word-break: normal;
+	overflow-wrap: anywhere;
 }
 
 .perflocale-review-block table.diff {
@@ -190,7 +272,6 @@
 
 .perflocale-review-visual__cell.is-changed {
 	border: 2px solid #dba617;
-	cursor: pointer;
 }
 
 .perflocale-review-visual__cell.is-empty {
@@ -214,6 +295,15 @@
 
 .perflocale-review-visual__preview {
 	min-height: 24px;
+}
+
+/* Show changes: room above each preview in both states; a marked preview takes it (review-visual.js LIFT) for its tabs. */
+.perflocale-review-blocks__panel.has-switch .perflocale-review-visual__head {
+	margin-bottom: 22px;
+}
+
+.perflocale-review-visual__preview.has-marks {
+	margin-top: -22px;
 }
 
 .perflocale-review-visual__text {
@@ -250,4 +340,733 @@
 	.perflocale-review-visual__side {
 		display: inline;
 	}
+}
+
+/* Header and layout: the aside (Decision, Translation) comes first in the page and sits on the right when wide. */
+.perflocale-review__crumbs {
+	color: #50575e;
+	margin: 12px 0 4px;
+}
+
+.perflocale-review__crumb-sep::before {
+	content: "\2039";
+	margin: 0 6px;
+}
+
+.perflocale-review > h1 {
+	margin-bottom: 4px;
+}
+
+.perflocale-review__lede {
+	color: #50575e;
+	margin: 0 0 12px;
+	max-width: 80em;
+	overflow-wrap: anywhere;
+}
+
+.perflocale-review__layout {
+	display: grid;
+	gap: 0 20px;
+	grid-template-areas: "aside" "main";
+	grid-template-columns: minmax(0, 1fr);
+	margin-top: 12px;
+}
+
+.perflocale-review__aside {
+	grid-area: aside;
+	min-width: 0;
+}
+
+.perflocale-review__main {
+	grid-area: main;
+	min-width: 0;
+}
+
+.perflocale-review-box,
+.perflocale-review-section {
+	min-width: 0;
+	border-radius: 8px;
+	overflow: hidden;
+	overflow: clip;
+}
+
+/* Core styles .hndle only on its own screens. */
+.perflocale-review-box .postbox-header .hndle,
+.perflocale-review-section .postbox-header .hndle {
+	cursor: default;
+	font-size: 14px;
+	line-height: 1.4;
+	margin: 0;
+	padding: 8px 12px;
+}
+
+.perflocale-review-box .inside > :last-child,
+.perflocale-review-section .inside > :last-child {
+	margin-bottom: 0;
+}
+
+/* Core's .postbox .inside margin and padding would leave a strip below the grey foot note. */
+.perflocale-review-box .inside {
+	margin-bottom: 0;
+}
+
+.perflocale-review-box .inside:has(> .perflocale-review-box__foot) {
+	padding-bottom: 0;
+}
+
+.perflocale-review-box .inside > .perflocale-review-box__foot {
+	margin-bottom: 0;
+}
+
+.perflocale-review-box__sentence {
+	font-size: 14px;
+}
+
+.perflocale-review-box__foot {
+	background: #f6f7f7;
+	border-top: 1px solid #dcdcde;
+	color: #50575e;
+	margin: 12px -12px -12px;
+	padding: 10px 12px;
+}
+
+.perflocale-review-box__facts {
+	align-items: start;
+	display: grid;
+	gap: 8px 12px;
+	grid-template-columns: auto minmax(0, 1fr);
+	margin: 12px 0;
+}
+
+.perflocale-review-box__facts dt {
+	color: #50575e;
+	font-weight: 400;
+}
+
+.perflocale-review-box__facts dd {
+	margin: 0;
+	overflow-wrap: anywhere;
+}
+
+.perflocale-review-box__links li {
+	margin: 0;
+}
+
+.perflocale-review-box__links li + li {
+	margin-top: 6px;
+}
+
+.perflocale-review-box__links .dashicons {
+	font-size: 16px;
+	height: 16px;
+	margin-inline-end: 6px;
+	text-decoration: none;
+	vertical-align: text-bottom;
+	width: 16px;
+}
+
+.perflocale-review-box .perflocale-review__actions {
+	align-items: stretch;
+	display: flex;
+	flex-direction: column;
+	gap: 8px;
+	margin: 12px 0;
+}
+
+.perflocale-review-box .perflocale-review__form {
+	display: block;
+}
+
+.perflocale-review-box .perflocale-review__form.is-apply {
+	display: grid;
+	gap: 8px;
+}
+
+.perflocale-review-box .perflocale-review__form.is-apply .button,
+.perflocale-review-box .perflocale-review__form.is-keep .button,
+.perflocale-review-box .perflocale-review__form.is-undo .button {
+	justify-content: center;
+	margin: 0;
+	min-height: 36px;
+	text-align: center;
+	white-space: normal;
+	width: 100%;
+}
+
+.perflocale-review-box .perflocale-review__form.is-reject .button-link {
+	padding: 4px 0;
+}
+
+@media screen and (min-width: 1100px) {
+	.perflocale-review__layout {
+		grid-template-areas: "main aside";
+		grid-template-columns: minmax(0, 1fr) 300px;
+	}
+
+	.perflocale-review__sticky {
+		position: sticky;
+		top: 46px;
+	}
+}
+
+/* Toolbar: the views (links styled as a button group), the switch, the counts. */
+.perflocale-review-toolbar {
+	align-items: center;
+	display: flex;
+	flex-wrap: wrap;
+	gap: 8px 16px;
+	margin: 0 0 12px;
+}
+
+.perflocale-review-toolbar[hidden],
+.perflocale-review-toolbar__hide[hidden] {
+	display: none;
+}
+
+/* 32px tall with its border, as a core 7.2 .button; the segments stretch to fill it. */
+.perflocale-review-views {
+	border: 1px solid #8c8f94;
+	border-radius: 4px;
+	box-sizing: border-box;
+	display: inline-flex;
+	flex: none;
+	max-width: 100%;
+	min-height: 32px;
+}
+
+/* Label over its hint, centred; aria-current drives the states. */
+.perflocale-review-views__link {
+	align-items: center;
+	background: #fff;
+	color: var(--wp-admin-theme-color, #2271b1);
+	display: inline-flex;
+	flex-direction: column;
+	justify-content: center;
+	padding: 6px 12px;
+	position: relative;
+	text-align: center;
+	text-decoration: none;
+	white-space: nowrap;
+}
+
+.perflocale-review-views__label {
+	font-size: 13px;
+	font-weight: 600;
+	line-height: 1.4;
+}
+
+.perflocale-review-views__hint {
+	color: #646970;
+	font-size: 11px;
+	line-height: 1.3;
+}
+
+/* Solid white: a translucent white falls below 4.5:1 on several admin colours (Sunrise #ad631e: 3.8:1 at 85%). */
+.perflocale-review-views__link[aria-current] .perflocale-review-views__hint {
+	color: #fff;
+}
+
+.perflocale-review-views__link:first-child {
+	border-end-start-radius: 3px;
+	border-start-start-radius: 3px;
+}
+
+.perflocale-review-views__link:last-child {
+	border-end-end-radius: 3px;
+	border-start-end-radius: 3px;
+}
+
+.perflocale-review-views__link + .perflocale-review-views__link {
+	border-inline-start: 1px solid #8c8f94;
+}
+
+.perflocale-review-views__link:hover {
+	background: #f0f0f1;
+	color: var(--wp-admin-theme-color-darker-10, #135e96);
+}
+
+/* Selected: filled, and the dividers beside it take the fill. */
+.perflocale-review-views__link[aria-current],
+.perflocale-review-views__link[aria-current]:hover {
+	background: var(--wp-admin-theme-color, #2271b1);
+	color: #fff;
+}
+
+.perflocale-review-views__link[aria-current],
+.perflocale-review-views__link[aria-current] + .perflocale-review-views__link {
+	border-inline-start-color: var(--wp-admin-theme-color, #2271b1);
+}
+
+.perflocale-review-views__link:focus {
+	box-shadow: none;
+	outline: none;
+}
+
+.perflocale-review-views__link:focus-visible {
+	outline: 2px solid var(--wp-admin-theme-color, #2271b1);
+	outline-offset: 2px;
+	z-index: 1;
+}
+
+.perflocale-review-toolbar__hide {
+	align-items: center;
+	display: flex;
+	gap: 6px;
+}
+
+.perflocale-review-toolbar__counts {
+	color: #50575e;
+	margin: 0;
+	margin-inline-start: auto;
+}
+
+/* Visual view: one row per block, two cells side by side. */
+.perflocale-review-section.is-content .inside,
+.perflocale-review-section.is-fields .inside {
+	margin: 0;
+	padding: 0;
+}
+
+.perflocale-review-section .inside > .description,
+.perflocale-review-section .inside > table,
+.perflocale-review-section .inside > .perflocale-review-blocks {
+	margin: 12px;
+}
+
+.perflocale-review-rows__heads,
+.perflocale-review-row__cells {
+	display: grid;
+	grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+}
+
+.perflocale-review-rows__heads {
+	background: #f6f7f7;
+	border-bottom: 1px solid #dcdcde;
+	font-weight: 600;
+}
+
+.perflocale-review-rows__heads > span {
+	padding: 8px 12px;
+}
+
+.perflocale-review-rows__heads > span + span,
+.perflocale-review-row__cells > .perflocale-review-cell + .perflocale-review-cell,
+.perflocale-review-field > .perflocale-review-cell + .perflocale-review-cell {
+	border-inline-start: 1px solid #dcdcde;
+}
+
+.perflocale-review-row {
+	border-bottom: 1px solid #dcdcde;
+}
+
+.perflocale-review-row:last-child,
+.perflocale-review-same:last-child {
+	border-bottom: 0;
+}
+
+.perflocale-review-row.is-person-kept {
+	background: #fcf9e8;
+}
+
+.perflocale-review-row__head {
+	align-items: center;
+	display: flex;
+	flex-wrap: wrap;
+	gap: 4px 8px;
+	padding: 8px 12px 0;
+}
+
+/* A long name wraps and leaves room for its pills beside it (phones: pills go under it, see below). */
+.perflocale-review-row__name {
+	flex: 0 1 auto;
+	font-size: 13px;
+	line-height: 20px;
+	margin: 0;
+	max-width: calc(100% - 16em);
+	min-width: 0;
+	overflow-wrap: anywhere;
+}
+
+.perflocale-review-row p.perflocale-review-row__source,
+.perflocale-review-row p.perflocale-review-row__note {
+	color: #50575e;
+	margin: 4px 12px 0;
+	overflow-wrap: anywhere;
+}
+
+.perflocale-review-row__source > span[lang] {
+	unicode-bidi: plaintext;
+}
+
+.perflocale-review-row p.perflocale-review-row__note {
+	padding-bottom: 10px;
+}
+
+.perflocale-review-cell {
+	min-width: 0;
+	padding: 8px 12px 12px;
+}
+
+.perflocale-review-cell__title {
+	clip: rect(1px, 1px, 1px, 1px);
+	clip-path: inset(50%);
+	height: 1px;
+	overflow: hidden;
+	position: absolute;
+	width: 1px;
+	word-wrap: normal;
+}
+
+.perflocale-review-cell__text {
+	overflow-wrap: anywhere;
+}
+
+.perflocale-review-cell__empty {
+	color: #50575e;
+	font-style: italic;
+	margin: 0;
+}
+
+.perflocale-review-text {
+	margin: 0 0 6px;
+	white-space: pre-line;
+}
+
+.perflocale-review-text:last-child {
+	margin-bottom: 0;
+}
+
+.perflocale-review-text.is-h {
+	font-size: 14px;
+	font-weight: 600;
+}
+
+.perflocale-review-text.is-caption,
+.perflocale-review-text.is-cite,
+.perflocale-review-text.is-media {
+	color: #50575e;
+}
+
+.perflocale-review-text.is-pre {
+	font-family: Consolas, Monaco, monospace;
+	white-space: pre-wrap;
+}
+
+.perflocale-review-text__list {
+	margin-block: 0 6px;
+	margin-inline: 20px 0;
+}
+
+.perflocale-review-text__list li {
+	margin-bottom: 2px;
+}
+
+ol.perflocale-review-text__list {
+	list-style: decimal;
+}
+
+ul.perflocale-review-text__list {
+	list-style: disc;
+}
+
+.perflocale-review ins,
+.perflocale-review del {
+	border-radius: 2px;
+	padding: 0 2px;
+}
+
+/* Core's revision diff colours (revisions.css): an added or removed part's line, then changed words; no underline or strike. */
+.perflocale-review-line.is-added,
+span.perflocale-review-text:has(ins) {
+	background: #edfaef;
+}
+
+.perflocale-review-line.is-removed,
+span.perflocale-review-text:has(del) {
+	background: #fcf0f1;
+}
+
+.perflocale-review-line {
+	border-radius: 2px;
+	padding: 0 4px;
+}
+
+.perflocale-review ins {
+	background: #68de7c;
+	color: inherit;
+	text-decoration: none;
+}
+
+.perflocale-review del {
+	background: #ffabaf;
+	color: inherit;
+	text-decoration: none;
+}
+
+/* Unchanged blocks, folded. */
+.perflocale-review-same {
+	background: #fcfcfc;
+	border-bottom: 1px solid #dcdcde;
+}
+
+.perflocale-review-same > summary {
+	color: var(--wp-admin-theme-color, #2271b1);
+	cursor: pointer;
+	padding: 8px 12px;
+}
+
+.perflocale-review-same > summary:focus-visible {
+	outline: 2px solid var(--wp-admin-theme-color, #2271b1);
+	outline-offset: -2px;
+}
+
+.perflocale-review-same__block {
+	border-top: 1px solid #f0f0f1;
+	padding: 8px 12px;
+}
+
+.perflocale-review-same__name {
+	font-weight: 600;
+	margin: 0 0 4px;
+}
+
+/* Title, excerpt and fields. */
+.perflocale-review-field {
+	border-bottom: 1px solid #dcdcde;
+	display: grid;
+	grid-template-columns: 180px minmax(0, 1fr) minmax(0, 1fr);
+}
+
+.perflocale-review-field:last-child {
+	border-bottom: 0;
+}
+
+.perflocale-review-field__name {
+	font-size: 13px;
+	margin: 0;
+	overflow-wrap: anywhere;
+	padding: 8px 12px;
+}
+
+.perflocale-review-field__note {
+	grid-column: 1 / -1;
+	margin: 0 12px 8px;
+}
+
+.perflocale-review__parts-title {
+	margin-top: 20px;
+}
+
+/* Whole words set the columns' least width; a narrow screen scrolls the table, not the page. */
+.perflocale-review__parts-wrap {
+	overflow-x: auto;
+}
+
+.perflocale-review__parts th,
+.perflocale-review__parts td {
+	overflow-wrap: break-word;
+}
+
+.perflocale-review__parts th:first-child {
+	min-inline-size: 7em;
+}
+
+/* Tables keep the section's inner margin without widening the page on phones. */
+.perflocale-review-section .inside > table {
+	table-layout: fixed;
+	width: calc(100% - 24px);
+}
+
+@media screen and (max-width: 782px) {
+	.perflocale-review-rows__heads {
+		display: none;
+	}
+
+	.perflocale-review-row__name {
+		max-width: none;
+	}
+
+	.perflocale-review-row__cells,
+	.perflocale-review-field {
+		grid-template-columns: minmax(0, 1fr);
+	}
+
+	.perflocale-review-row__cells > .perflocale-review-cell + .perflocale-review-cell,
+	.perflocale-review-field > .perflocale-review-cell + .perflocale-review-cell {
+		border-inline-start: 0;
+		border-top: 1px dashed #dcdcde;
+	}
+
+	.perflocale-review-cell__title {
+		clip: auto;
+		clip-path: none;
+		color: #50575e;
+		display: block;
+		font-size: 12px;
+		font-weight: 600;
+		height: auto;
+		margin-bottom: 4px;
+		overflow: visible;
+		position: static;
+		width: auto;
+	}
+
+	.perflocale-review-field__name {
+		padding-bottom: 0;
+	}
+
+	.perflocale-review-toolbar__counts {
+		flex-basis: 100%;
+		margin-inline-start: 0;
+	}
+
+	.perflocale-review-views__link {
+		padding: 6px 10px;
+	}
+}
+
+.perflocale-review-toolbar__hint {
+	flex-basis: 100%;
+	margin: 0;
+}
+
+/* The summary link's target: the first part left in the source language. */
+#perflocale-review-left {
+	scroll-margin-block-start: 48px;
+}
+
+#perflocale-review-left:target,
+#perflocale-review-left:focus {
+	background: #f0f6fc;
+	outline: 2px solid #2271b1;
+	outline-offset: 2px;
+}
+
+/* Reject behind a disclosure: the summary is a quiet red text link, centred under the buttons (beats core's .button-link). */
+.perflocale-review__reject > summary.button-link {
+	cursor: pointer;
+	display: block;
+	list-style: none;
+	padding: 4px 0;
+	text-align: center;
+}
+
+.perflocale-review__reject > summary::-webkit-details-marker {
+	display: none;
+}
+
+.perflocale-review__reject-body {
+	border: 1px solid #d63638;
+	border-radius: 4px;
+	margin-block-start: 8px;
+	padding: 10px;
+}
+
+.perflocale-review__reject-body p {
+	margin-block-start: 0;
+}
+
+.perflocale-review-box .perflocale-review__form.is-reject {
+	display: flex;
+	flex-wrap: wrap;
+	gap: 8px;
+}
+
+.perflocale-review__reject-submit.button {
+	border-color: #d63638;
+	color: #b32d2e;
+}
+
+.perflocale-review__reject-submit.button:hover,
+.perflocale-review__reject-submit.button:focus {
+	border-color: #8a2424;
+	color: #8a2424;
+}
+
+/* Classic content in Visual: each part as HTML. Clipped, with its own stacking, so nothing in it leaves its cell. */
+.perflocale-review-rendered {
+	overflow: auto;
+	contain: layout paint;
+	isolation: isolate;
+	overflow-wrap: anywhere;
+}
+
+.perflocale-review-rendered img,
+.perflocale-review-rendered video {
+	max-width: 100%;
+	height: auto;
+}
+
+.perflocale-review-rendered table {
+	display: block;
+	max-width: 100%;
+	overflow-x: auto;
+}
+
+.perflocale-review-rendered ul,
+.perflocale-review-rendered ol {
+	margin-inline-start: 0;
+	padding-inline-start: 2em;
+}
+
+.perflocale-review-rendered ul {
+	list-style: disc;
+}
+
+.perflocale-review-rendered ol {
+	list-style: decimal;
+}
+
+.perflocale-review-rendered > :first-child {
+	margin-top: 0;
+}
+
+.perflocale-review-rendered > :last-child {
+	margin-bottom: 0;
+}
+
+.perflocale-review-same > .perflocale-review-rendered {
+	padding: 8px 12px;
+}
+
+.perflocale-review-blocks__wait {
+	margin: 0;
+}
+
+/* Too narrow for the hints: the labels alone keep all three tabs on one row, at core's small-screen button height. */
+@media screen and (max-width: 479px) {
+	.perflocale-review-views__link {
+		min-height: 38px;
+		padding: 0 12px;
+	}
+
+	.perflocale-review-views__hint {
+		display: none;
+	}
+}
+
+.perflocale-review-field__key {
+	background: none;
+	color: #646970;
+	font-size: 12px;
+	font-weight: 400;
+}
+
+/* Notices inside the screen: one thin edge all around in core's notice colour, never a bar on one side. */
+.perflocale-review .notice.inline {
+	border: 1px solid #c3c4c7;
+	border-radius: 8px;
+	box-shadow: none;
+}
+
+.perflocale-review .notice-info.inline {
+	border-color: #72aee6;
+}
+
+.perflocale-review .notice-warning.inline {
+	border-color: #dba617;
+}
+
+.perflocale-review .notice-error.inline {
+	border-color: #d63638;
 }

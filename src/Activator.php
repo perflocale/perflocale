@@ -22,6 +22,12 @@ if ( ! defined( 'ABSPATH' ) ) {
 final class Activator {
 
 	/**
+	 * The webhooks row's stored forms for "no webhooks": serialize( [] ) and the empty string, as the writers store them.
+	 * Only these constants are bound in a statement, never the row's own bytes.
+	 */
+	private const EMPTY_ROW_FORMS = [ 'a:0:{}', '' ];
+
+	/**
 	 * The activation hook: this site, or every site of the network on a network activation (chunked; refused when one
 	 * site could not be set up).
 	 *
@@ -345,6 +351,9 @@ final class Activator {
 
 		self::stamp_version( \PerfLocale\Util\Scalar::str( PERFLOCALE_VERSION ) );
 
+		// A new site (also one a network adds) starts with the delete-cleanup skip marker when its tables prove it.
+		\PerfLocale\Util\ResyncUnused::verify();
+
 		// What this version's uninstall deletes, so an older version's uninstall deletes it too (a failed write: the upgrade task retries).
 		\PerfLocale\Database\SiteCleanup::record_owned_names();
 
@@ -432,6 +441,8 @@ final class Activator {
 	 * @return list<string> Rows still missing or in the wrong autoload state, read back from the table.
 	 */
 	public static function seed_request_options(): array {
+		global $wpdb;
+
 		// Insert-only: add_option() can overwrite a row that `notoptions` hides, losing a rename's redirect or a '1'.
 		// Literal names, for the export/import gate. '' = not known yet: the repository checks its table.
 		\PerfLocale\Database\OptionWriter::compare_and_set( 'perflocale_slug_redirects', [], false, null, true );
@@ -439,6 +450,12 @@ final class Activator {
 		\PerfLocale\Database\OptionWriter::compare_and_set( 'perflocale_has_any_groups', '', false, null, true );
 		self::set_autoload( 'perflocale_slug_redirects', 'yes' );
 		self::set_autoload( 'perflocale_has_any_slugs', 'yes' );
+
+		// Here rather than in a visitor's request: whether a post has a translated slug (a '1' of an older version does not say).
+		if ( $wpdb instanceof \wpdb ) {
+			\PerfLocale\Database\Repository\SlugTranslationWrites::count_post_rows( $wpdb );
+		}
+
 		self::set_autoload( 'perflocale_has_any_groups', 'yes' );
 		self::set_autoload( 'perflocale_flush_rules', 'yes' );
 		// Deactivation turns these off; the URL bases runtime registers only from alloptions. A missing row stays missing.
@@ -500,7 +517,7 @@ final class Activator {
 
 			$value    = is_string( $row['option_value'] ?? null ) ? $row['option_value'] : '';
 			$autoload = is_string( $row['autoload'] ?? null ) ? $row['autoload'] : '';
-			$want     = 'perflocale_webhooks' !== $name || empty( maybe_unserialize( $value ) );
+			$want     = 'perflocale_webhooks' !== $name || self::webhooks_row_empty( $value );
 
 			if ( $want !== in_array( $autoload, $on, true ) ) {
 				$left[] = $name;
@@ -512,9 +529,10 @@ final class Activator {
 
 	/**
 	 * Autoload perflocale_webhooks only while it holds no webhook: no secret in alloptions, and no query per REST
-	 * request on a site without webhooks. The autoload change matches the row's bytes, so a concurrent write is kept.
+	 * request on a site without webhooks. A statement binds only a listed constant, as a failed one is logged.
 	 *
-	 * @param \PerfLocale\Database\OptionRead|null $row The row as the caller just read it past the caches, or null.
+	 * @param \PerfLocale\Database\OptionRead|null $row The row as the caller just read it past the caches, known to be outside
+	 *                                               alloptions; null to read it here.
 	 * @return void
 	 */
 	public static function seed_webhooks_row( ?\PerfLocale\Database\OptionRead $row = null ): void {
@@ -524,16 +542,30 @@ final class Activator {
 			return;
 		}
 
-		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- The row's bytes, past every cache.
-		$raw = null !== $row && ! $row->failed ? $row->bytes : $wpdb->get_var( $wpdb->prepare( 'SELECT option_value FROM %i WHERE option_name = %s', $wpdb->options, 'perflocale_webhooks' ) ?? '' );
+		if ( null === $row ) {
+			$rows = \PerfLocale\Database\Readback::select( $wpdb, $wpdb->prepare( 'SELECT autoload, option_value FROM %i WHERE option_name = %s', $wpdb->options, 'perflocale_webhooks' ) );
+		} else {
+			$rows = $row->failed ? null : ( null === $row->bytes ? [] : [ [ 'autoload' => null, 'option_value' => $row->bytes ] ] );
+		}
 
-		if ( ! is_string( $raw ) ) {
+		if ( null === $rows ) {
+			return;
+		}
+
+		if ( [] === $rows ) {
 			\PerfLocale\Database\OptionWriter::compare_and_set( 'perflocale_webhooks', [], false, null, true );
 
 			return;
 		}
 
-		$on = empty( maybe_unserialize( $raw ) );
+		$raw = $rows[0]['option_value'] ?? null;
+
+		if ( ! is_string( $raw ) ) {
+			return;
+		}
+
+		$form = array_search( $raw, self::EMPTY_ROW_FORMS, true );
+		$on   = false !== $form;
 
 		if ( function_exists( 'wp_determine_option_autoload_value' ) ) {
 			$autoload = $on ? 'on' : 'off';
@@ -541,11 +573,34 @@ final class Activator {
 			$autoload = $on ? 'yes' : 'no';
 		}
 
-		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- Compare-and-set of the autoload flag; the caches are dropped below.
-		if ( $wpdb->query( $wpdb->prepare( 'UPDATE %i SET autoload = %s WHERE option_name = %s AND autoload <> %s AND CAST(option_value AS BINARY) = CAST(%s AS BINARY)', $wpdb->options, $autoload, 'perflocale_webhooks', $autoload, $raw ) ?? '' ) ) {
+		if ( ( $rows[0]['autoload'] ?? null ) === $autoload ) {
+			return;
+		}
+
+		// On: only while the row still equals that form. Off: only while it holds neither writer form, so a writer's empty
+		// list stored since the read keeps its flag. Flags compare as bytes: a case-blind collation matches 0 rows per boot.
+		if ( $on ) {
+			// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- Guarded autoload write; the caches are dropped below.
+			$changed = $wpdb->query( $wpdb->prepare( 'UPDATE %i SET autoload = %s WHERE option_name = %s AND CAST(autoload AS BINARY) <> CAST(%s AS BINARY) AND (CAST(option_value AS BINARY) = CAST(%s AS BINARY)) = %d', $wpdb->options, $autoload, 'perflocale_webhooks', $autoload, self::EMPTY_ROW_FORMS[ $form ], 1 ) ?? '' );
+		} else {
+			// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- Guarded autoload write; the caches are dropped below.
+			$changed = $wpdb->query( $wpdb->prepare( 'UPDATE %i SET autoload = %s WHERE option_name = %s AND CAST(autoload AS BINARY) <> CAST(%s AS BINARY) AND CAST(option_value AS BINARY) NOT IN (CAST(%s AS BINARY), CAST(%s AS BINARY))', $wpdb->options, $autoload, 'perflocale_webhooks', $autoload, self::EMPTY_ROW_FORMS[0], self::EMPTY_ROW_FORMS[1] ) ?? '' );
+		}
+
+		if ( $changed ) {
 			wp_cache_delete( 'alloptions', 'options' );
 			wp_cache_delete( 'perflocale_webhooks', 'options' );
 		}
+	}
+
+	/**
+	 * Whether the stored webhooks row is exactly one of the empty forms; any other row could hold a secret.
+	 *
+	 * @param string $raw The row's stored bytes.
+	 * @return bool
+	 */
+	private static function webhooks_row_empty( string $raw ): bool {
+		return in_array( $raw, self::EMPTY_ROW_FORMS, true );
 	}
 
 	/**

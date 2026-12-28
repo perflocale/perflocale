@@ -57,6 +57,11 @@ final class ImportWorkTable {
 	public const REFUSED = 7;
 
 	/**
+	 * File ids of the strings rows read so far: an id names the first row that has it.
+	 */
+	public const STRING_READ = 8;
+
+	/**
 	 * First kind of the per-parent-table id maps (old id => id here), assigned in first-use order.
 	 */
 	private const FIRST_ID_MAP = 16;

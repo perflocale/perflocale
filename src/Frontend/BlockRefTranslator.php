@@ -203,11 +203,16 @@ final class BlockRefTranslator {
 	}
 
 	/**
-	 * Remove the render filter before REST dispatch.
+	 * Remove the render filter before REST dispatch; a page that starts the REST server itself keeps it (core serves REST
+	 * before `wp`).
 	 *
 	 * @return void
 	 */
 	public function detach(): void {
+		if ( did_action( 'wp' ) ) {
+			return;
+		}
+
 		remove_filter( 'render_block_data', [ $this, 'rewrite_ref' ], 10 );
 
 		$this->slug   = '';
@@ -455,8 +460,8 @@ final class BlockRefTranslator {
 			}
 
 			$default      = $this->router->get_default_language();
-			$default_slug = is_object( $default ) && isset( $default->slug ) && is_string( $default->slug ) ? $default->slug : '';
-			$id           = '' !== $default_slug ? (int) ( $translations[ $default_slug ] ?? 0 ) : 0;
+			$default_slug = $default->slug ?? null;
+			$id           = is_string( $default_slug ) ? (int) ( $translations[ $default_slug ] ?? 0 ) : 0;
 		}
 
 		if ( $id <= 0 || $id === $ref ) {

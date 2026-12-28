@@ -120,8 +120,7 @@ final class LanguagesController extends RestController {
 					'methods'             => \WP_REST_Server::EDITABLE,
 					'callback'            => [ $this, 'update_item' ],
 					'permission_callback' => [ $this, 'languages_permissions_check' ],
-					// update_item() sanitizes each field; name, native name and flag are length-checked here, the rest is documentation
-					// (no strict numeric type keeps the accepted input shape).
+					// update_item() sanitizes each field; core checks the declared types, sort_order has none (its accepted shape stays).
 					'args'                => [
 						'name'           => [
 							'type'              => 'string',
@@ -142,6 +141,7 @@ final class LanguagesController extends RestController {
 							'description'       => __( 'Flag code.', 'perflocale' ),
 						],
 						'is_active'      => [
+							'type'        => 'boolean',
 							'description' => __( 'Whether the language is active.', 'perflocale' ),
 						],
 						'sort_order'     => [
@@ -360,6 +360,10 @@ final class LanguagesController extends RestController {
 			]
 		);
 
+		if ( $id === false && 'add_unknown' === \PerfLocale\Database\Repository\LanguageWrites::refused() ) {
+			return $this->error( 'create_unconfirmed', \PerfLocale\Database\Repository\LanguageWrites::refusal( 'add_unknown', $slug ), 500 );
+		}
+
 		if ( $id === false ) {
 			return $this->error( 'create_failed', __( 'Failed to create language.', 'perflocale' ), 500 );
 		}
@@ -395,7 +399,7 @@ final class LanguagesController extends RestController {
 			return $this->error( 'not_found', __( 'Language not found.', 'perflocale' ), 404 );
 		}
 
-		// Each value is sanitized here: the route declares no sanitize_callback.
+		// Each value is sanitized here too: the route declares types, no sanitize_callback.
 		$candidates = [
 			'name'           => $request->get_param( 'name' ),
 			'native_name'    => $request->get_param( 'native_name' ),
@@ -422,7 +426,10 @@ final class LanguagesController extends RestController {
 					$data[ $key ] = sanitize_text_field( (string) $value );
 					break;
 				case 'is_active':
-					$data[ $key ] = absint( $value );
+					// Core's schema took a boolean only.
+					if ( is_scalar( $value ) ) {
+						$data[ $key ] = (int) rest_sanitize_boolean( is_string( $value ) ? $value : (bool) $value );
+					}
 					break;
 				case 'sort_order':
 					$data[ $key ] = (int) $value;

@@ -731,10 +731,10 @@ final class StringTarget {
 	private static function format_refusal( \stdClass $row, int $language_id, string $translation, ?string $forms, string $message ): string {
 		require_once __DIR__ . '/../Strings/Placeholders.php';
 
-		$all = array_merge( [ $translation ], Scalar::strings( null === $forms ? [] : json_decode( $forms, true ) ) );
-		$why = \PerfLocale\Strings\Placeholders::refusal_forms( Scalar::str( $row->original ?? '' ), $all, $language_id );
+		$all              = array_merge( [ $translation ], Scalar::strings( null === $forms ? [] : json_decode( $forms, true ) ) );
+		[ $why, $plural ] = \PerfLocale\Strings\Placeholders::row_verdict( Scalar::str( $row->domain ?? '' ), Scalar::str( $row->context ?? '' ), Scalar::str( $row->original ?? '' ), $all, $language_id, Scalar::int( $row->id ?? 0 ) );
 
-		return '' === $why ? '' : sprintf( $message, \PerfLocale\Strings\Placeholders::message( $why ) );
+		return '' === $why ? '' : sprintf( $message, \PerfLocale\Strings\Placeholders::message( $why, Scalar::str( $row->original ?? '' ), '', $plural ) );
 	}
 
 	/**
@@ -832,7 +832,7 @@ final class StringTarget {
 		$languages = $plugin->lang_repo()->get_active();
 
 		foreach ( $languages as $lang ) {
-			$cache->delete( 'all_str2_translations_' . Scalar::int( Scalar::prop( $lang, 'id' ) ), 'perflocale_strings' );
+			$cache->delete( 'all_str3_translations_' . Scalar::int( Scalar::prop( $lang, 'id' ) ), 'perflocale_strings' );
 		}
 
 		require_once __DIR__ . '/../Cache/CacheDiagnostics.php';
@@ -893,7 +893,7 @@ final class StringTarget {
 
 		$wpdb = self::db();
 
-		$sql  = $wpdb->prepare( 'SELECT id, group_id, domain, original FROM %i WHERE id = %d', Schema::table( 'strings' ), $string_id );
+		$sql  = $wpdb->prepare( 'SELECT id, group_id, domain, context, original FROM %i WHERE id = %d', Schema::table( 'strings' ), $string_id );
 		$rows = Readback::select( $wpdb, is_string( $sql ) ? $sql : null );
 
 		if ( [] === $rows ) {
@@ -910,6 +910,7 @@ final class StringTarget {
 		$out->id       = $string_id;
 		$out->group_id = Scalar::int( $row['group_id'] ?? 0 );
 		$out->domain   = $row['domain'];
+		$out->context  = Scalar::str( $row['context'] ?? '' );
 		$out->original = Scalar::str( $row['original'] ?? '' );
 
 		return $out;

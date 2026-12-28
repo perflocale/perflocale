@@ -10,6 +10,8 @@ declare( strict_types=1 );
 namespace PerfLocale\Api;
 
 use PerfLocale\Cache\CacheManager;
+use PerfLocale\Database\Readback;
+use PerfLocale\Database\Schema;
 use PerfLocale\Plugin;
 use PerfLocale\Settings;
 
@@ -112,13 +114,29 @@ final class ConfigController extends RestController {
 	}
 
 	/**
-	 * Handler: returns the public config payload with cache-friendly headers.
+	 * Handler: returns the public config payload with cache-friendly headers; 503 while the languages cannot be read.
 	 *
 	 * @param \WP_REST_Request $request Request.
 	 * @return \WP_REST_Response
 	 */
 	public function get_config( \WP_REST_Request $request ): \WP_REST_Response {
 		$payload = $this->build_payload();
+
+		// The documented fields stay in the body: a worker that does not look at the status reads "no languages", as before.
+		if ( null === $payload ) {
+			$response = new \WP_REST_Response(
+				[
+					'code'    => 'languages_unread',
+					'message' => __( 'The languages could not be read. Try again.', 'perflocale' ),
+					'data'    => [ 'status' => 503 ],
+				] + $this->build_payload_uncached(),
+				503
+			);
+			$response->header( 'Cache-Control', 'no-store' );
+
+			return $response;
+		}
+
 		$etag    = '"' . md5( (string) wp_json_encode( $payload ) ) . '"';
 
 		// If-None-Match lets edges revalidate with a 304.
@@ -157,9 +175,9 @@ final class ConfigController extends RestController {
 	/**
 	 * Build the payload with 3-layer caching.
 	 *
-	 * @return array<string, mixed>
+	 * @return array<string, mixed>|null Null when the languages could not be read (nothing is stored).
 	 */
-	private function build_payload(): array {
+	private function build_payload(): ?array {
 		$plugin = Plugin::get_instance();
 
 		if ( ! $plugin->has( 'cache' ) || ! $plugin->has( 'settings' ) ) {
@@ -169,12 +187,27 @@ final class ConfigController extends RestController {
 		/** @var CacheManager $cache */
 		$cache = $plugin->get( 'cache' );
 
-		return (array) $cache->get(
+		/** @var array<string, mixed>|null $payload */
+		$payload = $cache->get(
 			self::CACHE_KEY,
-			fn(): array => $this->build_payload_uncached(),
+			fn(): array|string => self::languages_unread() ? CacheManager::SKIP_STORE : $this->build_payload_uncached(),
 			self::CACHE_TTL,
 			self::CACHE_GROUP
 		);
+
+		return null === $payload ? null : (array) $payload;
+	}
+
+	/**
+	 * Whether the empty language list is a failed read: the repository answers [] for both, so it is read again, checked.
+	 *
+	 * @return bool
+	 */
+	private static function languages_unread(): bool {
+		global $wpdb;
+
+		return [] === Plugin::get_instance()->lang_repo()->get_active()
+			&& ( ! $wpdb instanceof \wpdb || [] !== Readback::select( $wpdb, $wpdb->prepare( 'SELECT id FROM %i WHERE is_active = 1 LIMIT 1', Schema::table( 'languages' ) ) ) );
 	}
 
 	/**
@@ -196,6 +229,8 @@ final class ConfigController extends RestController {
 			$default    = $lang_repo->get_default();
 			$default_id = $default ? (int) $default->id : 0;
 
+			require_once __DIR__ . '/../Router/BrowserUrl.php';
+
 			foreach ( $active as $lang ) {
 				if ( ! is_object( $lang ) ) {
 					continue;
@@ -213,7 +248,7 @@ final class ConfigController extends RestController {
 					'locale'         => $locale,
 					'hreflang'       => $locale !== '' ? \PerfLocale\Helper::format_locale_as_bcp47( $locale ) : $slug,
 					'prefix'         => $settings->get_url_prefix( $lang ),
-					'domain'         => $settings->get_language_domain( $slug ),
+					'domain'         => \PerfLocale\Router\BrowserUrl::authority( $settings->get_language_domain( $slug ) ),
 					'text_direction' => (string) ( $lang->text_direction ?? 'ltr' ),
 					'is_default'     => ( (int) ( $lang->id ?? 0 ) === $default_id ),
 				];

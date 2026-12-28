@@ -64,6 +64,27 @@
 	line-height: 1.4;
 }
 
+.perflocale-switcher-info__help {
+	display: inline-block;
+	margin-inline-start: 4px;
+	color: var(--perflocale-gray-text);
+	text-decoration: none;
+	vertical-align: middle;
+}
+
+.perflocale-switcher-info__help:hover,
+.perflocale-switcher-info__help:focus {
+	color: var(--wp-admin-theme-color, #2271b1);
+}
+
+.perflocale-switcher-info__help .dashicons {
+	width: 16px;
+	height: 16px;
+	color: inherit;
+	font-size: 16px;
+	line-height: 1;
+}
+
 .perflocale-switcher-info__code {
 	display: inline-block;
 	margin-top: 4px;
@@ -119,7 +140,6 @@
 	padding: 10px 16px;
 	text-decoration: none;
 	color: #1d2327;
-	border-right: 3px solid transparent;
 	font-size: 13px;
 	line-height: 1.4;
 }
@@ -130,7 +150,6 @@
 
 .perflocale-addons-nav__item--active a {
 	background: #fff;
-	border-right-color: var(--wp-admin-theme-color, #2271b1);
 	font-weight: 600;
 	color: var(--wp-admin-theme-color, #2271b1);
 }
@@ -199,7 +218,6 @@
 	/* 44 px min-height for touch targets (Apple HIG / Material baseline). */
 	.perflocale-addons-nav__item a {
 			padding: 10px 14px;
-			border-right: none;
 			border-bottom: 3px solid transparent;
 			min-height: 44px;
 			box-sizing: border-box;
@@ -207,7 +225,6 @@
 		}
 
 	.perflocale-addons-nav__item--active a {
-			border-right-color: transparent;
 			border-bottom-color: var(--wp-admin-theme-color, #2271b1);
 		}
 
@@ -433,7 +450,7 @@
 	.perflocale-bgthresh tbody tr {
 		display: flex;
 		flex-wrap: wrap;
-		align-items: flex-end;
+		align-items: flex-start;
 		margin: 0 0 10px;
 		padding: 10px 12px;
 		border: 1px solid #dcdcde;
@@ -477,6 +494,7 @@
 
 	.perflocale-bgthresh td.perflocale-bgthresh__op {
 		flex: 0 0 100%;
+		padding-bottom: 8px;
 	}
 
 	.perflocale-bgthresh td.perflocale-bgthresh__default {
@@ -744,6 +762,11 @@
 	opacity: 1;
 }
 
+/* URL Bases: a base WordPress registers as empty, shown muted instead of a "//" chip. */
+.perflocale-ub-nobase {
+	color: #646970;
+}
+
 .perflocale-ub-suggest-mark {
 	display: none;
 	margin-top: 2px;
@@ -774,6 +797,133 @@
 }
 
 /* Settings > Translation: the note beside Generate Missing Translations. */
-.perflocale-generate-dialog {
-	margin: 0 0 8px;
+/* Two classes: core's ".form-table td p" sets the lower margin to 0. */
+.form-table .perflocale-generate-dialog {
+	margin: 0 0 12px;
+}
+
+/* Settings > Export & Import: the webhook note only while Settings is exported. */
+form:has(input[name="export_sections[]"][value="settings"]:not(:checked)) .perflocale-export-webhooks {
+	display: none;
+}
+
+/* Phones: a long label wraps beside its box, not under it (25px box and its gap); it may hold a word in bold or code. */
+@media screen and (max-width: 782px) {
+	.perflocale-settings label:has(> input[type="checkbox"], > input[type="radio"]) {
+		display: inline-block;
+		padding-inline-start: 33px;
+	}
+
+	.perflocale-settings label > input[type="checkbox"],
+	.perflocale-settings label > input[type="radio"] {
+		margin-inline-start: -33px;
+	}
+}
+
+/* WooCommerce > Currency: the line on plugins whose prices are not converted keeps clear of the text above it. */
+.perflocale-settings .form-table .perflocale-mc-plugins-hint {
+	margin-top: 10px;
+}
+
+/* Phones: the subtabs are tall enough to tap; a row of buttons wraps. */
+@media screen and (max-width: 782px) {
+	.perflocale-subtabs__item {
+		padding-block: 10px;
+	}
+
+	.perflocale-settings .form-table td > div:has(> .button) {
+		flex-wrap: wrap;
+	}
+}
+
+/* WooCommerce > Currency on a phone: a rate's note is a row of its own to tap. */
+@media screen and (max-width: 782px) {
+	.perflocale-settings .perflocale-mc-currency-table label.perflocale-mc-rate-note {
+		box-sizing: border-box;
+		min-height: 40px;
+		margin: 4px 0 0;
+		padding-block: 8px;
+		color: inherit;
+		font-size: 14px;
+		line-height: 24px;
+	}
+}
+
+/* URL Bases on a phone: name and address in one line; the heading row stays only for a language without a language pack. */
+@media screen and (max-width: 782px) {
+	.perflocale-ub-table > tbody > tr > td:first-child > br {
+		display: none;
+	}
+
+	.wrap .perflocale-ub-table > thead:has(.perflocale-ub-nopack) {
+		display: block;
+	}
+
+	.perflocale-ub-table > thead > tr {
+		display: block;
+		padding: 4px;
+	}
+
+	.perflocale-ub-table > thead > tr > th {
+		display: none;
+	}
+
+	.perflocale-ub-table > thead > tr > th:has(.perflocale-ub-nopack) {
+		display: block;
+		padding: 4px 8px;
+		border: 0;
+	}
+
+	.perflocale-ub-kept .perflocale-ub-kept-action .button {
+		width: 100%;
+		min-height: 40px;
+	}
+}
+
+/* Content to translate on a phone: box, name and type in one line, what it does under them. */
+@media screen and (max-width: 782px) {
+	.perflocale-table-responsive > .perflocale-ctt-table {
+		min-width: 0;
+	}
+
+	.perflocale-ctt-table,
+	.perflocale-ctt-table > tbody,
+	.perflocale-ctt-group,
+	.perflocale-settings .form-table .perflocale-ctt-group th {
+		display: block;
+	}
+
+	.perflocale-ctt-table > thead {
+		display: none;
+	}
+
+	.perflocale-ctt-table tr:not(.perflocale-ctt-group) {
+		display: grid;
+		grid-template-columns: auto minmax(0, 1fr) fit-content(45%);
+		padding: 8px 10px;
+		column-gap: 10px;
+	}
+
+	.perflocale-ctt-table tr:not(.perflocale-ctt-group) + tr:not(.perflocale-ctt-group) {
+		border-top: 1px solid #f0f0f1;
+	}
+
+	.perflocale-settings .form-table .perflocale-ctt-table tr:not(.perflocale-ctt-group) td {
+		display: block;
+		width: auto;
+		padding: 0;
+		border: 0;
+	}
+
+	.perflocale-settings .form-table .perflocale-ctt-table td label {
+		display: block;
+		min-height: 32px;
+		margin: 0;
+		font-weight: 600;
+		line-height: 25px;
+	}
+
+	.perflocale-settings .form-table .perflocale-ctt-table td.perflocale-ctt-note {
+		grid-column: 2 / -1;
+	}
 }

@@ -612,6 +612,12 @@ final class BlockTranslateController extends RestController {
 			return $this->error( 'host_document', \PerfLocale\MachineTranslation\HostDocuments::message(), 403 );
 		}
 
+		// Nor a variation: its texts are sent with its product's translation.
+		if ( \PerfLocale\BootstrapWrites::inherits_parent_language( $source_post->post_type ) ) {
+			/* translators: %d: a variation id. */
+			return $this->error( 'variation', sprintf( __( '#%d is a variation: pass its product.', 'perflocale' ), (int) $source_post->ID ), 403 );
+		}
+
 		// Resolve the source post's language slug for the MT call.
 		$lang_repo    = new \PerfLocale\Database\Repository\LanguageRepository( $plugin->get( 'cache' ) );
 		$default_lang = $lang_repo->get_default();

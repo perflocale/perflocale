@@ -35,13 +35,15 @@ final class OwnFilesReplaced {
 	 */
 	private static ?string $before = null;
 
-	/** Buffered work flushed by register_shutdown_function(), outside WordPress hooks: run early when loaded. */
+	/** Buffers the run of our shutdown callbacks may fill or never reaches (register_shutdown_function()): run early when loaded. */
 	private const FLUSHES = [
 		[ \PerfLocale\WooCommerce\StockDriftFlag::class, 'flush' ],
 		[ \PerfLocale\Translation\TermSlugRetry::class, 'flush' ],
 		[ \PerfLocale\Resync\SyncRecorder::class, 'flush_captures' ],
 		[ \PerfLocale\Database\Repository\TranslationGroupWrites::class, 'end_all_deferred_link_invalidation' ],
+		[ \PerfLocale\Cache\CacheInvalidator::class, 'flush_owed_signals' ],
 		[ \PerfLocale\Cache\CacheManager::class, 'announce_changes' ],
+		[ \PerfLocale\Webhook\Dispatcher::class, 'flush_pending_deliveries' ], // Last: the others may fire events.
 	];
 
 	/**

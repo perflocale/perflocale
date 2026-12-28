@@ -79,6 +79,11 @@ final class NetworkUpgrade {
 
 			// A failed read proves nothing: the next page asks again.
 			if ( false === $state || ( is_array( $state ) && self::target() === ( $state['target'] ?? null ) && ( ( ! empty( $state['ended'] ) && ! $upgraded ) || time() - (int) ( $state['at'] ?? 0 ) < self::STALE ) ) ) {
+				// Under way, hosted here, but its event is gone (refused, or dropped by a concurrent queue write).
+				if ( is_array( $state ) && self::runs_here( $state ) && ! BackgroundEvents::is_scheduled( self::HOOK ) ) {
+					self::reschedule( self::NEXT );
+				}
+
 				return;
 			}
 		}
@@ -152,6 +157,12 @@ final class NetworkUpgrade {
 		}
 
 		if ( ! self::runs_here( $state ) ) {
+			return;
+		}
+
+		// Mixed plugin files upgrade nothing: the pass keeps its place and its event.
+		if ( ! UpgradeRunner::files_complete() ) {
+			self::reschedule( self::NEXT );
 			return;
 		}
 

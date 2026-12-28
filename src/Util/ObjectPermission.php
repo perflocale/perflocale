@@ -52,6 +52,121 @@ final class ObjectPermission {
 	}
 
 	/**
+	 * The least trusted pre-save saver() answer this request, "blog:post:user" => user or -user (0 is never kept).
+	 * Append-only for the process: a seen save whose answer went missing would read as the site's own write.
+	 *
+	 * @var array<string, int>
+	 */
+	private static array $before_save = [];
+
+	/**
+	 * The user whose rights gate a write made now: the current user, under cron only that of a background job; 0 is the
+	 * site's own write.
+	 *
+	 * @return int
+	 */
+	private static function actor(): int {
+		return wp_doing_cron() && ! self::in_user_job() ? 0 : get_current_user_id();
+	}
+
+	/**
+	 * Whether a background job runs for a user in this process, on any runner.
+	 *
+	 * @return bool
+	 */
+	private static function in_user_job(): bool {
+		return class_exists( \PerfLocale\Background\WorkerRunner::class, false ) && \PerfLocale\Background\WorkerRunner::job_user() > 0;
+	}
+
+	/**
+	 * Whose rights gate the translations a save of the post by the current user writes: the user when core or the host
+	 * lets them edit it; the negated user (no translation) when core does and the host refuses, the post cannot be read, or
+	 * a job's user may not edit it; 0 for the site's own write.
+	 *
+	 * A host refusal must not make a person's save the site's own (other cron work, WP-CLI, a checkout), which no copy check gates.
+	 * Any answer taken before a save of the post this request counts too: the least trusted (refused, user, 0); writes
+	 * after the save (XML-RPC thumbnail, WooCommerce meta and terms) keep it.
+	 *
+	 * @since 1.0.8.3
+	 *
+	 * @param int $post_id Saved post.
+	 * @return int
+	 */
+	public static function saver( int $post_id ): int {
+		$user = self::actor();
+
+		if ( $user <= 0 ) {
+			return 0;
+		}
+
+		$now    = self::saver_answer( $user, $post_id );
+		$before = self::$before_save[ get_current_blog_id() . ':' . $post_id . ':' . $user ] ?? 0;
+
+		if ( $now < 0 || $before < 0 ) {
+			return -$user;
+		}
+
+		if ( $now > 0 || $before > 0 ) {
+			return $user;
+		}
+
+		// A job's user who may not edit the post is no checkout: refused.
+		return self::in_user_job() ? -$user : 0;
+	}
+
+	/**
+	 * `pre_post_update`: take saver()'s answer before the row changes; the save itself can drop edit_post (status, parent).
+	 *
+	 * Kept for the rest of the request, as core checks the actor once at entry and writes after the save too.
+	 *
+	 * @since 1.0.8.3
+	 *
+	 * @param mixed $post_id Post about to be updated.
+	 * @return void
+	 */
+	public static function note_saver_before( mixed $post_id = 0 ): void {
+		$post_id = is_numeric( $post_id ) ? (int) $post_id : 0;
+		$user    = self::actor();
+
+		if ( $post_id <= 0 || $user <= 0 ) {
+			return;
+		}
+
+		$answer = self::saver_answer( $user, $post_id );
+		$key    = get_current_blog_id() . ':' . $post_id . ':' . $user;
+		$kept   = self::$before_save[ $key ] ?? 0;
+
+		// Only a narrowing answer changes saver(): a refusal stays, a 0 adds nothing.
+		if ( 0 === $answer || $kept < 0 || $kept === $answer ) {
+			return;
+		}
+
+		self::$before_save[ $key ] = $answer;
+	}
+
+	/**
+	 * saver()'s answer from the post as it is now, for the actor.
+	 *
+	 * @param int $user    Current user.
+	 * @param int $post_id Post ID.
+	 * @return int
+	 */
+	private static function saver_answer( int $user, int $post_id ): int {
+		// A failed read of the post never grants: refused, not the site's own write.
+		if ( ! get_post( $post_id ) instanceof \WP_Post ) {
+			return -$user;
+		}
+
+		$core = current_user_can( 'edit_post', $post_id );
+
+		if ( self::host_answer( $core, 'edit', $post_id ) ) {
+			return $user;
+		}
+
+		return $core ? -$user : 0;
+	}
+
+	/**
 	 * Core's edit_post and the host's answer, both: for routes that never act on a host-only type, so the host can
 	 * refuse but not grant.
 	 *
@@ -171,5 +286,19 @@ final class ObjectPermission {
 		}
 
 		return false;
+	}
+
+	/**
+	 * Whether a term sync may write sibling term `$term_id`: edit_term on it, as core's term screen, for a person's request.
+	 *
+	 * Decided from the request (no user, or cron outside a user's job: the site's own write), never from a right the edit itself may have changed.
+	 *
+	 * @since 1.0.8.3
+	 * @param int $term_id Sibling term to write.
+	 * @return bool
+	 * @phpstan-impure
+	 */
+	public static function term_sync_write( int $term_id ): bool {
+		return self::actor() <= 0 || current_user_can( 'edit_term', $term_id );
 	}
 }

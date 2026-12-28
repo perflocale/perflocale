@@ -191,7 +191,12 @@ final class Breaker {
 		// which loses concurrent increments during an outage.
 		$stale = ( 0 === $state['last_failure'] || ( $now - $state['last_failure'] ) > $window );
 
-		$state['failures'] = self::bump_streak_counter( $key, $window, $now, (int) $state['failures'], $stale );
+		$current   = (int) $state['failures'];
+		$counted   = self::bump_streak_counter( $key, $window, $now, $current, $stale );
+		$threshold = $threshold_override > 0 ? $threshold_override : self::threshold( $key );
+
+		// An unknown count may already be at the threshold: open.
+		$state['failures'] = $counted ?? max( $threshold, $current + 1 );
 
 		if ( 1 === $state['failures'] ) {
 			$state['first_failure'] = $now;
@@ -199,8 +204,6 @@ final class Breaker {
 
 		$state['last_failure'] = $now;
 		$state['reason']       = $reason;
-
-		$threshold = $threshold_override > 0 ? $threshold_override : self::threshold( $key );
 
 		if ( $state['failures'] >= $threshold ) {
 			$state['state']     = self::STATE_OPEN;
@@ -228,7 +231,11 @@ final class Breaker {
 		$state = self::read_state( $key );
 
 		if ( $state['state'] === self::STATE_CLOSED && $state['failures'] === 0 ) {
-			// The common path: nothing to clear, so no write.
+			// An evicted state can leave a counted streak; only a persistent cache evicts it before the row is stale.
+			if ( wp_using_ext_object_cache() && false !== get_option( self::counter_option( $key ), false ) ) {
+				self::clear_streak_counter( $key );
+			}
+
 			return;
 		}
 
@@ -238,8 +245,9 @@ final class Breaker {
 	}
 
 	/**
-	 * A call the provider paced (Retry-After): no state change, but a HALF_OPEN probe's lease is released, so the next
-	 * caller probes after the wait instead of after the lease TTL.
+	 * A call that ended without a word on the provider's health (a wait it asked for, a refused text, a limit of this site):
+	 * no state change, but this request's lease on a HALF_OPEN probe is released, so the next caller probes instead of
+	 * waiting out the lease TTL.
 	 *
 	 * @param string $key Breaker key.
 	 * @return void
@@ -304,6 +312,12 @@ final class Breaker {
 	 */
 	private static function index_remove( string $sanitized_key ): void {
 		$index = (array) get_option( self::INDEX_OPTION, [] );
+
+		// Not listed: no write (a reset of a breaker that never tripped adds no row).
+		if ( ! in_array( $sanitized_key, $index, true ) ) {
+			return;
+		}
+
 		$index = array_values( array_filter( $index, static fn( $k ) => $k !== $sanitized_key ) );
 		update_option( self::INDEX_OPTION, $index, false );
 	}
@@ -420,9 +434,9 @@ final class Breaker {
 	 * @param int    $now     Current unix timestamp.
 	 * @param int    $current Failure count already in the state transient.
 	 * @param bool   $stale   Whether that state is outside the window.
-	 * @return int Committed failure count (>= 1).
+	 * @return int|null Committed failure count (>= 1); null when the count statement or its read-back failed.
 	 */
-	private static function bump_streak_counter( string $key, int $window, int $now, int $current, bool $stale ): int {
+	private static function bump_streak_counter( string $key, int $window, int $now, int $current, bool $stale ): ?int {
 		global $wpdb;
 
 		if ( ! $wpdb instanceof \wpdb ) {
@@ -434,38 +448,52 @@ final class Breaker {
 		$option = self::counter_option( $key );
 		$fresh  = '1:' . $now;
 
-		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
-		$wpdb->query(
-			$wpdb->prepare(
-				"INSERT INTO {$wpdb->options} (option_name, option_value, autoload)
-				 VALUES (%s, %s, 'no')
-				 ON DUPLICATE KEY UPDATE option_value = IF(
-					 %d - CAST(CASE WHEN INSTR(option_value, ':') > 0 THEN SUBSTR(option_value, INSTR(option_value, ':') + 1) ELSE option_value END AS UNSIGNED) > %d,
-					 %s,
-					 CONCAT(
-						 ( CAST(CASE WHEN INSTR(option_value, ':') > 0 THEN SUBSTR(option_value, 1, INSTR(option_value, ':') - 1) ELSE option_value END AS UNSIGNED) + 1 ),
-						 ':',
-						 %d
-					 )
-				 )",
-				$option,
-				$fresh,
-				$now,
-				$window,
-				$fresh,
-				$now
-			)
+		// Stale only when ts + window < now: no unsigned subtraction (MySQL errors when a peer's ts is ahead of $now),
+		// and a ts ahead of $now continues the count.
+		$write_sql = $wpdb->prepare(
+			"INSERT INTO {$wpdb->options} (option_name, option_value, autoload)
+			 VALUES (%s, %s, 'no')
+			 ON DUPLICATE KEY UPDATE option_value = IF(
+				 CAST(CASE WHEN INSTR(option_value, ':') > 0 THEN SUBSTR(option_value, INSTR(option_value, ':') + 1) ELSE option_value END AS UNSIGNED) + %d < %d,
+				 %s,
+				 CONCAT(
+					 ( CAST(CASE WHEN INSTR(option_value, ':') > 0 THEN SUBSTR(option_value, 1, INSTR(option_value, ':') - 1) ELSE option_value END AS UNSIGNED) + 1 ),
+					 ':',
+					 %d
+				 )
+			 )",
+			$option,
+			$fresh,
+			$window,
+			$now,
+			$fresh,
+			$now
 		);
+		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.NotPrepared -- Prepared above.
+		$written = $wpdb->query( $write_sql );
 
-		// Read back through raw SQL - the row was written with raw SQL, so the
-		// options cache still holds the pre-increment value.
-		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
-		$committed = (string) $wpdb->get_var(
+		// The write counts only when it ran as sent (a `query` filter may swap it); its row count is not checked, as
+		// ODKU reports 1 or 2. The raw read-back is proven the same way (the options cache holds the pre-increment
+		// value). After 2006 and a failed reconnect wpdb returns false with an empty last_error.
+		$sent      = is_string( $write_sql ) && is_int( $written ) && '' === $wpdb->last_error && \PerfLocale\Database\Readback::ran( $wpdb, $write_sql, $wpdb->last_query );
+		$rows      = ! $sent ? null : \PerfLocale\Database\Readback::select(
+			$wpdb,
 			$wpdb->prepare( "SELECT option_value FROM {$wpdb->options} WHERE option_name = %s", $option )
 		);
+		$committed = $rows[0]['option_value'] ?? null;
+		$unread    = null === $rows;
 
 		wp_cache_delete( $option, 'options' );
 		\PerfLocale\Database\NotOptions::unlist( [ $option ] );
+
+		// A lost reply may hide a committed count at the threshold; an absent row (a peer's success) is a known count.
+		if ( $unread ) {
+			return null;
+		}
+
+		if ( ! is_string( $committed ) || '' === $committed ) {
+			return $stale ? 1 : max( 1, $current + 1 );
+		}
 
 		return max( 1, (int) strtok( $committed, ':' ) );
 	}

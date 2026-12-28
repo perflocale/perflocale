@@ -22,7 +22,8 @@ if ( ! defined( 'ABSPATH' ) ) {
  * navigation-submenu items whose saved label is their linked object's title.
  *
  * Block labels are always stored, so "not custom" means "equal to the linked object's title" (the editor's default,
- * and the rule core applies to classic items on save). Loaded by MenuManager and UrlConverter only when they relabel.
+ * and the rule core applies to classic items on save). Loaded by MenuManager and UrlConverter only when a menu links
+ * siblings or may be relabelled.
  */
 final class NavigationLabels {
 
@@ -30,6 +31,47 @@ final class NavigationLabels {
 	 * Submenu nesting walked; deeper items keep their labels.
 	 */
 	private const MAX_DEPTH = 16;
+
+	/**
+	 * Point classic items at their siblings; unlabelled ones show the sibling's title.
+	 *
+	 * @param list<array{\WP_Post|object, bool, int, int}> $linked Item, whether it links to a term, object ID, sibling ID.
+	 * @param string                                       $lang   Current language slug.
+	 * @return void
+	 */
+	public static function link_siblings( array $linked, string $lang ): void {
+		$ids = [ [], [] ];
+
+		foreach ( $linked as [ , $is_term, , $sibling_id ] ) {
+			$ids[ (int) $is_term ][] = $sibling_id;
+		}
+
+		// Core loaded the saved objects only. A permalink reads a post's terms for %category% alone, and no meta.
+		_prime_post_caches( $ids[0], str_contains( \PerfLocale\Util\Scalar::str( get_option( 'permalink_structure' ) ), '%category%' ), false );
+		_prime_term_caches( $ids[1], false );
+
+		foreach ( $linked as [ $item, $is_term, $object_id, $sibling_id ] ) {
+			if ( $is_term ) {
+				$term = get_term( $sibling_id );
+				$url  = $term instanceof \WP_Term ? get_term_link( $term ) : '';
+			} else {
+				if ( get_post_status( $sibling_id ) !== 'publish' ) {
+					continue; // Draft sibling - keep the working saved URL.
+				}
+				$url = get_permalink( $sibling_id );
+			}
+
+			// Foreign objects without a url property get none: no dynamic property on a class that may forbid it.
+			if ( is_string( $url ) && $url !== '' && property_exists( $item, 'url' ) ) {
+				$item->url = $url;
+
+				// Empty post_title = no custom label (core stores '' when a saved label equals the title).
+				if ( $item instanceof \WP_Post && '' === $item->post_title ) {
+					self::classic( $item, $is_term, $object_id, $sibling_id, $lang );
+				}
+			}
+		}
+	}
 
 	/**
 	 * A classic item with no stored label shows its sibling's title (the_title) or term name.
@@ -41,7 +83,7 @@ final class NavigationLabels {
 	 * @param string   $lang       Current language slug.
 	 * @return void
 	 */
-	public static function classic( \WP_Post $item, bool $is_term, int $object_id, int $sibling_id, string $lang ): void {
+	private static function classic( \WP_Post $item, bool $is_term, int $object_id, int $sibling_id, string $lang ): void {
 		$sibling = $is_term ? get_term( $sibling_id ) : get_post( $sibling_id );
 		$label   = $sibling instanceof \WP_Term ? $sibling->name : ( $sibling instanceof \WP_Post ? apply_filters( 'the_title', $sibling->post_title, $sibling_id ) : '' ); // phpcs:ignore WordPress.NamingConventions.PrefixAllGlobals.NonPrefixedHooknameFound
 

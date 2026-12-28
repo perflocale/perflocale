@@ -25,6 +25,11 @@ final class CustomizerControls {
 	 * @return void
 	 */
 	public function register_customizer_settings( \WP_Customize_Manager $wp_customize ): void {
+		// The live fallbacks (CustomizerIntegration::output_custom_placement()): the preview shows what is published.
+		$settings    = \PerfLocale\Plugin::get_instance()->settings();
+		$display     = $settings->get( 'switcher_display', 'dropdown' );
+		$is_dropdown = static fn(): bool => get_theme_mod( 'perflocale_floating_display', $display ) === 'dropdown';
+
 		// Section.
 		$wp_customize->add_section(
 			'perflocale_switcher',
@@ -84,7 +89,7 @@ final class CustomizerControls {
 		$wp_customize->add_setting(
 			'perflocale_floating_style',
 			[
-				'default'           => 'flags_names',
+				'default'           => \PerfLocale\Util\Scalar::str( $settings->get( 'switcher_template', 'flags_names' ) ),
 				'sanitize_callback' => 'sanitize_key',
 				'transport'         => 'refresh',
 			]
@@ -108,7 +113,7 @@ final class CustomizerControls {
 		$wp_customize->add_setting(
 			'perflocale_floating_display',
 			[
-				'default'           => 'inline',
+				'default'           => \PerfLocale\Util\Scalar::str( $display ),
 				'sanitize_callback' => 'sanitize_key',
 				'transport'         => 'refresh',
 			]
@@ -131,7 +136,7 @@ final class CustomizerControls {
 		$wp_customize->add_setting(
 			'perflocale_floating_arrow_style',
 			[
-				'default'           => 'single',
+				'default'           => \PerfLocale\Util\Scalar::str( $settings->get( 'switcher_arrow_style', 'single' ) ),
 				'sanitize_callback' => 'sanitize_key',
 				'transport'         => 'refresh',
 			]
@@ -149,16 +154,14 @@ final class CustomizerControls {
 					'double' => __( 'Double arrow (up + down chevrons)', 'perflocale' ),
 					'none'   => __( 'No arrow', 'perflocale' ),
 				],
-				'active_callback' => static function () {
-					return get_theme_mod( 'perflocale_floating_display', 'inline' ) === 'dropdown';
-				},
+				'active_callback' => $is_dropdown,
 			]
 		);
 
 		$wp_customize->add_setting(
 			'perflocale_floating_trigger_format',
 			[
-				'default'           => 'inherit',
+				'default'           => \PerfLocale\Util\Scalar::str( $settings->get( 'switcher_trigger_format', 'inherit' ) ),
 				'sanitize_callback' => 'sanitize_key',
 				'transport'         => 'refresh',
 			]
@@ -178,9 +181,7 @@ final class CustomizerControls {
 					'both'    => __( 'Both (Deutsch / German)', 'perflocale' ),
 					'slug'    => __( 'Code only (DE)', 'perflocale' ),
 				],
-				'active_callback' => static function () {
-					return get_theme_mod( 'perflocale_floating_display', 'inline' ) === 'dropdown';
-				},
+				'active_callback' => $is_dropdown,
 			]
 		);
 
@@ -188,7 +189,7 @@ final class CustomizerControls {
 		$wp_customize->add_setting(
 			'perflocale_floating_layout',
 			[
-				'default'           => 'vertical',
+				'default'           => \PerfLocale\Util\Scalar::str( $settings->get( 'switcher_layout', 'horizontal' ) ),
 				'sanitize_callback' => 'sanitize_key',
 				'transport'         => 'refresh',
 			]
@@ -211,7 +212,7 @@ final class CustomizerControls {
 		$wp_customize->add_setting(
 			'perflocale_floating_name_format',
 			[
-				'default'           => 'native',
+				'default'           => \PerfLocale\Util\Scalar::str( $settings->get( 'switcher_name_format', 'native' ) ),
 				'sanitize_callback' => 'sanitize_key',
 				'transport'         => 'refresh',
 			]
@@ -236,7 +237,7 @@ final class CustomizerControls {
 		$wp_customize->add_setting(
 			'perflocale_floating_hide_current',
 			[
-				'default'           => false,
+				'default'           => (bool) $settings->get( 'switcher_hide_current', false ),
 				'sanitize_callback' => [ $this, 'sanitize_checkbox' ],
 				'transport'         => 'refresh',
 			]
@@ -255,7 +256,7 @@ final class CustomizerControls {
 		$wp_customize->add_setting(
 			'perflocale_floating_show_untranslated',
 			[
-				'default'           => false,
+				'default'           => (bool) $settings->get( 'switcher_show_untranslated', false ),
 				'sanitize_callback' => [ $this, 'sanitize_checkbox' ],
 				'transport'         => 'refresh',
 			]

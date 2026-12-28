@@ -177,7 +177,8 @@ final class Publication {
 				 * @param string $language Language slug, or "*" for a previous registered base.
 				 * @param string $value    The base value, decoded.
 				 * @param string $kind     current, history or previous.
-				 * @param string $reason   page, root_post, category, term, author or site_path.
+				 * @param string $reason   page, root_post, shop_post (since 1.0.8.3: a post named like the Shop page), category, term,
+				 *                         author or site_path.
 				 * @param string $detail   The content's path, slug, nicename or site path.
 				 */
 				do_action( 'perflocale/url_bases/clash', $c['key'], $c['lang'], rawurldecode( $c['value'] ), $c['kind'], $c['reason'], 'site_path' === $c['reason'] ? $c['detail'] : rawurldecode( $c['detail'] ) );

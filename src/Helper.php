@@ -73,23 +73,29 @@ final class Helper {
 	}
 
 	/**
-	 * Whether a post is flagged out of hreflang / sitemap alternates.
+	 * Whether a post is flagged out of hreflang / sitemap alternates; also true while the flags cannot be read.
 	 *
 	 * @param int $post_id Post ID.
 	 * @return bool
 	 */
 	public static function is_seo_excluded( int $post_id ): bool {
-		return $post_id > 0 && isset( self::seo_excluded_post_ids()[ $post_id ] );
+		if ( $post_id <= 0 ) {
+			return false;
+		}
+
+		$excluded = Util\SeoExclusion::ids();
+
+		return null === $excluded || isset( $excluded[ $post_id ] );
 	}
 
 	/**
-	 * The set of post IDs carrying the SEO-exclude flag, as id => true; read once per blog and request.
+	 * The set of post IDs carrying the SEO-exclude flag, as id => true; read once per blog and request. Empty also when the read failed.
 	 *
 	 * @return array<int, true>
 	 * @see Util\SeoExclusion::ids()
 	 */
 	public static function seo_excluded_post_ids(): array {
-		return Util\SeoExclusion::ids();
+		return Util\SeoExclusion::ids() ?? [];
 	}
 
 	/**
@@ -828,6 +834,7 @@ final class Helper {
 	 *
 	 * @param mixed $value Meta value (string, array, or object graph).
 	 * @return mixed Slashed value.
+	 * @phpstan-return ($value is string ? string : mixed)
 	 */
 	public static function deep_slash( mixed $value ): mixed {
 		return map_deep( $value, static fn( $v ) => is_string( $v ) ? addslashes( $v ) : $v );
@@ -1210,29 +1217,20 @@ final class Helper {
 	}
 
 	/**
-	 * Get the emoji flag for a language object.
+	 * Get the emoji flag for a language object: the stored flag, else the region of the locale (ar_EG -> EG).
+	 * A language code is never read as a country ("ar" is not Argentina): no flag and no region, no flag.
 	 *
-	 * Tries the flag field first, then derives from locale or slug.
-	 *
-	 * @param object $lang Language object with flag, locale, slug properties.
-	 * @return string Emoji flag.
+	 * @param object $lang Language object with flag and locale properties.
+	 * @return string Emoji flag, or '' when there is no flag and no region.
 	 */
 	public static function get_flag_emoji( object $lang ): string {
-		// Use explicit flag field if set.
-		$code = trim( $lang->flag ?? '' );
+		$flag   = $lang->flag ?? '';
+		$locale = $lang->locale ?? '';
+		$code   = is_string( $flag ) ? trim( $flag ) : '';
 
-		// Fall back: derive country code from locale (fr_FR → FR).
-		if ( $code === '' && ! empty( $lang->locale ) ) {
-			$parts = explode( '_', $lang->locale );
-
-			if ( isset( $parts[1] ) && strlen( $parts[1] ) === 2 ) {
-				$code = $parts[1];
-			}
-		}
-
-		// Fall back: use the slug if it's 2 letters.
-		if ( $code === '' && strlen( $lang->slug ?? '' ) === 2 ) {
-			$code = $lang->slug;
+		if ( $code === '' && is_string( $locale ) ) {
+			$parts = explode( '_', $locale );
+			$code  = isset( $parts[1] ) && strlen( $parts[1] ) === 2 ? $parts[1] : '';
 		}
 
 		if ( $code === '' ) {

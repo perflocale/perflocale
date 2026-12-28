@@ -18,6 +18,13 @@ if ( ! defined( 'ABSPATH' ) ) {
  */
 final class Assets {
 
+	/** Screens built from View\Ui. */
+	private const UI_HOOKS = [
+		'toplevel_page_perflocale',
+		'perflocale_page_perflocale-jobs',
+		'perflocale_page_perflocale-languages',
+	];
+
 	/**
 	 * Enqueue one of the plugin's scripts (assets/js/<file>) in the footer.
 	 *
@@ -37,6 +44,38 @@ final class Assets {
 			is_string( $version ) ? $version : false,
 			true
 		);
+	}
+
+	/**
+	 * The plugin's confirm dialog (assets/js/confirm-dialog.js, card styles of admin-confirm.css): registers it once,
+	 * enqueues its styles and returns the script handle for a dependency.
+	 *
+	 * @return string
+	 */
+	public static function confirm_dialog(): string {
+		$handle = 'perflocale-confirm-dialog';
+
+		if ( ! wp_script_is( $handle, 'registered' ) ) {
+			$base    = \defined( 'PERFLOCALE_URL' ) ? \constant( 'PERFLOCALE_URL' ) : '';
+			$base    = is_string( $base ) ? $base : '';
+			$version = \defined( 'PERFLOCALE_VERSION' ) ? \constant( 'PERFLOCALE_VERSION' ) : false;
+			$version = is_string( $version ) ? $version : false;
+
+			wp_register_script( $handle, $base . 'assets/js/confirm-dialog.js', [], $version, true );
+			wp_localize_script(
+				$handle,
+				'perflocaleConfirmDialog',
+				[
+					'cancel'  => __( 'Cancel', 'perflocale' ),
+					'confirm' => __( 'Continue', 'perflocale' ),
+				]
+			);
+			wp_register_style( $handle, $base . 'assets/css/admin-confirm.css', [], $version );
+		}
+
+		wp_enqueue_style( $handle );
+
+		return $handle;
 	}
 
 	/**
@@ -72,6 +111,44 @@ final class Assets {
 			'nativeName' => '' !== $native ? $native : $name,
 			'isDefault'  => ! empty( $lang->is_default ),
 		];
+	}
+
+	/**
+	 * A bulk run's intent nonces: language id => choice key ("a:b", the bound inputs in order) => nonce.
+	 *
+	 * @param string                      $op      RestIntent operation.
+	 * @param string[]                    $choices Choice keys offered.
+	 * @param list<array{id: int|string}> $targets mt_target() rows.
+	 * @param string[]                    $fixed   Bound values the page always sends, after the choice.
+	 * @return array<int, array<string, string>>
+	 */
+	private static function bulk_intents( string $op, array $choices, array $targets, array $fixed = [] ): array {
+		$out = [];
+
+		foreach ( $targets as $target ) {
+			foreach ( $choices as $key ) {
+				$out[ (int) $target['id'] ][ $key ] = \PerfLocale\Api\RestIntent::nonce( $op, ...explode( ':', $key ), ...$fixed, ...[ (int) $target['id'] ] );
+			}
+		}
+
+		return $out;
+	}
+
+	/**
+	 * The translations bulk run's choice keys "<site_wide>:<include_meta>", a site-wide one per post type ("1:0:page").
+	 *
+	 * @param string[] $types Post types the site-wide panel offers.
+	 * @return string[]
+	 */
+	private static function bulk_choices( array $types ): array {
+		$out = [ '0:0', '0:1' ];
+
+		foreach ( $types as $type ) {
+			$out[] = '1:0:' . sanitize_key( $type );
+			$out[] = '1:1:' . sanitize_key( $type );
+		}
+
+		return $out;
 	}
 
 	/**
@@ -113,6 +190,20 @@ final class Assets {
 		if ( $script instanceof \_WP_Dependency && ! in_array( $dep, $script->deps, true ) ) {
 			$script->deps[] = $dep;
 		}
+	}
+
+	/**
+	 * Enqueue a sheet of assets/css: admin-ui.css, the styles of View\Ui, unless another is named.
+	 *
+	 * @param array<int, string> $deps  Style dependencies.
+	 * @param string             $sheet File name without .css.
+	 * @return void
+	 */
+	private static function enqueue_ui_sheet( array $deps, string $sheet = 'admin-ui' ): void {
+		$base    = \defined( 'PERFLOCALE_URL' ) ? \constant( 'PERFLOCALE_URL' ) : '';
+		$version = \defined( 'PERFLOCALE_VERSION' ) ? \constant( 'PERFLOCALE_VERSION' ) : false;
+
+		wp_enqueue_style( 'perflocale-' . $sheet, ( is_string( $base ) ? $base : '' ) . 'assets/css/' . $sheet . '.css', $deps, is_string( $version ) ? $version : false );
 	}
 
 	/**
@@ -166,6 +257,11 @@ final class Assets {
 					[],
 					PERFLOCALE_VERSION
 				);
+
+				// The Translations box of the edit form.
+				if ( $hook === 'term.php' ) {
+					self::enqueue_ui_sheet( [ 'perflocale-list-badges' ], 'term-translations' );
+				}
 			}
 
 			// Dashboard widget styles on the Dashboard only, under the widget's own gate (enabled, can manage translations).
@@ -174,12 +270,7 @@ final class Assets {
 				&& (bool) $settings->get( 'dashboard_widget_enabled', false )
 				&& current_user_can( 'perflocale_manage_languages' )
 			) {
-				wp_enqueue_style(
-					'perflocale-dashboard-widget',
-					PERFLOCALE_URL . 'assets/css/dashboard-widget.css',
-					[],
-					PERFLOCALE_VERSION
-				);
+				self::enqueue_ui_sheet( [] );
 			}
 
 			// The `perflocale-admin` carrier handle lets nearby screens get inline CSS and JS without downloading a file.
@@ -231,7 +322,6 @@ final class Assets {
 		// Each screen loads its own rule chunk on top of the shared core: a rule whose classes only one Pages/*.php emits
 		// lives in that page's chunk, everything else in admin-core.css. Jobs uses shared rules only.
 		$page_css = [
-			'toplevel_page_perflocale'                 => 'dashboard',
 			'perflocale_page_perflocale-languages'     => 'languages',
 			'perflocale_page_perflocale-settings'      => 'settings',
 			'perflocale_page_perflocale-integrations'  => 'addons',
@@ -249,6 +339,11 @@ final class Assets {
 				[ 'perflocale-admin' ],
 				PERFLOCALE_VERSION
 			);
+		}
+
+		// The shared cards, pills and tables of View\Ui.
+		if ( in_array( $hook, self::UI_HOOKS, true ) ) {
+			self::enqueue_ui_sheet( [ 'perflocale-admin' ] );
 		}
 
 		// Integrations screen: the tab strip scrolls sideways when narrow and this draws its scroll indicator (iOS and Android
@@ -276,22 +371,27 @@ final class Assets {
 		wp_enqueue_script(
 			'perflocale-admin-actions',
 			PERFLOCALE_URL . 'assets/js/admin-actions.js',
-			[ 'perflocale-admin' ],
+			[ 'perflocale-admin', self::confirm_dialog() ],
 			PERFLOCALE_VERSION,
 			true
 		);
 
-		// `nonce` (action `perflocale_nonce`) is admin-ajax's `_ajax_nonce`; `restNonce` (`wp_rest`) is the REST cookie
-		// auth's `X-WP-Nonce`.
+		// `restNonce` (`wp_rest`, the REST cookie auth's `X-WP-Nonce`) and the reorder's intent nonce only on Languages.
+		$languages_page = 'perflocale_page_perflocale-languages' === $hook;
+
+		if ( $languages_page ) {
+			require_once __DIR__ . '/../Api/RestIntent.php';
+		}
+
 		wp_localize_script(
 			'perflocale-admin',
 			'perflocaleAdmin',
 			[
-				'ajaxUrl'   => admin_url( 'admin-ajax.php' ),
-				'restUrl'   => rest_url( 'perflocale/v1/' ),
-				'nonce'     => wp_create_nonce( 'perflocale_nonce' ),
-				'restNonce' => wp_create_nonce( 'wp_rest' ),
-				'i18n'      => [
+				'ajaxUrl'    => admin_url( 'admin-ajax.php' ),
+				'restUrl'    => rest_url( 'perflocale/v1/' ),
+				'restNonce'  => $languages_page ? wp_create_nonce( 'wp_rest' ) : '',
+				'restIntent' => $languages_page ? \PerfLocale\Api\RestIntent::nonce( 'languages_reorder' ) : '',
+				'i18n'       => [
 					'saved'               => __( 'Settings saved.', 'perflocale' ),
 					'error'               => __( 'An error occurred.', 'perflocale' ),
 					'confirmDelete'       => __( 'Are you sure you want to delete this?', 'perflocale' ),
@@ -335,7 +435,7 @@ final class Assets {
 		// ships with machine translation off.
 		if ( $hook === 'perflocale_page_perflocale-translations' ) {
 			$plugin   = \PerfLocale\Plugin::get_instance();
-			$settings = $plugin->has( 'settings' ) ? $plugin->get( 'settings' ) : null;
+			$settings = $plugin->has( 'settings' ) ? $plugin->settings() : null;
 
 			if ( $settings && $settings->mt_enabled() && current_user_can( 'perflocale_manage_translations' ) ) {
 				// wp-hooks: the script fires perflocale.translations.bulkSubmitted and perflocale.translations.bulkFinished.
@@ -357,18 +457,22 @@ final class Assets {
 					$mt_targets[] = self::mt_target( $lang );
 				}
 
+				require_once __DIR__ . '/../Api/RestIntent.php';
+
 				wp_localize_script(
 					'perflocale-translations-bulk-mt',
 					'perflocaleTrMt',
 					[
-						'estimateUrl' => rest_url( 'perflocale/v1/machine-translate/estimate' ),
-						'bulkUrl'     => rest_url( 'perflocale/v1/translations/bulk-translate' ),
-						'nonce'       => wp_create_nonce( 'wp_rest' ),
-						'targets'     => $mt_targets,
+						'estimateUrl'  => rest_url( 'perflocale/v1/machine-translate/estimate' ),
+						'bulkUrl'      => rest_url( 'perflocale/v1/translations/bulk-translate' ),
+						'nonce'        => wp_create_nonce( 'wp_rest' ),
+						// Per target language id, keyed "<site_wide>:<include_meta>" (site-wide: ":<post type>" added).
+						'intents'      => self::bulk_intents( 'translations_bulk', self::bulk_choices( $settings->get_site_translate_post_types() ), $mt_targets ),
+						'targets'      => $mt_targets,
 						'bulkFinished' => self::translations_bulk_finished(),
 						// SCRIPT_DEBUG: a hook callback that throws is reported once per hook in the console.
-						'debug'       => defined( 'SCRIPT_DEBUG' ) && SCRIPT_DEBUG,
-						'i18n'        => [
+						'debug'        => defined( 'SCRIPT_DEBUG' ) && SCRIPT_DEBUG,
+						'i18n'         => [
 							/* translators: 1: item count, 2: character count, 3: skipped count */
 							'confirmEstimate'    => __( 'Machine-translate %1$s items (~%2$s characters; %3$s already translated will be skipped)?', 'perflocale' ),
 							'confirmPlain'       => __( 'Machine-translate the selected items? Existing translations are skipped.', 'perflocale' ),
@@ -432,6 +536,9 @@ final class Assets {
 				true
 			);
 
+			// The question before unsaved translations are left, with or without machine translation.
+			self::enqueue_script( 'perflocale-strings-unsaved', 'strings-unsaved.js', [ 'perflocale-strings-validate' ] );
+
 			// Bulk string translation: only with machine translation on and its Strings bulk switch on.
 			$plugin   = \PerfLocale\Plugin::get_instance();
 			$settings = $plugin->has( 'settings' ) ? $plugin->get( 'settings' ) : null;
@@ -441,7 +548,7 @@ final class Assets {
 				wp_enqueue_script(
 					'perflocale-strings-bulk-mt',
 					PERFLOCALE_URL . 'assets/js/strings-bulk-mt.js',
-					[ 'perflocale-admin', 'wp-hooks' ],
+					[ 'perflocale-admin', 'wp-hooks', 'perflocale-strings-unsaved' ],
 					PERFLOCALE_VERSION,
 					true
 				);
@@ -458,6 +565,9 @@ final class Assets {
 					$mt_targets[] = self::mt_target( $lang );
 				}
 
+				require_once __DIR__ . '/../Api/RestIntent.php';
+				$provider = (string) $settings->get_mt_provider();
+
 				wp_localize_script(
 					'perflocale-strings-bulk-mt',
 					'perflocaleStrMt',
@@ -465,8 +575,10 @@ final class Assets {
 						'restUrl'  => rest_url( 'perflocale/v1/strings/machine-translate' ),
 						'jobsUrl'  => admin_url( 'admin.php?page=perflocale-jobs' ),
 						'nonce'    => wp_create_nonce( 'wp_rest' ),
+						// Per target language id, keyed "<mode>:<overwrite>".
+						'intents'  => self::bulk_intents( 'strings_mt', [ 'ids:0', 'ids:1', 'filter:0', 'filter:1', 'all:0', 'all:1' ], $mt_targets, [ sanitize_key( $provider ) ] ),
 						'targets'  => $mt_targets,
-						'provider' => (string) $settings->get_mt_provider(),
+						'provider' => $provider,
 						// Most strings one dispatch translates; the confirm dialogs cut the selection there, as the job does.
 						'runCap'   => \PerfLocale\Background\Jobs\BulkStringCap::max_per_dispatch(),
 						// SCRIPT_DEBUG: a hook callback that throws is reported once per hook in the console.
@@ -475,21 +587,26 @@ final class Assets {
 							'pickTargets'     => __( 'Pick at least one target language.', 'perflocale' ),
 							'pickStrings'     => __( 'Pick at least one string row first.', 'perflocale' ),
 							/* translators: 1: number of strings, 2: comma-separated language names */
-							'confirmSelected' => __( 'MT-translate %1$d selected strings into %2$s? Existing translations are preserved unless Overwrite is on.', 'perflocale' ),
+							'confirmSelected' => __( 'Machine translate %1$d selected strings into %2$s? Existing translations are preserved unless Overwrite is on.', 'perflocale' ),
 							/* translators: 1: number of filtered strings, 2: comma-separated language names */
-							'confirmFiltered' => __( 'MT-translate %1$d filtered strings into %2$s? This may take a while.', 'perflocale' ),
+							'confirmFiltered' => __( 'Machine translate %1$d filtered strings into %2$s? This may take a while.', 'perflocale' ),
 							/* translators: 1: total string count, 2: comma-separated language names */
-							'confirmAll'      => __( 'MT-translate every string in the table (%1$d total) into %2$s? This will dispatch a background job and may incur provider costs.', 'perflocale' ),
+							'confirmAll'      => __( 'Machine translate every string in the table (%1$d total) into %2$s? This will dispatch a background job and may incur provider costs.', 'perflocale' ),
 							/* translators: 1: number of strings one run translates, 2: number of filtered strings, 3: comma-separated language names */
-							'filteredCapped'  => __( 'MT-translate %1$d of the %2$d filtered strings into %3$s? One run translates at most %1$d strings; run it again to continue. This may take a while.', 'perflocale' ),
+							'filteredCapped'  => __( 'Machine translate %1$d of the %2$d filtered strings into %3$s? One run translates at most %1$d strings; run it again to continue. This may take a while.', 'perflocale' ),
 							/* translators: 1: number of strings one run translates, 2: total string count, 3: comma-separated language names */
-							'allCapped'       => __( 'MT-translate %1$d of the %2$d strings in the table into %3$s? One run translates at most %1$d strings; run it again to continue. This will dispatch a background job and may incur provider costs.', 'perflocale' ),
+							'allCapped'       => __( 'Machine translate %1$d of the %2$d strings in the table into %3$s? One run translates at most %1$d strings; run it again to continue. This will dispatch a background job and may incur provider costs.', 'perflocale' ),
 							'maxExceeded'     => sprintf(
 								/* translators: %s: the most strings one run translates, for example 5,000. */
 								__( 'Selection exceeds the per-dispatch cap (%s strings per run). Narrow the filter or split the run.', 'perflocale' ),
 								number_format_i18n( \PerfLocale\Background\Jobs\BulkStringCap::max_per_dispatch() )
 							),
-							'queued'          => __( 'Bulk MT job queued. Redirecting to Jobs page…', 'perflocale' ),
+							'overwriteCapped' => sprintf(
+								/* translators: %s: the most strings one run translates, for example 5,000. */
+								__( 'Overwrite replaces every selected translation in one run, and one run translates at most %s strings. Filter the list and use "Translate filtered", select strings page by page, or turn Overwrite off.', 'perflocale' ),
+								number_format_i18n( \PerfLocale\Background\Jobs\BulkStringCap::max_per_dispatch() )
+							),
+							'queued'          => __( 'Machine translation job queued. Redirecting to Jobs page…', 'perflocale' ),
 							/* translators: 1: translated count, 2: skipped count, 3: failed count */
 							'syncDone'        => __( 'Done. %1$d translated, %2$d skipped, %3$d failed.', 'perflocale' ),
 							'syncDoneReload'  => __( 'Reload to see the new translations in the table.', 'perflocale' ),
@@ -497,7 +614,7 @@ final class Assets {
 							/* translators: %1$d: number of strings the run did not reach because of the per-run cap. */
 							'cappedLeft'      => __( 'Still missing a translation: %1$d. Run it again to continue.', 'perflocale' ),
 							'dirtyStay'       => __( 'Job started - your unsaved edits were kept; save them, then check the Jobs page.', 'perflocale' ),
-							'genericError'    => __( 'Something went wrong while dispatching the MT job.', 'perflocale' ),
+							'genericError'    => __( 'Something went wrong while starting the machine translation.', 'perflocale' ),
 							'dispatching'     => __( 'Dispatching…', 'perflocale' ),
 						],
 					]
@@ -529,14 +646,15 @@ final class Assets {
 					'perflocaleCombo',
 					[
 						'i18n' => [
-							'noMatches' => __( 'No languages match - try a different search.', 'perflocale' ),
+							'noMatches'   => __( 'No languages match - try a different search.', 'perflocale' ),
+							'unknownFlag' => __( 'There is no flag for this code. Use the two letters of a country, for example "us".', 'perflocale' ),
 						],
 					]
 				);
 			}
 
-			// Drag-and-drop reorder on the list view only (no `action`); its CSS is in the shared admin CSS.
-			if ( $action === '' ) {
+			// Reorder for the list, which a link to a deleted language shows too; without a list it does nothing.
+			if ( $action !== 'add' ) {
 				wp_enqueue_script(
 					'perflocale-languages-reorder',
 					PERFLOCALE_URL . 'assets/js/languages-reorder.js',
@@ -590,10 +708,52 @@ final class Assets {
 			true
 		);
 
+		// X-PerfLocale-Intent of the two write abilities, bound to the post this screen edits (none elsewhere).
+		$post    = get_post();
+		$intents = [];
+
+		if ( $post instanceof \WP_Post ) {
+			require_once __DIR__ . '/../Api/RestIntent.php';
+
+			$repo  = \PerfLocale\Plugin::get_instance()->get( 'lang_repo' );
+			$slugs = $repo instanceof \PerfLocale\Database\Repository\LanguageRepository ? array_values( array_filter( wp_list_pluck( $repo->get_active(), 'slug' ), 'is_string' ) ) : [];
+			$works = [
+				// No page hands out the nonce of a run that also replaces a person's edits.
+				'perflocale/translate-post'     => [ 'ability_translate_post', 'post_id', 'edited', [ '0' ] ],
+				'perflocale/create-translation' => [ 'ability_create_translation', 'source_id', 'copy', [ '0', '1' ] ],
+			];
+
+			// Only for what the page is offered: the filter may keep an ability from its scripts.
+			foreach ( (array) $payload['abilities'] as $ability ) {
+				$name = is_array( $ability ) && is_string( $ability['name'] ?? null ) ? $ability['name'] : '';
+
+				if ( ! isset( $works[ $name ] ) ) {
+					continue;
+				}
+
+				[ $op, $param, $flag_key, $flags ] = $works[ $name ];
+				$nonces                            = [];
+
+				// Per target language and flag (Create: copy_content, translate: include_edited): "<slug>:<0|1>".
+				foreach ( $slugs as $slug ) {
+					foreach ( $flags as $flag ) {
+						$nonces[ $slug . ':' . $flag ] = \PerfLocale\Api\RestIntent::nonce( $op, (int) $post->ID, $slug, $flag );
+					}
+				}
+
+				$intents[ $name ] = [
+					'param'   => $param,
+					'id'      => (int) $post->ID,
+					$flag_key => true,
+					'nonces'  => $nonces,
+				];
+			}
+		}
+
 		wp_localize_script(
 			'perflocale-abilities-shim',
 			'perflocaleAbilities',
-			$payload
+			$payload + [ 'intents' => $intents ]
 		);
 	}
 
@@ -683,6 +843,7 @@ final class Assets {
 			'perflocale_page_perflocale-settings',
 			'perflocale_page_perflocale-jobs',
 			'admin_page_perflocale-review-update',
+			'admin_page_perflocale-confirm',
 		];
 
 		return in_array( $hook, $perflocale_hooks, true );

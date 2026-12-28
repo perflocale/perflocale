@@ -43,6 +43,74 @@ final class CacheInvalidator {
 	private array $open_saves = [];
 
 	/**
+	 * Publicly served posts being deleted, as "<blog id>:<post id>", until deleted_post.
+	 *
+	 * @var array<string, true>
+	 */
+	private array $deleting_public = [];
+
+	/**
+	 * Posts an update took out of public view, as "<blog id>:<post id>", until their save_post ends.
+	 *
+	 * @var array<string, true>
+	 */
+	private array $losing_public = [];
+
+	/**
+	 * Posts an update moved to a type no page shows, as "<blog id>:<post id>", until on_save_post() cleared what the old type left.
+	 *
+	 * @var array<string, true>
+	 */
+	private array $turned_internal = [];
+
+	/**
+	 * Whether post_updated, save_post (last) and deleted_post are hooked: armed from cold handlers, never on a page view.
+	 *
+	 * @var bool
+	 */
+	private bool $loss_watched = false;
+
+	/**
+	 * Seconds between two whole-cache signals of a site while one request keeps taking posts out of public view.
+	 */
+	private const LOSS_SIGNAL_SECONDS = 5;
+
+	/**
+	 * When this request last signalled a visibility loss, by blog ID.
+	 *
+	 * @var array<int, int>
+	 */
+	private array $loss_signalled = [];
+
+	/**
+	 * Blogs with a visibility loss since that signal: owed another one.
+	 *
+	 * @var array<int, true>
+	 */
+	private array $loss_owed = [];
+
+	/**
+	 * Whether the end of the request sends what is owed.
+	 *
+	 * @var bool
+	 */
+	private bool $loss_end_hooked = false;
+
+	/**
+	 * Whether attachment_updated is hooked (on the first attachment save of the request).
+	 *
+	 * @var bool
+	 */
+	private static bool $attachments_watched = false;
+
+	/**
+	 * Posts whose slug, parent or status changed, as "<blog id>:<post id>", until on_save_post() told page caches.
+	 *
+	 * @var array<string, true>
+	 */
+	private static array $moved = [];
+
+	/**
 	 * Constructor.
 	 *
 	 * @param CacheManager $cache Cache manager.
@@ -70,8 +138,20 @@ final class CacheInvalidator {
 	public function on_save_post( int $post_id, ?\WP_Post $post = null ): void {
 		$this->close_save( $post_id );
 
-			// WordPress passes null when the post was deleted meanwhile, and some plugins pass one argument.
+		$key   = get_current_blog_id() . ':' . $post_id;
+		$moved = isset( self::$moved[ $key ] );
+		$shown = isset( $this->turned_internal[ $key ] );
+		unset( self::$moved[ $key ], $this->turned_internal[ $key ] );
+
+		// Core passes null when it could not read the post after its UPDATE or it was deleted; some plugins pass one argument.
+		$post ??= \PerfLocale\Translation\ContentSync::read_post( $post_id ) ?: null;
+
 		if ( ! $post instanceof \WP_Post ) {
+			return;
+		}
+
+		// A checkout's order placeholder, a refund, a log: no page lists it, unless this save gave it that type.
+		if ( ! $shown && \PerfLocale\Translation\SaveHookGuards::is_internal( $post ) ) {
 			return;
 		}
 
@@ -91,6 +171,56 @@ final class CacheInvalidator {
 
 		// Hreflang is bidirectional: the siblings' cached alternates link back to this post.
 		$this->clear_hreflang_for_post_and_siblings( $post_id );
+
+		if ( $moved ) {
+			$this->flush_siblings( $post_id );
+		}
+	}
+
+	/**
+	 * Tell page caches about the translations of a post whose URL or status changed: their pages link to it.
+	 *
+	 * @param int $post_id Post ID.
+	 * @return void
+	 */
+	private function flush_siblings( int $post_id ): void {
+		foreach ( array_diff( $this->translation_group_post_ids( $post_id ), [ $post_id ] ) as $id ) {
+			$this->cache->flush_object( $id, 'post' );
+		}
+	}
+
+	/**
+	 * Clear the hreflang group after an option its addresses are built from changed (InvalidatorHooks lists them; core
+	 * fires update_option_{$option} only on a changed value), or a hierarchical post's slug or parent changed.
+	 *
+	 * One group bump, no descendant walk, as for a term rename. Any post's changed slug or parent is noted for flush_siblings().
+	 *
+	 * @param mixed ...$args The hook's arguments; post_updated: post ID, post after, post before.
+	 * @return void
+	 */
+	public static function on_url_input_changed( mixed ...$args ): void {
+		if ( 'post_updated' === current_filter() ) {
+			$after  = $args[1] ?? null;
+			$before = $args[2] ?? null;
+
+			if ( ! $after instanceof \WP_Post || ! $before instanceof \WP_Post
+				|| ( $after->post_name === $before->post_name && (int) $after->post_parent === (int) $before->post_parent ) ) {
+				return;
+			}
+
+			self::$moved[ get_current_blog_id() . ':' . $after->ID ] = true;
+
+			if ( ! is_post_type_hierarchical( $after->post_type ) ) {
+				return;
+			}
+
+			// A migration import ends with a flush that clears hreflang.
+			if ( class_exists( \PerfLocale\Migration\MigrationRunner::class, false ) && \PerfLocale\Migration\MigrationRunner::importing() ) {
+				return;
+			}
+		}
+
+		\PerfLocale\Plugin::get_instance()->cache()->invalidate_group( 'perflocale_hreflang' );
 	}
 
 	/**
@@ -262,8 +392,8 @@ final class CacheInvalidator {
 			return;
 		}
 
-		// A group with the static front page or the posts page retires the whole hreflang group: the posts page
-		// renders under a language-keyed bucket no post id addresses.
+		// A group with the static front page, the posts page or the Shop page retires the whole hreflang group: they
+		// render under language-keyed buckets no post id addresses.
 		$home = $this->has_home_object( $post_ids );
 
 		// The post's own save clears the post and the group it is in when it
@@ -287,22 +417,22 @@ final class CacheInvalidator {
 	 * @return void
 	 */
 	private function clear_hreflang_for_post_and_siblings( int $post_id ): void {
-		// A post's hreflang lives only under the singular bucket; archive buckets do not depend on one post. Keys
+		// A post's hreflang lives under the singular bucket; of the archive buckets only the shop's names pages. Keys
 		// go through CacheManager, so the generation-prefixed L2 key and the derived L3 name both match.
 		$this->clear_singular_hreflang( $post_id, \PerfLocale\Enum\ObjectType::Post, 's' );
 
-		// The static front page, the posts page and its translations render under language-keyed home buckets no
-		// object id addresses, so their edit flushes the whole hreflang group.
+		// The static front page, the posts page, the Shop page and their translations render under language-keyed
+		// buckets no object id addresses, so their edit flushes the whole hreflang group.
 		if ( $this->is_home_object( $post_id ) ) {
 			$this->cache->invalidate_group( 'perflocale_hreflang' );
 		}
 	}
 
 	/**
-	 * Whether a post is the static front page, the posts page or a translation of the posts page.
+	 * Whether a post is the static front page, the posts page, WooCommerce's Shop page or a translation of the last two.
 	 *
-	 * Their edits change the language-keyed home hreflang: the posts page lists the languages it has a
-	 * published sibling in.
+	 * Their edits change language-keyed hreflang: the posts page lists the languages it has a published sibling in, the
+	 * shop names its published pages.
 	 *
 	 * @param int $post_id Post ID.
 	 * @return bool
@@ -316,20 +446,16 @@ final class CacheInvalidator {
 			return true;
 		}
 
-		$posts_page = (int) get_option( 'page_for_posts' );
+		$listings = self::listing_pages();
 
-		if ( $posts_page <= 0 ) {
-			return false;
-		}
-
-		if ( $posts_page === $post_id ) {
-			return true;
+		if ( [] === $listings || in_array( $post_id, $listings, true ) ) {
+			return [] !== $listings;
 		}
 
 		$repo = new \PerfLocale\Database\Repository\TranslationGroupRepository( $this->cache );
 
 		foreach ( $repo->get_translations( $post_id, \PerfLocale\Enum\ObjectType::Post ) as $link ) {
-			if ( (int) $link->object_id === $posts_page ) {
+			if ( in_array( (int) $link->object_id, $listings, true ) ) {
 				return true;
 			}
 		}
@@ -338,7 +464,16 @@ final class CacheInvalidator {
 	}
 
 	/**
-	 * Whether these posts include the static front page or the posts page,
+	 * The posts page and WooCommerce's Shop page (or its copy in the request's language: the same translation group).
+	 *
+	 * @return list<int>
+	 */
+	private static function listing_pages(): array {
+		return array_values( array_filter( [ \PerfLocale\Util\Scalar::int( get_option( 'page_for_posts' ) ), \PerfLocale\Util\Scalar::int( get_option( 'woocommerce_shop_page_id' ) ) ], static fn( int $id ): bool => $id > 0 ) );
+	}
+
+	/**
+	 * Whether these posts include the static front page, the posts page or the Shop page,
 	 * the objects is_home_object() looks for.
 	 *
 	 * @param array<int, int> $post_ids Post IDs.
@@ -351,9 +486,7 @@ final class CacheInvalidator {
 			return true;
 		}
 
-		$posts_page = get_option( 'page_for_posts' );
-
-		return is_numeric( $posts_page ) && (int) $posts_page > 0 && in_array( (int) $posts_page, $post_ids, true );
+		return [] !== array_intersect( self::listing_pages(), $post_ids );
 	}
 
 	/**
@@ -454,8 +587,21 @@ final class CacheInvalidator {
 			return;
 		}
 
+		$post = get_post( $post_id );
+
+		// Still in the table here: deleted_post signals once the row is gone. No post to read: record (fail closed).
+		if ( ! $post instanceof \WP_Post || $this->publicly_served( $post ) ) {
+			$this->watch_visibility_loss();
+			$this->deleting_public[ get_current_blog_id() . ':' . $post_id ] = true;
+		}
+
 		// Clear hreflang first: it finds the siblings through the translation link the unlink below removes.
 		$this->clear_hreflang_for_post_and_siblings( $post_id );
+
+		// Core reparents a deleted parent's children by a direct update (no post_updated): their paths move.
+		if ( is_post_type_hierarchical( (string) get_post_type( $post_id ) ) ) {
+			$this->cache->invalidate_group( 'perflocale_hreflang' );
+		}
 
 		// Remove the translation link so deleted posts don't leave stale references.
 		$repo = new \PerfLocale\Database\Repository\TranslationGroupRepository( $this->cache );
@@ -565,6 +711,16 @@ final class CacheInvalidator {
 		$new_settings = $args[0] ?? [];
 		$old_settings = $args[1] ?? [];
 
+		// The settings a converted price is read from (MultiCurrency::load_currencies()); auto-sync is an operational key below.
+		if ( is_array( $new_settings ) && is_array( $old_settings ) && class_exists( 'WC_Widget', false ) ) {
+			foreach ( [ 'wc_currencies', 'wc_currency_per_lang', 'wc_exchange_rate_auto' ] as $key ) {
+				if ( ( $new_settings[ $key ] ?? null ) !== ( $old_settings[ $key ] ?? null ) ) {
+					\PerfLocale\WooCommerce\ExchangeRateSync::clear_widget_cache();
+					break;
+				}
+			}
+		}
+
 		// A save of operational keys only (jobs, MT, ...) keeps the warmed hreflang entries.
 		if ( is_array( $new_settings ) && is_array( $old_settings ) && $old_settings !== [] && OperationalSettings::only_these_changed( $new_settings, $old_settings ) ) {
 			return;
@@ -627,13 +783,18 @@ final class CacheInvalidator {
 			$languages = $lang_repo->get_active();
 
 			foreach ( $languages as $lang ) {
-				$this->cache->delete( "all_str2_translations_{$lang->id}", 'perflocale_strings' );
+				$this->cache->delete( "all_str3_translations_{$lang->id}", 'perflocale_strings' );
 			}
 
 			require_once __DIR__ . '/CacheDiagnostics.php';
 			CacheDiagnostics::forget_map_sizes( $this->cache, array_column( $languages, 'id' ) );
 
-			if ( ( $new_settings['string_translation_mode'] ?? '' ) === 'files' ) {
+			$to_files = 'files' === ( $new_settings['string_translation_mode'] ?? '' );
+
+			// The generated files' list, which pages read in files mode only; kept, as the next files run and the clean-up use it.
+			wp_set_option_autoload( 'perflocale_l10n_manifest', $to_files );
+
+			if ( $to_files ) {
 					// Tells TranslationFileLoader the files are regenerating, so a first miss does not end its retries.
 				if ( false === set_transient( 'perflocale_strings_regenerating', 1, 5 * MINUTE_IN_SECONDS ) && defined( 'WP_DEBUG' ) && WP_DEBUG ) {
 					// phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log -- Diagnostic; without this flag files-mode strings may read untranslated until the next regen.
@@ -677,8 +838,18 @@ final class CacheInvalidator {
 	 * @return void
 	 */
 	public function on_visibility_transition( $new_status, $old_status, $post = null ): void {
+		// Every non-attachment wp_insert_post() fires this before post_updated.
+		$this->watch_visibility_loss();
+
 		if ( ! $post instanceof \WP_Post || $new_status === $old_status ) {
 			return;
+		}
+
+		// Told by on_save_post(), or here in a request without it.
+		if ( self::save_handler_attached() ) {
+			self::$moved[ get_current_blog_id() . ':' . $post->ID ] = true;
+		} else {
+			$this->flush_siblings( (int) $post->ID );
 		}
 
 		$was_public = $this->status_is_public( (string) $old_status );
@@ -716,6 +887,256 @@ final class CacheInvalidator {
 
 		// No direct calls into page-cache plugins: their per-post purges (Breeze's, for one) also purge CDNs over
 		// the network inside the save request. Sites hook `perflocale/cache/purge_urls` to their cache instead.
+	}
+
+	/**
+	 * Hook the visibility-loss handlers once per request.
+	 *
+	 * @return void
+	 */
+	private function watch_visibility_loss(): void {
+		if ( $this->loss_watched ) {
+			return;
+		}
+
+		$this->loss_watched = true;
+		add_action( 'post_updated', [ $this, 'on_post_updated' ], 20, 3 );
+		add_action( 'save_post', [ $this, 'on_saved_post' ], PHP_INT_MAX, 1 );
+		add_action( 'deleted_post', [ $this, 'on_deleted_post' ], 20, 1 );
+	}
+
+	/**
+	 * Record a write that takes a publicly served post out of public view (on_saved_post() signals it) or to an internal type.
+	 *
+	 * @since 1.0.8.3
+	 *
+	 * @param mixed $post_id     Post ID.
+	 * @param mixed $post_after  The post after the update.
+	 * @param mixed $post_before The post before the update.
+	 * @return void
+	 */
+	public function on_post_updated( $post_id, $post_after = null, $post_before = null ): void {
+		if ( $post_before instanceof \WP_Post && $this->loses_public_view( $post_after, $post_before ) ) {
+			$this->losing_public[ get_current_blog_id() . ':' . (int) $post_before->ID ] = true;
+		}
+
+		if ( $post_before instanceof \WP_Post && \PerfLocale\Translation\SaveHookGuards::is_internal( $post_after ) && ! \PerfLocale\Translation\SaveHookGuards::is_internal( $post_before ) ) {
+			$this->turned_internal[ get_current_blog_id() . ':' . (int) $post_before->ID ] = true;
+		}
+	}
+
+	/**
+	 * Was the post publicly served before this write and not after? An unreadable after-state counts as lost (fail closed).
+	 *
+	 * @param mixed $post_after  The post after the write.
+	 * @param mixed $post_before The post before the write.
+	 * @return bool
+	 */
+	private function loses_public_view( mixed $post_after, mixed $post_before ): bool {
+		return $post_before instanceof \WP_Post && $this->publicly_served( $post_before )
+			&& ( ! $post_after instanceof \WP_Post || ! $this->publicly_served( $post_after ) );
+	}
+
+	/**
+	 * Signal a recorded visibility loss once the save's own cache clears (save_post 999) have run.
+	 *
+	 * @since 1.0.8.3
+	 *
+	 * @param mixed $post_id Post ID (any type: other plugins fire this hook too).
+	 * @return void
+	 */
+	public function on_saved_post( $post_id ): void {
+		if ( ! is_numeric( $post_id ) ) {
+			return;
+		}
+
+		$key = get_current_blog_id() . ':' . (int) $post_id;
+
+		if ( isset( $this->losing_public[ $key ] ) ) {
+			unset( $this->losing_public[ $key ] );
+			$this->signal_visibility_loss();
+		}
+	}
+
+	/**
+	 * `wp_insert_attachment_data` on every attachment save: BlockSkipFilter::keep_on_save() unchanged, and attachment_updated
+	 * hooked once (core fires neither transition_post_status nor post_updated for an attachment).
+	 *
+	 * @since 1.0.8.3
+	 *
+	 * @param mixed $data        Slashed attachment data about to be written.
+	 * @param mixed $postarr     Sanitized arguments of the save.
+	 * @param mixed $unsanitized Arguments of the save before the content filters.
+	 * @return mixed
+	 */
+	public static function keep_attachment_save( mixed $data, mixed $postarr = [], mixed $unsanitized = [] ): mixed {
+		if ( ! self::$attachments_watched ) {
+			self::$attachments_watched = true;
+			add_action( 'attachment_updated', [ self::class, 'on_attachment_updated' ], 20, 3 );
+		}
+
+		return \PerfLocale\Translation\BlockSkipFilter::keep_on_save( $data, $postarr, $unsanitized );
+	}
+
+	/**
+	 * `attachment_updated`: signal at once; core returns after it, an attachment save fires no save_post (post.php:5440-5453).
+	 *
+	 * @since 1.0.8.3
+	 *
+	 * @param mixed $post_id     Attachment ID.
+	 * @param mixed $post_after  The attachment after the update.
+	 * @param mixed $post_before The attachment before the update.
+	 * @return void
+	 */
+	public static function on_attachment_updated( $post_id, $post_after = null, $post_before = null ): void {
+		$invalidator = \PerfLocale\Plugin::get_instance()->get( 'cache_invalidator' );
+
+		if ( $invalidator instanceof self && $invalidator->loses_public_view( $post_after, $post_before ) ) {
+			$invalidator->signal_visibility_loss();
+		}
+	}
+
+	/**
+	 * Signal a full page-cache purge after a publicly served post was deleted.
+	 *
+	 * @since 1.0.8.3
+	 *
+	 * @param mixed $post_id Post ID (any type: other plugins fire this hook too).
+	 * @return void
+	 */
+	public function on_deleted_post( $post_id ): void {
+		if ( ! is_numeric( $post_id ) ) {
+			return;
+		}
+
+		$key = get_current_blog_id() . ':' . (int) $post_id;
+
+		if ( isset( $this->deleting_public[ $key ] ) ) {
+			unset( $this->deleting_public[ $key ] );
+			$this->signal_visibility_loss();
+		}
+	}
+
+	/**
+	 * Can an anonymous visitor read this post: a public status (core's, inherit resolved), no password, and a viewable
+	 * type or a synced pattern (core renders one only while published without a password, blocks/block.php:42)?
+	 *
+	 * @param \WP_Post $post Post.
+	 * @return bool
+	 */
+	private function publicly_served( \WP_Post $post ): bool {
+		$type = (string) $post->post_type;
+
+		// empty(): core's post_password_required() treats "0" as no password.
+		return empty( $post->post_password )
+			&& ( 'wp_block' === $type || is_post_type_viewable( $type ) )
+			&& $this->status_is_public( (string) get_post_status( $post ) );
+	}
+
+	/**
+	 * Every cached page may hold the post (archives, feeds, aliases): no exact URL list can be proven complete.
+	 *
+	 * The first loss signals at once, later ones at most every LOSS_SIGNAL_SECONDS and once after the last: only a signal
+	 * after a loss drops the pages visitors had cached again before it.
+	 *
+	 * @return void
+	 */
+	private function signal_visibility_loss(): void {
+		$this->loss_owed[ get_current_blog_id() ] = true;
+		$this->signal_owed( false );
+
+		if ( [] === $this->loss_owed || $this->loss_end_hooked ) {
+			return;
+		}
+
+		$this->loss_end_hooked = true;
+
+		// Before a page cache sends its purge headers (LiteSpeed: shutdown 0); again for losses in later shutdown callbacks. Both
+		// also run after core's fatal error page, which does not exit.
+		add_action( 'shutdown', [ $this, 'signal_losses_at_end' ], PHP_INT_MIN, 0 );
+		register_shutdown_function( [ $this, 'signal_losses_at_end' ] );
+
+		// A run that goes on after its last loss: its next write or background action sends what is due.
+		foreach ( [ 'save_post', 'deleted_post', 'added_post_meta', 'updated_post_meta', 'set_object_terms', 'updated_option', 'action_scheduler_after_execute' ] as $hook ) {
+			add_action( $hook, [ $this, 'signal_due_losses' ], PHP_INT_MAX, 0 );
+		}
+	}
+
+	/**
+	 * Send the owed signals whose LOSS_SIGNAL_SECONDS are over.
+	 *
+	 * @internal Public only for its hooks.
+	 * @since 1.0.8.3
+	 * @return void
+	 */
+	public function signal_due_losses(): void {
+		$this->signal_owed( false );
+	}
+
+	/**
+	 * Send every owed signal: the request ends. A loss after this counts as a first one.
+	 *
+	 * @internal Public only for its hooks.
+	 * @since 1.0.8.3
+	 * @return void
+	 */
+	public function signal_losses_at_end(): void {
+		$this->loss_end_hooked = false;
+		$this->signal_owed( true );
+		$this->loss_signalled = [];
+	}
+
+	/**
+	 * signal_losses_at_end() of the shared invalidator, before an update replaces our own files (Util\OwnFilesReplaced).
+	 *
+	 * @internal
+	 * @since 1.0.8.3
+	 * @return void
+	 */
+	public static function flush_owed_signals(): void {
+		$plugin      = \PerfLocale\Plugin::get_instance();
+		$invalidator = $plugin->has( 'cache_invalidator' ) ? $plugin->get( 'cache_invalidator' ) : null;
+
+		if ( $invalidator instanceof self ) {
+			$invalidator->signal_losses_at_end();
+		}
+	}
+
+	/**
+	 * Fire the owed signals, each in its own blog.
+	 *
+	 * @param bool $all Also those whose LOSS_SIGNAL_SECONDS are not over.
+	 * @return void
+	 */
+	private function signal_owed( bool $all ): void {
+		foreach ( array_keys( $this->loss_owed ) as $blog ) {
+			$now = time();
+			$age = $now - ( $this->loss_signalled[ $blog ] ?? 0 );
+
+			// A negative age is a clock set back: signal.
+			if ( ! $all && $age >= 0 && $age < self::LOSS_SIGNAL_SECONDS ) {
+				continue;
+			}
+
+			// Before the action: a listener that writes must not come back here for the same loss.
+			unset( $this->loss_owed[ $blog ] );
+			$this->loss_signalled[ $blog ] = $now;
+
+			$switched = get_current_blog_id() !== $blog;
+
+			if ( $switched ) {
+				switch_to_blog( $blog );
+			}
+
+			try {
+				/** This action is documented in src/Cache/CacheManager.php */
+				do_action( 'perflocale/cache/flush_all' );
+			} finally {
+				if ( $switched ) {
+					restore_current_blog();
+				}
+			}
+		}
 	}
 
 	/**

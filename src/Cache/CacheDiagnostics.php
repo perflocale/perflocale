@@ -27,11 +27,11 @@ final class CacheDiagnostics {
 	 */
 	public const REFUSED_MAP_KEY = 'string_map_refused';
 
-	/** The `perflocale_strings` key prefix of a language map's measured size; the language id follows. */
-	public const STRING_MAP_BYTES_PREFIX = 'string_map_bytes_';
+	/** The `perflocale_strings` key prefix of a language map's stored size (MapBuilder::store_size()). */
+	public const STRING_MAP_BYTES_PREFIX = \PerfLocale\Strings\StringTranslation::MAP_SIZE_KEY_PREFIX;
 
 	/** The key prefix of a language's string map in `perflocale_strings`. */
-	private const STRING_MAP_PREFIX = 'all_str2_translations_';
+	private const STRING_MAP_PREFIX = 'all_str3_translations_';
 
 	/**
 	 * The object cache refused an L2 write (CacheManager::set()): log it once per request, flag a string map.
@@ -211,7 +211,7 @@ final class CacheDiagnostics {
 	}
 
 	/**
-	 * Drop the measured sizes (StringsPage) of these languages' maps; every write path that deletes a map calls it.
+	 * Drop the stored sizes of these languages' maps; every write path that deletes a map calls it.
 	 * Only an external object cache keeps them.
 	 *
 	 * @param CacheManager $cache        Cache.

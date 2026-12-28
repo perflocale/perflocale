@@ -75,12 +75,13 @@ final class TranslationFileGenerator {
 	public const RUN_STALE_AFTER = 300;
 
 	/**
-	 * Combined bundle format version the loader requires: bump it on any change to TranslationFileLoader::map_key() or
-	 * the bundle's shape, or an older bundle is served with keys that never match.
+	 * Version the loader requires of every generated file: bump it on any change to TranslationFileLoader::map_key(), a
+	 * file's shape or what served_unsafe() and quotes() let through (the string map's cache key then too). Older files are
+	 * not served.
 	 *
 	 * @var int
 	 */
-	public const COMBINED_VERSION = 2;
+	public const COMBINED_VERSION = 3;
 
 	/**
 	 * Filename prefix of the combined bundle; shared so the loader builds the name from its own suffix without another
@@ -621,6 +622,7 @@ final class TranslationFileGenerator {
 	 */
 	private function compute_l10n_content( array $messages ): string {
 		$data = [
+			'v'        => self::COMBINED_VERSION,
 			'messages' => $messages,
 		];
 
@@ -1012,16 +1014,20 @@ final class TranslationFileGenerator {
 				$original = Scalar::str( Scalar::prop( $row, 'original' ) );
 
 				// Writer unknown, so written as the least trusted writer stores it (L-10896).
-				if ( ! str_contains( $original, '"' ) ) {
-					$value = UntrustedTranslation::quotes( $value );
-					$forms = array_map( static fn( string $form ): string => UntrustedTranslation::quotes( $form ), $forms );
+				$value = UntrustedTranslation::quotes( $value, $original, $language_id );
+
+				// Nothing left to print: as untranslated.
+				if ( '' === $value ) {
+					continue;
 				}
+
+				$forms = array_map( static fn( string $form ): string => UntrustedTranslation::quotes( $form, $original, $language_id ), $forms );
 
 				// A row the caller's sprintf() would throw on is not written: the page prints the source (L-8970).
 				if ( str_contains( $value . implode( '', $forms ), '%' ) ) {
 					require_once __DIR__ . '/Placeholders.php';
 
-					if ( Placeholders::unsafe( $original, array_merge( [ $value ], $forms ) ) ) {
+					if ( Placeholders::served_unsafe( $domain, Scalar::str( Scalar::prop( $row, 'context' ) ), $original, array_merge( [ $value ], $forms ) ) ) {
 						continue;
 					}
 				}

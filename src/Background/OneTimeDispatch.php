@@ -38,6 +38,7 @@ final class OneTimeDispatch {
 	 * State option of each one-time job type, written out so that ending a job of another type loads neither class.
 	 */
 	private const OPTIONS = [
+		'aioseo_text_backfill'   => 'perflocale_aioseo_text_backfill',
 		'template_refs_backfill' => 'perflocale_template_refs_backfill',
 		'sqlite_group_repair'    => 'perflocale_sqlite_string_groups_repair_job',
 	];

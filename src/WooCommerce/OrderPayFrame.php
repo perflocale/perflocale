@@ -62,7 +62,7 @@ final class OrderPayFrame {
 	private static array $page_orders = [];
 
 	/**
-	 * Order ids PayPal's IPN `custom` names (id and key, as get_paypal_order() reads them).
+	 * Order ids PayPal's IPN `custom` or webhook `custom_id` names (id and key, as get_paypal_order() reads them).
 	 *
 	 * @var array<int, int>
 	 */
@@ -74,6 +74,7 @@ final class OrderPayFrame {
 	 * @return void
 	 */
 	public static function open_post(): void {
+		OrderPayRoutes::fix_paypal_address();
 		self::open( 'post', true, null, true );
 	}
 
@@ -470,6 +471,60 @@ final class OrderPayFrame {
 	}
 
 	/**
+	 * PayPal webhook, `rest_dispatch_request`: WooCommerce sends it to the page's language and compares amounts at the request's
+	 * decimals. The order's own until the request ends; its cached copy goes first, another request may have rounded it.
+	 *
+	 * @param mixed $result  Another callback's answer, or null.
+	 * @param mixed $request WP_REST_Request of this dispatch.
+	 * @param mixed $route   Matched route.
+	 * @param mixed $handler Route handler.
+	 * @return mixed The answer, or a 503 when a stale copy may be read: PayPal sends the webhook again.
+	 */
+	public static function arm_webhook( mixed $result, mixed $request = null, mixed $route = '', mixed $handler = [] ): mixed {
+		$cb = is_array( $handler ) ? ( $handler['callback'] ?? null ) : null;
+
+		// The filter stays for the request: other dispatches in it pass through.
+		if ( null !== $result || ! $request instanceof \WP_REST_Request || ! is_array( $cb ) || ! is_object( $cb[0] ?? null ) || ! is_a( $cb[0], 'WC_REST_Paypal_Webhooks_Controller' ) ) {
+			return $result;
+		}
+
+		$event = $request->get_param( 'resource' );
+		$event = is_array( $event ) ? $event : [];
+		$units = is_array( $event['purchase_units'] ?? null ) ? $event['purchase_units'] : [];
+		$unit  = is_array( $units[0] ?? null ) ? $units[0] : [];
+
+		// Approval names the order in the unit, authorization and capture in the resource.
+		self::$ipn_ids = self::ipn_order_ids( [ 'custom' => $unit['custom_id'] ?? $event['custom_id'] ?? '' ] );
+
+		if ( ! self::uncache_ipn() ) {
+			return new \WP_Error( 'perflocale_order_busy', self::refusal(), [ 'status' => 503 ] );
+		}
+
+		$count = count( MultiCurrency::$pay_frames );
+		self::open( 'webhook', true, $request, false );
+
+		// The callback answered at the order currency's decimals; an unknown order stays at the store's.
+		if ( count( MultiCurrency::$pay_frames ) > $count ) {
+			MultiCurrency::$pay_frames[ $count ]['code'] = self::webhook_currency();
+			self::uncache_ipn();
+		}
+
+		return $result;
+	}
+
+	/**
+	 * Currency of the order the webhook names; null without one order for its id and key.
+	 *
+	 * @return string|null
+	 */
+	private static function webhook_currency(): ?string {
+		$order = 1 === count( self::$ipn_ids ) && function_exists( 'wc_get_order' ) ? self::wc_object( wc_get_order( self::$ipn_ids[0] ), 'WC_Order' ) : null;
+		$code  = null !== $order && method_exists( $order, 'get_currency' ) ? $order->get_currency( 'edit' ) : null;
+
+		return is_string( $code ) && 1 === preg_match( '/^[A-Z]{3}$/', $code ) ? $code : null;
+	}
+
+	/**
 	 * REST close, `rest_request_after_callbacks`: only this request's bracket.
 	 *
 	 * @param mixed $response Response, passed through.
@@ -846,6 +901,57 @@ final class OrderPayFrame {
 				return;
 			}
 		}
+	}
+
+	/**
+	 * Run a callback with an order's own currency and decimals (its coupon limits, OrderCouponApply).
+	 *
+	 * @since 1.0.8.3
+	 * @param object   $order WC_Order.
+	 * @param callable $run   Callback.
+	 * @return void
+	 */
+	public static function in_order( object $order, callable $run ): void {
+		$at = self::enter( $order );
+
+		try {
+			$run();
+		} finally {
+			if ( null !== $at ) {
+				self::leave( $at );
+			}
+		}
+	}
+
+	/**
+	 * Take on an order's own currency and decimals until leave().
+	 *
+	 * @since 1.0.8.3
+	 * @param object $order WC_Order.
+	 * @return int|null Place in the stack; null when nothing was pushed (no usable currency, or at the cap).
+	 */
+	public static function enter( object $order ): ?int {
+		$code = method_exists( $order, 'get_currency' ) ? $order->get_currency( 'edit' ) : null;
+		$at   = count( MultiCurrency::$pay_frames );
+
+		if ( ! is_string( $code ) || 1 !== preg_match( '/^[A-Z]{3}$/', $code ) || $at >= self::CAP ) {
+			return null;
+		}
+
+		MultiCurrency::$pay_frames[] = self::entry( 'calc', false, null, false, $code, $order );
+
+		return $at;
+	}
+
+	/**
+	 * Drop what enter() pushed, and anything above it.
+	 *
+	 * @since 1.0.8.3
+	 * @param int $at Place in the stack.
+	 * @return void
+	 */
+	public static function leave( int $at ): void {
+		self::truncate( $at );
 	}
 
 	/**

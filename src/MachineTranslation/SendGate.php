@@ -123,13 +123,19 @@ final class SendGate {
 	 * @param string        $provider_id Provider about to be called ('' unknown).
 	 * @param \WP_Post|null $row         The innermost post's row just read (its text is sent); null: read now.
 	 * @return void
-	 * @throws \RuntimeException When withheld (code TranslationService::WITHHELD).
+	 * @throws \RuntimeException When withheld (code TranslationService::WITHHELD); NotSentException::UNREAD when a read did not run.
 	 */
 	public static function ask( string $provider_id = '', ?\WP_Post $row = null ): void {
-		[ $code, $why ] = self::verdict( $provider_id, $row );
+		$verdict        = self::verdict( $provider_id, $row );
+		[ $code, $why ] = $verdict;
 
 		if ( null === $why ) {
 			return;
+		}
+
+		// A check whose read did not run is busy (retried), never withheld.
+		if ( ! empty( $verdict[2] ) ) {
+			throw new NotSentException( esc_html( $why ), NotSentException::UNREAD ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Escaped here; the code is an int.
 		}
 
 		$at = array_key_last( self::$scopes );
@@ -175,7 +181,7 @@ final class SendGate {
 	 *
 	 * @param string        $provider_id Provider.
 	 * @param \WP_Post|null $row         Innermost post's row.
-	 * @return array{0: string, 1: ?string}
+	 * @return array{0: string, 1: ?string, 2?: bool} 2: true when the check's read did not run (busy).
 	 */
 	private static function verdict( string $provider_id, ?\WP_Post $row ): array {
 		if ( [] === self::$scopes ) {
@@ -219,7 +225,7 @@ final class SendGate {
 	 * @param array{id: int, origin: SendOrigin, blog: int, raw: bool, why: ?string, told: bool, covered: bool} $scope     Scope.
 	 * @param \WP_Post|null                                                                                     $row       Its post's row just read.
 	 * @param bool                                                                                              $innermost No scope is open inside it.
-	 * @return array{0: string, 1: ?string}
+	 * @return array{0: string, 1: ?string, 2?: bool} 2: true when the check's read did not run (busy).
 	 */
 	private static function scope_verdict( array $scope, ?\WP_Post $row, bool $innermost ): array {
 		$origin = $scope['origin'];
@@ -252,7 +258,12 @@ final class SendGate {
 			return [ '', null ];
 		}
 
-		$post = null !== $row && $row->ID === $origin->post_id ? $row : self::post_row( $origin->post_id );
+		$unread = false;
+		$post   = null !== $row && $row->ID === $origin->post_id ? $row : self::post_row( $origin->post_id, $unread );
+
+		if ( null === $post && $unread ) {
+			return [ 'unread', __( 'The source text could not be read. Try again in a minute.', 'perflocale' ), true ];
+		}
 
 		if ( null === $post ) {
 			/* translators: %d: post id. */
@@ -268,9 +279,13 @@ final class SendGate {
 			return [ 'protected', $policy[2] && ! $origin->quiet ? TranslationService::password_protected_skip_message() : '' ];
 		}
 
-		if ( 'post' === $origin->kind && $scope['raw'] && ! SourceTrust::verdict( $origin->post_id, $post )->with_actor() ) {
-			/* translators: %d: post id. */
-			return [ 'writers', sprintf( __( 'Post %d was not translated: its author or last editor changed or could not be checked. Try again.', 'perflocale' ), $origin->post_id ) ];
+		if ( 'post' === $origin->kind && $scope['raw'] ) {
+			$unread = false;
+
+			if ( ! SourceTrust::verdict( $origin->post_id, $post, $unread )->with_actor() ) {
+				/* translators: %d: post id. */
+				return [ 'writers', sprintf( __( 'Post %d was not translated: its author or last editor changed or could not be checked. Try again.', 'perflocale' ), $origin->post_id ), $unread ];
+			}
 		}
 
 		return [ '', null ];
@@ -509,18 +524,22 @@ final class SendGate {
 	/**
 	 * A post read from its row, past every cache; null when it is gone or the read failed.
 	 *
-	 * @param int $post_id Post.
+	 * @param int  $post_id Post.
+	 * @param bool $unread  Set to true when the read did not run (false: it ran).
 	 * @return \WP_Post|null
 	 */
-	public static function post_row( int $post_id ): ?\WP_Post {
+	public static function post_row( int $post_id, bool &$unread = false ): ?\WP_Post {
 		global $wpdb;
+
+		$unread = false;
 
 		if ( ! $wpdb instanceof \wpdb || $post_id <= 0 ) {
 			return null;
 		}
 
-		$rows = SourceTrust::stored_rows( $wpdb->prepare( 'SELECT * FROM %i WHERE ID = %d', $wpdb->posts, $post_id ) );
-		$row  = $rows[0] ?? null;
+		$rows   = SourceTrust::stored_rows( $wpdb->prepare( 'SELECT * FROM %i WHERE ID = %d', $wpdb->posts, $post_id ) );
+		$unread = null === $rows;
+		$row    = $rows[0] ?? null;
 
 		if ( null === $row ) {
 			return null;

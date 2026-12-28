@@ -323,20 +323,16 @@ final class StockDriftScan {
 
 		self::product_group( $ctx, $products, $anchor, $out );
 
-		// The anchor's variations that hold a stock and a signature, in order.
+		// The anchor's variation per signature, chosen before its stock is asked: an old one never stands in for it.
 		$variations = [];
+		$own        = $children[ $anchor ] ?? [];
+		$own        = [] === array_filter( $own, static fn( int $id ): bool => null !== self::stock( $sync, $id ) ) ? [] : $own;
 
-		foreach ( $children[ $anchor ] ?? [] as $variation ) {
+		foreach ( self::chosen( $anchor, self::by_signature( $sync, $anchor, $own ) ) as $sig => $variation ) {
 			$stock = self::stock( $sync, $variation );
 
-			if ( null === $stock ) {
-				continue;
-			}
-
-			$sig = $sync->variation_signature( $variation, $anchor );
-
-			if ( null !== $sig ) {
-				$variations[] = [ $variation, $stock, $sig ];
+			if ( null !== $stock ) {
+				$variations[] = [ $variation, $stock, (string) $sig ];
 			}
 		}
 
@@ -344,7 +340,7 @@ final class StockDriftScan {
 			return;
 		}
 
-		// Each other product's first variation per signature.
+		// Each other product's variation per signature.
 		$copies    = [];
 		$opted_out = [];
 
@@ -358,15 +354,7 @@ final class StockDriftScan {
 				continue;
 			}
 
-			$copies[ $product ] = [];
-
-			foreach ( $children[ $product ] as $child ) {
-				$sig = $sync->variation_signature( $child, $product );
-
-				if ( null !== $sig && ! isset( $copies[ $product ][ $sig ] ) ) {
-					$copies[ $product ][ $sig ] = $child;
-				}
-			}
+			$copies[ $product ] = self::chosen( $product, self::by_signature( $sync, $product, $children[ $product ] ) );
 		}
 
 		foreach ( $variations as [ $variation, $stock, $sig ] ) {
@@ -403,7 +391,7 @@ final class StockDriftScan {
 			return;
 		}
 
-		// Each other product's first child per signature: hash => child id.
+		// Each other product's child per signature, and the anchor's own: an old one of its variations never stands in.
 		$index     = [];
 		$opted_out = [];
 
@@ -417,22 +405,10 @@ final class StockDriftScan {
 				continue;
 			}
 
-			$index[ $product ] = [];
-
-			foreach ( self::child_chunks( $product ) as $chunk ) {
-				foreach ( $chunk as $child ) {
-					$sig = $sync->variation_signature( $child, $product );
-
-					if ( null !== $sig ) {
-						$key = self::sig_key( $sig );
-
-						if ( ! isset( $index[ $product ][ $key ] ) ) {
-							$index[ $product ][ $key ] = $child;
-						}
-					}
-				}
-			}
+			$index[ $product ] = self::index( $sync, $product );
 		}
+
+		$own = [] === $index ? [] : self::index( $sync, $anchor );
 
 		// A piece's variations and their matched copies are held together until the cache
 		// flush: size it so all of them stay within CHILD_CHUNK, whatever the languages.
@@ -451,7 +427,7 @@ final class StockDriftScan {
 
 				$sig = $sync->variation_signature( $variation, $anchor );
 
-				if ( null === $sig ) {
+				if ( null === $sig || ( $own[ self::sig_key( $sig ) ] ?? 0 ) !== $variation ) {
 					continue;
 				}
 
@@ -484,6 +460,89 @@ final class StockDriftScan {
 				self::variation_group( $ctx, $anchor, $variation, $stock, $matched, $opted_out, $out );
 			}
 		}
+	}
+
+	/**
+	 * A primed product's variations by signature, in order.
+	 *
+	 * @param StockCopyRules $sync     The stock mirror.
+	 * @param int            $product  Product.
+	 * @param list<int>      $children Its variations.
+	 * @return array<array-key, non-empty-list<int>>
+	 */
+	private static function by_signature( StockCopyRules $sync, int $product, array $children ): array {
+		$same = [];
+
+		foreach ( $children as $child ) {
+			$sig = $sync->variation_signature( $child, $product );
+
+			if ( null !== $sig ) {
+				$same[ $sig ][] = $child;
+			}
+		}
+
+		return $same;
+	}
+
+	/**
+	 * Of each signature the variation the stock mirror takes: of several the one that can be bought, else the first.
+	 *
+	 * @param int                                   $product Product.
+	 * @param array<array-key, non-empty-list<int>> $same    Signature or its hash => its variations.
+	 * @return array<array-key, int>
+	 * @throws \RuntimeException When the read fails.
+	 */
+	private static function chosen( int $product, array $same ): array {
+		return array_replace( array_map( static fn( array $ids ): int => $ids[0], $same ), self::of_several( $product, $same ) );
+	}
+
+	/**
+	 * chosen() for a product too large to prime at once: signature hash => variation.
+	 *
+	 * @param StockCopyRules $sync    The stock mirror.
+	 * @param int            $product Product.
+	 * @return array<array-key, int>
+	 * @throws \RuntimeException When a read fails.
+	 */
+	private static function index( StockCopyRules $sync, int $product ): array {
+		$first = [];
+		$same  = [];
+
+		foreach ( self::child_chunks( $product ) as $chunk ) {
+			foreach ( $chunk as $child ) {
+				$sig = $sync->variation_signature( $child, $product );
+
+				if ( null === $sig ) {
+					continue;
+				}
+
+				$key = self::sig_key( $sig );
+
+				if ( isset( $first[ $key ] ) ) {
+					$same[ $key ] ??= [ $first[ $key ] ];
+					$same[ $key ][] = $child;
+				} else {
+					$first[ $key ] = $child;
+				}
+			}
+		}
+
+		return array_replace( $first, self::of_several( $product, $same ) );
+	}
+
+	/**
+	 * Of each signature several variations of a product have, the one that can be bought, where there is one.
+	 *
+	 * @template T of array-key
+	 * @param int                 $product Product.
+	 * @param array<T, list<int>> $same    Signature or its hash => its variations.
+	 * @return array<T, int>
+	 * @throws \RuntimeException When the read fails.
+	 */
+	private static function of_several( int $product, array $same ): array {
+		$same = array_filter( $same, static fn( array $ids ): bool => count( $ids ) > 1 );
+
+		return [] === $same ? [] : array_filter( VariationDouble::of_each( $product, $same ) ?? throw new \RuntimeException( esc_html( 'The scan stopped because a database read failed. Run the command again.' ) ) );
 	}
 
 	/**

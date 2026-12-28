@@ -42,6 +42,19 @@ final class BootstrapAjax {
 	}
 
 	/**
+	 * Whether this request POSTs `$action` with the nonce `$field` in its body. Core registers its POST-only actions
+	 * this way (admin-ajax.php:165-167): any other request finds no handler and gets core's 400.
+	 *
+	 * @param string $action The AJAX action.
+	 * @param string $field  The nonce field the handler reads.
+	 * @return bool
+	 */
+	public static function posts( string $action, string $field ): bool {
+		// phpcs:ignore WordPress.Security.NonceVerification.Missing -- Routing only; the handler verifies the nonce.
+		return isset( $_POST['action'], $_POST[ $field ] ) && $action === $_POST['action'];
+	}
+
+	/**
 	 * Whether this AJAX request may run a job: Action Scheduler's async runner (an anonymous POST that runs the queue)
 	 * or a PerfLocale action. Another plugin's action, heartbeat among them, binds no job worker.
 	 *
@@ -90,36 +103,32 @@ final class BootstrapAjax {
 			);
 		}
 
-		// The import form's chunked upload (Settings > Export & Import). The class loads only
+		// The import form's chunked upload (Settings > Export & Import), POST only. The class loads only
 		// when the action runs.
-		add_action( 'wp_ajax_perflocale_import_upload', [ Admin\ImportUpload::class, 'handle_ajax' ] );
+		if ( self::posts( 'perflocale_import_upload', '_wpnonce' ) ) {
+			add_action( 'wp_ajax_perflocale_import_upload', [ Admin\ImportUpload::class, 'handle_ajax' ] );
+		}
 
 		// The block editor's inline Content ReSync estimate; the class loads only when it runs.
 		add_action( 'wp_ajax_perflocale_resync_estimate', [ Resync\EditorEstimate::class, 'handle' ] );
 
-		add_action(
-			'wp_ajax_perflocale_save_hidden_columns',
-			[ BootstrapAdmin::class, 'save_hidden_columns' ]
-		);
+		if ( self::posts( 'perflocale_save_hidden_columns', '_wpnonce' ) ) {
+			add_action( 'wp_ajax_perflocale_save_hidden_columns', [ BootstrapAdmin::class, 'save_hidden_columns' ] );
+		}
 
-		// Generic hidden-columns saver; `meta_key` is allow-listed so no arbitrary user meta
+		// Generic hidden-columns saver, POST only; `meta_key` is allow-listed so no arbitrary user meta
 		// key can be written.
-		add_action(
-			'wp_ajax_perflocale_save_hidden_columns_generic',
-			[ BootstrapAdmin::class, 'save_hidden_columns_generic' ]
-		);
+		if ( self::posts( 'perflocale_save_hidden_columns_generic', '_wpnonce' ) ) {
+			add_action(
+				'wp_ajax_perflocale_save_hidden_columns_generic',
+				[ BootstrapAdmin::class, 'save_hidden_columns_generic' ]
+			);
+		}
 
-		// Exchange rate sync AJAX: registered here so it works even when the WooCommerce add-on
-		// does not boot; the handler checks WooCommerce itself.
-		add_action(
-			'wp_ajax_perflocale_sync_exchange_rates',
-			static function (): void {
-				$p        = Plugin::get_instance();
-				$settings = $p->get( 'settings' );
-				$sync     = new WooCommerce\ExchangeRateSync( $settings );
-				$sync->ajax_sync();
-			}
-		);
+		// wp-admin "Apply coupon" on an order: its spend limits wait for the order's rate. Before WooCommerce's handler (10).
+		add_action( 'wp_ajax_woocommerce_add_coupon_discount', [ WooCommerce\OrderCouponApply::class, 'arm' ], 0, 0 );
+		// wp-admin "Add item(s)" on an order: the product is priced at the order's rate.
+		add_action( 'wp_ajax_woocommerce_add_order_item', [ WooCommerce\OrderLineRate::class, 'arm_ajax' ], 0, 0 );
 
 		// URL bases compile triggers where they are in use (LifecycleHooks::in_use(), inline so no class loads), not the heartbeat.
 		$all = wp_load_alloptions();
@@ -132,11 +141,23 @@ final class BootstrapAjax {
 			add_action( 'update_option_woocommerce_shop_page_id', [ Router\UrlBases\LifecycleHooks::class, 'on_shop_option' ] );
 		}
 
-		// Bulk tools on Settings > Translation; BulkTools loads only when one runs.
-		add_action( 'wp_ajax_perflocale_create_wc_pages', [ Admin\BulkTools::class, 'ajax_create_wc_page_translations' ] );
-		add_action( 'wp_ajax_perflocale_create_taxonomy_translations', [ Admin\BulkTools::class, 'ajax_create_taxonomy_translations' ] );
-		add_action( 'wp_ajax_perflocale_assign_post_languages', [ Admin\BulkTools::class, 'ajax_assign_post_languages' ] );
-		add_action( 'wp_ajax_perflocale_generate_missing_translations', [ Admin\BulkTools::class, 'ajax_generate_missing_translations' ] );
+		// Bulk tools on Settings > Translation, POST only; BulkTools loads only when one runs. Literal hook names: the
+		// entry-point inventory reads them.
+		if ( self::posts( 'perflocale_create_wc_pages', '_nonce' ) ) {
+			add_action( 'wp_ajax_perflocale_create_wc_pages', [ Admin\BulkTools::class, 'ajax_create_wc_page_translations' ] );
+		}
+
+		if ( self::posts( 'perflocale_create_taxonomy_translations', '_nonce' ) ) {
+			add_action( 'wp_ajax_perflocale_create_taxonomy_translations', [ Admin\BulkTools::class, 'ajax_create_taxonomy_translations' ] );
+		}
+
+		if ( self::posts( 'perflocale_assign_post_languages', '_nonce' ) ) {
+			add_action( 'wp_ajax_perflocale_assign_post_languages', [ Admin\BulkTools::class, 'ajax_assign_post_languages' ] );
+		}
+
+		if ( self::posts( 'perflocale_generate_missing_translations', '_nonce' ) ) {
+			add_action( 'wp_ajax_perflocale_generate_missing_translations', [ Admin\BulkTools::class, 'ajax_generate_missing_translations' ] );
+		}
 	}
 
 	/**

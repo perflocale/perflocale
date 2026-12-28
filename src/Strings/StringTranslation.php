@@ -93,6 +93,12 @@ final class StringTranslation {
 	/** Reserved key: serialized map size in bytes; the build writes none (it never serializes the map). */
 	public const MAP_BYTES_KEY = "\0pfl_map_bytes";
 
+	/** Lifetime of a cached language map and of its stored size (MapBuilder::store_size()): 6 h, as a literal. */
+	public const MAP_TTL = 21600;
+
+	/** The `perflocale_strings` key prefix of a language map's stored size; the language id follows. */
+	public const MAP_SIZE_KEY_PREFIX = 'string_map_bytes_';
+
 	/** Map size above which the Strings page suggests files mode; below Memcached's 1 MB item limit. */
 	public const MAP_NOTICE_BYTES = 524288;
 
@@ -296,12 +302,7 @@ final class StringTranslation {
 		$this->loaded = true;
 
 		// Every translation of the language, hash => text, read on a miss (Strings\MapBuilder, loaded only then).
-		$preloaded = $this->cache->get(
-			"all_str2_translations_{$language_id}",
-			static fn (): array => MapBuilder::build( $language_id, false ),
-			6 * HOUR_IN_SECONDS,
-			'perflocale_strings'
-		);
+		$preloaded = $this->cached_map( $language_id, false );
 
 		// An object cache can return a non-array (truncated payload, failed unserialize): assigning it to the
 		// typed property would fatal every request, so it counts as "no translations".
@@ -346,12 +347,7 @@ final class StringTranslation {
 
 			$fallback_id = (int) $fallback_lang->id;
 
-			$fallback_translations = $this->cache->get(
-				"all_str2_translations_{$fallback_id}",
-				static fn (): array => MapBuilder::build( $fallback_id, true ),
-				6 * HOUR_IN_SECONDS,
-				'perflocale_strings'
-			);
+			$fallback_translations = $this->cached_map( $fallback_id, true );
 
 			// Same non-array guard as the primary map: splicing and `+=` fatal on a non-array.
 			if ( is_array( $fallback_translations ) && $fallback_translations !== [] ) {
@@ -390,6 +386,24 @@ final class StringTranslation {
 				}
 			}
 		}
+	}
+
+	/**
+	 * A language's cached map, built on a miss (Strings\MapBuilder, loaded only then), which also stores its size.
+	 *
+	 * @param int  $language_id Language id.
+	 * @param bool $fallback    Whether it is read as a fallback language (MapBuilder::build()).
+	 * @return mixed The map; null after a failed build (nothing stored); an object cache may return a non-array.
+	 */
+	private function cached_map( int $language_id, bool $fallback ): mixed {
+		$cache = $this->cache;
+
+		return $cache->get(
+			"all_str3_translations_{$language_id}",
+			static fn (): array|string => MapBuilder::build( $language_id, $fallback, $cache ) ?? CacheManager::SKIP_STORE,
+			self::MAP_TTL,
+			'perflocale_strings'
+		);
 	}
 
 	/**
@@ -599,7 +613,7 @@ final class StringTranslation {
 				return (string) ( $translation ?? '' );
 			}
 			$form_context = $base_ctx !== '' ? $base_ctx : 'singular';
-			return $this->get_translation( $original, (string) $domain, $form_context ) ?? (string) $translation;
+			return PluralRules::counted( $this->get_translation( $original, (string) $domain, $form_context ), $original ) ?? (string) $translation;
 		}
 
 		$original = $plural;

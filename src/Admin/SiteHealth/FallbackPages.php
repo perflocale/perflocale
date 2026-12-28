@@ -272,7 +272,7 @@ final class FallbackPages {
 
 		$repo   = new LanguageRepository( Plugin::get_instance()->cache() );
 		$active = array_map( static fn ( $l ): int => isset( $l->id ) && is_numeric( $l->id ) ? (int) $l->id : 0, $repo->get_active() );
-		$types  = array_values( array_filter( $settings->get_translatable_post_types(), 'is_string' ) );
+		$types  = self::types( $settings );
 
 		if ( $types === [] || ! in_array( $language_id, $active, true ) ) {
 			return null;
@@ -282,6 +282,21 @@ final class FallbackPages {
 		$default_id = $default !== null && isset( $default->id ) && is_numeric( $default->id ) ? (int) $default->id : 0;
 
 		return self::items_sql( $language_id, $default_id, $types, self::wc_page_ids() );
+	}
+
+	/**
+	 * Post types that count: a variation is translated with its product and never has a link of its own.
+	 *
+	 * @param Settings $settings Settings.
+	 * @return list<string>
+	 */
+	private static function types( Settings $settings ): array {
+		return array_values(
+			array_filter(
+				$settings->get_translatable_post_types(),
+				static fn( mixed $type ): bool => '' !== \PerfLocale\Util\Scalar::str( $type ) && ! \PerfLocale\BootstrapWrites::inherits_parent_language( \PerfLocale\Util\Scalar::str( $type ) )
+			)
+		);
 	}
 
 	/**
@@ -318,7 +333,7 @@ final class FallbackPages {
 		}
 
 		$languages = ( new LanguageRepository( Plugin::get_instance()->cache() ) )->get_active();
-		$types     = array_values( array_filter( $settings->get_translatable_post_types(), 'is_string' ) );
+		$types     = self::types( $settings );
 		$taxes     = array_values( array_filter( $settings->get_translatable_taxonomies(), 'is_string' ) );
 		$wc_ids    = self::wc_page_ids();
 		$key       = md5( (string) wp_json_encode( [ $types, $wc_ids, wp_list_pluck( $languages, 'id' ), $taxes ] ) );

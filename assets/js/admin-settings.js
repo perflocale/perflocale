@@ -64,8 +64,8 @@
  * Once a file is chosen, the form's add-on data choices show only the ones
  * the file carries, read from the file's first bytes.
  *
- * Every value it needs is on the form (data-* attributes and the form's own
- * nonce field); nothing is printed into the page as a script.
+ * Every value it needs is on the form (data-* attributes, its upload nonce
+ * included); nothing is printed into the page as a script.
  */
 ( function () {
 	'use strict';
@@ -73,7 +73,7 @@
 	function init( form ) {
 		var input  = form.querySelector( 'input[type="file"][name="perflocale_import_file"]' );
 		var token  = form.querySelector( 'input[name="perflocale_import_upload"]' );
-		var nonce  = form.querySelector( 'input[name="_wpnonce"]' );
+		var nonce  = form.getAttribute( 'data-upload-nonce' ) || '';
 		var status = form.querySelector( '[data-perflocale-import-status]' );
 		var single = parseInt( form.getAttribute( 'data-single-limit' ), 10 ) || 0;
 		var limit  = parseInt( form.getAttribute( 'data-import-limit' ), 10 ) || 0;
@@ -103,7 +103,7 @@
 			var body = new FormData();
 
 			body.append( 'action', 'perflocale_import_upload' );
-			body.append( '_wpnonce', nonce.value );
+			body.append( '_wpnonce', nonce );
 
 			Object.keys( fields ).forEach( function ( key ) {
 				body.append( key, String( fields[ key ] ) );
@@ -490,7 +490,8 @@
 				var form = btn.form;
 				var input;
 
-				if ( ! form || ! window.confirm( btn.getAttribute( 'data-perflocale-confirm' ) || '' ) ) {
+				// The question was asked by admin-actions.js (data-perflocale-confirm); this is the answered click.
+				if ( ! form ) {
 					e.preventDefault();
 					return;
 				}
@@ -562,6 +563,58 @@
 		return String( s ).replace( /&/g, '&amp;' ).replace( /</g, '&lt;' ).replace( />/g, '&gt;' ).replace( /"/g, '&quot;' ).replace( /'/g, '&#39;' );
 	};
 
+	// What the answers of one run say, as core's privacy tools collect it: each note once, by its key, in its last wording
+	// (the server adds the numbers up from `so_far`), and one table row per type, whose counts are added up here.
+	var collect = function ( columns ) {
+		var notes = {}, rows = [], soFar = {};
+		var noteText = function () {
+			return Object.keys( notes ).map( function ( k ) { return notes[ k ]; } ).join( ' ' );
+		};
+		return {
+			add: function ( answer, details ) {
+				Object.keys( answer.notes || {} ).forEach( function ( k ) { notes[ k ] = answer.notes[ k ]; } );
+				soFar = answer.so_far || soFar;
+				( details || [] ).forEach( function ( row, i ) {
+					var last = rows[ rows.length - 1 ];
+					// A request goes on with the type the one before it stopped in.
+					if ( i === 0 && last && last[ columns[ 0 ].key ] === row[ columns[ 0 ].key ] ) {
+						columns.slice( 1 ).forEach( function ( c ) { last[ c.key ] = Number( last[ c.key ] ) + Number( row[ c.key ] ); } );
+						return;
+					}
+					rows.push( Object.assign( {}, row ) );
+				} );
+			},
+			send: function ( data ) {
+				Object.keys( soFar ).forEach( function ( k ) { data.append( 'so_far[' + k + ']', soFar[ k ] ); } );
+			},
+			line: function ( answer, otherwise ) {
+				return [ answer.summary || answer.message || otherwise, noteText() ].filter( Boolean ).join( ' ' );
+			},
+			table: function () {
+				if ( ! rows.length ) {
+					return '';
+				}
+				var html = '<table class="widefat striped" style="max-width:420px;margin-top:6px;"><thead><tr>';
+				columns.forEach( function ( c, i ) {
+					html += '<th style="padding:6px 8px;' + ( i ? 'text-align:center;' : '' ) + '">' + esc( c.label ) + '</th>';
+				} );
+				html += '</tr></thead><tbody>';
+				rows.forEach( function ( row ) {
+					html += '<tr>';
+					columns.forEach( function ( c ) { html += '<td style="padding:4px 8px;' + ( c.style || '' ) + '">' + esc( row[ c.key ] ) + '</td>'; } );
+					html += '</tr>';
+				} );
+				return html + '</tbody></table>';
+			},
+			// The run stopped: why, and what it did until then.
+			stopped: function ( why ) {
+				var text = noteText();
+				return ( why ? '<p style="color:#d63638;margin:0;">' + esc( why ) + '</p>' : '' ) + ( text ? '<p style="margin:6px 0 0;">' + esc( text ) + '</p>' : '' ) + this.table();
+			}
+		};
+	};
+	var MADE = 'text-align:center;color:#00a32a;font-weight:500;';
+
 	// Create Taxonomy Translations.
 	( function () {
 		var btn = document.getElementById( 'perflocale-create-tax-translations' );
@@ -570,6 +623,7 @@
 		}
 		btn.addEventListener( 'click', function () {
 			var st = {};
+			var said = collect( [ { key: 'taxonomy', label: d.i18nTaxonomy }, { key: 'created', label: d.i18nCreated, style: MADE }, { key: 'skipped', label: d.i18nExisted, style: 'text-align:center;color:#6b7280;' } ] );
 			var progress = document.getElementById( 'perflocale-tax-progress' );
 			var bar = document.getElementById( 'perflocale-tax-bar' );
 			var status = document.getElementById( 'perflocale-tax-status' );
@@ -594,6 +648,7 @@
 				data.append( '_nonce', d.taxNonce );
 				data.append( 'tax_index', cursorTax );
 				data.append( 'term_offset', cursorOffset );
+				said.send( data );
 				perflocaleBulkFetch( data, st )
 					.then( function ( resp ) {
 						clearInterval( pInterval );
@@ -603,12 +658,13 @@
 						if ( ! resp.success ) {
 							if ( bar ) bar.style.background = '#d63638';
 							if ( status ) status.textContent = d.i18nFailed;
-							if ( result ) result.innerHTML = '<p style="color:#d63638;margin:0;">' + esc( resp.data && resp.data.message ? resp.data.message : d.i18nFailedDot ) + '</p>';
+							if ( result ) result.innerHTML = said.stopped( resp.data && resp.data.message ? resp.data.message : d.i18nFailedDot );
 							return;
 						}
+						said.add( resp.data, resp.data.taxonomy_details );
 						if ( resp.data && resp.data.more ) {
 							cursorTax = resp.data.tax_index; cursorOffset = resp.data.term_offset;
-							if ( status ) status.textContent = resp.data.message || d.i18nCreating;
+							if ( status ) status.textContent = said.line( resp.data, d.i18nCreating );
 							pct = 0;
 							pInterval = setInterval( function () {
 								pct = Math.min( pct + Math.random() * 10, 90 );
@@ -619,26 +675,14 @@
 							return;
 						}
 						if ( bar ) bar.style.background = '#00a32a';
-						if ( status ) status.textContent = resp.data.message || d.i18nDone;
-						var details = resp.data.taxonomy_details;
-						if ( details && details.length ) {
-							var html = '<table class="widefat striped" style="max-width:420px;margin-top:6px;">';
-							html += '<thead><tr><th style="padding:6px 8px;">' + esc( d.i18nTaxonomy ) + '</th>';
-							html += '<th style="padding:6px 8px;text-align:center;">' + esc( d.i18nCreated ) + '</th>';
-							html += '<th style="padding:6px 8px;text-align:center;">' + esc( d.i18nExisted ) + '</th></tr></thead><tbody>';
-							details.forEach( function ( row ) {
-								html += '<tr><td style="padding:4px 8px;">' + esc( row.taxonomy ) + '</td>';
-								html += '<td style="padding:4px 8px;text-align:center;color:#00a32a;font-weight:500;">' + esc( row.created ) + '</td>';
-								html += '<td style="padding:4px 8px;text-align:center;color:#6b7280;">' + esc( row.skipped ) + '</td></tr>';
-							} );
-							html += '</tbody></table>';
-							if ( result ) result.innerHTML = html;
-						}
+						if ( status ) status.textContent = said.line( resp.data, d.i18nDone );
+						if ( result ) result.innerHTML = said.table();
 					} )
 					.catch( function () {
 						clearInterval( pInterval );
 						if ( bar ) { bar.style.width = '100%'; bar.style.background = '#d63638'; }
 						if ( status ) status.textContent = d.i18nNetworkError;
+						if ( result ) result.innerHTML = said.stopped( '' );
 						if ( percent ) percent.textContent = '';
 						btn.disabled = false;
 					} );
@@ -658,6 +702,7 @@
 			var st = {};
 			// Resume point the server hands back (type index, last post ID).
 			var cursor = { type_index: 0, after_id: 0 };
+			var said = collect( [ { key: 'post_type', label: d.i18nPostType }, { key: 'assigned', label: d.i18nAssigned, style: MADE } ] );
 			var progress = document.getElementById( 'perflocale-postlang-progress' );
 			var bar = document.getElementById( 'perflocale-postlang-bar' );
 			var status = document.getElementById( 'perflocale-postlang-status' );
@@ -681,6 +726,7 @@
 				data.append( '_nonce', d.postLangNonce );
 				data.append( 'type_index', cursor.type_index );
 				data.append( 'after_id', cursor.after_id );
+				said.send( data );
 				perflocaleBulkFetch( data, st )
 					.then( function ( resp ) {
 						clearInterval( pInterval );
@@ -690,13 +736,14 @@
 						if ( ! resp.success ) {
 							if ( bar ) bar.style.background = '#d63638';
 							if ( status ) status.textContent = d.i18nFailed;
-							if ( result ) result.innerHTML = '<p style="color:#d63638;margin:0;">' + esc( resp.data && resp.data.message ? resp.data.message : d.i18nFailedDot ) + '</p>';
+							if ( result ) result.innerHTML = said.stopped( resp.data && resp.data.message ? resp.data.message : d.i18nFailedDot );
 							return;
 						}
+						said.add( resp.data, resp.data.post_type_details );
 						if ( resp.data && resp.data.remaining > 0 ) {
 							cursor.type_index = resp.data.type_index || 0;
 							cursor.after_id = resp.data.after_id || 0;
-							if ( status ) status.textContent = resp.data.message || d.i18nAssigning;
+							if ( status ) status.textContent = said.line( resp.data, d.i18nAssigning );
 							pct = 0;
 							pInterval = setInterval( function () {
 								pct = Math.min( pct + Math.random() * 10, 90 );
@@ -707,24 +754,14 @@
 							return;
 						}
 						if ( bar ) bar.style.background = '#00a32a';
-						if ( status ) status.textContent = resp.data.message || d.i18nDone;
-						var details = resp.data.post_type_details;
-						if ( details && details.length ) {
-							var html = '<table class="widefat striped" style="max-width:420px;margin-top:6px;">';
-							html += '<thead><tr><th style="padding:6px 8px;">' + esc( d.i18nPostType ) + '</th>';
-							html += '<th style="padding:6px 8px;text-align:center;">' + esc( d.i18nAssigned ) + '</th></tr></thead><tbody>';
-							details.forEach( function ( row ) {
-								html += '<tr><td style="padding:4px 8px;">' + esc( row.post_type ) + '</td>';
-								html += '<td style="padding:4px 8px;text-align:center;color:#00a32a;font-weight:500;">' + esc( row.assigned ) + '</td></tr>';
-							} );
-							html += '</tbody></table>';
-							if ( result ) result.innerHTML = html;
-						}
+						if ( status ) status.textContent = said.line( resp.data, d.i18nDone );
+						if ( result ) result.innerHTML = said.table();
 					} )
 					.catch( function () {
 						clearInterval( pInterval );
 						if ( bar ) { bar.style.width = '100%'; bar.style.background = '#d63638'; }
 						if ( status ) status.textContent = d.i18nNetworkError;
+						if ( result ) result.innerHTML = said.stopped( '' );
 						if ( percent ) percent.textContent = '';
 						btn.disabled = false;
 					} );
@@ -746,11 +783,13 @@
 		var result = document.getElementById( 'perflocale-gentr-result' );
 		btn.addEventListener( 'click', function () {
 			var cursorType = 0, cursorOffset = 0, pInterval = null, pct = 0, st = {};
+			var said = collect( [ { key: 'post_type', label: d.i18nPostType }, { key: 'created', label: d.i18nCreated, style: MADE } ] );
 			var post = function ( extra ) {
 				var data = new FormData();
 				data.append( 'action', 'perflocale_generate_missing_translations' );
 				data.append( '_nonce', d.genTrNonce );
 				Object.keys( extra ).forEach( function ( k ) { data.append( k, extra[ k ] ); } );
+				said.send( data );
 				return perflocaleBulkFetch( data, st );
 			};
 			// Count first. This creates posts; the operator sees the scale and
@@ -761,24 +800,27 @@
 				btn.disabled = false;
 				if ( ! resp.success ) { if ( result ) result.innerHTML = '<p style="color:#d63638;margin:0;">' + esc( ( resp.data && resp.data.message ) || d.i18nFailedDot ) + '</p>'; return; }
 				if ( ! resp.data.max ) { if ( result ) result.innerHTML = '<p style="margin:0;">' + esc( resp.data.message ) + '</p>'; return; }
-				if ( ! window.confirm( resp.data.message ) ) { return; }
-				btn.disabled = true;
-				if ( wrap ) wrap.style.display = 'block';
-				if ( bar ) { bar.style.width = '0'; bar.style.background = '#2271b1'; }
-				if ( status ) status.textContent = d.i18nCreating;
-				pInterval = setInterval( function () { pct = Math.min( pct + Math.random() * 10, 90 ); if ( bar ) bar.style.width = pct + '%'; if ( percent ) percent.textContent = Math.round( pct ) + '%'; }, 400 );
-				var run = function () {
-					post( { type_index: cursorType, post_offset: cursorOffset } ).then( function ( r2 ) {
-						if ( ! r2.success ) { clearInterval( pInterval ); btn.disabled = false; if ( bar ) bar.style.background = '#d63638'; if ( status ) status.textContent = d.i18nFailed; if ( result ) result.innerHTML = '<p style="color:#d63638;margin:0;">' + esc( ( r2.data && r2.data.message ) || d.i18nFailedDot ) + '</p>'; return; }
-						if ( r2.data.more ) { cursorType = r2.data.type_index; cursorOffset = r2.data.post_offset; if ( status ) status.textContent = r2.data.message; run(); return; }
-						clearInterval( pInterval );
-						if ( bar ) { bar.style.width = '100%'; bar.style.background = '#00a32a'; }
-						if ( percent ) percent.textContent = '100%';
-						btn.disabled = false;
-						if ( status ) status.textContent = r2.data.message || d.i18nDone;
-					} ).catch( function () { clearInterval( pInterval ); btn.disabled = false; if ( bar ) bar.style.background = '#d63638'; if ( status ) status.textContent = d.i18nNetworkError; } );
-				};
-				run();
+				return ( typeof window.perflocaleConfirm === 'function' ? window.perflocaleConfirm( resp.data.message ) : Promise.resolve( false ) ).then( function ( yes ) {
+					if ( ! yes ) { return; }
+					btn.disabled = true;
+					if ( wrap ) wrap.style.display = 'block';
+					if ( bar ) { bar.style.width = '0'; bar.style.background = '#2271b1'; }
+					if ( status ) status.textContent = d.i18nCreating;
+					pInterval = setInterval( function () { pct = Math.min( pct + Math.random() * 10, 90 ); if ( bar ) bar.style.width = pct + '%'; if ( percent ) percent.textContent = Math.round( pct ) + '%'; }, 400 );
+					var run = function () {
+						post( { type_index: cursorType, post_offset: cursorOffset } ).then( function ( r2 ) {
+							if ( ! r2.success ) { clearInterval( pInterval ); btn.disabled = false; if ( bar ) bar.style.background = '#d63638'; if ( status ) status.textContent = d.i18nFailed; if ( result ) result.innerHTML = said.stopped( ( r2.data && r2.data.message ) || d.i18nFailedDot ); return; }
+							said.add( r2.data, r2.data.details );
+							if ( r2.data.more ) { cursorType = r2.data.type_index; cursorOffset = r2.data.post_offset; if ( status ) status.textContent = said.line( r2.data, d.i18nCreating ); run(); return; }
+							clearInterval( pInterval );
+							if ( bar ) { bar.style.width = '100%'; bar.style.background = '#00a32a'; }
+							if ( percent ) percent.textContent = '100%';
+							btn.disabled = false;
+							if ( status ) status.textContent = said.line( r2.data, d.i18nDone );
+						} ).catch( function () { clearInterval( pInterval ); btn.disabled = false; if ( bar ) bar.style.background = '#d63638'; if ( status ) status.textContent = d.i18nNetworkError; if ( result ) result.innerHTML = said.stopped( '' ); } );
+					};
+					run();
+				} );
 			} ).catch( function () { btn.disabled = false; if ( status ) status.textContent = d.i18nNetworkError; } );
 		} );
 	}() );

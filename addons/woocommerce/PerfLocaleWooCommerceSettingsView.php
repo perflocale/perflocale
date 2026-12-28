@@ -18,6 +18,38 @@ if ( ! defined( 'ABSPATH' ) ) {
  */
 final class PerfLocaleWooCommerceSettingsView {
 
+	/** Plugins that set cart prices PerfLocale does not convert right yet: a constant each defines as it loads => its name (not translated). */
+	private const UNCONVERTED = [
+		'REWARDEEM_WOOCOMMERCE_POINTS_REWARDS_VERSION' => 'Points and Rewards for WooCommerce',
+		'WOOSB_VERSION'                                => 'WPC Product Bundles',
+		'YITH_WAPO_VERSION'                            => 'YITH WooCommerce Product Add-ons',
+		'WOONP_VERSION'                                => 'WPC Name Your Price',
+		'PWGC_PLUGIN_FILE'                             => 'PW WooCommerce Gift Cards',
+	];
+
+	/**
+	 * The active plugins of UNCONVERTED.
+	 *
+	 * @return list<string> Names.
+	 */
+	private static function unconverted_plugins(): array {
+		return array_values( array_filter( self::UNCONVERTED, 'defined', ARRAY_FILTER_USE_KEY ) );
+	}
+
+	/**
+	 * Sync Status "via" label: the selected provider's registered name, else a fixed label (the rates filter or an id
+	 * no provider registers, which is imported text). The last-sync record holds no provider id.
+	 *
+	 * @param array<mixed> $providers ExchangeRateSync::get_providers().
+	 * @param string       $selected  wc_exchange_rate_provider.
+	 * @return string
+	 */
+	public static function sync_source_label( array $providers, string $selected ): string {
+		$name = is_array( $providers[ $selected ] ?? null ) ? ( $providers[ $selected ]['name'] ?? null ) : null;
+
+		return is_string( $name ) && '' !== $name ? $name : __( 'another rate source', 'perflocale' );
+	}
+
 	/**
 	 * A rate as the input's value: the shortest text that reads back as the same float (not 14 digits).
 	 *
@@ -25,7 +57,7 @@ final class PerfLocaleWooCommerceSettingsView {
 	 * @return string
 	 */
 	public static function rate_attr( mixed $rate ): string {
-		return is_numeric( $rate ) ? (string) wp_json_encode( (float) $rate ) : '1';
+		return is_numeric( $rate ) ? (string) wp_json_encode( (float) $rate ) : '';
 	}
 
 	/**
@@ -58,6 +90,9 @@ final class PerfLocaleWooCommerceSettingsView {
 		$rate_provider     = (string) $settings->get( 'wc_exchange_rate_provider', '' );
 		$rate_interval     = (string) $settings->get( 'wc_exchange_rate_interval', 'daily' );
 
+		// The store currency the currency table is rendered for: a save under another is refused (PerfLocaleWooCommerceAdmin::form_refusal()).
+		$page_for = \PerfLocale\WooCommerce\MultiCurrency::base_code( get_option( 'woocommerce_currency', '' ) );
+
 		$lang_repo = new \PerfLocale\Database\Repository\LanguageRepository( \PerfLocale\Plugin::get_instance()->get( 'cache' ) );
 		$all_langs = $lang_repo->get_active();
 
@@ -71,7 +106,7 @@ final class PerfLocaleWooCommerceSettingsView {
 		wp_enqueue_script(
 			'perflocale-wc-settings',
 			PERFLOCALE_URL . 'assets/js/wc-settings.js',
-			[],
+			[ \PerfLocale\Admin\Assets::confirm_dialog() ],
 			PERFLOCALE_VERSION,
 			true
 		);
@@ -79,16 +114,13 @@ final class PerfLocaleWooCommerceSettingsView {
 			'perflocale-wc-settings',
 			'perflocaleWcData',
 			[
-				'syncRatesNonce'    => wp_create_nonce( 'perflocale_sync_rates' ),
-				'createPagesNonce'  => wp_create_nonce( 'perflocale_create_wc_pages' ),
-				'i18nRatesUpdated'  => __( 'Rates updated.', 'perflocale' ),
-				'i18nSyncFailed'    => __( 'Sync failed.', 'perflocale' ),
-				'i18nNetworkError'  => __( 'Network error.', 'perflocale' ),
+				'createPagesNonce'  => \PerfLocale\Admin\PostGate::ajax_nonce( 'perflocale_create_wc_pages' ),
 				'i18nCreatingPages' => __( 'Creating pages...', 'perflocale' ),
 				'i18nFailed'        => __( 'Failed', 'perflocale' ),
 				'i18nFailedDot'     => __( 'Failed.', 'perflocale' ),
 				'i18nDone'          => __( 'Done', 'perflocale' ),
 				'i18nNetworkErr'    => __( 'Network error', 'perflocale' ),
+				'i18nUnsaved'       => __( 'You have unsaved changes. Save them first, then press Sync Now.', 'perflocale' ),
 			]
 		);
 
@@ -127,6 +159,24 @@ final class PerfLocaleWooCommerceSettingsView {
 		<tr>
 			<th scope="row"><?php echo esc_html__( 'Inventory Sync', 'perflocale' ); ?></th>
 			<td>
+				<?php
+				// What every box and select of this tab was printed with: one left alone keeps the value stored by then.
+				$printed = [
+					'wc_sync_stock'             => $sync_stock,
+					'wc_sync_prices'            => $sync_prices,
+					'wc_sync_catalog_terms'     => $sync_catalog,
+					'wc_email_translation'      => $email_translation,
+					'wc_currency_per_lang'      => $currency_per_lang,
+					'wc_exchange_rate_auto'     => $auto_sync,
+					'wc_exchange_rate_provider' => $rate_provider,
+					'wc_exchange_rate_interval' => $rate_interval,
+				];
+
+				foreach ( $printed as $field => $value ) {
+					// A ticked box is '1', an unticked one ''.
+					\PerfLocale\Admin\Pages\SettingsPage::print_orig( $field, (string) $value );
+				}
+				?>
 				<label>
 					<input type="checkbox" name="wc_sync_stock" value="1" <?php checked( $sync_stock ); ?>>
 					<?php echo esc_html__( 'Sync stock, SKU, and pricing across all language variants', 'perflocale' ); ?>
@@ -184,6 +234,15 @@ final class PerfLocaleWooCommerceSettingsView {
 					<?php echo esc_html__( 'Prices are converted on the fly using the exchange rate below, and checkout and orders are processed in the displayed (per-language) currency. Make sure your payment gateway accepts each currency you enable.', 'perflocale' ); ?>
 					<a href="https://perflocale.com/docs/woocommerce/#per-language-currency" target="_blank" rel="noopener" style="margin-left:4px;"><?php echo esc_html__( 'WooCommerce multilingual setup', 'perflocale' ); ?> <span class="dashicons dashicons-external" style="font-size:11px;width:11px;height:11px;vertical-align:text-bottom;"></span></a>
 				</p>
+				<?php $unconverted = self::unconverted_plugins(); ?>
+				<?php if ( [] !== $unconverted ) : ?>
+					<p class="description perflocale-mc-plugins-hint">
+						<?php
+						/* translators: %s: a list of plugin names. */
+						echo esc_html( sprintf( __( 'PerfLocale does not convert the prices of %s correctly yet. Check the cart amounts in your other currencies before you sell in them.', 'perflocale' ), wp_sprintf( '%l', $unconverted ) ) );
+						?>
+					</p>
+				<?php endif; ?>
 			</td>
 		</tr>
 
@@ -209,7 +268,8 @@ final class PerfLocaleWooCommerceSettingsView {
 				<p class="description" style="margin-bottom:8px;">
 					<?php echo esc_html__( 'Set the currency code and exchange rate for each language. Prices are multiplied by the exchange rate.', 'perflocale' ); ?>
 				</p>
-				<table class="widefat fixed perflocale-mc-currency-table" style="max-width:900px;">
+				<input type="hidden" name="wc_currencies_for" value="<?php echo esc_attr( $page_for ); ?>">
+				<table class="widefat fixed perflocale-stack perflocale-mc-currency-table" style="max-width:900px;">
 					<thead>
 						<tr>
 							<th style="width:20%;padding-left:8px;"><?php echo esc_html__( 'Language', 'perflocale' ); ?></th>
@@ -229,37 +289,59 @@ final class PerfLocaleWooCommerceSettingsView {
 						$prov_codes = $auto_sync && 'ecb' === $rate_provider && isset( $providers['ecb'] ) ? \PerfLocale\WooCommerce\EcbRates::CURRENCIES : null;
 
 						foreach ( $all_langs as $lang ) :
-							$flag  = \PerfLocale\Helper::get_flag_emoji( $lang );
-							$saved = $wc_currencies[ $lang->slug ] ?? [];
+							$slug  = \PerfLocale\Admin\Typed::str( $lang->slug );
+							$row   = $wc_currencies[ $slug ] ?? null;
+							$saved = is_array( $row ) ? $row : [];
 
 							// An empty code field is the store currency, so its placeholder shows that, never a locale guess the save would not store.
-							$curr_code = isset( $saved['currency_code'] ) && is_string( $saved['currency_code'] ) ? $saved['currency_code'] : '';
+							$curr_code = \PerfLocale\WooCommerce\MultiCurrency::row_code( $saved );
 							$shown     = '' !== $curr_code ? $curr_code : $default_currency;
 							// A manually pinned currency keeps its saved rate even with auto-sync on.
 							$is_manual = (bool) ( $saved['manual_rate'] ?? false );
-							$synced    = $auto_sync && ! $is_manual && '' !== $curr_code ? \PerfLocale\WooCommerce\MultiCurrency::synced_rate( $auto_rates, $last_sync, (string) $lang->slug, $curr_code, $default_currency ) : null;
-							$rate      = $synced ?? ( '' !== $curr_code && is_array( $saved ) ? ( $saved['exchange_rate'] ?? 1.0 ) : null );
+							// Only the number that prices the row now (MultiCurrency::row_rate()); r = synced, read-only.
+							$rate     = '' !== $curr_code ? \PerfLocale\WooCommerce\MultiCurrency::row_rate( $saved, $slug, $page_for, $auto_sync, $auto_rates, $last_sync ) : null;
+							$mode     = $is_manual ? 'm' : ( $auto_sync && '' !== $curr_code && $curr_code !== $page_for ? 'r' : 'e' );
+							$set_for  = '' !== $curr_code && null === $rate ? \PerfLocale\WooCommerce\CurrencyRebased::unpriced_for( $saved, $slug, $page_for, $auto_rates, $last_sync ) : null;
 							$display  = $saved['display'] ?? 'symbol';
 							$position = $saved['position'] ?? 'default';
-							$prefix   = 'wc_currencies[' . esc_attr( $lang->slug ) . ']';
+							$prefix   = 'wc_currencies[' . esc_attr( $slug ) . ']';
 							$symbol   = function_exists( 'get_woocommerce_currency_symbol' ) ? get_woocommerce_currency_symbol( $shown ) : $shown;
 							$no_rate  = null !== $prov_codes && ! $is_manual && $shown !== $default_currency && ! in_array( $shown, $prov_codes, true );
+							// The store currency needs no rate: a printed 1 would be refused under a new code.
+							$rate_txt = null === $rate || $curr_code === $page_for ? '' : self::rate_attr( $rate );
+							$version  = \PerfLocale\WooCommerce\CurrencyRows::version( $row );
+							$names    = array_map(
+								static fn( string $label ): string => \PerfLocale\Admin\LanguageLabel::get( $lang ) . ': ' . $label,
+								[
+									'code'     => __( 'Currency', 'perflocale' ),
+									'rate'     => __( 'Rate', 'perflocale' ),
+									'display'  => __( 'Display as', 'perflocale' ),
+									'position' => __( 'Position', 'perflocale' ),
+								]
+							);
 							?>
 							<tr>
 								<td style="padding-left:8px;"><?php echo esc_html( \PerfLocale\Admin\LanguageLabel::flagged( $lang ) ); ?></td>
-								<td>
+								<td data-colname="<?php echo esc_attr__( 'Currency', 'perflocale' ); ?>">
+									<input type="hidden" name="<?php echo esc_attr( $prefix ); ?>[shown]" value="<?php echo esc_attr( $version . '|' . $curr_code . '|' . $rate_txt . '|' . $mode ); ?>" autocomplete="off">
+									<input type="hidden" name="<?php echo esc_attr( $prefix ); ?>[typed]" value="0" class="perflocale-rate-typed" autocomplete="off">
 									<input type="text"
 										name="<?php echo esc_attr( $prefix ); ?>[currency_code]"
 										value="<?php echo esc_attr( $curr_code ); ?>"
+										autocomplete="off"
+										aria-label="<?php echo esc_attr( $names['code'] ); ?>"
 										placeholder="<?php echo esc_attr( $default_currency ); ?>"
 										maxlength="3"
 										class="small-text"
 										style="width:100%;text-transform:uppercase;">
 								</td>
-								<td>
+								<td data-colname="<?php echo esc_attr__( 'Rate', 'perflocale' ); ?>">
 									<input type="number"
+										aria-label="<?php echo esc_attr( $names['rate'] ); ?>"
 										name="<?php echo esc_attr( $prefix ); ?>[exchange_rate]"
-										value="<?php echo esc_attr( null === $rate ? '' : self::rate_attr( $rate ) ); ?>"
+										value="<?php echo esc_attr( $rate_txt ); ?>"
+										data-mode="<?php echo esc_attr( $mode ); ?>"
+										autocomplete="off"
 										min="0"
 										step="any"
 										class="small-text perflocale-rate-input"
@@ -276,6 +358,22 @@ final class PerfLocaleWooCommerceSettingsView {
 											<?php checked( $is_manual ); ?>>
 										<?php echo esc_html__( 'Manual (do not auto-sync)', 'perflocale' ); ?>
 									</label>
+									<?php if ( null !== $set_for && '' !== $set_for && null !== \PerfLocale\WooCommerce\MultiCurrency::usable_rate( $saved['exchange_rate'] ?? null ) ) : ?>
+										<span class="description perflocale-mc-rate-note" style="display:block;">
+											<?php
+											/* translators: 1: the store currency the stored rate was set for, 2: that rate. */
+											echo esc_html( sprintf( __( 'Rate set for %1$s: %2$s. Enter the rate for this store currency.', 'perflocale' ), $set_for, self::rate_attr( $saved['exchange_rate'] ?? null ) ) );
+											?>
+										</span>
+									<?php endif; ?>
+									<?php if ( '' === $set_for && ! in_array( \PerfLocale\WooCommerce\MultiCurrency::usable_rate( $saved['exchange_rate'] ?? null ), $is_manual ? [ null ] : [ null, 1.0 ], true ) ) : ?>
+										<span class="description perflocale-mc-rate-note" style="display:block;">
+											<?php
+											/* translators: %s: a stored exchange rate whose store currency is not known. */
+											echo esc_html( sprintf( __( 'The saved rate %s cannot be used. Enter it again.', 'perflocale' ), self::rate_attr( $saved['exchange_rate'] ?? null ) ) );
+											?>
+										</span>
+									<?php endif; ?>
 									<?php if ( $no_rate ) : ?>
 										<span class="description perflocale-mc-rate-note perflocale-mc-no-rate" style="display:block;color:#b32d2e;">
 											<?php
@@ -290,14 +388,14 @@ final class PerfLocaleWooCommerceSettingsView {
 										</span>
 									<?php endif; ?>
 								</td>
-								<td>
-									<select name="<?php echo esc_attr( $prefix ); ?>[display]" style="width:100%;">
+								<td data-colname="<?php echo esc_attr__( 'Display as', 'perflocale' ); ?>">
+									<select name="<?php echo esc_attr( $prefix ); ?>[display]" aria-label="<?php echo esc_attr( $names['display'] ); ?>" style="width:100%;">
 										<option value="symbol" <?php selected( $display, 'symbol' ); ?>><?php /* translators: %s: currency symbol */ printf( esc_html__( 'Symbol (%s)', 'perflocale' ), esc_html( $symbol ) ); ?></option>
 										<option value="code" <?php selected( $display, 'code' ); ?>><?php /* translators: %s: currency code */ printf( esc_html__( 'Code (%s)', 'perflocale' ), esc_html( $shown ) ); ?></option>
 									</select>
 								</td>
-								<td>
-									<select name="<?php echo esc_attr( $prefix ); ?>[position]" style="width:100%;">
+								<td data-colname="<?php echo esc_attr__( 'Position', 'perflocale' ); ?>">
+									<select name="<?php echo esc_attr( $prefix ); ?>[position]" aria-label="<?php echo esc_attr( $names['position'] ); ?>" style="width:100%;">
 										<option value="default" <?php selected( $position, 'default' ); ?>><?php echo esc_html__( 'Default (WC setting)', 'perflocale' ); ?></option>
 										<option value="left" <?php selected( $position, 'left' ); ?>><?php echo esc_html( $symbol . '10' ); ?></option>
 										<option value="left_space" <?php selected( $position, 'left_space' ); ?>><?php echo esc_html( $symbol . ' 10' ); ?></option>
@@ -398,6 +496,8 @@ final class PerfLocaleWooCommerceSettingsView {
 						</option>
 					<?php endforeach; ?>
 				</select>
+				<?php // The tab's last saved field: a save without it was cut by max_input_vars and is refused (SettingsPage::extract_tab_values()). ?>
+				<input type="hidden" name="perflocale_form_end" value="1">
 				<p class="description"><?php echo esc_html__( 'Choose based on your API plan limits. Free tiers typically allow 1,000-1,500 requests per month.', 'perflocale' ); ?></p>
 			</td>
 		</tr>
@@ -474,7 +574,7 @@ final class PerfLocaleWooCommerceSettingsView {
 				<p id="perflocale-last-sync-info">
 					<?php if ( ! empty( $last_sync['timestamp'] ) ) : ?>
 						<?php
-						$provider_name = $providers[ $last_sync['provider'] ?? '' ]['name'] ?? ( $last_sync['provider'] ?? '' );
+						$provider_name = self::sync_source_label( $providers, $rate_provider );
 						printf(
 							/* translators: 1: date/time, 2: provider name */
 							esc_html__( 'Last synced: %1$s via %2$s', 'perflocale' ),
@@ -486,11 +586,8 @@ final class PerfLocaleWooCommerceSettingsView {
 						<?php echo esc_html__( 'No sync performed yet.', 'perflocale' ); ?>
 					<?php endif; ?>
 				</p>
-				<button type="button" class="button" id="perflocale-sync-now" style="margin-top:4px;vertical-align:middle;">
-					<?php echo esc_html__( 'Sync Now', 'perflocale' ); ?>
-				</button>
-				<span id="perflocale-sync-result" style="margin-left:4px;vertical-align:middle;margin-top:4px;display:inline-block;"></span>
-				<span id="perflocale-sync-spinner" class="spinner" style="float:none;vertical-align:middle;margin-top:4px;"></span>
+				<a class="button" id="perflocale-sync-now" href="<?php echo esc_url( \PerfLocale\Admin\Pages\ConfirmPage::url( 'rates_sync' ) ); ?>" style="margin-top:4px;vertical-align:middle;"><?php echo esc_html__( 'Sync Now', 'perflocale' ); ?></a>
+				<p id="perflocale-sync-unsaved" role="alert" style="color:#d63638;"></p>
 			</td>
 		</tr>
 

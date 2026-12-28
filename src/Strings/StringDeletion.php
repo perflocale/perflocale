@@ -187,7 +187,8 @@ final class StringDeletion {
 		$lock  = ConnectionGuard::applies() ? ' FOR UPDATE' : '';
 
 		// phpcs:disable WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.NotPrepared, WordPress.DB.PreparedSQL.InterpolatedNotPrepared, WordPress.DB.PreparedSQLPlaceholders, PluginCheck.Security.DirectDB.UnescapedDBParameter -- Placeholder lists and fixed predicate texts only; $lock and $guarded are fixed texts.
-		$read = self::run( $db, $db->prepare( "SELECT id, original_hash FROM %i WHERE id IN ({$id_ph}){$predicates}", $table, ...$ids, ...$values ), $lock );
+		$path = null !== $request->sources ? ', file_path' : '';
+		$read = self::run( $db, $db->prepare( "SELECT id, original_hash{$path} FROM %i WHERE id IN ({$id_ph}){$predicates}", $table, ...$ids, ...$values ), $lock );
 
 		if ( false === $read ) {
 			return StringDeleteResult::refused( 'rows_unreadable' );
@@ -197,9 +198,15 @@ final class StringDeletion {
 		$still = [];
 
 		$read_hashes = $db->get_col( null, 1 );
+		$read_paths  = '' !== $path ? $db->get_col( null, 2 ) : [];
 
 		foreach ( $db->get_col( null, 0 ) as $i => $read_id ) {
 			$id = Scalar::int( $read_id );
+
+			// The source again byte for byte: the SQL re-read may compare case-blind.
+			if ( null !== $request->sources && ! self::from_source( Scalar::str( $read_paths[ $i ] ?? '' ), $request->sources, $request->excluded ) ) {
+				continue;
+			}
 
 			if ( isset( $hashes[ $id ] ) && Scalar::str( $read_hashes[ $i ] ?? '' ) === $hashes[ $id ] ) {
 				$still[ $id ] = $hashes[ $id ];
@@ -328,6 +335,83 @@ final class StringDeletion {
 	}
 
 	/**
+	 * Rows whose file_path is a PHP file in one of the sources a complete scan read (stored paths: a file or a folder),
+	 * outside the folders it skipped. Rows without a path (PO import, registrations) or of a type the scanner does not
+	 * read never match: no scan can prove them gone. SQL may compare case-blind and its skipped-folder test spans the
+	 * whole path (keeps more), so callers also check from_source().
+	 *
+	 * @param array<int, string>      $sources  Stored paths of the scanned targets; none matches nothing.
+	 * @param array<int, string>|null $excluded Folders the scan skipped (StringScanner::exclusion_list()); null matches nothing.
+	 * @return array{0: literal-string, 1: list<int|string>}
+	 */
+	public static function source_predicate( array $sources, ?array $excluded ): array {
+		$sources = array_values( array_filter( $sources, static fn( string $s ): bool => '' !== $s ) );
+
+		if ( [] === $sources || null === $excluded ) {
+			return [ ' AND 1 = 0', [] ];
+		}
+
+		$sql    = ' AND LOWER( SUBSTR( file_path, -4 ) ) = %s AND ( file_path IN (' . implode( ',', array_fill( 0, count( $sources ), '%s' ) ) . ')';
+		$values = array_merge( [ '.php' ], $sources );
+
+		foreach ( $sources as $source ) {
+			$prefix   = rtrim( $source, '/' ) . '/';
+			$sql     .= ' OR SUBSTR( file_path, 1, %d ) = %s';
+			$values[] = mb_strlen( $prefix, 'UTF-8' );
+			$values[] = $prefix;
+		}
+
+		$sql .= ' )';
+
+		foreach ( $excluded as $part ) {
+			$part = trim( $part, '/' );
+
+			if ( '' !== $part ) {
+				// LIKE wildcards in a folder name only widen what is kept.
+				$sql     .= ' AND file_path NOT LIKE %s';
+				$values[] = '%/' . $part . '/%';
+			}
+		}
+
+		return [ $sql, $values ];
+	}
+
+	/**
+	 * Whether a stored file_path lies in one of the sources, compared byte for byte, and not in a folder the scan skipped
+	 * below that source (the scanner's own pattern; the type is source_predicate()'s).
+	 *
+	 * @param string                  $path     Stored file_path.
+	 * @param array<int, string>      $sources  Stored paths of the scanned targets.
+	 * @param array<int, string>|null $excluded Folders the scan skipped; null matches nothing.
+	 * @return bool
+	 */
+	public static function from_source( string $path, array $sources, ?array $excluded ): bool {
+		if ( null === $excluded ) {
+			return false;
+		}
+
+		$pattern = StringScanner::exclusion_pattern( $excluded );
+
+		foreach ( $sources as $source ) {
+			if ( '' === $source ) {
+				continue;
+			}
+
+			if ( $path === $source ) {
+				return true;
+			}
+
+			$prefix = rtrim( $source, '/' ) . '/';
+
+			if ( str_starts_with( $path, $prefix ) ) {
+				return '' === $pattern || 0 === preg_match( $pattern, '/' . substr( $path, strlen( $prefix ) ) );
+			}
+		}
+
+		return false;
+	}
+
+	/**
 	 * The request's eligibility predicates: a placeholder fragment (' AND ...') and its values, in order.
 	 *
 	 * @param StringDeleteRequest $request Request.
@@ -359,6 +443,13 @@ final class StringDeletion {
 			$placeholders = implode( ',', array_fill( 0, count( $request->manual_contexts ), '%s' ) );
 			$sql         .= " AND context NOT IN ({$placeholders})";
 			$values       = array_merge( $values, $request->manual_contexts );
+		}
+
+		if ( null !== $request->sources ) {
+			[ $source_sql, $source_values ] = self::source_predicate( $request->sources, $request->excluded );
+
+			$sql   .= $source_sql;
+			$values = array_merge( $values, $source_values );
 		}
 
 		if ( $request->untranslated ) {

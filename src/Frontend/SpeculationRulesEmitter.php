@@ -264,22 +264,11 @@ final class SpeculationRulesEmitter {
 			return $urls;
 		}
 
-		$home_path = (string) wp_parse_url( home_url( '/' ), PHP_URL_PATH );
-		$home_path = '/' . trim( $home_path, '/' );
-
-		if ( $home_path === '/' ) {
-			$home_path = '';
-		}
-
 		$filtered = [];
 
 		foreach ( $urls as $url ) {
-			$path = (string) wp_parse_url( $url, PHP_URL_PATH );
-
-			// Patterns are relative to the home path, as in core.
-			if ( $home_path !== '' && str_starts_with( $path, $home_path ) ) {
-				$path = substr( $path, strlen( $home_path ) );
-			}
+			// Patterns are relative to the home path, as in core; never to this page's language root.
+			$path = LanguageRouter::below_home( (string) wp_parse_url( $url, PHP_URL_PATH ) );
 
 			if ( $path === '' ) {
 				$path = '/';

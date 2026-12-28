@@ -137,6 +137,46 @@ final class AbilitiesRegistrar {
 	}
 
 	/**
+	 * In a REST request, whatever route runs a write ability: a login by cookie needs the run's own nonce (RestIntent).
+	 *
+	 * @param string $name  Ability.
+	 * @param mixed  $input Its input.
+	 * @return \WP_Error|null Null when it may run.
+	 */
+	private static function intent_refusal( string $name, mixed $input ): ?\WP_Error {
+		if ( ! defined( 'REST_REQUEST' ) || ! REST_REQUEST ) {
+			return null;
+		}
+
+		require_once __DIR__ . '/Api/RestIntent.php';
+
+		return Api\RestIntent::verify_ability( $name, $input );
+	}
+
+	/**
+	 * A flag input as its intent nonce binds it, on every core and route.
+	 *
+	 * @param mixed $value Raw input.
+	 * @return bool|null Null for a value that is no flag.
+	 */
+	private static function flag( mixed $value ): ?bool {
+		require_once __DIR__ . '/Api/RestIntent.php';
+
+		return Api\RestIntent::flag( $value );
+	}
+
+	/**
+	 * The refusal of a flag that flag() could not read.
+	 *
+	 * @param string $name Input name.
+	 * @return \WP_Error
+	 */
+	private static function flag_refusal( string $name ): \WP_Error {
+		/* translators: %s: argument name */
+		return new \WP_Error( 'invalid_params', sprintf( __( '%s must be true or false.', 'perflocale' ), $name ), [ 'status' => 400 ] );
+	}
+
+	/**
 	 * Per-object read gate (edit_post or edit_term), as TranslationsController::object_permissions_check().
 	 *
 	 * The permission_callback checks only the broad capability; this checks the object named in the input.
@@ -706,7 +746,7 @@ final class AbilitiesRegistrar {
 			'perflocale/translate-post',
 			[
 				'label'               => __( 'Translate Post', 'perflocale' ),
-				'description'         => __( 'Machine-translate a post to a target language using the configured translation provider.', 'perflocale' ),
+				'description'         => __( 'Machine-translate a post into a target language with the configured translation provider. Creates the translation, or replaces the text of an existing one. Uses the provider quota.', 'perflocale' ),
 				'category'            => 'perflocale-translation',
 				'input_schema'        => [
 					'type'       => 'object',
@@ -719,6 +759,10 @@ final class AbilitiesRegistrar {
 						'target_language' => [
 							'type'        => 'string',
 							'description' => 'Target language slug (e.g. "en", "de").',
+						],
+						'include_edited'  => [
+							'type'        => 'boolean',
+							'description' => 'Also replace an existing translation that a person has edited since its last machine translation. Ask the person first; set it only when they said yes.',
 						],
 					],
 				],
@@ -743,8 +787,21 @@ final class AbilitiesRegistrar {
 					],
 				],
 				'execute_callback'    => function ( $input ) {
+					$input   = is_array( $input ) ? $input : [];
+					$refused = self::intent_refusal( 'perflocale/translate-post', $input );
+
+					if ( $refused instanceof \WP_Error ) {
+						return $refused;
+					}
+
 					$post_id = (int) ( $input['post_id'] ?? 0 );
-					$slug    = $input['target_language'] ?? '';
+					// As RestIntent binds it: another spelling would skip the checks on the existing translation.
+					$slug   = sanitize_key( \PerfLocale\Util\Scalar::str( $input['target_language'] ?? '' ) );
+					$edited = self::flag( $input['include_edited'] ?? null );
+
+					if ( null === $edited ) {
+						return self::flag_refusal( 'include_edited' );
+					}
 
 					if ( $post_id <= 0 || $slug === '' ) {
 						return new \WP_Error( 'missing_params', __( 'post_id and target_language are required.', 'perflocale' ) );
@@ -771,8 +828,7 @@ final class AbilitiesRegistrar {
 					}
 
 					// The controller's remaining gates, in its order.
-					$lang   = (string) $slug;
-					$denied = $this->authorize_mt( $post_id, $lang );
+					$denied = $this->authorize_mt( $post_id, $slug );
 
 					if ( $denied instanceof \WP_Error ) {
 						return $denied;
@@ -783,7 +839,7 @@ final class AbilitiesRegistrar {
 						$settings = $this->plugin->get( 'settings' );
 						$service  = new MachineTranslation\TranslationService( $settings, $cache );
 
-						$result        = MachineTranslation\SendGate::within( MachineTranslation\SendOrigin::post( $post_id, 'ability' ), fn() => $service->translate_post( $post_id, $slug, '', false, MachineTranslation\TranslationService::include_meta( true, 'abilities', $post_id, $lang ) ) );
+						$result        = MachineTranslation\SendGate::within( MachineTranslation\SendOrigin::post( $post_id, 'ability' ), fn() => $service->translate_post( $post_id, $slug, '', false, MachineTranslation\TranslationService::include_meta( true, 'abilities', $post_id, $slug ), include_edited: $edited ) );
 						$translated_id = isset( $result['post_id'] ) ? (int) $result['post_id'] : 0;
 
 						if ( $translated_id <= 0 ) {
@@ -795,6 +851,18 @@ final class AbilitiesRegistrar {
 							'language'           => $slug,
 							'warnings'           => array_values( (array) ( $result['warnings'] ?? [] ) ),
 						];
+					} catch ( MachineTranslation\NotSavedException $e ) {
+						if ( MachineTranslation\TranslationService::KEPT_EDITED !== $e->getCode() ) {
+							return new \WP_Error( 'translation_failed', $e->getMessage() );
+						}
+
+						$existing = (int) ( new Translation\PostTranslationManager( $this->plugin->cache(), $this->plugin->settings() ) )->get_translation_id( $post_id, $slug );
+
+						return new \WP_Error(
+							'translation_edited',
+							MachineTranslation\TranslationService::edited_message( $existing, $post_id, __( 'Ask the person first. To replace the edits, set include_edited to true. A request without the person\'s confirmation is refused.', 'perflocale' ) ),
+							[ 'status' => 409 ]
+						);
 					} catch ( \Throwable $e ) {
 						return new \WP_Error( 'translation_failed', $e->getMessage() );
 					}
@@ -804,9 +872,10 @@ final class AbilitiesRegistrar {
 					return current_user_can( 'perflocale_use_mt' ) && current_user_can( 'perflocale_translate' ) && $this->write_abilities_enabled();
 				},
 				'meta'                => [
+					// Destructive: it can replace an existing translation. Idempotent stays unset: with it, core asks for DELETE.
 					'annotations'  => [
 						'readonly'    => false,
-						'destructive' => false,
+						'destructive' => true,
 					],
 					'mcp'          => [ 'public' => true ],
 					'show_in_rest' => true,
@@ -872,9 +941,19 @@ final class AbilitiesRegistrar {
 					],
 				],
 				'execute_callback'    => function ( $input ) {
+					$refused = self::intent_refusal( 'perflocale/create-translation', $input );
+
+					if ( $refused instanceof \WP_Error ) {
+						return $refused;
+					}
+
 					$source_id    = (int) ( $input['source_id'] ?? 0 );
-					$slug         = $input['target_language'] ?? '';
-					$copy_content = (bool) ( $input['copy_content'] ?? false );
+					$slug         = sanitize_key( \PerfLocale\Util\Scalar::str( $input['target_language'] ?? '' ) ); // As RestIntent binds it.
+					$copy_content = self::flag( $input['copy_content'] ?? null );
+
+					if ( null === $copy_content ) {
+						return self::flag_refusal( 'copy_content' );
+					}
 
 					if ( $source_id <= 0 || $slug === '' ) {
 						return new \WP_Error( 'missing_params', __( 'source_id and target_language are required.', 'perflocale' ) );
@@ -909,17 +988,15 @@ final class AbilitiesRegistrar {
 					$manager  = new Translation\PostTranslationManager( $cache, $settings );
 
 					// A translation the caller may not view: refused as by the REST create route, naming none.
-					$lang_slug = \PerfLocale\Util\Scalar::str( $slug );
-
-					if ( \PerfLocale\Api\TranslationsController::hidden_translation( $source_id, $manager->get_translation_id( $source_id, $lang_slug ) ) ) {
-						return \PerfLocale\Api\TranslationsController::unavailable( $lang_slug );
+					if ( \PerfLocale\Api\TranslationsController::hidden_translation( $source_id, $manager->get_translation_id( $source_id, $slug ) ) ) {
+						return \PerfLocale\Api\TranslationsController::unavailable( $slug );
 					}
 
 					// The copied default-language post can differ from source_id and needs the same rights.
-					$copy_from = $manager->get_copy_source_id( $source_id, (string) $slug );
+					$copy_from = $manager->get_copy_source_id( $source_id, $slug );
 
 					if ( $copy_from > 0 && ! Helper::user_can_copy_translation_source( $copy_from ) ) {
-						return \PerfLocale\Api\TranslationsController::source_refusal( $copy_from, $lang_slug );
+						return \PerfLocale\Api\TranslationsController::source_refusal( $copy_from, $slug );
 					}
 
 					// wp_insert_post() checks no capability: apply the copy source type's create gate.

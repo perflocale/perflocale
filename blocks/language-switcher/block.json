@@ -2,7 +2,7 @@
 	"$schema": "https://schemas.wp.org/trunk/block.json",
 	"apiVersion": 3,
 	"name": "perflocale/language-switcher",
-	"version": "1.0.8.2",
+	"version": "1.0.8.3",
 	"title": "Language Switcher",
 	"category": "widgets",
 	"icon": "translation",
@@ -81,6 +81,12 @@
 		"gap": {
 			"type": "number",
 			"default": 8
+		},
+		"textColor": {
+			"type": "string"
+		},
+		"backgroundColor": {
+			"type": "string"
 		}
 	},
 	"editorScript": "file:./index.js",

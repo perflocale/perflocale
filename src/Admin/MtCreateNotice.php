@@ -137,7 +137,7 @@ final class MtCreateNotice {
 	/**
 	 * Record what auto-translate on publish could not save; replaces the publish record, and none removes it.
 	 *
-	 * Failure keys: `reason`, `own` (it says "not saved" itself), `language` ('' = all), `warning` (saved, with gaps).
+	 * Failure keys: `reason`, `own` (it says "not saved" itself), `language` ('' = all), `warning` (shown as it is, not as a failure: saved with gaps, or kept for an edit).
 	 *
 	 * @param int                              $user_id  The user to show it to.
 	 * @param int                              $post_id  Published post.
@@ -200,14 +200,14 @@ final class MtCreateNotice {
 	 * @param int    $post_id    Created translation.
 	 * @param string $reason     The refusal or failure message.
 	 * @param bool   $says_not_saved The reason already says it was not saved, so the notice does not repeat it.
-	 * @return void
+	 * @return string The reason as stored (plain, masked): what any other reply about this create may show.
 	 */
-	public static function remember( int $post_id, string $reason, bool $says_not_saved = false ): void {
+	public static function remember( int $post_id, string $reason, bool $says_not_saved = false ): string {
 		$user_id = get_current_user_id();
 		$reason  = self::plain( $reason );
 
 		if ( $user_id <= 0 || $post_id <= 0 || '' === $reason ) {
-			return;
+			return $reason;
 		}
 
 		set_transient(
@@ -219,6 +219,8 @@ final class MtCreateNotice {
 			self::TTL
 		);
 		self::mark_waiting( $user_id, $post_id, self::TTL );
+
+		return $reason;
 	}
 
 	/**
@@ -246,7 +248,7 @@ final class MtCreateNotice {
 	}
 
 	/**
-	 * The warnings a translate_post() result shows on the edit screen: the builder one, then the length one, or ''.
+	 * The warnings a translate_post() result shows on the edit screen: the builder one, a kept text, then the length one, or ''.
 	 * Each is capped at half the stored limit, so a long one never pushes the other out.
 	 *
 	 * @param array<string, mixed> $result translate_post() result.
@@ -256,7 +258,7 @@ final class MtCreateNotice {
 		$warnings = [];
 		$half     = intdiv( self::MAX_REASON - 1, 2 );
 
-		foreach ( [ 'builder_warning', 'length_warning' ] as $key ) {
+		foreach ( [ 'builder_warning', 'kept_note', 'length_warning' ] as $key ) {
 			if ( is_string( $result[ $key ] ?? null ) && '' !== $result[ $key ] ) {
 				$text       = self::plain( $result[ $key ] );
 				$warnings[] = mb_substr( $text, 0, $half );
@@ -313,9 +315,11 @@ final class MtCreateNotice {
 
 			$record = is_array( $stored ) ? $stored : [];
 			$reason = $record['reason'] ?? '';
+			// Masked again, as each publish reason: a notice stored under an older masking rule.
+			$reason = is_string( $reason ) ? \PerfLocale\Util\SecretMasker::mask( $reason ) : '';
 			$parts  = [];
 
-			if ( is_string( $reason ) && '' !== $reason ) {
+			if ( '' !== $reason ) {
 				$parts[] = true === ( $record['warning'] ?? false ) ? $reason : self::message( $reason, true === ( $record['own'] ?? false ) );
 			}
 
@@ -370,20 +374,21 @@ final class MtCreateNotice {
 				continue;
 			}
 
-			$own   = true === ( $item['own'] ?? false );
-			$warn  = true === ( $item['warning'] ?? false );
-			$group = ( $warn ? 'warning:' : ( $own ? 'own:' : 'other:' ) ) . $item['reason'];
+			$own    = true === ( $item['own'] ?? false );
+			$warn   = true === ( $item['warning'] ?? false );
+			$reason = \PerfLocale\Util\SecretMasker::mask( $item['reason'] );
+			$group  = ( $warn ? 'warning:' : ( $own ? 'own:' : 'other:' ) ) . $reason;
 
 			if ( ! isset( $groups[ $group ] ) ) {
 				$groups[ $group ] = [
-					'reason'    => $item['reason'],
+					'reason'    => $reason,
 					'own'       => $own,
 					'warning'   => $warn,
 					'languages' => [],
 				];
 			}
 
-			$language = is_string( $item['language'] ?? null ) ? $item['language'] : '';
+			$language = is_string( $item['language'] ?? null ) ? \PerfLocale\Util\SecretMasker::mask( $item['language'] ) : '';
 
 			if ( '' !== $language && ! in_array( $language, $groups[ $group ]['languages'], true ) ) {
 				$groups[ $group ]['languages'][] = $language;

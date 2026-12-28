@@ -67,7 +67,7 @@ final class EcbRates {
 		);
 
 		if ( is_wp_error( $response ) ) {
-			return [ [], 'European Central Bank: ' . $response->get_error_message(), false ];
+			return [ [], 'European Central Bank: ' . \PerfLocale\Util\SecretMasker::transport_text( $response ), false ];
 		}
 
 		$code = (int) wp_remote_retrieve_response_code( $response );
@@ -165,7 +165,7 @@ final class EcbRates {
 		$eur['EUR'] = 1.0;
 
 		if ( ! isset( $eur[ $base ] ) ) {
-			return [ [], sprintf( 'no reference rate for the store currency %s.', $base ) ];
+			return [ [], 'no reference rate for the store currency' . ( self::is_code( $base ) ? ' ' . $base : ' (a stored code of another shape)' ) . '.' ];
 		}
 
 		$rates   = [];
@@ -183,8 +183,44 @@ final class EcbRates {
 			}
 		}
 
-		$note = $missing === [] ? '' : sprintf( 'no reference rate for %s; set a manual rate for it.', implode( ', ', $missing ) );
+		$note = $missing === [] ? '' : sprintf( 'no reference rate for %s; set a manual rate for it.', self::codes_text( $missing ) );
 
 		return [ $rates, $note ];
+	}
+
+	/**
+	 * Codes for a stored note: three capital letters as they are, any other stored value only counted.
+	 *
+	 * The settings screen writes codes only, but a stored value may come from elsewhere and is text, not a code.
+	 *
+	 * @param array<int, mixed> $codes Currency codes.
+	 * @return string
+	 */
+	private static function codes_text( array $codes ): string {
+		$shown = [];
+
+		foreach ( $codes as $code ) {
+			if ( is_string( $code ) && self::is_code( $code ) ) {
+				$shown[] = $code;
+			}
+		}
+
+		$other = count( $codes ) - count( $shown );
+
+		if ( $other > 0 ) {
+			$shown[] = $other . ( 1 === $other ? ' code' : ' codes' ) . ' of another shape';
+		}
+
+		return implode( ', ', $shown );
+	}
+
+	/**
+	 * Whether $code has a currency code's shape.
+	 *
+	 * @param mixed $code Stored value.
+	 * @return bool
+	 */
+	private static function is_code( mixed $code ): bool {
+		return is_string( $code ) && 1 === preg_match( '/^[A-Z]{3}\z/', $code );
 	}
 }

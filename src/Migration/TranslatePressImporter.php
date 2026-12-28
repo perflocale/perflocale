@@ -38,8 +38,9 @@ final class TranslatePressImporter {
 
 	/**
 	 * The import's stages, in the order it runs them ({@see ImportHeartbeat}).
+	 * Protected: ImportHeartbeat, a trait, reads it.
 	 */
-	private const PROGRESS_STAGES = [ 'term_names', 'posts', 'menus', 'strings', 'slugs', 'orders' ];
+	protected const PROGRESS_STAGES = [ 'term_names', 'posts', 'menus', 'strings', 'slugs', 'orders' ];
 
 	/**
 	 * Posts processed per batch.
@@ -104,9 +105,12 @@ final class TranslatePressImporter {
 
 	/**
 	 * Most targets named in `existing_targets`, so the job's stored result stays under JobState::MAX_RESULT_BYTES (a
-	 * larger one is dropped whole). The `existing` count is exact.
+	 * larger one is dropped whole). The `existing` count is exact. The same for each list of `left_out`.
 	 */
 	private const EXISTING_TARGETS_CAP = 100;
+
+	/** Most items a skipped_lines() line names. */
+	private const NAMED_ITEMS = 5;
 
 	/**
 	 * Most failed writes named in the write-failure error; all are counted.
@@ -212,7 +216,8 @@ final class TranslatePressImporter {
 	/**
 	 * Migration results. `existing`: targets skipped as the post had a translation this importer did not write (kept);
 	 * `existing_targets` names the first EXISTING_TARGETS_CAP. `errors`: notices and failures. `incomplete`: a failed
-	 * read or write left data not imported; running again imports the rest.
+	 * read or write left data not imported; running again imports the rest. `left_out` (skipped_lines()): media items
+	 * skipped, translations whose text would add a shortcode or block, imported types not translatable here.
 	 *
 	 * @var array<string, int|bool|array>
 	 */
@@ -226,8 +231,28 @@ final class TranslatePressImporter {
 		'skipped'          => 0,
 		'existing'         => 0,
 		'existing_targets' => [],
+		'left_out'         => [
+			'media'      => 0,
+			'media_ids'  => [],
+			'added_code' => 0,
+			'examples'   => [],
+			'types'      => [],
+		],
 		'errors'           => [],
 		'incomplete'       => false,
+	];
+
+	/**
+	 * `left_out` of $result, typed; every change is written to both.
+	 *
+	 * @var array{media: int, media_ids: list<int>, added_code: int, examples: list<array{0: int, 1: string}>, types: list<string>}
+	 */
+	private array $left_out = [
+		'media'      => 0,
+		'media_ids'  => [],
+		'added_code' => 0,
+		'examples'   => [],
+		'types'      => [],
 	];
 
 	/**
@@ -447,10 +472,11 @@ final class TranslatePressImporter {
 	 *
 	 * @param string $value    Translation, tags already stripped.
 	 * @param string $original The string's original.
+	 * @param int    $lang     Language id.
 	 * @return string
 	 */
-	private static function untrusted_quotes( string $value, string $original ): string {
-		return \PerfLocale\Strings\UntrustedTranslation::trusted() ? $value : \PerfLocale\Strings\UntrustedTranslation::quotes( $value, $original );
+	private static function untrusted_quotes( string $value, string $original, int $lang ): string {
+		return \PerfLocale\Strings\UntrustedTranslation::trusted() ? $value : \PerfLocale\Strings\UntrustedTranslation::quotes( $value, $original, $lang );
 	}
 
 	/**
@@ -1053,7 +1079,7 @@ final class TranslatePressImporter {
 			// Totals before the batch, restored with its ROLLBACK so the counts match the database.
 			$pre_batch_imported = $imported;
 			$pre_batch_skipped  = (int) ( $this->result['skipped'] ?? 0 );
-			$pre_batch_existing = [ $this->result['existing'], $this->result['existing_targets'] ];
+			$pre_batch_existing = [ $this->result['existing'], $this->result['existing_targets'], $this->left_out ];
 			$pre_batch_errors   = (array) ( $this->result['errors'] ?? [] );
 
 			// Posts this batch inserted; a failed batch deletes only those proven to be its own (delete_unlinked_batch_posts()).
@@ -1069,6 +1095,19 @@ final class TranslatePressImporter {
 
 					if ( ! $post ) {
 						++$this->result['skipped'];
+						continue;
+					}
+
+					// Media is translated in place: a copy would share the file, which deleting either item removes.
+					if ( 'attachment' === $post->post_type ) {
+						++$this->left_out['media'];
+
+						if ( count( $this->left_out['media_ids'] ) < self::EXISTING_TARGETS_CAP ) {
+							$this->left_out['media_ids'][] = (int) $post_id;
+						}
+
+						$this->result['left_out'] = $this->left_out;
+
 						continue;
 					}
 
@@ -1176,7 +1215,8 @@ final class TranslatePressImporter {
 
 						// Empty originals are skipped; two ids with one original: the first row wins. A deprecated translation block
 						// (block_type 2) is not served by TranslatePress and is left out.
-						$pairs = [];
+						$pairs   = [];
+						$refused = false;
 
 						foreach ( $translations as $trans ) {
 							$oid = (int) $trans->original_id;
@@ -1213,8 +1253,19 @@ final class TranslatePressImporter {
 							}
 
 							$title   = $parsed['title'] !== null ? $rebuilder->render( $parsed['title'], $pairs ) : $title;
-							$content = $parsed['content'] !== null ? $rebuilder->render( $parsed['content'], $pairs ) : $content;
-							$excerpt = $parsed['excerpt'] !== null ? $rebuilder->render( $parsed['excerpt'], $pairs ) : $excerpt;
+
+							// TranslatePress shows its text on the rendered page, where a shortcode or block comment is only text: one that
+							// adds either is left out of the content and excerpt, so its place keeps the source text.
+							$safe = array_filter( $pairs, static fn( string $translated, int|string $original ): bool => false === strpbrk( $translated, '[&<' ) || ! self::adds_code( (string) $original, $translated ), ARRAY_FILTER_USE_BOTH );
+
+							$content = $parsed['content'] !== null ? $rebuilder->render( $parsed['content'], $safe ) : $content;
+							$excerpt = $parsed['excerpt'] !== null ? $rebuilder->render( $parsed['excerpt'], $safe ) : $excerpt;
+
+							// Counted only where a text left out would have been used.
+							if ( count( $safe ) < count( $pairs ) ) {
+								$refused = ( $parsed['content'] !== null && $content !== $rebuilder->render( $parsed['content'], $pairs ) )
+									|| ( $parsed['excerpt'] !== null && $excerpt !== $rebuilder->render( $parsed['excerpt'], $pairs ) );
+							}
 						}
 
 						// TranslatePress ties an excerpt (a WooCommerce short description) to no post: look it up whole, or per line.
@@ -1228,10 +1279,24 @@ final class TranslatePressImporter {
 							}
 						}
 
+						// The whole field, for one that several texts or an excerpt read whole add.
+						if ( self::adds_code( $post->post_content, $content ) ) {
+							$content = $post->post_content;
+							$refused = true;
+						}
+
+						if ( self::adds_code( $post->post_excerpt, $excerpt ) ) {
+							$excerpt = $post->post_excerpt;
+							$refused = true;
+						}
+
 						// Nothing translated: skip.
 						if ( $title === $post->post_title && $content === $post->post_content && $excerpt === $post->post_excerpt ) {
+							$this->count_added_code( $refused, (int) $post_id, $pl_lang_id );
 							continue;
 						}
+
+						$this->note_type( (string) $post->post_type );
 
 						// A translation for (source, language) in translation_links already: without this check a re-import after a
 						// restore that lost the checkpoint would duplicate every translation.
@@ -1409,6 +1474,7 @@ final class TranslatePressImporter {
 							throw new \RuntimeException( 'trp_import: source post ' . $post_id . ' has no translation group; cannot link translation post ' . $new_post_id );
 						}
 
+						$this->count_added_code( $refused, (int) $post_id, $pl_lang_id );
 						++$imported;
 					}
 				}
@@ -1426,7 +1492,8 @@ final class TranslatePressImporter {
 					$this->result['skipped'] = $pre_batch_skipped;
 					$this->result['errors']  = $pre_batch_errors;
 
-					[ $this->result['existing'], $this->result['existing_targets'] ] = $pre_batch_existing;
+					[ $this->result['existing'], $this->result['existing_targets'], $this->left_out ] = $pre_batch_existing;
+					$this->result['left_out'] = $this->left_out;
 
 					// This process still remembers the rolled-back links (repository lookups, the request cache layer): the second run
 					// must read the database.
@@ -1452,7 +1519,8 @@ final class TranslatePressImporter {
 					$e->getMessage()
 				);
 
-				[ $this->result['existing'], $this->result['existing_targets'] ] = $pre_batch_existing;
+				[ $this->result['existing'], $this->result['existing_targets'], $this->left_out ] = $pre_batch_existing;
+				$this->result['left_out'] = $this->left_out;
 
 				$batch_failed = true;
 				$this->mark_incomplete();
@@ -1490,7 +1558,8 @@ final class TranslatePressImporter {
 						(int) $batch_index
 					);
 
-					[ $this->result['existing'], $this->result['existing_targets'] ] = $pre_batch_existing;
+					[ $this->result['existing'], $this->result['existing_targets'], $this->left_out ] = $pre_batch_existing;
+					$this->result['left_out'] = $this->left_out;
 
 					$this->mark_incomplete();
 
@@ -1524,6 +1593,136 @@ final class TranslatePressImporter {
 		// phpcs:enable WordPress.DB.PreparedSQL.NotPrepared, WordPress.DB.PreparedSQL.InterpolatedNotPrepared, WordPress.DB.PreparedSQLPlaceholders.UnfinishedPrepare, PluginCheck.Security.DirectDB.UnescapedDBParameter
 
 		return $imported;
+	}
+
+	/**
+	 * Whether a rebuilt field, as stored, holds a shortcode or block its source does not.
+	 *
+	 * @param string $source  Source field.
+	 * @param string $rebuilt Rebuilt field.
+	 * @return bool
+	 */
+	private static function adds_code( string $source, string $rebuilt ): bool {
+		return $source !== $rebuilt && \PerfLocale\Xliff\ImportStructure::adds_block_or_shortcode( wp_kses_post( $source ), wp_kses_post( $rebuilt ) );
+	}
+
+	/**
+	 * Count a translation with text adds_code() kept in the source language, and name it.
+	 *
+	 * @param bool $refused     Whether text was kept.
+	 * @param int  $post_id     Source post.
+	 * @param int  $language_id Target language.
+	 * @return void
+	 */
+	private function count_added_code( bool $refused, int $post_id, int $language_id ): void {
+		if ( ! $refused ) {
+			return;
+		}
+
+		++$this->left_out['added_code'];
+
+		if ( count( $this->left_out['examples'] ) < self::EXISTING_TARGETS_CAP ) {
+			$this->left_out['examples'][] = [ $post_id, $this->language_slug( $language_id ) ];
+		}
+
+		$this->result['left_out'] = $this->left_out;
+	}
+
+	/**
+	 * Note an imported post type that is not translatable here (a child type follows its parent).
+	 *
+	 * @param string $type Post type.
+	 * @return void
+	 */
+	private function note_type( string $type ): void {
+		if ( ! in_array( $type, $this->left_out['types'], true ) && ! in_array( $type, $this->settings->get_translatable_post_types(), true ) && ! \PerfLocale\BootstrapWrites::inherits_parent_language( $type ) ) {
+			$this->left_out['types'][]  = $type;
+			$this->result['left_out'] = $this->left_out;
+		}
+	}
+
+	/**
+	 * One line per kind of `left_out` items, for WP-CLI, the Jobs screen and the admin notice.
+	 *
+	 * @param array<string, mixed> $result Import result.
+	 * @return list<string>
+	 */
+	public static function skipped_lines( array $result ): array {
+		$left  = is_array( $result['left_out'] ?? null ) ? $result['left_out'] : [];
+		$media = Scalar::int( $left['media'] ?? 0 );
+		$code  = Scalar::int( $left['added_code'] ?? 0 );
+		$types = array_filter( is_array( $left['types'] ?? null ) ? $left['types'] : [], 'is_string' );
+		$lines = [];
+
+		if ( $media > 0 ) {
+			$ids = array_map( static fn( $id ): string => '#' . Scalar::int( $id ), array_slice( is_array( $left['media_ids'] ?? null ) ? $left['media_ids'] : [], 0, self::NAMED_ITEMS ) );
+
+			/* translators: %d: number of media items */
+			$lines[] = self::with_examples( sprintf( _n( '%d media item was not imported: PerfLocale makes no copies of media files.', '%d media items were not imported: PerfLocale makes no copies of media files.', $media, 'perflocale' ), $media ), $ids, $media );
+		}
+
+		if ( $code > 0 ) {
+			$examples = [];
+
+			foreach ( array_slice( is_array( $left['examples'] ?? null ) ? $left['examples'] : [], 0, self::NAMED_ITEMS ) as $example ) {
+				if ( is_array( $example ) ) {
+					/* translators: 1: post ID, 2: language slug */
+					$examples[] = sprintf( __( 'post %1$d (%2$s)', 'perflocale' ), Scalar::int( $example[0] ?? 0 ), Scalar::str( $example[1] ?? '' ) );
+				}
+			}
+
+			/* translators: %d: number of translations */
+			$lines[] = self::with_examples( sprintf( _n( '%d translation keeps some text in the source language: the imported text would add a shortcode or a block.', '%d translations keep some text in the source language: the imported text would add a shortcode or a block.', $code, 'perflocale' ), $code ), $examples, $code );
+		}
+
+		$known = [];
+		$gone  = [];
+
+		foreach ( $types as $type ) {
+			$object = get_post_type_object( $type );
+
+			if ( null === $object ) {
+				$gone[] = $type;
+			} else {
+				$known[] = Scalar::str( $object->labels->name ?? $type );
+			}
+		}
+
+		if ( [] !== $known ) {
+			/* translators: %s: list of content types */
+			$lines[] = sprintf( __( 'These imported content types are not translatable yet: %s. Select them under PerfLocale → Settings → Translation.', 'perflocale' ), wp_sprintf( '%l', $known ) );
+		}
+
+		if ( [] !== $gone ) {
+			/* translators: %s: list of content types */
+			$lines[] = sprintf( __( 'These imported content types are not active on this site: %s. Activate the plugin or theme that adds them.', 'perflocale' ), wp_sprintf( '%l', $gone ) );
+		}
+
+		return $lines;
+	}
+
+	/**
+	 * A report line with its first items, and how many more there are.
+	 *
+	 * @param string        $line  Line.
+	 * @param array<string> $items The first items.
+	 * @param int           $total All of them.
+	 * @return string
+	 */
+	private static function with_examples( string $line, array $items, int $total ): string {
+		if ( [] === $items ) {
+			return $line;
+		}
+
+		$more = $total - count( $items );
+
+		if ( $more > 0 ) {
+			/* translators: %d: number of further items; the last item of a list ("A, B, and 3 more"). */
+			$items[] = sprintf( _n( '%d more', '%d more', $more, 'perflocale' ), $more );
+		}
+
+		/* translators: %s: list of examples */
+		return $line . ' ' . sprintf( __( 'For example: %s.', 'perflocale' ), wp_sprintf( '%l', $items ) );
 	}
 
 	/**
@@ -1918,12 +2117,12 @@ final class TranslatePressImporter {
 						$has_translation = $string_translations->get( (int) $string_id, (int) $pl_lang_id ) !== '';
 
 						// Keeps newlines, as TranslatePress's own save (trp_sanitize_string) and PerfLocale's do.
-						$value = self::untrusted_quotes( sanitize_textarea_field( $row->translated ), $original );
+						$value = self::untrusted_quotes( sanitize_textarea_field( $row->translated ), $original, (int) $pl_lang_id );
 
 						// Last, on the value as stored (L-8970): one the theme's sprintf() would throw on is left out, unlinked.
 						require_once __DIR__ . '/../Strings/Placeholders.php';
 
-						if ( ! $has_translation && '' !== \PerfLocale\Strings\Placeholders::refusal( $original, $value, (int) $pl_lang_id ) ) {
+						if ( ! $has_translation && '' !== \PerfLocale\Strings\Placeholders::row_refusal( $domain, $context, $original, [ $value ], (int) $pl_lang_id, (int) $string_id, '' !== $plural_original ) ) {
 							++$unprintable;
 						} elseif ( ! $has_translation ) {
 							// The return decides the count and the link: a value never stored is neither counted nor linked (as WPML's loop).
@@ -1995,10 +2194,15 @@ final class TranslatePressImporter {
 
 				$plural_row = \PerfLocale\Strings\StrIdentMigration::find_or_rehash( $this->strings, $domain, $context, $original );
 
+				if ( $plural_row === null ) {
+					continue;
+				}
+
+				$plural_id = (int) $plural_row->id;
+
 				// Forms 2..N only complete a plural row that has form 1, and never replace forms already there.
-				if ( $plural_row === null
-					|| $string_translations->get( (int) $plural_row->id, (int) $pl_lang_id ) === ''
-					|| $string_translations->get_extra_forms( (int) $plural_row->id, (int) $pl_lang_id ) !== [] ) {
+				if ( $string_translations->get( $plural_id, (int) $pl_lang_id ) === ''
+					|| $string_translations->get_extra_forms( $plural_id, (int) $pl_lang_id ) !== [] ) {
 					continue;
 				}
 
@@ -2006,14 +2210,14 @@ final class TranslatePressImporter {
 				$positional = [];
 
 				for ( $i = 0, $last = (int) max( array_keys( $forms ) ); $i <= $last; $i++ ) {
-					$positional[] = self::untrusted_quotes( (string) ( $forms[ $i ] ?? '' ), $original );
+					$positional[] = self::untrusted_quotes( (string) ( $forms[ $i ] ?? '' ), $original, (int) $pl_lang_id );
 				}
 
 				require_once __DIR__ . '/../Strings/Placeholders.php';
 
-				if ( '' !== \PerfLocale\Strings\Placeholders::refusal_forms( $original, $positional, (int) $pl_lang_id ) ) {
+				if ( '' !== \PerfLocale\Strings\Placeholders::row_refusal( $domain, $context, $original, $positional, (int) $pl_lang_id, $plural_id, true ) ) {
 					++$unprintable;
-				} elseif ( ! $string_translations->set_extra_forms( (int) $plural_row->id, (int) $pl_lang_id, $positional ) ) {
+				} elseif ( ! $string_translations->set_extra_forms( $plural_id, (int) $pl_lang_id, $positional ) ) {
 					$this->write_failed( $this->wpdb->last_error, $this->string_item( $original, (int) $pl_lang_id ) );
 				}
 			}
@@ -2022,10 +2226,12 @@ final class TranslatePressImporter {
 		$this->beat( 'strings', $done, $done );
 
 		if ( $unprintable > 0 ) {
-			$this->result['errors'][] = sprintf(
-				/* translators: %d: number of string translations */
-				_n( 'TranslatePress string import: %d translation was not imported because the pages that show it could not print it (for example a percent sign not written as %%%%, or a placeholder the original does not have).', 'TranslatePress string import: %d translations were not imported because the pages that show them could not print them (for example a percent sign not written as %%%%, or a placeholder the original does not have).', $unprintable, 'perflocale' ),
-				$unprintable
+			$this->add_error(
+				sprintf(
+					/* translators: %d: number of string translations */
+					_n( 'TranslatePress string import: %d translation was not imported because the pages that show it could not print it (for example a percent sign not written as %%%%, or a placeholder the original does not have).', 'TranslatePress string import: %d translations were not imported because the pages that show them could not print them (for example a percent sign not written as %%%%, or a placeholder the original does not have).', $unprintable, 'perflocale' ),
+					$unprintable
+				)
 			);
 		}
 
@@ -2099,7 +2305,7 @@ final class TranslatePressImporter {
 				$domain  = sanitize_text_field( Scalar::str( Scalar::prop( $row, 'domain' ) ?? 'default' ) );
 				$context = Scalar::str( Scalar::prop( $row, 'context' ) );
 				$key     = $domain . "\0" . ( 'trp_context' === $context ? '' : $context ) . "\0" . $plural;
-				$form    = self::untrusted_quotes( sanitize_textarea_field( Scalar::str( Scalar::prop( $row, 'translated' ) ) ), $plural );
+				$form    = self::untrusted_quotes( sanitize_textarea_field( Scalar::str( Scalar::prop( $row, 'translated' ) ) ), $plural, $language_id );
 				$oid     = Scalar::int( Scalar::prop( $row, 'original_id' ) );
 
 				if ( ! isset( $refused['ids'][ $oid ] ) && false === StringTranslationRepository::normalize_extra_forms( [ $form ] ) ) {
@@ -2234,11 +2440,12 @@ final class TranslatePressImporter {
 				if ( $this->wpdb->last_error !== '' ) {
 					self::log_db_error( 'reading the ' . $trp_locale . ' slugs', $this->wpdb->last_error );
 
-					$this->result['errors'][] = sprintf(
+					$message = sprintf(
 						/* translators: %s: TRP locale */
 						__( 'TranslatePress slug import failed for %s because of a database error.', 'perflocale' ),
 						$trp_locale
 					);
+					$this->add_error( $message );
 					$this->mark_incomplete();
 					break;
 				}
@@ -2418,17 +2625,18 @@ final class TranslatePressImporter {
 		if ( $copy['error'] !== '' ) {
 			self::log_db_error( 'reading order languages', $copy['error'] );
 
-			$this->result['errors'][] = sprintf(
+			$message = sprintf(
 				/* translators: %s: source plugin name */
 				__( 'The %s order languages could not be read because of a database error, so orders did not get their language. Re-run the import.', 'perflocale' ),
 				'TranslatePress'
 			);
+			$this->add_error( $message );
 			$this->mark_incomplete();
 			return 0;
 		}
 
 		foreach ( $copy['missing'] as $code => $missing ) {
-			$this->result['errors'][] = sprintf(
+			$message = sprintf(
 				/* translators: 1: number of orders, 2: TranslatePress language code, e.g. "de_DE" */
 				_n(
 					'%1$d order has the TranslatePress language "%2$s", which has no PerfLocale language; its emails use the default language.',
@@ -2439,6 +2647,7 @@ final class TranslatePressImporter {
 				$missing,
 				(string) $code
 			);
+			$this->add_error( $message );
 		}
 
 		return $copy['written'];
@@ -2446,19 +2655,22 @@ final class TranslatePressImporter {
 
 	/**
 	 * Save-time automation paused around an imported insert: it runs before the importer sets the language and would
-	 * take the post for a new default-language source (auto-assign, Auto-Create Stubs, auto-translate). Hook, method,
-	 * priority and args exactly as Bootstrap registers them.
+	 * take the post for a new default-language source (auto-assign, Auto-Create Stubs, auto-translate). Core's two announce
+	 * a publication, which a copy of a published post is not: pings, and menus that add new pages; WP_IMPORTING stops only
+	 * the first and could not be taken back. Hook, callback, priority and args exactly as Bootstrap and core register them.
 	 *
-	 * @var array<int, array{0:string, 1:string, 2:int, 3:int}>
+	 * @var array<int, array{0:string, 1:string|array{0:class-string, 1:string}, 2:int, 3:int}>
 	 */
 	private const PAUSED_ON_INSERT = [
-		[ 'save_post', 'auto_assign_default_language', 5, 2 ],
-		[ 'transition_post_status', 'auto_create_translation_stubs', 20, 3 ],
-		[ 'transition_post_status', 'auto_translate_on_publish', 25, 3 ],
+		[ 'save_post', [ \PerfLocale\Bootstrap::class, 'auto_assign_default_language' ], 5, 2 ],
+		[ 'transition_post_status', [ \PerfLocale\Bootstrap::class, 'auto_create_translation_stubs' ], 20, 3 ],
+		[ 'transition_post_status', [ \PerfLocale\Bootstrap::class, 'auto_translate_on_publish' ], 25, 3 ],
+		[ 'publish_post', '_publish_post_hook', 5, 1 ],
+		[ 'transition_post_status', '_wp_auto_add_pages_to_menu', 10, 3 ],
 	];
 
 	/**
-	 * Insert one translated post with that automation paused (only callbacks at their registered priority are removed
+	 * Insert one translated post with those callbacks paused (only callbacks at their registered priority are removed
 	 * and put back); the language goes to the unique-slug check, so the source's slug may be kept.
 	 *
 	 * @param array<string, mixed> $postarr   Slashed post data.
@@ -2468,9 +2680,7 @@ final class TranslatePressImporter {
 	private function insert_translation_post( array $postarr, string $lang_slug = '' ): int|\WP_Error {
 		$paused = [];
 
-		foreach ( self::PAUSED_ON_INSERT as [ $hook, $method, $priority, $args ] ) {
-			$callback = [ \PerfLocale\Bootstrap::class, $method ];
-
+		foreach ( self::PAUSED_ON_INSERT as [ $hook, $callback, $priority, $args ] ) {
 			if ( has_action( $hook, $callback ) === $priority ) {
 				remove_action( $hook, $callback, $priority );
 				$paused[] = [ $hook, $callback, $priority, $args ];

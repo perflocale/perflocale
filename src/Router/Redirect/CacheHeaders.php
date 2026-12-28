@@ -59,6 +59,11 @@ final class CacheHeaders {
 	 * @return void
 	 */
 	public static function require_no_store(): void {
+		// PHP page caches skip Cache-Control and read only this (WooCommerce's contract); not in restrict(), which steerable pages use.
+		if ( ! defined( 'DONOTCACHEPAGE' ) ) {
+			define( 'DONOTCACHEPAGE', true ); // phpcs:ignore WordPress.NamingConventions.PrefixAllGlobals.NonPrefixedConstantFound -- The name page caches read.
+		}
+
 		self::restrict();
 
 		if ( self::$required ) {

@@ -155,6 +155,26 @@ final class ProtectedUnits {
 	}
 
 	/**
+	 * A content as core's kses sees it in a save: the source's "Do not translate" blocks the save rule puts back
+	 * (ProtectedBlockSave) are placeholders.
+	 *
+	 * @param string        $content   Content to save.
+	 * @param string        $source    The source's stored content.
+	 * @param SourceVerdict $verdict   Verdict on the source's writers.
+	 * @param string|null   $path      ProtectedBlockSave::keep_markup() path; null: the one an ordinary save of this request has.
+	 * @param int           $post_id   The post saved (0: a new one).
+	 * @param int           $source_id The source.
+	 * @return string
+	 */
+	public static function filtered_part( string $content, string $source, SourceVerdict $verdict, ?string $path, int $post_id, int $source_id ): string {
+		if ( ! BlockSkipFilter::may_have_marker( $content ) || ! \PerfLocale\MachineTranslation\ProtectedBlockSave::keep_markup( $path ?? \PerfLocale\MachineTranslation\ProtectedBlockSave::save_path(), $post_id, $source_id ) ) {
+			return $content;
+		}
+
+		return self::swap( $content, self::of_source( $source, $verdict ), static fn(): string => '<!-- perflocale-hold-' . wp_generate_uuid4() . ' -->' )[0];
+	}
+
+	/**
 	 * The blocks of a content that may keep their markup (rules 1-3, against
 	 * $units), outermost first in document order, each available unit used
 	 * once (rule 1).

@@ -24,6 +24,26 @@ if ( ! defined( 'ABSPATH' ) ) {
 final class SaveHookGuards {
 
 	/**
+	 * Hook the three content services on a request's first content write (Bootstrap::boot_write_services_on_first_write()).
+	 *
+	 * @param Plugin $plugin Service container.
+	 * @return void
+	 */
+	public static function boot_content_services( Plugin $plugin ): void {
+		foreach ( [ 'content_sync', 'content_change_detector', 'term_assignment_filter' ] as $id ) {
+			if ( ! $plugin->has( $id ) ) {
+				continue;
+			}
+
+			$service = $plugin->get( $id );
+
+			if ( method_exists( $service, 'register_hooks' ) ) {
+				$service->register_hooks();
+			}
+		}
+	}
+
+	/**
 	 * On transition_post_status: the status selection caches do not hold a type that is not translated.
 	 *
 	 * @param string        $new_status New post status.
@@ -45,6 +65,8 @@ final class SaveHookGuards {
 	 * @return void
 	 */
 	public static function auto_assign_default_language( int $post_id, ?\WP_Post $post = null ): void {
+		$post ??= ContentSync::read_post( $post_id ) ?: null;
+
 		if ( ! self::not_translatable( $post ) ) {
 			\PerfLocale\BootstrapWrites::auto_assign_default_language( $post_id, $post );
 		}
@@ -58,7 +80,7 @@ final class SaveHookGuards {
 	 * @return void
 	 */
 	public static function clear_meta_copy_errors( int $post_id, ?\WP_Post $post = null ): void {
-		if ( ! $post instanceof \WP_Post || ( defined( 'DOING_AUTOSAVE' ) && DOING_AUTOSAVE ) || wp_is_post_revision( $post_id ) ) {
+		if ( ! $post instanceof \WP_Post || ( defined( 'DOING_AUTOSAVE' ) && DOING_AUTOSAVE ) || wp_is_post_revision( $post_id ) || self::is_internal( $post ) ) {
 			return;
 		}
 
@@ -78,16 +100,41 @@ final class SaveHookGuards {
 	}
 
 	/**
+	 * Whether no page, editor or translation shows a post of this type (order placeholders, refunds, logs, customizer drafts), so
+	 * its saves change no answer PerfLocale keeps. Anything unknown stays false; before wp_loaded a type may not be registered yet.
+	 *
+	 * @param mixed $post Post, or the data of one.
+	 * @return bool
+	 */
+	public static function is_internal( mixed $post ): bool {
+		$type = $post instanceof \WP_Post ? $post->post_type : ( is_array( $post ) ? ( $post['post_type'] ?? '' ) : '' );
+
+		if ( ! is_string( $type ) || '' === $type || ! did_action( 'wp_loaded' ) ) {
+			return false;
+		}
+
+		$object = get_post_type_object( $type );
+
+		return ( null === $object || ( ! $object->show_in_rest && ! is_post_type_viewable( $object ) ) ) && self::type_not_translatable( $type );
+	}
+
+	/**
 	 * Whether the post is known to be of a type PerfLocale does not translate; anything unknown stays false.
 	 *
 	 * @param mixed $post Post.
 	 * @return bool
 	 */
 	private static function not_translatable( mixed $post ): bool {
-		if ( ! $post instanceof \WP_Post ) {
-			return false;
-		}
+		return $post instanceof \WP_Post && self::type_not_translatable( $post->post_type );
+	}
 
+	/**
+	 * Whether PerfLocale is known not to translate a post type.
+	 *
+	 * @param string $type Post type.
+	 * @return bool
+	 */
+	private static function type_not_translatable( string $type ): bool {
 		try {
 			$plugin = Plugin::get_instance();
 
@@ -102,7 +149,7 @@ final class SaveHookGuards {
 			 */
 			$settings = $plugin->get( 'settings' );
 
-			return ! in_array( $post->post_type, $settings->get_translatable_post_types(), true );
+			return ! in_array( $type, $settings->get_translatable_post_types(), true );
 		} catch ( \Throwable $e ) {
 			unset( $e );
 

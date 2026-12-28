@@ -38,21 +38,22 @@ final class MachineTranslateController extends RestController {
 				'permission_callback' => [ $this, 'translate_post_permissions_check' ],
 				// Sanitizers mirror translate(). Not required: the handler answers a missing param with its own 400.
 				'args'                => [
-					'post_id'     => [
+					'post_id'        => [
 						'type'              => 'integer',
 						'description'       => __( 'ID of the source post to machine-translate.', 'perflocale' ),
 						'sanitize_callback' => 'absint',
 					],
-					'target_lang' => [
+					'target_lang'    => [
 						'type'              => 'string',
 						'description'       => __( 'Target language slug.', 'perflocale' ),
 						'sanitize_callback' => 'sanitize_key',
 					],
-					'provider'    => [
+					'provider'       => [
 						'type'              => 'string',
 						'description'       => __( 'Machine-translation provider id; defaults to the configured provider when omitted.', 'perflocale' ),
 						'sanitize_callback' => 'sanitize_key',
 					],
+					'include_edited' => self::include_edited_arg(),
 				],
 			]
 		);
@@ -64,7 +65,7 @@ final class MachineTranslateController extends RestController {
 			[
 				'methods'             => \WP_REST_Server::CREATABLE,
 				'callback'            => [ $this, 'estimate' ],
-				'permission_callback' => [ $this, 'mt_permissions_check' ],
+				'permission_callback' => [ $this, 'estimate_permissions_check' ],
 				'args'                => [
 					'kind'            => [
 						'type'              => 'string',
@@ -88,6 +89,7 @@ final class MachineTranslateController extends RestController {
 						'description' => __( 'Target language slugs (alternative to IDs).', 'perflocale' ),
 					],
 					'include_meta'    => [
+						'type'        => 'boolean',
 						'description' => __( 'Include MT-able meta characters (kind=posts).', 'perflocale' ),
 					],
 					'overwrite'       => [
@@ -107,32 +109,33 @@ final class MachineTranslateController extends RestController {
 				'callback'            => [ $this, 'translate_object' ],
 				'permission_callback' => [ $this, 'translate_object_permissions_check' ],
 				'args'                => [
-					'object_type' => [
+					'object_type'    => [
 						'type'              => 'string',
 						'enum'              => [ 'post', 'term' ],
 						'required'          => true,
 						'sanitize_callback' => 'sanitize_key',
 						'validate_callback' => 'rest_validate_request_arg',
 					],
-					'object_id'   => [
+					'object_id'      => [
 						'type'              => 'integer',
 						'required'          => true,
 						'sanitize_callback' => 'absint',
 					],
-					'target_lang' => [
+					'target_lang'    => [
 						'type'              => 'string',
 						'required'          => true,
 						'sanitize_callback' => 'sanitize_key',
 					],
-					'overwrite'   => [
+					'overwrite'      => [
 						'type'        => 'boolean',
 						'default'     => false,
 						'description' => __( 'Overwrite an existing translation (posts only; default returns status=exists instead).', 'perflocale' ),
 					],
-					'provider'    => [
+					'provider'       => [
 						'type'              => 'string',
 						'sanitize_callback' => 'sanitize_key',
 					],
+					'include_edited' => self::include_edited_arg(),
 				],
 			]
 		);
@@ -152,6 +155,22 @@ final class MachineTranslateController extends RestController {
 		}
 
 		return new \WP_Error( 'rest_forbidden', __( 'You do not have permission to perform this action.', 'perflocale' ), [ 'status' => rest_authorization_required_code() ] );
+	}
+
+	/**
+	 * Estimate access: anything but kind=posts also needs `perflocale_manage_translations`, as GET /strings does.
+	 *
+	 * @since 1.0.8.3
+	 *
+	 * @param \WP_REST_Request $request Request.
+	 * @return bool|\WP_Error
+	 */
+	public function estimate_permissions_check( \WP_REST_Request $request ): bool|\WP_Error {
+		if ( 'posts' !== sanitize_key( (string) $request->get_param( 'kind' ) ) && ! current_user_can( 'perflocale_manage_translations' ) ) {
+			return new \WP_Error( 'rest_forbidden', __( 'You do not have permission to perform this action.', 'perflocale' ), [ 'status' => rest_authorization_required_code() ] );
+		}
+
+		return $this->mt_permissions_check( $request );
 	}
 
 	/**
@@ -216,6 +235,12 @@ final class MachineTranslateController extends RestController {
 
 		if ( $id <= 0 || $target_lang === '' ) {
 			return $this->error( 'invalid_params', __( 'object_id and target_lang are required.', 'perflocale' ) );
+		}
+
+		$edited = self::include_edited( $request );
+
+		if ( null === $edited ) {
+			return $this->include_edited_refusal();
 		}
 
 		// Before the rate limiter, so a refused request spends no quota.
@@ -303,9 +328,9 @@ final class MachineTranslateController extends RestController {
 			try {
 				// Fast fail: an interactive call gets a quick retryable error, not a long retry loop.
 				$meta   = TranslationService::include_meta( true, 'rest', $id, $target_lang );
-				$result = self::translate_or_queue( $service, $provider_id, static fn(): array => \PerfLocale\MachineTranslation\SendGate::within( \PerfLocale\MachineTranslation\SendOrigin::post( $id, 'rest' ), static fn(): array => $service->translate_post( $id, $target_lang, $provider_id, true, $meta ) ) );
+				$result = self::translate_or_queue( $service, $provider_id, static fn(): array => \PerfLocale\MachineTranslation\SendGate::within( \PerfLocale\MachineTranslation\SendOrigin::post( $id, 'rest' ), static fn(): array => $service->translate_post( $id, $target_lang, $provider_id, true, $meta, include_edited: $edited ) ) );
 			} catch ( \Throwable $e ) {
-				return self::provider_error( 'mt_failed', $e );
+				return self::kept_edited( $e, (int) $existing, $id ) ?? self::provider_error( 'mt_failed', $e );
 			}
 
 			if ( isset( $result['job_id'] ) ) {
@@ -374,6 +399,18 @@ final class MachineTranslateController extends RestController {
 			return $this->success( self::term_exists_response( (int) $sibling ) );
 		}
 
+		// A term without a default-language member is its own translation here: never sent, never written over itself.
+		if ( (int) $sibling === $id ) {
+			return $this->error( 'same_language', __( 'The target language is the source language.', 'perflocale' ), 400 );
+		}
+
+		// What the translation holds before the call: a field someone saves meanwhile stays.
+		$seen = $sibling ? \PerfLocale\Translation\TermWrite::read( (int) $sibling, $term->taxonomy ) : [];
+
+		if ( null === $seen ) {
+			return $this->error( 'translation_busy', __( 'The translation could not be checked. Please retry.', 'perflocale' ), 503 );
+		}
+
 		// Translate before creating the sibling: a term has no draft, so a failed call would leave a live
 		// untranslated sibling that a retry reports as 'exists'.
 		try {
@@ -406,7 +443,12 @@ final class MachineTranslateController extends RestController {
 				if ( ! $overwrite ) {
 					return $this->success( self::term_exists_response( (int) $sibling ) );
 				}
+
+				// Made and named while the provider worked: nothing of it was there to overwrite.
+				return $this->error( 'translation_changed', __( 'The translation changed while it was being translated. Please retry.', 'perflocale' ), 409 );
 			}
+
+			$seen = \PerfLocale\Translation\TermWrite::read( $sibling, $term->taxonomy ) ?? [];
 		}
 
 		// The provider call may be slow: the link and rights are read again, uncached (another process may have changed
@@ -416,6 +458,9 @@ final class MachineTranslateController extends RestController {
 		if ( false === $now ) {
 			return $this->error( 'translation_busy', __( 'The translation could not be checked. Please retry.', 'perflocale' ), 503 );
 		}
+
+		// wp_update_term() writes back every field it reads: the stored term, not the copy from before the provider call.
+		wp_cache_delete( (int) $sibling, 'terms' );
 
 		if ( ! current_user_can( 'edit_term', $id ) ) {
 			return TranslationsController::source_unavailable( $target_lang );
@@ -432,17 +477,37 @@ final class MachineTranslateController extends RestController {
 		$update = [];
 		// A blank field comes back as given: nothing to write.
 		if ( '' !== trim( $translated['name'] ) ) {
-			$update['name'] = wp_slash( $translated['name'] );
+			$update['name'] = $translated['name'];
 		}
 		if ( '' !== trim( $translated['description'] ) ) {
-			$update['description'] = wp_slash( $translated['description'] );
+			$update['description'] = $translated['description'];
 		}
+
+		$kept   = [];
+		$failed = [];
 
 		if ( $update !== [] ) {
 			// The slug is not touched: the '-{lang}' slug and the display slug (SlugManager) stay as created.
-			$updated = wp_update_term( $sibling, $term->taxonomy, $update );
+			$updated = [] === $seen ? null : \PerfLocale\Translation\TermWrite::apply( (int) $sibling, $term->taxonomy, $update, $seen );
+
+			if ( null === $updated ) {
+				return $this->error( 'translation_busy', __( 'The translation could not be checked. Please retry.', 'perflocale' ), 503 );
+			}
+
 			if ( is_wp_error( $updated ) ) {
 				return $this->error( 'term_update_failed', $updated->get_error_message(), 500 );
+			}
+
+			$kept   = $updated['kept'];
+			$failed = $updated['failed'];
+
+			// Not a retry: the same answer would be paid for and refused again.
+			if ( [] === $updated['saved'] && [] !== $failed ) {
+				return $this->error( 'term_update_failed', __( 'A row could not be saved because of a database error.', 'perflocale' ), 500 );
+			}
+
+			if ( [] === $updated['saved'] ) {
+				return $this->error( 'translation_changed', __( 'The translation changed while it was being translated. Please retry.', 'perflocale' ), 409 );
 			}
 		}
 
@@ -450,6 +515,8 @@ final class MachineTranslateController extends RestController {
 			[
 				'status'         => 'translated',
 				'translation_id' => (int) $sibling,
+				'kept'           => $kept,
+				'failed'         => $failed,
 			],
 			201
 		);
@@ -520,7 +587,7 @@ final class MachineTranslateController extends RestController {
 			return empty( $estimate['unknown'] ) ? $this->success( $estimate ) : $this->error( 'estimate_unread', CostEstimator::unread_text(), 503 );
 		}
 
-		$string_ids = array_map( 'intval', (array) $request->get_param( 'string_ids' ) );
+		$string_ids = \PerfLocale\Background\Jobs\BulkStringTranslateJob::string_ids( (array) $request->get_param( 'string_ids' ) );
 
 		// The job's own selection, cut at its per-dispatch cap and without the domains the user may not see.
 		$selected = ( new \PerfLocale\Background\Jobs\BulkStringTranslateJob() )->resolve_ids_for_admission(
@@ -537,7 +604,7 @@ final class MachineTranslateController extends RestController {
 		}
 
 		// The ids left out: over the cap, or (with a restricted domain) hidden or missing alike.
-		$estimate['capped'] = max( 0, count( array_filter( $string_ids, static fn( int $id ): bool => $id > 0 ) ) - count( $selected ) );
+		$estimate['capped'] = max( 0, count( $string_ids ) - count( $selected ) );
 
 		return $this->success( $estimate );
 	}
@@ -620,6 +687,12 @@ final class MachineTranslateController extends RestController {
 			return $this->error( 'invalid_params', __( 'post_id and target_lang are required.', 'perflocale' ) );
 		}
 
+		$edited = self::include_edited( $request );
+
+		if ( null === $edited ) {
+			return $this->include_edited_refusal();
+		}
+
 		// Edit rights on this post, not any post.
 		if ( ! \PerfLocale\Util\ObjectPermission::edit_narrowed( $post_id ) ) {
 			return $this->error( 'rest_forbidden', __( 'You cannot translate this post.', 'perflocale' ), 403 );
@@ -673,15 +746,70 @@ final class MachineTranslateController extends RestController {
 
 		try {
 			$meta   = TranslationService::include_meta( true, 'rest', $post_id, $target_lang );
-			$result = self::translate_or_queue( $service, $provider_id, static fn(): array => \PerfLocale\MachineTranslation\SendGate::within( \PerfLocale\MachineTranslation\SendOrigin::post( $post_id, 'rest' ), static fn(): array => $service->translate_post( $post_id, $target_lang, $provider_id, true, $meta ) ) );
+			$result = self::translate_or_queue( $service, $provider_id, static fn(): array => \PerfLocale\MachineTranslation\SendGate::within( \PerfLocale\MachineTranslation\SendOrigin::post( $post_id, 'rest' ), static fn(): array => $service->translate_post( $post_id, $target_lang, $provider_id, true, $meta, include_edited: $edited ) ) );
 
 			return $this->success( $result, isset( $result['job_id'] ) ? 202 : 200 );
 		} catch ( \PerfLocale\MachineTranslation\SameLanguageException $e ) {
 			// A request error: the post is already in the target language.
 			return $this->error( 'same_language', $e->getMessage(), 400 );
 		} catch ( \Throwable $e ) {
-			return self::provider_error( 'translation_failed', $e );
+			return self::kept_edited( $e, (int) $existing, $post_id ) ?? self::provider_error( 'translation_failed', $e );
 		}
+	}
+
+	/**
+	 * The `include_edited` arg of both post routes.
+	 *
+	 * @return array<string, mixed>
+	 */
+	private static function include_edited_arg(): array {
+		return [
+			'type'        => 'boolean',
+			'default'     => false,
+			'description' => __( 'Also replace an existing translation that has edits made after its last machine translation.', 'perflocale' ),
+		];
+	}
+
+	/**
+	 * The request's `include_edited`, as its intent nonce binds it.
+	 *
+	 * @param \WP_REST_Request $request Request.
+	 * @return bool|null Null for a value that is no flag.
+	 */
+	private static function include_edited( \WP_REST_Request $request ): ?bool {
+		require_once __DIR__ . '/RestIntent.php';
+
+		return RestIntent::flag( $request->get_param( 'include_edited' ) );
+	}
+
+	/**
+	 * The refusal of an `include_edited` that is no flag.
+	 *
+	 * @return \WP_Error
+	 */
+	private function include_edited_refusal(): \WP_Error {
+		/* translators: %s: argument name */
+		return $this->error( 'invalid_params', sprintf( __( '%s must be true or false.', 'perflocale' ), 'include_edited' ) );
+	}
+
+	/**
+	 * A 409 naming a translation kept for its edits (TranslationService::KEPT_EDITED), or null for any other failure.
+	 *
+	 * @param \Throwable $e              What translate_post() threw.
+	 * @param int        $translation_id The existing translation.
+	 * @param int        $source_id      Its source post.
+	 * @return \WP_Error|null
+	 */
+	private static function kept_edited( \Throwable $e, int $translation_id, int $source_id ): ?\WP_Error {
+		if ( ! $e instanceof \PerfLocale\MachineTranslation\NotSavedException || TranslationService::KEPT_EDITED !== $e->getCode() ) {
+			return null;
+		}
+
+		return new \WP_Error(
+			'translation_edited',
+			TranslationService::edited_message( $translation_id, $source_id, __( 'To replace them, send include_edited=true.', 'perflocale' ) ),
+			[ 'status' => 409 ]
+		);
 	}
 
 	/**
@@ -708,6 +836,11 @@ final class MachineTranslateController extends RestController {
 			$job = $e->queue( 'rest' );
 
 			if ( '' === $job ) {
+				// Another job may be sending the post: nothing is sent here, and what was paid for is kept.
+				if ( $e->refused() ) {
+					throw new \PerfLocale\MachineTranslation\NotSentException( esc_html( $e->unqueued() ), \PerfLocale\MachineTranslation\NotSentException::UNREAD, $e ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Escaped here; an int constant.
+				}
+
 				if ( '' !== $e->unqueued() ) {
 					// phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- The message is escaped; the previous exception is not output.
 					throw new \RuntimeException( esc_html( $e->unqueued() ), 'wait' === $e->reason ? 429 : 504, $e );

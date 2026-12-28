@@ -37,6 +37,7 @@ final class Outcome {
 	 * @param int                $mt_requests    Provider requests made.
 	 * @param string             $mt_unavailable Why MT was unavailable to a pair that needed it (mt_disabled, no_capability, no_provider); '' otherwise.
 	 * @param int                $retry_at       Unix time a `deferred` / `provider_wait` pair may be sent again; 0 otherwise.
+	 * @param array<string, string> $emptied     Fields the source no longer has a text for and the translation keeps: label per key ({@see EmptiedFields}).
 	 * @phpstan-param list<string> $flags
 	 */
 	public function __construct(
@@ -50,8 +51,24 @@ final class Outcome {
 		public readonly int $mt_chars = 0,
 		public readonly int $mt_requests = 0,
 		public readonly string $mt_unavailable = '',
-		public readonly int $retry_at = 0
+		public readonly int $retry_at = 0,
+		public readonly array $emptied = []
 	) {}
+
+	/**
+	 * This outcome naming the fields its update found emptied, where the pair was updated, held or found in order.
+	 *
+	 * @since 1.0.8.3
+	 * @param array<string, string> $emptied Label per meta key.
+	 * @return self
+	 */
+	public function with_emptied( array $emptied ): self {
+		if ( [] === $emptied || ! in_array( $this->status, [ 'applied', 'held', 'unchanged' ], true ) ) {
+			return $this;
+		}
+
+		return new self( $this->status, $this->reason, $this->translation_id, $this->change_id, $this->decision, $this->counts, $this->flags, $this->mt_chars, $this->mt_requests, $this->mt_unavailable, $this->retry_at, $emptied );
+	}
 
 	/**
 	 * This outcome carrying at least a spend already made ({@see UnitTranslator::$sent}): a paid call is counted on every exit.
@@ -66,12 +83,31 @@ final class Outcome {
 			return $this;
 		}
 
-		return new self( $this->status, $this->reason, $this->translation_id, $this->change_id, $this->decision, $this->counts, $this->flags, max( $chars, $this->mt_chars ), max( $requests, $this->mt_requests ), $this->mt_unavailable, $this->retry_at );
+		return new self( $this->status, $this->reason, $this->translation_id, $this->change_id, $this->decision, $this->counts, $this->flags, max( $chars, $this->mt_chars ), max( $requests, $this->mt_requests ), $this->mt_unavailable, $this->retry_at, $this->emptied );
+	}
+
+	/**
+	 * Seconds a job waits for an open breaker: its cooldown left, at least BREAKER_RECHECK (a half-open breaker probed
+	 * elsewhere has none left); 0 when its trip stops the job (a refused key, no credit).
+	 *
+	 * @since 1.0.8.3
+	 * @param \PerfLocale\Concurrency\BreakerOpenException $e The refusal.
+	 * @return int
+	 */
+	public static function breaker_wait( \PerfLocale\Concurrency\BreakerOpenException $e ): int {
+		if ( '' !== \PerfLocale\MachineTranslation\AbstractProvider::stop_reason( $e ) ) {
+			return 0;
+		}
+
+		$status = \PerfLocale\Concurrency\Breaker::status( $e->get_breaker_key() );
+
+		return max( self::BREAKER_RECHECK, \PerfLocale\Util\Scalar::int( $status['cooldown_remaining'] ?? 0 ) );
 	}
 
 	/**
 	 * A provider failure a resumable job waits out (open breaker, rate-limit or pacing wait) as `deferred` /
-	 * `provider_wait`; null when it is a failure (no such job, or the breaker opened for a refused key).
+	 * `provider_wait`; no credit as `failed` / `provider_no_credit`, a used-up quota as `failed` /
+	 * `provider_quota_used` (the run stops, in any caller); null when it is another failure (no such job, or the breaker opened for a refused key).
 	 *
 	 * @since 1.0.8.1
 	 * @param \Throwable $e              What the provider call threw.
@@ -81,19 +117,22 @@ final class Outcome {
 	 * @return self|null
 	 */
 	public static function provider_wait( \Throwable $e, int $translation_id, int $mt_chars = 0, int $mt_requests = 0 ): ?self {
+		if ( 'quota' === \PerfLocale\MachineTranslation\AbstractProvider::stop_reason( $e ) ) {
+			return new self( 'failed', 456 === $e->getCode() ? 'provider_quota_used' : 'provider_no_credit', $translation_id, 0, '', [], [], $mt_chars, $mt_requests );
+		}
+
 		if ( ! \PerfLocale\MachineTranslation\CallDeadline::resumable() ) {
 			return null;
 		}
 
 		if ( $e instanceof \PerfLocale\Concurrency\BreakerOpenException ) {
-			$status = \PerfLocale\Concurrency\Breaker::status( $e->get_breaker_key() );
+			$wait = self::breaker_wait( $e );
 
-			if ( 'auth' === ( $status['reason'] ?? '' ) ) {
+			if ( 0 === $wait ) {
 				return null;
 			}
 
-			// A half-open breaker another request probes has no cooldown left: look again after BREAKER_RECHECK.
-			$at = time() + max( self::BREAKER_RECHECK, \PerfLocale\Util\Scalar::int( $status['cooldown_remaining'] ?? 0 ) );
+			$at = time() + $wait;
 		} elseif ( $e instanceof \PerfLocale\MachineTranslation\DeadlineReachedException && $e->paced() && '' === $e->job_stop() ) {
 			$at = max( time() + 1, $e->retry_at() );
 		} else {

@@ -54,6 +54,16 @@ final class PostTranslationWrites extends PostTranslationManager {
 	/** @var int The trashed original the last create_translation() refused to copy, or 0. */
 	private static int $trashed_source = 0;
 
+	/** @var bool Whether the last create_translation() refused because kses failed on the copy. */
+	private static bool $kses_failed = false;
+
+	/**
+	 * Whether that failure was a text kses cut short.
+	 *
+	 * @var bool
+	 */
+	private static bool $kses_cut = false;
+
 	private const SENSITIVE_META_PATTERNS = [
 		'_password',
 		'_secret',
@@ -109,6 +119,8 @@ final class PostTranslationWrites extends PostTranslationManager {
 	public function create_translation( int $source_id, string $target_slug, bool $copy_content = false, SourceType $source = SourceType::Manual, ?bool &$created = null ): int|false {
 		self::$unread         = false;
 		self::$trashed_source = 0;
+		self::$kses_failed    = false;
+		self::$kses_cut       = false;
 
 		$created     = false;
 		$source_post = get_post( $source_id );
@@ -145,7 +157,13 @@ final class PostTranslationWrites extends PostTranslationManager {
 			'create_xlat_post_' . $source_id . '_' . $target_slug,
 			$lock_ttl,
 			function () use ( $source_id, $target_slug, $target_lang, $copy_content, $source, &$created ): int|false {
-				return $this->do_create_translation( $source_id, $target_slug, $target_lang, $copy_content, $source, $created );
+				require_once __DIR__ . '/ForeignForm.php';
+
+				return ForeignForm::without(
+					function () use ( $source_id, $target_slug, $target_lang, $copy_content, $source, &$created ): int|false {
+						return $this->do_create_translation( $source_id, $target_slug, $target_lang, $copy_content, $source, $created );
+					}
+				);
 			},
 			function () use ( $source_id, $target_slug ): int|false {
 				$existing_after = $this->get_translation_id( $source_id, $target_slug );
@@ -268,6 +286,24 @@ final class PostTranslationWrites extends PostTranslationManager {
 	}
 
 	/**
+	 * Whether the last create_translation() refused because kses failed on the copy.
+	 *
+	 * @return bool
+	 */
+	public static function create_kses_failed(): bool {
+		return self::$kses_failed;
+	}
+
+	/**
+	 * Whether that refusal was for a text kses cut short.
+	 *
+	 * @return bool
+	 */
+	public static function create_kses_cut(): bool {
+		return self::$kses_cut;
+	}
+
+	/**
 	 * Whether the post row is confirmed absent; null when the read failed.
 	 *
 	 * @param int $post_id Post.
@@ -299,6 +335,13 @@ final class PostTranslationWrites extends PostTranslationManager {
 	 *                   (including no answer from the existence query, or a linked post that could not be read).
 	 */
 	private function do_create_translation( int $source_id, string $target_slug, object $target_lang, bool $copy_content, SourceType $source, bool &$inserted ): int|false {
+		// A variation has its parent's language: a copy of its own would be an orphan with no product.
+		$source_type = get_post_type( $source_id );
+
+		if ( is_string( $source_type ) && \PerfLocale\BootstrapWrites::inherits_parent_language( $source_type ) ) {
+			return false;
+		}
+
 		// A template translation always starts from the source's blocks: a template is structure, and an
 		// empty one given a line of text and published renders without header and footer.
 		if ( ! $copy_content ) {
@@ -362,17 +405,29 @@ final class PostTranslationWrites extends PostTranslationManager {
 		$read    = SourceTrust::read( (int) $content_source->ID );
 		$changed = array_fill_keys( [ 'post_title', 'post_content', 'post_excerpt' ], false );
 
-		// The source's password comes along even without content: it protects the same page.
-		$new_post_data = [
-			'post_type'     => $content_source->post_type,
-			'post_status'   => $post_status,
-			'post_author'   => $content_source->post_author,
-			'post_title'    => $read->title( $changed['post_title'] ),
-			'post_name'     => $content_source->post_name,
-			'post_content'  => $copy_content ? $read->content( $changed['post_content'] ) : '',
-			'post_excerpt'  => $copy_content ? $read->excerpt( $changed['post_excerpt'] ) : '',
-			'post_password' => $content_source->post_password,
-		];
+		// A private original's copy is private: a draft opens to roles without the private capabilities. Asked of the
+		// clicked post too: machine translation and XLIFF write its text into the copy.
+		$private = $read->needs_private_copy()
+			|| ( $source_id !== (int) $content_source->ID && SourceTrust::read( $source_id )->needs_private_copy() );
+
+		// The source's password comes along even without content: it protects the same page. Kses failing: nothing inserted.
+		try {
+			$new_post_data = [
+				'post_type'     => $content_source->post_type,
+				'post_status'   => $private ? 'private' : $post_status,
+				'post_author'   => $content_source->post_author,
+				'post_title'    => $read->title( $changed['post_title'] ),
+				'post_name'     => $content_source->post_name,
+				'post_content'  => $copy_content ? $read->content( $changed['post_content'] ) : '',
+				'post_excerpt'  => $copy_content ? $read->excerpt( $changed['post_excerpt'] ) : '',
+				'post_password' => $content_source->post_password,
+			];
+		} catch ( KsesFailed $e ) {
+			self::$kses_cut = 'kses_cut' === $e->reason();
+			self::$kses_failed = true;
+
+			return false;
+		}
 
 		// Start with the group's value for each synced column, so the first save mirrors nothing back.
 		$synced_columns = (array) $this->settings->get( 'sync_fields', [] );
@@ -403,16 +458,35 @@ final class PostTranslationWrites extends PostTranslationManager {
 			}
 		}
 
-		/** @hook perflocale/translation/post_data Filter the new translation post data before insertion. */
+		/**
+		 * @hook perflocale/translation/post_data Filter the new translation post data before insertion.
+		 * For a private original, a status that is not private is replaced by `private`.
+		 */
 		$new_post_data = (array) apply_filters( 'perflocale/translation/post_data', $new_post_data, $source_id, $target_slug );
 
 		// The verdict again after the filter, so it can only narrow; a copy's cleaned columns are named in the copy warning.
 		$verdict = $read->verdict();
 
-		foreach ( array_keys( $changed ) as $column ) {
-			if ( is_scalar( $new_post_data[ $column ] ?? null ) ) {
-				$new_post_data[ $column ] = 'post_title' === $column ? $verdict->title( (string) $new_post_data[ $column ], $changed[ $column ] ) : $verdict->bytes( (string) $new_post_data[ $column ], null, $changed[ $column ] );
+		try {
+			foreach ( array_keys( $changed ) as $column ) {
+				if ( is_scalar( $new_post_data[ $column ] ?? null ) ) {
+					$value                    = (string) $new_post_data[ $column ];
+					$new_post_data[ $column ] = match ( $column ) {
+						'post_title'   => $verdict->title( $value, $changed[ $column ] ),
+						'post_excerpt' => $verdict->excerpt( $value, $changed[ $column ] ),
+						default        => $verdict->bytes( $value, null, $changed[ $column ] ),
+					};
+				}
 			}
+		} catch ( KsesFailed $e ) {
+			self::$kses_cut = 'kses_cut' === $e->reason();
+			self::$kses_failed = true;
+
+			return false;
+		}
+
+		if ( $private && ! ( is_string( $new_post_data['post_status'] ?? null ) && SourceRead::is_private_status( $new_post_data['post_status'] ) ) ) {
+			$new_post_data['post_status'] = 'private';
 		}
 
 		$cleaned = $copy_content ? array_keys( array_filter( $changed ) ) : [];
@@ -476,6 +550,10 @@ final class PostTranslationWrites extends PostTranslationManager {
 			return false;
 		}
 
+		// The copy is PerfLocale's own text: a later machine translation may replace it until a person edits it.
+		require_once __DIR__ . '/../MachineTranslation/WrittenRecord.php';
+		\PerfLocale\MachineTranslation\WrittenRecord::record( (int) $new_post_id, \PerfLocale\MachineTranslation\WrittenRecord::COLUMNS );
+
 		if ( [] !== $dropped && has_action( 'perflocale/copy/secret_values_dropped' ) ) {
 			foreach ( $dropped as $reason => $count ) {
 				/**
@@ -507,10 +585,19 @@ final class PostTranslationWrites extends PostTranslationManager {
 		$link_ok = $this->link_posts( $source_id, $new_post_id, $target_slug, $source, ! $marked );
 
 		if ( ! $link_ok ) {
-			if ( ! $marked ) {
+			// A write that landed with its reply lost answers false too: deleted only when the tables show no link.
+			$landed = $marked ? null : $this->groups->adopt_landed_link( ObjectType::Post, $new_post_id, $source_id, (int) $target_lang->id );
+
+			if ( false === $landed ) {
 				wp_delete_post( $new_post_id, true );
 			}
-			return false;
+
+			if ( true !== $landed ) {
+				return false;
+			}
+
+			self::forget_post_language( $source_id );
+			self::forget_post_language( $new_post_id );
 		}
 
 		$inserted = true;
@@ -616,6 +703,14 @@ final class PostTranslationWrites extends PostTranslationManager {
 			] + ( [] !== $stopped ? [ 'rows' => $stopped ] : [] );
 		}
 
+		// The copied MT-able fields are PerfLocale's copies: a meta run translates them again after the source changes.
+		$mt_keys = $this->settings->mt_enabled() ? \PerfLocale\MachineTranslation\MetaTranslator::keys_of( $this->settings, $content_source->post_type, $source_id, $new_post_id ) : [];
+
+		if ( [] !== $mt_keys ) {
+			require_once __DIR__ . '/../MachineTranslation/MetaWritten.php';
+			\PerfLocale\MachineTranslation\MetaWritten::note_copies( $new_post_id, $content_source->ID, array_map( 'strval', $mt_keys ) );
+		}
+
 		// Rows or parts of rows the copy left out on purpose (writer trust, damaged data): named in the copy warning.
 		foreach ( ( [] === $cleaned ? [] : [ 'cleaned_content' => $cleaned ] ) + $left_out as $step => $keys ) {
 			$copy_errors[] = [
@@ -678,7 +773,8 @@ final class PostTranslationWrites extends PostTranslationManager {
 		}
 
 		/**
-		 * Fires after a translation post is created.
+		 * Fires after a translation post is created. In a machine translation, a title, content or excerpt changed here is
+		 * replaced by the machine text.
 		 *
 		 * @hook perflocale/translation/created
 		 *
@@ -686,8 +782,9 @@ final class PostTranslationWrites extends PostTranslationManager {
 		 * @param string $type Object type ('post' or 'term').
 		 * @param string $target_slug Target language slug.
 		 * @param int $source_id Source post ID the translation was created from.
+		 * @param int $copied_from Post ID the content came from: the default-language post, when $source_id is a translation (since 1.0.8.3).
 		 */
-		do_action( 'perflocale/translation/created', $new_post_id, 'post', $target_slug, $source_id );
+		do_action( 'perflocale/translation/created', $new_post_id, 'post', $target_slug, $source_id, $content_source->ID );
 	}
 
 	/**
@@ -875,7 +972,9 @@ final class PostTranslationWrites extends PostTranslationManager {
 	 * @param array<string, int>                $stopped   Set to each key a failed insert stopped => the rows it should hold.
 	 * @param array<string, array<int, string>> $left_out  Set to step => keys: 'cleaned_values' (writer trust left a part
 	 *                                                     out), 'damaged_rows' (damaged data), 'unreadable_rows' (an
-	 *                                                     object of a class not loaded), 'switched' (not copied across sites).
+	 *                                                     object of a class not loaded), 'switched' (not copied across
+	 *                                                     sites), 'unchecked_keys' (keys_matched_as_own() was not read),
+	 *                                                     PodsRelations::LIMITED and ::UNREAD (Pods relations).
 	 * @return void
 	 * @throws \RuntimeException On an unreadable source or, after the other keys, for stopped inserts.
 	 */
@@ -921,17 +1020,27 @@ final class PostTranslationWrites extends PostTranslationManager {
 			'_thumbnail_id',
 		];
 
+		// Another plugin's record of what it did with the source (a pending rewrite, a synced product, a shared post).
+		require_once __DIR__ . '/ForeignStateKeys.php';
+		$excluded = array_merge( $excluded, ForeignStateKeys::KEYS );
+
+		// A product's sales and ratings are its own: its translation starts at 0, as a new product does.
+		$own_counts = array_filter( ForeignStateKeys::PRODUCT_KEYS, static fn( string $key ): bool => isset( $all_meta[ $key ] ) && ForeignStateKeys::has( $key, $source_id ) );
+		$all_meta   = array_replace( $all_meta, array_fill_keys( $own_counts, [ '0' ] ) );
+
 		// The plugin's own keys with copy `no` in the data registry.
-		$excluded = array_merge( $excluded, DataRegistry::copy_excluded_post_meta() );
+		$own = array_merge( [ '_edit_last' ], DataRegistry::copy_excluded_post_meta() );
 
 		// Copy `if_synced` keys (such as the SEO exclusion) only when Sync Fields lists them.
 		$sync_fields = (array) $this->settings->get( 'sync_fields', [] );
 
 		foreach ( DataRegistry::copy_if_synced_post_meta() as $synced_only ) {
 			if ( ! in_array( $synced_only, $sync_fields, true ) ) {
-				$excluded[] = $synced_only;
+				$own[] = $synced_only;
 			}
 		}
+
+		$excluded = array_merge( $excluded, $own );
 
 		/** @hook perflocale/translation/excluded_meta_keys Filter meta keys excluded from copying. */
 		$excluded = apply_filters( 'perflocale/translation/excluded_meta_keys', $excluded, $source_id );
@@ -941,7 +1050,10 @@ final class PostTranslationWrites extends PostTranslationManager {
 
 		// Prefixes with copy `no`, such as the per-language featured-image overrides, which would shadow the
 		// translation's own image with no panel there to clear them.
-		$excluded_prefixes = DataRegistry::copy_excluded_post_meta_prefixes();
+		$excluded_prefixes = array_merge( DataRegistry::copy_excluded_post_meta_prefixes(), ForeignStateKeys::PREFIXES );
+
+		$unchecked = [];
+		$excluded  = array_merge( (array) $excluded, self::keys_matched_as_own( $source_id, array_keys( $all_meta ), $own, $excluded_prefixes, $unchecked ) );
 
 		$dangerous_patterns = self::sensitive_meta_patterns();
 		$pending            = 0;
@@ -974,14 +1086,21 @@ final class PostTranslationWrites extends PostTranslationManager {
 		// may store them (core never filters meta); the same rows every run, so a resumed copy matches.
 		require_once __DIR__ . '/SourceTrust.php';
 		$least = ! SourceTrust::verdict( $source_id )->with_actor();
-		// A builder document is copied whole or not at all: an emptied leaf could break the layout.
+		// A builder document is copied whole or not at all: an emptied leaf could break the layout. JSON on its own keeps
+		// every leaf; an array with a cleaned JSON leaf cannot be told from one with an emptied leaf.
 		$documents = $least ? array_fill_keys( array_merge( [], ...array_column( \PerfLocale\MachineTranslation\BuilderLayout::declared(), 'keys' ) ), true ) : [];
+
+		// Pods relations are written through Pods, never as rows: its add_post_meta() filter takes related items off the original.
+		$relations = ! $own_only && defined( 'PODS_VERSION' ) ? PodsRelations::of( $source_id, array_keys( $all_meta ) ) : [];
+		$all_meta += array_fill_keys( array_keys( $relations ), [] );
 
 		add_action( 'add_post_meta', $tried, PHP_INT_MAX, 2 );
 		add_action( 'added_post_meta', $landed, PHP_INT_MIN, 3 );
 
 		try {
 			foreach ( $all_meta as $key => $values ) {
+				$key = (string) $key; // "123" is an int as an array key.
+
 				if ( in_array( $key, $excluded, true ) || str_starts_with( $key, '_wp_trash' ) ) {
 					continue;
 				}
@@ -997,8 +1116,26 @@ final class PostTranslationWrites extends PostTranslationManager {
 					continue;
 				}
 
+				// Not known to be another field than one of ours: this key stays out, the others are copied.
+				if ( in_array( (string) $key, $unchecked, true ) ) {
+					$left_out['unchecked_keys'][] = (string) $key;
+					continue;
+				}
+
 				if ( $own_only && ! \PerfLocale\Translation\Fields\FieldMap::travels_switched( (string) $key ) ) {
 					$left_out['switched'][] = (string) $key;
+					continue;
+				}
+
+				$relation = $relations[ $key ] ?? null;
+
+				if ( null !== $relation || ( str_starts_with( (string) $key, '_pods_' ) && isset( $relations[ substr( (string) $key, 6 ) ] ) ) ) {
+					$step = null === $relation ? '' : PodsRelations::copy( $source_id, $target_id, (string) $key, $relation, $values );
+
+					if ( '' !== $step ) {
+						$left_out[ $step ][] = (string) $key;
+					}
+
 					continue;
 				}
 
@@ -1037,7 +1174,7 @@ final class PostTranslationWrites extends PostTranslationManager {
 							$changed = false;
 							$decoded = SourceTrust::least_row( $decoded, 0, $cut, $changed );
 
-							if ( $cut && isset( $documents[ $key ] ) ) {
+							if ( $cut && ! is_string( $decoded ) && isset( $documents[ $key ] ) ) {
 								$decoded = null;
 							}
 
@@ -1056,22 +1193,31 @@ final class PostTranslationWrites extends PostTranslationManager {
 					// Meta Box group rows lose their password sub-fields before they are written, not after.
 					$rows = HostPasswordFields::rows( (string) $key, $rows, $target_id );
 
-					// Core unslashes the key before its actions, and the row is stored under that name.
-					$current = stripslashes( (string) $key );
+					// The name core's actions pass and store: the write below slashes it.
+					$current = (string) $key;
 					$added   = false;
 
-					foreach ( $rows as $decoded ) {
-						$pending = 0;
+					$pods_off = function_exists( 'pods_no_conflict_on' ) && PodsRelations::rows_begin();
 
-						// add_post_meta() unslashes: deep_slash() (arrays and objects) keeps builder JSON intact.
-						$added = add_post_meta( $target_id, $key, \PerfLocale\Helper::deep_slash( $decoded ) );
+					try {
+						foreach ( $rows as $decoded ) {
+							$pending = 0;
 
-						// False after this insert started and did not land is a failed insert, not a filter's refusal or a resume's
-						// skip: it stops the key, so a stopped copy holds a prefix of the rows, as the resume rules need. The count
-						// of rows it should hold lets a save tell a partly copied key from a copied one.
-						if ( $started() && false === $added ) {
-							$stopped[ $current ] = count( $rows );
-							break;
+							// add_post_meta() unslashes key and value: deep_slash() (arrays and objects) keeps builder JSON intact.
+							// Stock and sales rows only once: a sale already written to the new copy keeps its row.
+							$added = add_post_meta( $target_id, \PerfLocale\Helper::deep_slash( $current ), \PerfLocale\Helper::deep_slash( $decoded ), '_stock' === $current || '_stock_status' === $current || in_array( $current, $own_counts, true ) );
+
+							// False after this insert started and did not land is a failed insert, not a filter's refusal or a resume's
+							// skip: it stops the key, so a stopped copy holds a prefix of the rows, as the resume rules need. The count
+							// of rows it should hold lets a save tell a partly copied key from a copied one.
+							if ( $started() && false === $added ) {
+								$stopped[ $current ] = count( $rows );
+								break;
+							}
+						}
+					} finally {
+						if ( $pods_off ) {
+							PodsRelations::rows_end( $target_id );
 						}
 					}
 
@@ -1080,7 +1226,7 @@ final class PostTranslationWrites extends PostTranslationManager {
 					}
 				} catch ( \Throwable $e ) {
 					unset( $e );
-					$stopped[ stripslashes( (string) $key ) ] = [] !== $rows ? count( $rows ) : count( (array) $values );
+					$stopped[ (string) $key ] = [] !== $rows ? count( $rows ) : count( (array) $values );
 				}
 			}
 		} finally {
@@ -1091,6 +1237,22 @@ final class PostTranslationWrites extends PostTranslationManager {
 		if ( [] !== $stopped ) {
 			throw new \RuntimeException( esc_html( 'Meta rows not saved, key stopped: ' . implode( ', ', array_keys( $stopped ) ) ) );
 		}
+	}
+
+	/**
+	 * Whether any of a key's decoded rows cannot be written back here (unreadable_row()).
+	 *
+	 * @param array<array-key, mixed> $rows Decoded rows.
+	 * @return bool
+	 */
+	public static function has_unreadable_row( array $rows ): bool {
+		foreach ( $rows as $row ) {
+			if ( self::unreadable_row( $row ) ) {
+				return true;
+			}
+		}
+
+		return false;
 	}
 
 	/**
@@ -1123,6 +1285,50 @@ final class PostTranslationWrites extends PostTranslationManager {
 	}
 
 	/**
+	 * The source's keys that the meta_key column matches with one of PerfLocale's own keys that are never copied: they stay
+	 * out too. One read, only when a key can match.
+	 *
+	 * @param int               $source_id Source post.
+	 * @param list<int|string>  $keys      The source's keys.
+	 * @param list<string>      $own       Our keys never copied (at least one).
+	 * @param list<string>      $prefixes  Our key prefixes never copied.
+	 * @param list<string>      $unchecked Set to the keys that needed the read when it failed.
+	 * @return list<string>
+	 */
+	private static function keys_matched_as_own( int $source_id, array $keys, array $own, array $prefixes, array &$unchecked = [] ): array {
+		global $wpdb;
+
+		// Lower-case letters, digits and ASCII signs match only themselves in WordPress's default collations.
+		$keys = array_values( array_filter( array_map( 'strval', $keys ), static fn( string $key ): bool => 1 === preg_match( '/[^\x21-\x40\x5B-\x7E]/', $key ) ) );
+
+		if ( [] === $keys || ! $wpdb instanceof \wpdb ) {
+			return [];
+		}
+
+		// Not LIKE: Readback cannot compare a statement with a backslash when a `query` filter adds a comment. LOWER(): SQLite's LEFT() compares bytes.
+		$where = 'meta_key IN (' . implode( ', ', array_fill( 0, count( $own ), '%s' ) ) . ')';
+
+		$args  = $own;
+
+		foreach ( $prefixes as $prefix ) {
+			$where .= ' OR LOWER(LEFT(meta_key, %d)) = %s';
+			$args[] = strlen( $prefix );
+			$args[] = $prefix;
+		}
+
+		// phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared, WordPress.DB.PreparedSQLPlaceholders.UnfinishedPrepare, WordPress.DB.PreparedSQLPlaceholders.ReplacementsWrongNumber -- $where holds one %s per key, a %d and a %s per prefix.
+		$found = Readback::select( $wpdb, $wpdb->prepare( "SELECT meta_key FROM %i WHERE post_id = %d AND ( {$where} )", $wpdb->postmeta, $source_id, ...$args ) );
+
+		if ( null === $found ) {
+			$unchecked = $keys;
+
+			return [];
+		}
+
+		return array_values( array_diff( array_intersect( $keys, array_filter( array_column( $found, 'meta_key' ), 'is_string' ) ), $own ) );
+	}
+
+	/**
 	 * Delete the rows an insert hook wrote before the copied row of a single-value key, by their exact ids.
 	 *
 	 * Positive proof: the read must see the copied row; a failed read deletes nothing.
@@ -1140,7 +1346,8 @@ final class PostTranslationWrites extends PostTranslationManager {
 		}
 
 		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- Meta ids, which no meta API returns; read once.
-		$ids = array_map( static fn( mixed $id ): int => is_numeric( $id ) ? (int) $id : 0, $wpdb->get_col( $wpdb->prepare( 'SELECT meta_id FROM %i WHERE post_id = %d AND meta_key = %s', $wpdb->postmeta, $post_id, $key ) ) );
+		$rows = (array) $wpdb->get_results( $wpdb->prepare( 'SELECT meta_id, meta_key FROM %i WHERE post_id = %d AND meta_key = %s', $wpdb->postmeta, $post_id, $key ), ARRAY_A );
+		$ids  = array_map( static fn( mixed $id ): int => is_numeric( $id ) ? (int) $id : 0, array_column( \PerfLocale\Database\MetaRows::only( $rows, $key ), 'meta_id' ) );
 
 		if ( '' !== $wpdb->last_error || ! in_array( $mine, $ids, true ) ) {
 			return;
@@ -1151,6 +1358,73 @@ final class PostTranslationWrites extends PostTranslationManager {
 				delete_metadata_by_mid( 'post', $id );
 			}
 		}
+	}
+
+	/**
+	 * Take keys out of a post's copy notice, and the notice away with its last entry. A compare-and-set on its row: what
+	 * another request took out in between never comes back, and a dismissed notice stays dismissed. The entry of a copy that
+	 * failed as a whole names no key: it lists the ones taken out as `changed`.
+	 *
+	 * @param int      $post_id Post ID.
+	 * @param string[] $keys    Meta keys.
+	 * @return void
+	 */
+	public static function forget_copy_keys( int $post_id, array $keys ): void {
+		global $wpdb;
+		/**
+		 * WordPress database access object.
+		 *
+		 * @var \wpdb $wpdb
+		 */
+
+		require_once __DIR__ . '/MirrorRows.php';
+
+		for ( $round = 0; $round < 5; $round++ ) {
+			$rows = MirrorRows::rows( $post_id, '_perflocale_meta_copy_errors' ) ?? [];
+			$mid  = array_key_first( $rows );
+			$left = [];
+
+			if ( null === $mid ) {
+				break;
+			}
+
+			foreach ( (array) maybe_unserialize( $rows[ $mid ] ) as $entry ) {
+				if ( is_array( $entry ) && is_array( $entry['keys'] ?? null ) ) {
+					$entry['keys'] = array_values( array_filter( $entry['keys'], static fn( mixed $key ): bool => ! in_array( $key, $keys, true ) ) );
+				}
+
+				if ( is_array( $entry ) && is_array( $entry['rows'] ?? null ) ) {
+					$entry['rows'] = array_diff_key( $entry['rows'], array_flip( $keys ) );
+				} elseif ( is_array( $entry ) && 'post_meta' === ( $entry['step'] ?? '' ) ) {
+					$entry['changed'] = array_values( array_unique( array_merge( array_filter( (array) ( $entry['changed'] ?? [] ), 'is_string' ), $keys ) ) );
+				}
+
+				if ( ! is_array( $entry ) || ( [] !== ( $entry['keys'] ?? null ) && [] !== ( $entry['rows'] ?? null ) ) ) {
+					$left[] = $entry;
+				}
+			}
+
+			$value = maybe_serialize( $left );
+
+			if ( $value === $rows[ $mid ] ) {
+				break;
+			}
+
+			// phpcs:disable WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- Compare-and-set; the post's meta cache is dropped below.
+			if ( [] === $left ) {
+				$affected = $wpdb->query( $wpdb->prepare( 'DELETE FROM %i WHERE meta_id = %d AND CAST(meta_value AS BINARY) = CAST(%s AS BINARY)', $wpdb->postmeta, $mid, $rows[ $mid ] ) ?? '' );
+			} else {
+				$affected = $wpdb->query( $wpdb->prepare( 'UPDATE %i SET meta_value = %s WHERE meta_id = %d AND CAST(meta_value AS BINARY) = CAST(%s AS BINARY)', $wpdb->postmeta, $value, $mid, $rows[ $mid ] ) ?? '' );
+			}
+			// phpcs:enable
+
+			if ( 0 !== $affected ) {
+				break;
+			}
+		}
+
+		wp_cache_delete( $post_id, 'post_meta' );
+		wp_cache_set_posts_last_changed();
 	}
 
 	/**
@@ -1187,12 +1461,22 @@ final class PostTranslationWrites extends PostTranslationManager {
 	 * @param int    $target_id   Target post ID.
 	 * @param string $target_slug Target language slug.
 	 * @return void
+	 * @throws \RuntimeException When the image could not be read.
 	 */
 	private function copy_featured_image( int $source_id, int $target_id, string $target_slug ): void {
-		$thumbnail_id = get_post_thumbnail_id( $source_id );
+		if ( self::kept_on_redo( $target_id, 'featured_image' ) ) {
+			return;
+		}
 
-		if ( $thumbnail_id && ! self::kept_on_redo( $target_id, 'featured_image' ) ) {
-			set_post_thumbnail( $target_id, $this->attachment_in_language( (int) $thumbnail_id, $target_slug ) );
+		$thumbnail_id = ContentSync::stored_image( $source_id );
+
+		// Unread is not "no image": the caller records the failed step.
+		if ( null === $thumbnail_id ) {
+			throw new \RuntimeException( 'featured_image' );
+		}
+
+		if ( $thumbnail_id ) {
+			set_post_thumbnail( $target_id, $this->attachment_in_language( $thumbnail_id, $target_slug ) );
 		}
 	}
 
@@ -1553,12 +1837,14 @@ final class PostTranslationWrites extends PostTranslationManager {
 	 * @return bool
 	 */
 	public function set_post_language( int $post_id, string $lang_slug ): bool {
+		/** @var object{id: int|string}|null $lang */
 		$lang = $this->languages->find_by_slug( $lang_slug );
 
 		if ( ! $lang ) {
 			return false;
 		}
 
+		/** @var object{id: int|string}|null $group */
 		$group = $this->groups->find_for_object( $post_id, ObjectType::Post );
 
 		if ( $group ) {
@@ -1566,33 +1852,45 @@ final class PostTranslationWrites extends PostTranslationManager {
 
 			$links_table = \PerfLocale\Database\Schema::table( 'translation_links' );
 
-			// Is the target language taken by another post in this group (unique key on group_id, language_id)?
+			// The post's own row, and the one of another post holding the target language (unique key on group_id, language_id).
 			// phpcs:disable WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, PluginCheck.Security.DirectDB.UnescapedDBParameter
-			$conflict = $wpdb->get_var(
+			/** @var list<\stdClass&object{object_id: int|string, language_id: int|string}>|null $rows */
+			$rows = $wpdb instanceof \wpdb ? $wpdb->get_results(
 				$wpdb->prepare(
-					'SELECT object_id FROM %i
-					WHERE group_id = %d AND language_id = %d AND object_id != %d
-					LIMIT 1',
+					'SELECT object_id, language_id FROM %i
+					WHERE group_id = %d AND ( language_id = %d OR object_id = %d )',
 					$links_table,
 					(int) $group->id,
 					(int) $lang->id,
 					$post_id
 				)
-			);
+			) : null;
 			// phpcs:enable WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, PluginCheck.Security.DirectDB.UnescapedDBParameter
 
-			// get_var() returns null for both no rows and a query error.
-			if ( $wpdb->last_error ) {
+			// No rows is also a query error.
+			if ( ! is_array( $rows ) || $wpdb->last_error ) {
 				return false;
 			}
 
-			if ( $conflict ) {
-				// Language is already taken by a sibling in this translation group.
-				return false;
+			$held = false;
+
+			foreach ( $rows as $row ) {
+				if ( (int) $row->object_id === $post_id ) {
+					$held = (int) $row->language_id === (int) $lang->id;
+				} elseif ( (int) $row->language_id === (int) $lang->id ) {
+					// Language is already taken by a sibling in this translation group.
+					return false;
+				}
 			}
 
 			// The language it leaves, for that language's template references.
 			$left_language = $this->detect_post_language( $post_id );
+			$left_id       = is_object( $left_language ) && isset( $left_language->id ) && is_numeric( $left_language->id ) ? (int) $left_language->id : 0;
+
+			// Unchanged in the table and in this request's copy: nothing to write or invalidate. A copy that differs is repaired below.
+			if ( $held && $left_id === (int) $lang->id ) {
+				return true;
+			}
 
 			$new_lang = (int) $lang->id;
 			$group_id = (int) $group->id;
@@ -1649,8 +1947,6 @@ final class PostTranslationWrites extends PostTranslationManager {
 				}
 				// Else the language already had this value: success.
 			}
-
-			$left_id = is_object( $left_language ) && isset( $left_language->id ) && is_numeric( $left_language->id ) ? (int) $left_language->id : 0;
 
 			$member_ids = $this->groups->invalidate_group_cache( (int) $group->id );
 

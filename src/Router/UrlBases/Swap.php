@@ -382,8 +382,9 @@ final class Swap {
 		$top  = explode( '/', $sel, 2 )[0];
 		$last = substr( (string) strrchr( '/' . $home, '/' ), 1 );
 
-		// A language segment is in the selected path only when home_url() was not prefixed.
-		if ( $ctx['mode'] === 'subdirectory' && Runtime::mark( $last ) === null && Runtime::mark( $top ) !== null ) {
+		// A language segment is in the selected path only when home_url() was not prefixed: it is the site's folder (which
+		// may be named as a prefix), or does not end in one.
+		if ( $ctx['mode'] === 'subdirectory' && ( $home === $ctx['path'] || Runtime::mark( $last ) === null ) && Runtime::mark( $top ) !== null ) {
 			$lead = strlen( $top ) + 1;
 		}
 

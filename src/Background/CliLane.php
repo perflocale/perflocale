@@ -37,9 +37,10 @@ final class CliLane {
 	 *
 	 * @param string                 $job_id Job identifier.
 	 * @param callable(string): void $log    Prints a progress line.
+	 * @param bool                   $retry  False for a job the caller just dispatched: one that ended meanwhile is reported, never started again.
 	 * @return array{0: bool, 1: string} [ whether the job completed, message ].
 	 */
-	public static function run( string $job_id, callable $log ): array {
+	public static function run( string $job_id, callable $log, bool $retry = true ): array {
 		$state = JobState::get_fresh( $job_id );
 
 		if ( null === $state ) {
@@ -47,6 +48,10 @@ final class CliLane {
 		}
 
 		$status = self::text( $state, 'status' );
+
+		if ( ! $retry && JobState::is_terminal( $status ) ) {
+			return self::ended( $job_id, $state );
+		}
 
 		if ( 'complete' === $status ) {
 			return [ false, "Job {$job_id} is already complete." ];
@@ -57,7 +62,7 @@ final class CliLane {
 		}
 
 		if ( ! JobLock::hold_cli_lane( $job_id ) ) {
-			return [ false, "Job {$job_id} is held by another 'wp perflocale jobs run'. Wait for it to end; its hold lapses " . JobLock::CLI_LANE_TTL . ' seconds after it stops.' ];
+			return [ false, "Job {$job_id} is held by another 'wp perflocale' command. Wait for it to end. If that command was stopped, the job is free again in about " . (int) ceil( JobLock::CLI_LANE_TTL / MINUTE_IN_SECONDS ) . ' minutes.' ];
 		}
 
 		try {
@@ -102,12 +107,19 @@ final class CliLane {
 	 * @return string Error message; '' when reset.
 	 */
 	private static function retry_held( string $job_id, array $state, array $args ): string {
+		$refused = Dispatcher::retry_admission( $state );
+
+		if ( null !== $refused ) {
+			return $refused->get_error_message();
+		}
+
 		$version = $state['version'] ?? null;
 
 		if ( ! is_int( $version ) || ! JobState::reset_for_retry( $job_id, true, -1, -1, $version ) ) {
 			return '' !== JobState::retry_refused() ? JobState::retry_refused() : "Could not reset job {$job_id} for retry (its state changed concurrently).";
 		}
 
+		Dispatcher::before_retry( self::text( $state, 'type' ), self::args( $state ) );
 		$runner = JobRunnerFactory::pick();
 
 		try {

@@ -53,12 +53,20 @@ class TranslationGroupRepository implements RepositoryInterface {
 	protected static ?bool $has_any_groups_memo = null;
 
 	/**
-	 * Per-request eager link map by `{blog_id}:{type}`: object_id => the group's links, or a string sentinel.
+	 * Per-request eager link map by `{blog_id}:{type}` as stored (TranslationGroupWrites::pack_map()), or a sentinel.
 	 * Blog-keyed, or switch_to_blog() would carry one blog's map or sentinel into another.
 	 *
-	 * @var array<string, array|string>
+	 * @var array<string, array{languages: array<int, list<string>>, states: array<int, list<string>>, groups: array<int, string>, objects: array<int, int>}|string>
 	 */
 	protected static array $eager_link_map_memo = [];
+
+	/**
+	 * The memo's sentinels of the types whose links this request wrote: no map until the request's end builds it once
+	 * (TranslationGroupWrites::note_written()). Kept by reset_static_caches(), which a blog switch runs.
+	 *
+	 * @var array<string, string>
+	 */
+	protected static array $links_written = [];
 
 	/**
 	 * Per-request memo of is_string_group() by `{blog_id}:{group_id}`, true only (a missing id can become a string group
@@ -95,25 +103,15 @@ class TranslationGroupRepository implements RepositoryInterface {
 	}
 
 	/**
-	 * Most link rows in the autoloaded eager map (about 250 bytes each); filter `perflocale/cache/eager_map_row_cap`.
-	 * Sites with a persistent object cache get the same speed from prime_translations() at any size.
-	 */
-	private const EAGER_LINK_MAP_ROW_CAP = 2000;
-
-	/**
-	 * Serialized size cap of the eager map, for unusually wide rows; filter `perflocale/cache/eager_map_byte_cap`.
-	 */
-	private const EAGER_LINK_MAP_BYTE_CAP = 750 * 1024;
-
-	/**
 	 * Stored when a successful count proved the blog has no links of the type. A stored `[]` means unproven (a failed
 	 * build may have stored it) and is rebuilt once. Docs: docs-ai/11-code-rationale.md, "TranslationGroupRepository:
 	 * the eager link map".
 	 */
-	private const EAGER_MAP_EMPTY = 'empty';
+	protected const EAGER_MAP_EMPTY = 'empty';
 
 	/**
-	 * Memoised when a link write raced this request's cold build: JOIN path for the rest of the request, never persisted.
+	 * Memoised when this request wrote a link, or one raced its cold build: JOIN path for the rest of the request, never
+	 * persisted.
 	 */
 	protected const EAGER_MAP_RACED = 'raced';
 
@@ -187,6 +185,7 @@ class TranslationGroupRepository implements RepositoryInterface {
 	/**
 	 * A SELECT's rows, or null when it failed: wpdb answers [] for a failed SELECT too, and a lost connection reports no
 	 * error, only query() === false.
+	 * KnownTranslationReads relies on every failed read of get_translations() reaching this or note_failed_read().
 	 *
 	 * @param string|null $sql Prepared SELECT.
 	 * @return array<\stdClass>|null
@@ -197,6 +196,13 @@ class TranslationGroupRepository implements RepositoryInterface {
 
 		return false === $ran || '' !== $this->wpdb->last_error ? null : (array) $this->wpdb->last_result;
 	}
+
+	/**
+	 * A read another object made for this one failed: nothing to do here, KnownTranslationReads notes it.
+	 *
+	 * @return void
+	 */
+	protected function note_failed_read(): void {}
 
 	/**
 	 * The links table name for the current blog (as groups_table()).
@@ -213,24 +219,42 @@ class TranslationGroupRepository implements RepositoryInterface {
 	 *
 	 * @param mixed                       $value    Link list (array of objects) or anything else (skipped).
 	 * @param \PerfLocale\Enum\ObjectType $type
-	 * @param int                         $self_id  The source object_id whose key was just written; siblings only.
+	 * @param int                         $room     Siblings that still fit beside the batch, counted down.
 	 * @return void
 	 */
-	private function cascade_siblings_to_l1( $value, \PerfLocale\Enum\ObjectType $type, int $self_id ): void {
+	private function cascade_siblings_to_l1( $value, \PerfLocale\Enum\ObjectType $type, int &$room ): void {
 		if ( ! is_array( $value ) ) {
 			return;
 		}
 
 		foreach ( $value as $link ) {
+			if ( $room <= 0 ) {
+				return;
+			}
+
 			$sibling_id = (int) ( $link->object_id ?? 0 );
 
-			if ( $sibling_id > 0 && $sibling_id !== $self_id ) {
+			// The list's own object is in L1 already.
+			if ( $sibling_id > 0 ) {
 				$sibling_key = "translations_{$type->value}_{$sibling_id}";
 
 				if ( $this->cache->get_static( $sibling_key, 'perflocale_trans' ) === null ) {
 					$this->cache->set_static( $sibling_key, $value, 'perflocale_trans' );
+					--$room;
 				}
 			}
+		}
+	}
+
+	/**
+	 * Make a batch's requested lists the newest L1 entries: the oldest are dropped first, and the caller reads these next.
+	 *
+	 * @param array<string, mixed> $lists Link lists by cache key.
+	 * @return void
+	 */
+	private function keep_in_l1( array $lists ): void {
+		foreach ( $lists as $key => $links ) {
+			$this->cache->set_static( $key, $links, 'perflocale_trans' );
 		}
 	}
 
@@ -265,7 +289,7 @@ class TranslationGroupRepository implements RepositoryInterface {
 		++self::$link_changes;
 		self::$find_cache           = [];
 		self::$has_any_groups_memo  = null;
-		self::$eager_link_map_memo  = [];
+		self::$eager_link_map_memo  = self::$links_written;
 		self::$is_string_group_memo = [];
 	}
 
@@ -505,9 +529,7 @@ class TranslationGroupRepository implements RepositoryInterface {
 		}
 
 		// Step 0: the eager map (one autoloaded option) when the site is under its caps; then only copy into L1.
-		$eager_map = $this->get_eager_link_map( $type );
-
-		if ( is_array( $eager_map ) ) {
+		if ( null !== $this->eager_links( $type, 0 ) ) {
 			foreach ( $object_ids as $id ) {
 				$key = "translations_{$type->value}_{$id}";
 
@@ -515,7 +537,7 @@ class TranslationGroupRepository implements RepositoryInterface {
 					continue;
 				}
 
-				$links = $eager_map[ $id ] ?? [];
+				$links = $this->eager_links( $type, $id ) ?? [];
 				$this->cache->set_static( $key, $links, 'perflocale_trans' );
 
 				// Siblings share the link list: seed each.
@@ -540,11 +562,17 @@ class TranslationGroupRepository implements RepositoryInterface {
 		$check_l2  = $this->cache->l2_enabled();
 		$l2_needed = []; // cache_key => id.
 		$has_multi = $check_l2 && function_exists( 'wp_cache_get_multiple' );
+		$found_own = []; // cache_key => list of a requested object, for keep_in_l1().
+		$in_l1     = 0;
+		$room      = CacheManager::STATIC_BATCH - count( $object_ids );
 
 		foreach ( $object_ids as $id ) {
-			$key = "translations_{$type->value}_{$id}";
+			$key  = "translations_{$type->value}_{$id}";
+			$held = $this->cache->get_static( $key, 'perflocale_trans' );
 
-			if ( $this->cache->get_static( $key, 'perflocale_trans' ) !== null ) {
+			if ( $held !== null ) {
+				$found_own[ $key ] = $held;
+				++$in_l1;
 				continue;
 			}
 
@@ -559,13 +587,18 @@ class TranslationGroupRepository implements RepositoryInterface {
 				$value = wp_cache_get( CacheManager::l2_key( $key, 'perflocale_trans' ), 'perflocale_trans', false, $found );
 
 				if ( $found ) {
+					$found_own[ $key ] = $value;
 					$this->cache->set_static( $key, $value, 'perflocale_trans' );
-					$this->cascade_siblings_to_l1( $value, $type, $id );
+					$this->cascade_siblings_to_l1( $value, $type, $room );
 					continue;
 				}
 			}
 
 			$after_l1[] = $id;
+		}
+
+		if ( $in_l1 === count( $object_ids ) ) {
+			return;
 		}
 
 		// One MGET with generation-prefixed keys, mapped back to the logical keys.
@@ -581,8 +614,9 @@ class TranslationGroupRepository implements RepositoryInterface {
 				$value = $batch[ $versioned_keys[ $key ] ] ?? false;
 
 				if ( $value !== false ) {
+					$found_own[ $key ] = $value;
 					$this->cache->set_static( $key, $value, 'perflocale_trans' );
-					$this->cascade_siblings_to_l1( $value, $type, $id );
+					$this->cascade_siblings_to_l1( $value, $type, $room );
 				} else {
 					$after_l1[] = $id;
 				}
@@ -590,14 +624,17 @@ class TranslationGroupRepository implements RepositoryInterface {
 		}
 
 		if ( $after_l1 === [] ) {
+			$this->keep_in_l1( $found_own );
 			return;
 		}
 
 		// Step 2: the remaining L3 transients in one SELECT IN, no rewrite of fresh ones; skipped under an external object
 		// cache (no transients in wp_options).
-		$stale_timeout_keys = [];
+		// After a link write of this request without a persistent cache: request memory only, as get_translations().
+		$ext    = wp_using_ext_object_cache();
+		$memory = ! $ext && isset( self::$links_written[ self::eager_memo_key( $type->value ) ] );
 
-		if ( wp_using_ext_object_cache() ) {
+		if ( $ext || $memory ) {
 			$missing = $after_l1;
 		} else {
 			$transient_option_keys = [];
@@ -647,7 +684,7 @@ class TranslationGroupRepository implements RepositoryInterface {
 				$transient_id = $this->transient_option_name( $cache_key );
 
 				$has_value = array_key_exists( $transient_id, $existing_values );
-				// No timeout row is non-expiring, as set_many() writes them; only a timeout in the past is expired.
+				// No timeout row (an older version's) is non-expiring; only a timeout in the past is expired.
 				$not_expired = ! isset( $existing_expires[ $transient_id ] ) || $existing_expires[ $transient_id ] >= $now;
 
 				if ( $has_value && $not_expired ) {
@@ -655,35 +692,18 @@ class TranslationGroupRepository implements RepositoryInterface {
 					$envelope = $existing_values[ $transient_id ];
 					$value    = is_array( $envelope ) && array_key_exists( 'v', $envelope ) ? $envelope['v'] : $envelope;
 
+					$found_own[ $cache_key ] = $value;
 					$this->cache->set_static( $cache_key, $value, 'perflocale_trans' );
-
-					// Siblings share this group's list: seed L1 for each.
-					if ( is_array( $value ) ) {
-						foreach ( $value as $link ) {
-							$sibling_id = (int) ( $link->object_id ?? 0 );
-
-							if ( $sibling_id > 0 && $sibling_id !== $id ) {
-								$sibling_key = "translations_{$type->value}_{$sibling_id}";
-
-								if ( $this->cache->get_static( $sibling_key, 'perflocale_trans' ) === null ) {
-									$this->cache->set_static( $sibling_key, $value, 'perflocale_trans' );
-								}
-							}
-						}
-					}
+					$this->cascade_siblings_to_l1( $value, $type, $room );
 
 					continue;
-				}
-
-				// A value with a past timeout twin is recomputed; the twin is deleted after the write (set_many() writes none), or
-				// every request recomputes it. Kept when Step 3's read fails.
-				if ( $has_value ) {
-					$stale_timeout_keys[] = $cache_key;
 				}
 
 				$missing[] = $id;
 			}
 		}
+
+		$this->keep_in_l1( $found_own );
 
 		if ( $missing === [] ) {
 			return;
@@ -746,16 +766,24 @@ class TranslationGroupRepository implements RepositoryInterface {
 
 		// One set_many() for the whole write set (own and sibling entries): multi-row INSERTs, split at its 500 rows /
 		// 256 KB statement ceiling, within the 1 MB max_allowed_packet floor.
-		$to_write = [];
+		// Siblings not requested get their group's list under their own key; first, as set_many() keeps the last in L1.
+		$to_write = self::sibling_cascade( $grouped_by_source, $all_object_ids, $type->value );
 
 		foreach ( $grouped_by_source as $sid => $links ) {
 			$to_write[ "translations_{$type->value}_{$sid}" ] = $links;
 		}
 
-		// Siblings not requested get their group's list under their own key (sibling_cascade()).
-		$to_write += self::sibling_cascade( $grouped_by_source, $all_object_ids, $type->value );
+		if ( $memory ) {
+			foreach ( $to_write as $key => $links ) {
+				$this->cache->set_static( $key, $links, 'perflocale_trans' );
+			}
+		} else {
+			// An hour in an object cache; a day in the options table, where every group rebuilt is an INSERT on a page view.
+			$this->cache->set_many( $to_write, $ext ? HOUR_IN_SECONDS : DAY_IN_SECONDS, 'perflocale_trans' );
+		}
 
-		$this->cache->set_many( $to_write, HOUR_IN_SECONDS, 'perflocale_trans', $stale_timeout_keys );
+		// Its group may have been read again for another member.
+		$this->keep_in_l1( array_intersect_key( $to_write, $found_own ) + $found_own );
 
 		// A group was resolved: pin true everywhere.
 		self::$has_any_groups_memo = true;
@@ -912,32 +940,76 @@ class TranslationGroupRepository implements RepositoryInterface {
 	}
 
 	/**
-	 * Pin every layer of has_any_groups() to true after create_group() commits, so a later check in the same request
-	 * (CacheInvalidator's gate) sees the new group. Idempotent.
+	 * The whole eager map (object_id => the group's links) of a type, every link an object: for one object, eager_links().
+	 * Null over the caps, with no links and while suspended (callers use the JOIN path).
 	 *
-	 * @return void
-	 */
-	protected function mark_has_any_groups(): void {
-		self::$has_any_groups_memo = true;
-		$this->cache->set_static( 'has_any_groups', 1, 'perflocale_trans' );
-
-		if ( $this->cache->l2_enabled() ) {
-			wp_cache_set( 'has_any_groups', 1, 'perflocale_trans', 0 );
-		}
-
-		// L0: update_option() is a no-op when already '1'.
-		update_option( 'perflocale_has_any_groups', '1', true );
-	}
-
-	/**
-	 * The eager map (object_id => the group's links) of every link of this type on the blog: one alloptions read in
-	 * place of prime_translations()'s SELECT IN. Memoised per request, persisted in `perflocale_eager_links_{type}`,
-	 * invalidated on every write; null over the caps or with no links (callers use the JOIN path).
-	 *
-	 * @param ObjectType $type
+	 * @param ObjectType $type Object type.
 	 * @return array<int, list<object>>|null
 	 */
 	public function get_eager_link_map( ObjectType $type ): ?array {
+		$map = $this->eager_map( $type );
+
+		if ( null === $map ) {
+			return null;
+		}
+
+		$lists = [];
+
+		foreach ( $map['objects'] as $id => $group ) {
+			$lists[ $group ] ??= $this->eager_links( $type, $id );
+			$map['objects'][ $id ] = $lists[ $group ];
+		}
+
+		/** @var array{languages: array<int, list<string>>, states: array<int, list<string>>, groups: array<int, string>, objects: array<int, list<object>>} $map eager_links() gives null only without a map. */
+		return $map['objects'];
+	}
+
+	/**
+	 * An object's links from the eager map, for get_translations(): the rows of the JOIN path without id and created_at, which
+	 * nothing reads. Objects are built for this group only.
+	 *
+	 * @param ObjectType $type      Object type.
+	 * @param int        $object_id Object ID; 0 only asks whether there is a map.
+	 * @return list<object>|null [] when the object has no link, null when there is no map.
+	 */
+	public function eager_links( ObjectType $type, int $object_id ): ?array {
+		$map = $this->eager_map( $type );
+
+		if ( null === $map ) {
+			return null;
+		}
+
+		$links = [];
+		$group = $map['objects'][ $object_id ] ?? 0;
+
+		foreach ( isset( $map['groups'][ $group ] ) ? explode( ';', $map['groups'][ $group ] ) : [] as $row ) {
+			[ $object, $language, $state, $updated ] = explode( ',', $row );
+
+			$links[] = (object) [
+				'group_id'             => (string) $group,
+				'object_id'            => $object,
+				'language_id'          => $language,
+				'type'                 => $map['states'][ $state ][0],
+				'status'               => $map['states'][ $state ][1],
+				'source'               => $map['states'][ $state ][2],
+				'updated_at'           => strlen( $updated ) > 9 ? $updated : gmdate( 'Y-m-d H:i:s', intval( $updated, 36 ) ),
+				'language_slug'        => $map['languages'][ $language ][0],
+				'language_name'        => $map['languages'][ $language ][1],
+				'language_native_name' => $map['languages'][ $language ][2],
+			];
+		}
+
+		return $links;
+	}
+
+	/**
+	 * The eager map as stored: every link of this type on the blog in one autoloaded option, `perflocale_eager_links_{type}`,
+	 * in place of prime_translations()'s SELECT IN. Memoised per request, deleted on every write.
+	 *
+	 * @param ObjectType $type Object type.
+	 * @return array{languages: array<int, list<string>>, states: array<int, list<string>>, groups: array<int, string>, objects: array<int, int>}|null
+	 */
+	private function eager_map( ObjectType $type ): ?array {
 		// Suspended during a bulk write: each created link invalidates the map, and rebuilding per row is O(rows x map).
 		if ( self::$eager_link_map_suspended ) {
 			return null;
@@ -949,171 +1021,30 @@ class TranslationGroupRepository implements RepositoryInterface {
 
 		if ( array_key_exists( $memo_key, self::$eager_link_map_memo ) ) {
 			$cached = self::$eager_link_map_memo[ $memo_key ];
-			// `!== []` keeps the memo and the option path answering alike (a memoised [] read as "no translations").
-			return is_array( $cached ) && $cached !== [] ? $cached : null;
+
+			return is_array( $cached ) ? $cached : null;
 		}
 
 		CacheManager::before_autoloaded_read( $option_key );
 
 		$stored = get_option( $option_key, false );
 
-		if ( $stored === 'too_large' ) {
-			self::$eager_link_map_memo[ $memo_key ] = 'too_large';
-			return null;
-		}
-
-		if ( $stored === self::EAGER_MAP_EMPTY ) {
-			// Proven empty by a COUNT of zero: null for callers, the sentinel memoised so the build is not repeated.
-			self::$eager_link_map_memo[ $memo_key ] = self::EAGER_MAP_EMPTY;
-			return null;
-		}
-
-		if ( is_array( $stored ) && $stored !== [] ) {
+		// Over the caps, or proven empty by a COUNT of zero: memoised, so the build is not repeated.
+		if ( $stored === 'too_large' || $stored === self::EAGER_MAP_EMPTY ) {
 			self::$eager_link_map_memo[ $memo_key ] = $stored;
-			return $stored;
-		}
-
-		// A stored [] (an older shape a failed build could write) is not trusted: rebuild once, persisting the map or the
-		// sentinel, one COUNT per blog and type.
-
-		// Inside a transaction the generation is a snapshot and the rows may roll back: nothing here can be published.
-		// No string map: string links have many direct writers (PO Replace, bulk jobs) outside the generation, and no reader.
-		if ( self::$in_transaction || ObjectType::String === $type ) {
 			return null;
 		}
 
-		// Read before the build's first SELECT; a failed read builds nothing.
-		$generation = $this->writes()->link_generation();
+		$map = is_string( $stored ) && str_starts_with( $stored, '=' ) ? @unserialize( substr( $stored, 1 ), [ 'allowed_classes' => false ] ) : null; // phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged, WordPress.PHP.DiscouragedPHPFunctions.serialize_unserialize -- As core's maybe_unserialize(), without objects.
 
-		if ( null === $generation ) {
-			return null;
+		if ( is_array( $map ) && isset( $map['languages'], $map['states'], $map['groups'], $map['objects'] ) ) {
+			/** @var array{languages: array<int, list<string>>, states: array<int, list<string>>, groups: array<int, string>, objects: array<int, int>} $map As pack_map() made it. */
+			self::$eager_link_map_memo[ $memo_key ] = $map;
+			return $map;
 		}
 
-		// Filterable caps (defaults EAGER_LINK_MAP_ROW_CAP rows, EAGER_LINK_MAP_BYTE_CAP bytes): autoload size against
-		// prime_translations() queries.
-		$row_cap  = (int) apply_filters( 'perflocale/cache/eager_map_row_cap', self::EAGER_LINK_MAP_ROW_CAP, $type );
-		$byte_cap = (int) apply_filters( 'perflocale/cache/eager_map_byte_cap', self::EAGER_LINK_MAP_BYTE_CAP, $type );
-
-		// Cold build: count at most $row_cap + 1 rows, enough to tell 0, within the cap, and over it.
-		$count_limit = $row_cap < PHP_INT_MAX ? max( 0, $row_cap ) + 1 : PHP_INT_MAX;
-
-		// phpcs:disable WordPress.DB.PreparedSQL.NotPrepared, PluginCheck.Security.DirectDB.UnescapedDBParameter, WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQLPlaceholders -- Replacements arrive via array_merge(), which WPCS cannot count.
-		$count_raw = $this->wpdb->get_var(
-			$this->wpdb->prepare(
-				'SELECT COUNT(*) FROM (
-					SELECT 1 FROM %i l
-					INNER JOIN %i g ON l.group_id = g.id
-					WHERE g.type = %s
-					LIMIT %d
-				) bounded_links',
-				$this->links_table(),
-				$this->groups_table(),
-				$type->value,
-				$count_limit
-			)
-		);
-
-		// get_var() answers NULL on failure and (int) null is 0: on an error persist and memoise nothing (an empty map
-		// from a deadlock would read as "no translations"), as LanguageRepository::get_bootstrap().
-		if ( $count_raw === null || $this->wpdb->last_error !== '' ) {
-			return null;
-		}
-
-		$count = (int) $count_raw;
-
-		if ( $count === 0 ) {
-			$this->writes()->publish_eager_map( $memo_key, $option_key, self::EAGER_MAP_EMPTY, $generation );
-			return null;
-		}
-
-		if ( $count > $row_cap ) {
-			$this->writes()->publish_eager_map( $memo_key, $option_key, 'too_large', $generation );
-			return null;
-		}
-
-		$lang_table = Schema::table( 'languages' );
-
-		$rows = $this->wpdb->get_results(
-			$this->wpdb->prepare(
-				'SELECT l.*, lang.slug AS language_slug, lang.name AS language_name, lang.native_name AS language_native_name
-				 FROM %i l
-				 INNER JOIN %i g ON l.group_id = g.id
-				 INNER JOIN %i lang ON l.language_id = lang.id
-				 WHERE g.type = %s',
-				$this->links_table(),
-				$this->groups_table(),
-				$lang_table,
-				$type->value
-			)
-		);
-		// phpcs:enable
-
-		// A failed SELECT also gives []. So does a lost connection, without an error: only a positive COUNT above proved
-		// rows, so no rows here persists nothing (a write that removed them bumped the generation anyway).
-		if ( ! is_array( $rows ) || $rows === [] || $this->wpdb->last_error !== '' ) {
-			return null;
-		}
-
-		// By group, so every member sees the full sibling list.
-		$by_group = [];
-
-		foreach ( $rows as $row ) {
-			$gid = (int) ( $row->group_id ?? 0 );
-
-			if ( $gid <= 0 ) {
-				continue;
-			}
-
-			$by_group[ $gid ][] = $row;
-		}
-
-		$map = [];
-
-		foreach ( $by_group as $links ) {
-			foreach ( $links as $link ) {
-				$oid = (int) ( $link->object_id ?? 0 );
-
-				if ( $oid > 0 ) {
-					$map[ $oid ] = $links;
-				}
-			}
-		}
-
-		// Size guard on the serialized payload.
-		$serialised = maybe_serialize( $map );
-
-		if ( strlen( (string) $serialised ) > $byte_cap ) {
-			$this->writes()->publish_eager_map( $memo_key, $option_key, 'too_large', $generation );
-			return null;
-		}
-
-		if ( $map === [] ) {
-			// Rows without a usable object_id: empty. The sentinel, never [] (not trusted, so it would rebuild every request).
-			$this->writes()->publish_eager_map( $memo_key, $option_key, self::EAGER_MAP_EMPTY, $generation );
-
-			return null;
-		}
-
-		return $this->writes()->publish_eager_map( $memo_key, $option_key, $map, $generation ) ? $map : null;
-	}
-
-	/**
-	 * Persist one eager-link-map option and take its name out of `notoptions`: add_option() returns
-	 * before it does that when its INSERT finds the row, and a listed name means a cold rebuild per request.
-	 *
-	 * @param string       $option_key Autoloaded option name.
-	 * @param array|string $value      Map, the {@see EAGER_MAP_EMPTY} sentinel,
-	 *                                 or the `'too_large'` sentinel. A bare `[]`
-	 *                                 is never written - see EAGER_MAP_EMPTY.
-	 * @return void
-	 */
-	protected static function persist_eager_map( string $option_key, array|string $value ): void {
-		update_option( $option_key, $value, true );
-		$listed = wp_cache_get( 'notoptions', 'options' );
-
-		if ( is_array( $listed ) && isset( $listed[ $option_key ] ) ) {
-			\PerfLocale\Database\NotOptions::unlist( [ $option_key ] );
-		}
+		// None, damaged, or another version's form (an array): built again.
+		return $this->writes()->build_eager_map( $type, $memo_key, $option_key );
 	}
 
 	/**
@@ -1341,12 +1272,21 @@ class TranslationGroupRepository implements RepositoryInterface {
 
 		// L0: the eager map, as prime_translations() Step 0 (an array hit); null on larger blogs, then the cache below.
 		if ( $this->cache->get_static( $cache_key, 'perflocale_trans' ) === null ) {
-			$eager_map = $this->get_eager_link_map( $type );
+			$links = $this->eager_links( $type, $object_id );
 
-			if ( is_array( $eager_map ) ) {
-				$links = $eager_map[ $object_id ] ?? [];
+			if ( null !== $links ) {
 				$this->cache->set_static( $cache_key, $links, 'perflocale_trans' );
 				return $links;
+			}
+
+			if ( isset( self::$links_written[ self::eager_memo_key( $type->value ) ] ) && ! wp_using_ext_object_cache() ) {
+				$links = $this->writes()->links_after_write( $object_id, $type );
+
+				if ( null === $links ) {
+					$this->note_failed_read();
+				}
+
+				return $links ?? [];
 			}
 		}
 
@@ -1431,10 +1371,23 @@ class TranslationGroupRepository implements RepositoryInterface {
 	 *
 	 * @param int        $group_id Group the link was found in.
 	 * @param ObjectType $type     The group's type.
-	 * @return void
+	 * @return array<int, int> The group's members (as invalidate_group_cache()).
 	 */
-	public function forget_stale_group( int $group_id, ObjectType $type ): void {
-		$this->writes()->forget_stale_group( $group_id, $type );
+	public function forget_stale_group( int $group_id, ObjectType $type ): array {
+		return $this->writes()->forget_stale_group( $group_id, $type );
+	}
+
+	/**
+	 * After link_object() answered false for an object made just now: take its link as made when the tables hold it.
+	 *
+	 * @param ObjectType $type        Post or Term.
+	 * @param int        $object_id   New object.
+	 * @param int        $source_id   Object it translates.
+	 * @param int        $language_id Target language.
+	 * @return bool|null True: linked. False: proven to have no link. Null: not proven (failed read, or a link elsewhere).
+	 */
+	public function adopt_landed_link( ObjectType $type, int $object_id, int $source_id, int $language_id ): ?bool {
+		return $this->writes()->adopt_landed_link( $type, $object_id, $source_id, $language_id );
 	}
 
 	/**

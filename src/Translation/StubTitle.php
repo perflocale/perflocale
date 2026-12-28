@@ -36,7 +36,68 @@ final class StubTitle {
 			return false;
 		}
 
-		return false !== add_post_meta( (int) $post->ID, self::KEY, wp_slash( $title ), true );
+		return false !== \PerfLocale\Database\MetaRows::add( (int) $post->ID, self::KEY, wp_slash( $title ) );
+	}
+
+	/**
+	 * Whether an empty translation's title is a copy PerfLocale gave it: its source's title or its recorded stub title. An
+	 * old title of the source proves nothing (a person may have typed it). Null when the read failed.
+	 * Shared by the ReSync fill (Filler) and the machine translation keep check (TranslationService).
+	 *
+	 * @since 1.0.8.3
+	 *
+	 * @param int    $translation_id The translation.
+	 * @param string $title          Its title.
+	 * @param string $source_title   The source's title.
+	 * @return bool|null
+	 */
+	public static function copied( int $translation_id, string $title, string $source_title ): ?bool {
+		$title = trim( $title );
+
+		if ( '' === $title || trim( $source_title ) === $title ) {
+			return true;
+		}
+
+		$read = \PerfLocale\Database\MetaRows::read( $translation_id, self::KEY );
+
+		return null === $read ? null : isset( $read['rows'][0] ) && self::carries( $title, maybe_unserialize( $read['rows'][0]['value'] ) );
+	}
+
+	/**
+	 * Whether a recorded title is still the stub's: the record is the stub title's own md5 and the title carries it.
+	 * The source's title proves nothing here: the record shows what PerfLocale wrote. Null when the read failed.
+	 *
+	 * @since 1.0.8.3
+	 *
+	 * @param int    $translation_id The translation.
+	 * @param string $title          Its title.
+	 * @param string $record         Its title's WrittenRecord md5.
+	 * @return bool|null
+	 */
+	public static function carries_record( int $translation_id, string $title, string $record ): ?bool {
+		$read = \PerfLocale\Database\MetaRows::read( $translation_id, self::KEY );
+
+		if ( null === $read ) {
+			return null;
+		}
+
+		$stub = isset( $read['rows'][0] ) ? maybe_unserialize( $read['rows'][0]['value'] ) : null;
+
+		return is_string( $stub ) && hash_equals( $record, md5( $stub ) ) && self::carries( $title, $stub );
+	}
+
+	/**
+	 * Whether an empty translation's excerpt (a WooCommerce short description) with no record is a copy: only while it is its
+	 * source's. Shared like copied().
+	 *
+	 * @since 1.0.8.3
+	 *
+	 * @param string $excerpt        Its excerpt.
+	 * @param string $source_excerpt The source's excerpt.
+	 * @return bool
+	 */
+	public static function excerpt_copied( string $excerpt, string $source_excerpt ): bool {
+		return in_array( trim( $excerpt ), [ '', trim( $source_excerpt ) ], true );
 	}
 
 	/**
@@ -82,7 +143,7 @@ final class StubTitle {
 			return;
 		}
 
-		delete_post_meta( (int) $post->ID, self::KEY );
+		\PerfLocale\Database\MetaRows::delete( (int) $post->ID, self::KEY );
 	}
 
 	/**

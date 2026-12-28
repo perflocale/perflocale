@@ -23,6 +23,13 @@ if ( ! defined( 'ABSPATH' ) ) {
 final class PieceAnswers {
 
 	/**
+	 * Key prefix of translate_batch_texts() requests: their answers are kept raw, the post text's after unescaping.
+	 *
+	 * @since 1.0.8.3
+	 */
+	public const BATCH = 'b:';
+
+	/**
 	 * Largest map unpack() inflates: far above what a job row's capped result holds deflated.
 	 */
 	private const MAX_INFLATED = 16777216;
@@ -64,6 +71,14 @@ final class PieceAnswers {
 	 * @var int
 	 */
 	private int $added = 0;
+
+	/**
+	 * Characters sent for the answers held, as put() was told (Filler keeps it with them to price the rest).
+	 *
+	 * @since 1.0.8.3
+	 * @var int
+	 */
+	public int $paid = 0;
 
 	/**
 	 * The call a stop interrupted, as named to the user ('' when none).
@@ -124,11 +139,34 @@ final class PieceAnswers {
 	 *
 	 * @param string       $key     key().
 	 * @param list<string> $answers Answers.
+	 * @param int          $chars   Characters sent for them.
 	 * @return void
 	 */
-	public function put( string $key, array $answers ): void {
+	public function put( string $key, array $answers, int $chars = 0 ): void {
 		$this->answers[ $key ] = $answers;
+		$this->paid           += $chars;
 		++$this->added;
+		( $this->keep )( $this );
+	}
+
+	/**
+	 * Add stored answers; one held here wins.
+	 *
+	 * @since 1.0.8.3
+	 * @param PieceAnswers $other The stored answers.
+	 * @return void
+	 */
+	public function merge( PieceAnswers $other ): void {
+		$this->answers += $other->answers;
+	}
+
+	/**
+	 * Hand the answers to the job again, with no new answer (a checkpoint naming the translation saved next).
+	 *
+	 * @since 1.0.8.3
+	 * @return void
+	 */
+	public function hand_over(): void {
 		( $this->keep )( $this );
 	}
 
@@ -139,6 +177,16 @@ final class PieceAnswers {
 	 */
 	public function count(): int {
 		return count( $this->answers );
+	}
+
+	/**
+	 * Answers held for the post text's own calls (no BATCH key).
+	 *
+	 * @since 1.0.8.3
+	 * @return int
+	 */
+	public function count_sent(): int {
+		return count( array_filter( array_keys( $this->answers ), static fn( string $key ): bool => ! str_starts_with( $key, self::BATCH ) ) );
 	}
 
 	/**

@@ -51,12 +51,12 @@ final class MenuManager {
 		// Frontend: swap menus based on current language.
 		add_filter( 'wp_nav_menu_args', [ $this, 'filter_menu_args' ] );
 
-		// Frontend: point post/term items at the current language's sibling.
-		// Priority 9 so the front-page fix below still wins for front-page items.
-		add_filter( 'wp_nav_menu_objects', [ $this, 'localize_menu_item_urls' ], 9, 2 );
+		// Frontend: point front page items at their own language's homepage.
+		// Before the siblings below: a shared menu then links the visitor's homepage.
+		add_filter( 'wp_nav_menu_objects', [ $this, 'fix_front_page_urls' ], 8 );
 
-		// Frontend: fix front page URLs in nav menus to use language homepage.
-		add_filter( 'wp_nav_menu_objects', [ $this, 'fix_front_page_urls' ], 10 );
+		// Frontend: point post/term items at the current language's sibling.
+		add_filter( 'wp_nav_menu_objects', [ $this, 'localize_menu_item_urls' ], 9, 2 );
 
 		// Admin: save language on menu update and creation, and on load for edge cases.
 		add_action( 'wp_update_nav_menu', [ $this, 'save_menu_language' ] );
@@ -154,7 +154,8 @@ final class MenuManager {
 			return $items;
 		}
 
-		$repo = \PerfLocale\Plugin::get_instance()->get( 'group_repo' );
+		$repo   = \PerfLocale\Plugin::get_instance()->get( 'group_repo' );
+		$linked = [];
 
 		foreach ( $items as $item ) {
 			$object_id = (int) ( $item->object_id ?? 0 );
@@ -183,26 +184,12 @@ final class MenuManager {
 				continue; // No sibling, or already in this language.
 			}
 
-			if ( $is_term ) {
-				$term = get_term( $sibling_id );
-				$url  = $term instanceof \WP_Term ? get_term_link( $term ) : '';
-			} else {
-				if ( get_post_status( $sibling_id ) !== 'publish' ) {
-					continue; // Draft sibling - keep the working saved URL.
-				}
-				$url = get_permalink( $sibling_id );
-			}
+			$linked[] = [ $item, $is_term, $object_id, $sibling_id ];
+		}
 
-			// Foreign objects without a url property get none: no dynamic property on a class that may forbid it.
-			if ( is_string( $url ) && $url !== '' && property_exists( $item, 'url' ) ) {
-				$item->url = $url;
-
-				// Empty post_title = no custom label (core stores '' when a saved label equals the title).
-				if ( $item instanceof \WP_Post && '' === $item->post_title ) {
-					require_once __DIR__ . '/NavigationLabels.php';
-					NavigationLabels::classic( $item, $is_term, $object_id, $sibling_id, $current_slug );
-				}
-			}
+		if ( $linked !== [] ) {
+			require_once __DIR__ . '/NavigationLabels.php';
+			NavigationLabels::link_siblings( $linked, $current_slug );
 		}
 
 		return $items;

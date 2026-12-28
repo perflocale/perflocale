@@ -16,7 +16,9 @@ if ( ! defined( 'ABSPATH' ) ) {
 /**
  * Job runner contract over WP-Cron (WpCronRunner) and Action Scheduler (ActionSchedulerRunner).
  *
- * JobRunnerFactory::pick() chooses one; both call the worker hook as `function ( string $job_id, array $args )`.
+ * JobRunnerFactory::pick() chooses one; both call the worker hook as
+ * `function ( string $job_id, array|string $args )` (JobRunnerFactory::queued_args()): the worker reads the args from the
+ * job row. A custom runner may pass the array it was given.
  */
 interface JobRunnerInterface {
 

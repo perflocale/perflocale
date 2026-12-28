@@ -16,6 +16,11 @@
 ( function () {
 	'use strict';
 
+	// The plugin's dialog (confirm-dialog.js); without it nothing runs.
+	function ask( message, options ) {
+		return typeof window.perflocaleConfirm === 'function' ? window.perflocaleConfirm( message, options ) : Promise.resolve( false );
+	}
+
 	var cfg = window.perflocaleTrMt || {};
 
 	// ---- JavaScript hooks (wp.hooks); Language is described in block-toolbar.js
@@ -121,13 +126,35 @@
 	}
 
 	function restPost( url, body ) {
+		var headers = {
+			'Content-Type': 'application/json',
+			'X-WP-Nonce': cfg.nonce || ''
+		};
+
+		// One intent nonce per target language (ascending ids), bound to the scope and meta choice; a site-wide run per
+		// post type too (sorted, each type's languages in turn), as RestIntent reads them.
+		if ( url === cfg.bulkUrl ) {
+			var key = ( body && body.site_wide ? '1' : '0' ) + ':' + ( body && body.include_meta ? '1' : '0' );
+			var ids = ( ( body && body.target_lang_ids ) || [] ).map( Number ).filter( function ( id, i, all ) { return id !== 0 && all.indexOf( id ) === i; } );
+			var keys = [ key ];
+
+			if ( body && body.site_wide ) {
+				var types = ( body.post_types && body.post_types.length ) ? body.post_types : [ 'post', 'page' ];
+				keys = types.filter( function ( t, i, all ) { return all.indexOf( t ) === i; } ).sort().map( function ( t ) { return key + ':' + t; } );
+			}
+
+			ids.sort( function ( a, b ) { return a - b; } );
+			headers[ 'X-PerfLocale-Intent' ] = keys.map( function ( k ) {
+				return ids.map( function ( id ) {
+					return ( ( cfg.intents || {} )[ id ] || {} )[ k ] || '';
+				} ).join( ',' );
+			} ).join( ',' );
+		}
+
 		return window.fetch( url, {
 			method: 'POST',
 			credentials: 'same-origin',
-			headers: {
-				'Content-Type': 'application/json',
-				'X-WP-Nonce': cfg.nonce || ''
-			},
+			headers: headers,
 			body: JSON.stringify( body || {} )
 		} ).then( function ( res ) {
 			return res.json().then( function ( json ) {
@@ -137,9 +164,11 @@
 		} );
 	}
 
-	// The estimate's sentence on page builder layouts it leaves out, after sep.
+	// The estimate's sentences (its figure is a floor; page builder layouts it leaves out), each after sep.
 	function withBuilderNote( text, est, sep ) {
-		return est && est.builder_note ? text + sep + String( est.builder_note ) : text;
+		return [ est && est.chars_note, est && est.builder_note ].reduce( function ( out, note ) {
+			return note ? out + sep + String( note ) : out;
+		}, text );
 	}
 
 	function fmt( n ) {
@@ -207,36 +236,38 @@
 				target_lang_ids: langIds,
 				include_meta: includeMeta
 			} ).then( function ( est ) {
-				var proceed;
 				if ( est.would_exceed ) {
 					window.alert( ( cfg.i18n.overBudget || '' ).replace( '%1$s', fmt( est.chars ) ).replace( '%2$s', fmt( est.monthly_remaining ) ) );
 					unbusy();
 					return;
 				}
-				proceed = window.confirm( withBuilderNote(
+				return ask( withBuilderNote(
 					( cfg.i18n.confirmEstimate || '%1$s / %2$s / %3$s' )
 						.replace( '%1$s', fmt( est.items ) )
 						.replace( '%2$s', fmt( est.chars ) )
 						.replace( '%3$s', fmt( est.skipped_existing ) ),
 					est,
 					'\n\n'
-				) );
-				if ( proceed ) {
-					confirmed = true;
-					bulkSubmitted( 'selected', ids.length, [], langIds, includeMeta, estimateOf( est ) );
-					form.submit();
-					return; // keep disabled - the page is navigating.
-				}
-				unbusy();
-			} ).catch( function () {
-				// Estimate unavailable: degrade to a plain confirm.
-				if ( window.confirm( cfg.i18n.confirmPlain || 'Machine-translate the selected items?' ) ) {
-					confirmed = true;
-					bulkSubmitted( 'selected', ids.length, [], langIds, includeMeta, null );
-					form.submit();
-					return;
-				}
-				unbusy();
+				) ).then( function ( proceed ) {
+					if ( proceed ) {
+						confirmed = true;
+						bulkSubmitted( 'selected', ids.length, [], langIds, includeMeta, estimateOf( est ) );
+						form.submit();
+						return; // keep disabled - the page is navigating.
+					}
+					unbusy();
+				} );
+			}, function () {
+				// Estimate unavailable: the plain question.
+				return ask( cfg.i18n.confirmPlain || 'Machine-translate the selected items?' ).then( function ( proceed ) {
+					if ( proceed ) {
+						confirmed = true;
+						bulkSubmitted( 'selected', ids.length, [], langIds, includeMeta, null );
+						form.submit();
+						return;
+					}
+					unbusy();
+				} );
 			} );
 		} );
 	}

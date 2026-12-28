@@ -107,14 +107,51 @@ final class BlockScanner {
 	}
 
 	/**
-	 * Guard 2: the projection equals a reference parse by core's parser.
+	 * Guard 2: the projection equals a reference parse by core's parser, read through core's five parsed-block keys.
 	 *
 	 * @param BlockTree    $tree        Tree.
 	 * @param array<mixed> $core_blocks `WP_Block_Parser::parse()` of the same document.
 	 * @return bool
 	 */
 	public static function verify( BlockTree $tree, array $core_blocks ): bool {
-		return self::project( $tree ) === $core_blocks;
+		return self::same( self::project( $tree ), $core_blocks, 0 );
+	}
+
+	/**
+	 * Whether reference blocks equal projected ones on the keys WP_Block reads, in place (no copy: Engine's scan budget).
+	 * Same list keys, the five keys present and ===, innerBlocks to MAX_DEPTH; from there the lists compare whole.
+	 *
+	 * @param array<mixed> $mine   Projected blocks (a list).
+	 * @param array<mixed> $theirs Reference blocks.
+	 * @param int          $depth  Nesting depth of both.
+	 * @return bool
+	 */
+	private static function same( array $mine, array $theirs, int $depth ): bool {
+		if ( $depth >= self::MAX_DEPTH ) {
+			return $mine === $theirs;
+		}
+
+		if ( count( $mine ) !== count( $theirs ) ) {
+			return false;
+		}
+
+		$i = 0;
+
+		foreach ( $theirs as $key => $ref ) {
+			$block = $mine[ $i ];
+
+			if ( $key !== $i++ || ! is_array( $ref ) || ! is_array( $block )
+				|| ! array_key_exists( 'blockName', $ref ) || ! array_key_exists( 'attrs', $ref ) || ! array_key_exists( 'innerBlocks', $ref )
+				|| ! array_key_exists( 'innerHTML', $ref ) || ! array_key_exists( 'innerContent', $ref )
+				|| $ref['blockName'] !== $block['blockName'] || $ref['attrs'] !== $block['attrs']
+				|| $ref['innerHTML'] !== $block['innerHTML'] || $ref['innerContent'] !== $block['innerContent']
+				|| ! is_array( $ref['innerBlocks'] ) || ! is_array( $block['innerBlocks'] )
+				|| ! self::same( $block['innerBlocks'], $ref['innerBlocks'], $depth + 1 ) ) {
+				return false;
+			}
+		}
+
+		return true;
 	}
 
 	/**

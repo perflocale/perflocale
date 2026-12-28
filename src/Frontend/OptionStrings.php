@@ -148,14 +148,7 @@ final class OptionStrings {
 			return;
 		}
 
-		// Drop the old language's answers, sanitized forms included, or the veto matches the wrong string.
-		foreach ( array_keys( self::OPTIONS ) as $option ) {
-			remove_filter( 'option_' . $option, [ $this, 'filter_option' ], 10 );
-		}
-
-		$this->resolved  = [];
-		$this->sanitized = [];
-
+		$this->drop_answers();
 		$this->attach_read_filters();
 	}
 
@@ -212,17 +205,31 @@ final class OptionStrings {
 	}
 
 	/**
-	 * Remove the read filters before REST dispatch.
+	 * Remove the read filters before REST dispatch; a page that starts the REST server itself keeps them (core serves REST
+	 * before `wp`).
 	 *
 	 * @return void
 	 */
 	public function detach_read_filters(): void {
-		foreach ( array_keys( self::OPTIONS ) as $option ) {
-			remove_filter( 'option_' . $option, [ $this, 'filter_option' ], 10 );
+		if ( did_action( 'wp' ) ) {
+			return;
 		}
 
 		// After the REST detach no override may reattach.
 		$this->attached = false;
+
+		$this->drop_answers();
+	}
+
+	/**
+	 * Drop the language's filters and answers, sanitized forms included, or the veto matches the wrong string.
+	 *
+	 * @return void
+	 */
+	private function drop_answers(): void {
+		foreach ( array_keys( self::OPTIONS ) as $option ) {
+			remove_filter( 'option_' . $option, [ $this, 'filter_option' ], 10 );
+		}
 
 		$this->resolved  = [];
 		$this->sanitized = [];
@@ -379,7 +386,7 @@ final class OptionStrings {
 	 * @param string $option Option name.
 	 * @return string
 	 */
-	private function raw_option( string $option ): string {
+	public function raw_option( string $option ): string {
 		$attached = has_filter( 'option_' . $option, [ $this, 'filter_option' ] );
 
 		if ( false !== $attached ) {

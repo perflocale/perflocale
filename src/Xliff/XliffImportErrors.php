@@ -23,6 +23,12 @@ final class XliffImportErrors {
 	/** The post the unit names does not exist. */
 	public const NOT_FOUND = 'not_found';
 
+	/** The post is another one than the file was exported from (detail: its title in the file). */
+	public const OTHER_POST = 'other_post';
+
+	/** Imported, but the post's text is not the file's. */
+	public const CHANGED_SINCE = 'changed_since';
+
 	/** The user cannot edit the post the unit names. */
 	public const CANNOT_EDIT = 'cannot_edit';
 
@@ -108,6 +114,12 @@ final class XliffImportErrors {
 	/** A stopped import's translation already had its featured image or terms: kept, not copied again. */
 	public const RECOVERY_KEPT_SET = 'recovery_kept_set';
 
+	/** The unit was imported, but its links could not be looked up, so they were not updated. */
+	public const LINKS_NOT_UPDATED = 'links_not_updated';
+
+	/** The unit is only partly translated: the stored translation stays. */
+	public const UNFINISHED = 'unfinished';
+
 	/** Unit ids listed in full up to this many; a longer list is shortened. */
 	public const UNIT_LIST_MAX = 5;
 
@@ -121,7 +133,7 @@ final class XliffImportErrors {
 	public const TITLE_MAX = 60;
 
 	/** Causes whose message never carries a title, whatever the caller supplies. */
-	private const NO_TITLE = [ self::NOT_FOUND, self::CANNOT_EDIT ];
+	private const NO_TITLE = [ self::NOT_FOUND, self::CANNOT_EDIT, self::CHANGED_SINCE ];
 
 	/**
 	 * One entry per post, cause and other post, in the order first reported.
@@ -161,15 +173,15 @@ final class XliffImportErrors {
 	/**
 	 * The messages, one per post, cause and other post.
 	 *
-	 * @param callable $title_for Returns the title to show for a post ID, or ''.
-	 * @phpstan-param callable(int): string $title_for
+	 * @param callable $title_for Returns the title to show for a post ID and a cause, or ''.
+	 * @phpstan-param callable(int, string): string $title_for
 	 * @return array<int, string>
 	 */
 	public function messages( callable $title_for ): array {
 		$out = [];
 
 		foreach ( $this->groups as $group ) {
-			$title = in_array( $group['cause'], self::NO_TITLE, true ) ? '' : $title_for( $group['post_id'] );
+			$title = in_array( $group['cause'], self::NO_TITLE, true ) ? '' : $title_for( $group['post_id'], $group['cause'] );
 			$out[] = self::message( $group['cause'], $group['post_id'], $title, $group['units'], $group['other_id'], $group['detail'] );
 		}
 
@@ -185,7 +197,7 @@ final class XliffImportErrors {
 	 * @param array<int, string> $units    Unit ids.
 	 * @param int                $other_id The translation or copy source, else 0.
 	 * @param string             $detail   What the cause names (RECOVERY_COPY_FAILED, RECOVERY_KEPT_SET: the items; BUILDER_LAYOUT: the
-	 *                                     builder; SOURCE_LANGUAGE, ORIGINAL_POST: the language slug), else ''.
+	 *                                     builder; SOURCE_LANGUAGE, ORIGINAL_POST: the language slug; OTHER_POST: the title in the file), else ''.
 	 * @return string
 	 */
 	public static function message( string $cause, int $post_id, string $title, array $units, int $other_id = 0, string $detail = '' ): string {
@@ -195,6 +207,22 @@ final class XliffImportErrors {
 			case self::NOT_FOUND:
 				/* translators: %s: the post and its unit ids, for example: Post 99 (units post-99-title, post-99-content). */
 				return sprintf( __( '%s: this post does not exist on this site. The file may come from another site, or the post was deleted.', 'perflocale' ), $subject );
+
+			case self::OTHER_POST:
+				// A title that may not be shown hides the file's too: it can be an older title of the same post.
+				$titles = '' === $title ? [ '...', '...' ] : array_map( static fn( string $text ): string => '' === $text ? __( '(no title)', 'perflocale' ) : $text, [ self::short_title( $title ), self::short_title( $detail ) ] );
+
+				if ( $titles[0] === $titles[1] ) {
+					/* translators: 1: post ID. 2: the post's title, or "..." when it may not be shown. */
+					return sprintf( __( 'Not imported: the text of post %1$d ("%2$s") is different here. The file seems to come from another site or an older version. Export it again from this site.', 'perflocale' ), $post_id, $titles[0] );
+				}
+
+				/* translators: 1: post ID. 2: the post's title on this site. 3: the post's title in the XLIFF file. */
+				return sprintf( __( 'Not imported: post %1$d does not match the file ("%2$s" here, "%3$s" in the file). The file seems to come from another site. Export it again from this site.', 'perflocale' ), $post_id, $titles[0], $titles[1] );
+
+			case self::CHANGED_SINCE:
+				/* translators: %d: post ID. */
+				return sprintf( __( 'The text of post %d has changed since the export; the translation may not fit.', 'perflocale' ), $post_id );
 
 			case self::CANNOT_EDIT:
 				/* translators: %s: the post and its unit ids, for example: Post 42 (unit post-42-title). */
@@ -276,6 +304,16 @@ final class XliffImportErrors {
 			case self::RECOVERY_KEPT_SET:
 				/* translators: 1: the post and its unit ids, for example: Post 42 (unit post-42-title). 2: ID of the post's translation. 3: comma-separated items, for example: featured image, categories and tags. */
 				return sprintf( __( '%1$s: an earlier import stopped while creating its translation (post %2$d). These were already set on the translation, so they were kept instead of copied from the original: %3$s.', 'perflocale' ), $subject, $other_id, $detail );
+
+			case self::LINKS_NOT_UPDATED:
+				/* translators: %s: the post and its unit ids, for example: Post 42 (unit post-42-content). */
+				return sprintf( __( '%s: the text was imported, but its links were not updated: the site\'s database did not answer. The next translation update tries again.', 'perflocale' ), $subject );
+
+			case self::UNFINISHED:
+				$count = count( $units );
+
+				/* translators: 1: the post and its unit ids, for example: Post 42 (unit post-42-content). 2: number of texts (title, content, excerpt). */
+				return sprintf( _n( '%1$s: %2$d text was not imported because parts of it have no translation in the file. The existing translation stays as it is. Translate every part and import the file again. Where a part stays the same, copy the original text into it and mark it as translated.', '%1$s: %2$d texts were not imported because parts of them have no translation in the file. The existing translations stay as they are. Translate every part and import the file again. Where a part stays the same, copy the original text into it and mark it as translated.', $count, 'perflocale' ), $subject, $count );
 
 			case self::UNSAFE_MARKUP:
 				/* translators: %s: the post and its unit ids, for example: Post 42 (unit post-42-content). */

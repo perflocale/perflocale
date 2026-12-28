@@ -10,9 +10,11 @@ declare( strict_types=1 );
 namespace PerfLocale\Background\Jobs;
 
 use PerfLocale\Background\AbstractJob;
+use PerfLocale\MachineTranslation\AbstractProvider;
 use PerfLocale\MachineTranslation\CallDeadline;
 use PerfLocale\MachineTranslation\DeadlineReachedException;
 use PerfLocale\MachineTranslation\NotSavedException;
+use PerfLocale\MachineTranslation\NotSentException;
 use PerfLocale\MachineTranslation\TargetLanguageGuard;
 use PerfLocale\MachineTranslation\TranslationService;
 use PerfLocale\Plugin;
@@ -49,6 +51,11 @@ final class BulkTranslateJob extends AbstractJob {
 	 * Provider waits in a row (Retry-After or breaker cooldown, no answer between) after which the job stops.
 	 */
 	private const PACED_STOPS = 10;
+
+	/**
+	 * Seconds a slice waits after a database read failed before its next try (counts toward PACED_STOPS).
+	 */
+	private const BUSY_WAIT = 60;
 
 	/**
 	 * Notes about pairs an earlier stopped run left that a result keeps (`redo_notes`); the rest are counted.
@@ -97,9 +104,17 @@ final class BulkTranslateJob extends AbstractJob {
 	private ?array $pending = null;
 
 	/**
-	 * Provider answers kept for the pair a stop left unfinished: post id, language slug, packed answers and their count.
+	 * The mark value of each pending translation as that read saw it: a redo holds only that mark.
 	 *
-	 * @var array{post: int, lang: string, data: string, n: int}|null
+	 * @var array<int, string>
+	 */
+	private array $marks = [];
+
+	/**
+	 * Provider answers kept for the pair a stop left unfinished: post id, language slug, packed answers, their count and
+	 * the count at its last failure stop.
+	 *
+	 * @var array{post: int, lang: string, data: string, n: int, stop: int}|null
 	 */
 	private ?array $pieces = null;
 
@@ -129,9 +144,23 @@ final class BulkTranslateJob extends AbstractJob {
 	/**
 	 * The one pair this job may overwrite (the `overwrite` arg PiecesHandOff::overwrite_args() wrote), or null.
 	 *
-	 * @var array{post: int, lang: int, translation: int, modified: string, sum: string}|null
+	 * @var array{post: int, lang: int, translation: int, modified: string, sum: string, include_edited: bool}|null
 	 */
 	private ?array $overwrite = null;
+
+	/**
+	 * The pending mark this job wrote on the pair's translation, from the checkpoint or this slice ('': none).
+	 *
+	 * @var string
+	 */
+	private string $saved = '';
+
+	/**
+	 * The service that sends this run's pairs (its mark() goes into $saved).
+	 *
+	 * @var TranslationService|null
+	 */
+	private ?TranslationService $sender = null;
 
 	/**
 	 * The pair's answers no longer fit the job row's result cap: the next slice re-sends the ones not kept.
@@ -440,10 +469,12 @@ final class BulkTranslateJob extends AbstractJob {
 		$this->continue_at  = 0;
 		$this->unit_stopped = false;
 		$this->pending     = null;
+		$this->marks       = [];
 		$this->stop_note    = '';
 		$this->abort        = null;
 		$this->pieces       = null !== $point ? self::stored_pieces( $resume ) : null;
 		$this->paced        = null !== $point && is_int( $resume['__perflocale_paced'] ?? null ) ? max( 0, $resume['__perflocale_paced'] ) : 0;
+		$this->saved        = null !== $point && is_string( $resume['__perflocale_saved'] ?? null ) ? $resume['__perflocale_saved'] : '';
 		$this->job_stop     = '';
 
 		[ $this->redo_notes, $this->redo_more ] = null !== $point ? self::stored_notes( $resume ) : [ [], 0 ];
@@ -530,6 +561,9 @@ final class BulkTranslateJob extends AbstractJob {
 			'processed'          => $processed,
 		] + $this->notes();
 
+		// The job's own mark goes with every stop, so the resume or Retry knows its save.
+		$result += $stopped ? array_filter( [ '__perflocale_saved' => $this->saved ] ) : [];
+
 		// Stopped for good (provider key refused, too many waits, too slow for a run): failed with the checkpoint and the
 		// kept answers, so Retry continues at this pair; it starts without the waits and call times.
 		if ( $stopped && '' !== $this->job_stop ) {
@@ -556,11 +590,13 @@ final class BulkTranslateJob extends AbstractJob {
 				$result['__perflocale_unit_stop'] = true;
 			}
 
-			// The next slice redoes the pair the deadline stopped inside, under its own young mark, with the answers kept.
+			// The next slice redoes the pair the deadline stopped inside, under its own young mark.
 			if ( $this->cut === $processed ) {
 				$result['cut'] = $this->cut;
-				$result        = self::with_pieces( $result, $this->pieces )[0] ?? $result;
 			}
+
+			// With the answers kept, also those a stop before the pair left unused (a hand-off's, the pending list unread).
+			$result = self::with_pieces( $result, $this->pieces )[0] ?? $result;
 
 			if ( $this->unit_stopped && '' !== $this->stop_note ) {
 				$result['__perflocale_stop_note'] = $this->stop_note;
@@ -643,6 +679,7 @@ final class BulkTranslateJob extends AbstractJob {
 			[
 				'__perflocale_latency' => CallDeadline::times(),
 				'__perflocale_paced'   => $this->paced,
+				'__perflocale_saved'   => $this->saved,
 			]
 		);
 	}
@@ -651,19 +688,25 @@ final class BulkTranslateJob extends AbstractJob {
 	 * The kept answers a checkpoint carries, or null.
 	 *
 	 * @param array<mixed> $resume The stored checkpoint.
-	 * @return array{post: int, lang: string, data: string, n: int}|null
+	 * @return array{post: int, lang: string, data: string, n: int, stop: int}|null
 	 */
 	private static function stored_pieces( array $resume ): ?array {
 		$p = $resume['pieces'] ?? null;
 
-		return is_array( $p ) && is_int( $p['post'] ?? null ) && is_string( $p['lang'] ?? null ) && is_string( $p['data'] ?? null ) && is_int( $p['n'] ?? null )
-			? [
-				'post' => $p['post'],
-				'lang' => $p['lang'],
-				'data' => $p['data'],
-				'n'    => $p['n'],
-			]
-			: null;
+		if ( ! is_array( $p ) || ! is_int( $p['post'] ?? null ) || ! is_string( $p['lang'] ?? null ) || ! is_string( $p['data'] ?? null ) || ! is_int( $p['n'] ?? null ) ) {
+			return null;
+		}
+
+		$stop = $p['stop'] ?? 0;
+
+		// A damaged count never stops again: past n or not a count reads as n.
+		return [
+			'post' => $p['post'],
+			'lang' => $p['lang'],
+			'data' => $p['data'],
+			'n'    => $p['n'],
+			'stop' => is_int( $stop ) && $stop >= 0 && $stop <= $p['n'] ? $stop : $p['n'],
+		];
 	}
 
 	/**
@@ -707,7 +750,10 @@ final class BulkTranslateJob extends AbstractJob {
 			null === $stored ? [] : \PerfLocale\MachineTranslation\PieceAnswers::unpack( $stored['data'] ),
 			$settings,
 			function ( \PerfLocale\MachineTranslation\PieceAnswers $answers ) use ( $source_id, $slug, $checkpoint ): void {
-				$this->paced = 0;
+				// A checkpoint is also handed over without a new answer (the text saved again on a resume): that ends no wait.
+				$this->paced = $answers->added() > 0 ? 0 : $this->paced;
+				$mark        = (string) $this->sender?->mark();
+				$this->saved = '' === $mark ? $this->saved : $mark;
 
 				if ( $this->kept_full ) {
 					return;
@@ -718,6 +764,7 @@ final class BulkTranslateJob extends AbstractJob {
 					'lang' => $slug,
 					'data' => $answers->pack(),
 					'n'    => $answers->count(),
+					'stop' => $this->pieces['stop'] ?? 0,
 				];
 
 				try {
@@ -737,6 +784,30 @@ final class BulkTranslateJob extends AbstractJob {
 				}
 			}
 		);
+	}
+
+	/**
+	 * Stop the slice after a read that did not run: wait and resume from the checkpoint, or stop the job (after PACED_STOPS
+	 * in a row, in a run without slices, or at once when paid answers did not fit the checkpoint: a resume would pay again).
+	 *
+	 * @param int    $source_id Source post id.
+	 * @param string $slug      Target language slug.
+	 * @param bool   $unsaved   Paid answers of the pair are not in the checkpoint.
+	 * @param bool   $inline    A run without slices (nothing resumes it).
+	 * @return void
+	 */
+	private function busy( int $source_id, string $slug, bool $unsaved, bool $inline = false ): void {
+		if ( $unsaved ) {
+			$this->job_stop = self::stop_note( $source_id, $slug, '', true );
+
+			return;
+		}
+
+		if ( $inline || ++$this->paced >= self::PACED_STOPS ) {
+			$this->job_stop = __( 'A database read failed, so the run stopped before the translations it could not read. Run it again to continue.', 'perflocale' );
+		} else {
+			$this->continue_at = time() + self::BUSY_WAIT;
+		}
 	}
 
 	/**
@@ -784,7 +855,7 @@ final class BulkTranslateJob extends AbstractJob {
 	 * A valid `overwrite` arg, or null.
 	 *
 	 * @param mixed $arg The arg.
-	 * @return array{post: int, lang: int, translation: int, modified: string, sum: string}|null
+	 * @return array{post: int, lang: int, translation: int, modified: string, sum: string, include_edited: bool}|null
 	 */
 	private static function overwrite_arg( mixed $arg ): ?array {
 		if ( ! is_array( $arg ) || ! is_int( $arg['post'] ?? null ) || ! is_int( $arg['lang'] ?? null ) || ! is_int( $arg['translation'] ?? null ) || ! is_string( $arg['modified'] ?? null ) || ! is_string( $arg['sum'] ?? null ) ) {
@@ -792,43 +863,55 @@ final class BulkTranslateJob extends AbstractJob {
 		}
 
 		return [
-			'post'        => $arg['post'],
-			'lang'        => $arg['lang'],
-			'translation' => $arg['translation'],
-			'modified'    => $arg['modified'],
-			'sum'         => $arg['sum'],
+			'post'           => $arg['post'],
+			'lang'           => $arg['lang'],
+			'translation'    => $arg['translation'],
+			'modified'       => $arg['modified'],
+			'sum'            => $arg['sum'],
+			'include_edited' => true === ( $arg['include_edited'] ?? null ),
 		];
 	}
 
 	/**
-	 * Whether a pair with a translation is overwritten: 'ok' for the `overwrite` pair while its translation is the one
-	 * queued, unchanged, and the requester (the job runs as them) may edit it; else 'denied', 'changed' or 'none' (any
-	 * other pair), with the reason.
+	 * Whether a pair is overwritten: 'ok' for the `overwrite` pair while its translation is the one queued, still linked,
+	 * unchanged (or $redo under the mark this job wrote), and the requester (the job runs as them) may edit it as the
+	 * host narrows it; else 'denied', 'changed', 'busy' (the link could not be read) or 'none' (any other pair), with
+	 * the reason.
 	 *
-	 * @param int         $source_id Source post id.
-	 * @param int         $lang_id   Target language id.
-	 * @param object      $manager   Post translation manager.
-	 * @param object|null $language  Language row.
+	 * @param int      $source_id Source post id.
+	 * @param int      $lang_id   Target language id.
+	 * @param int|null $redo      The unfinished translation the pair redoes (has_translation()), or null.
 	 * @return array{0: string, 1: string}
 	 */
-	private function may_overwrite( int $source_id, int $lang_id, object $manager, ?object $language ): array {
+	private function may_overwrite( int $source_id, int $lang_id, ?int $redo = null ): array {
 		$o = $this->overwrite;
 
 		if ( null === $o || $o['post'] !== $source_id || $o['lang'] !== $lang_id ) {
 			return [ 'none', '' ];
 		}
 
-		if ( ! current_user_can( 'edit_post', $o['translation'] ) ) {
+		// Past the cache: a cached "none" would make the pair a paid create.
+		$now = TranslationService::linked_now( $source_id, $lang_id );
+
+		if ( null === $now ) {
+			return [ 'busy', '' ];
+		}
+
+		// A deleted or unlinked one is "changed" below, no missing right.
+		if ( $now === $o['translation'] && ! \PerfLocale\Util\ObjectPermission::edit_narrowed( $o['translation'] ) ) {
 			return [ 'denied', __( 'You do not have permission to overwrite this translation.', 'perflocale' ) ];
+		}
+
+		// This job's own save changed the queued text: known by its exact mark, as another job may have saved the pair since.
+		if ( $now === $o['translation'] && $redo === $now && '' !== $this->saved && ( $this->marks[ $now ] ?? '' ) === $this->saved ) {
+			return [ 'ok', '' ];
 		}
 
 		require_once __DIR__ . '/../../MachineTranslation/PiecesHandOff.php';
 
-		$slug  = null !== $language ? TargetLanguageGuard::slug_of( $language ) : '';
-		$now   = '' !== $slug && method_exists( $manager, 'get_translation_id' ) ? $manager->get_translation_id( $source_id, $slug ) : null;
 		$state = \PerfLocale\MachineTranslation\PiecesHandOff::state( $o['translation'] );
 
-		if ( is_numeric( $now ) && (int) $now === $o['translation'] && [ 'modified' => $o['modified'], 'sum' => $o['sum'] ] === $state ) {
+		if ( $now === $o['translation'] && [ 'modified' => $o['modified'], 'sum' => $o['sum'] ] === $state ) {
 			return [ 'ok', '' ];
 		}
 
@@ -863,28 +946,38 @@ final class BulkTranslateJob extends AbstractJob {
 	}
 
 	/**
-	 * A provider state no pair can get past: a refused key stops the job (the reason), an open breaker is waited for
-	 * (continue_at set, counted as a provider wait); '' and no wait for any other failure.
+	 * A provider state no pair can get past: a refused key, no credit or no provider stops the job (the reason), an open breaker is
+	 * waited for (continue_at set, counted as a provider wait) unless paid answers did not fit the checkpoint (a resume
+	 * would pay them again: the job stops, as busy() does); '' and no wait for any other failure.
 	 *
-	 * @param \Throwable $e The pair's failure.
+	 * @param \Throwable $e         The pair's failure.
+	 * @param int        $source_id Source post id.
+	 * @param string     $slug      Target language slug.
 	 * @return string
 	 */
-	private function provider_stop( \Throwable $e ): string {
-		$auth = in_array( $e->getCode(), [ 401, 403 ], true ) && ! $e instanceof NotSavedException;
+	private function provider_stop( \Throwable $e, int $source_id, string $slug ): string {
+		$stop = AbstractProvider::stop_reason( $e );
 
-		if ( $e instanceof \PerfLocale\Concurrency\BreakerOpenException ) {
-			$status = \PerfLocale\Concurrency\Breaker::status( $e->get_breaker_key() );
-			$auth   = 'auth' === ( $status['reason'] ?? '' );
-
-			if ( ! $auth ) {
-				$wait              = max( 1, is_int( $status['cooldown_remaining'] ?? null ) ? $status['cooldown_remaining'] : 1 );
-				$this->continue_at = time() + $wait;
-
-				return $this->paced_stop( $wait );
+		if ( '' === $stop && $e instanceof \PerfLocale\Concurrency\BreakerOpenException ) {
+			if ( $this->kept_full ) {
+				return self::stop_note( $source_id, $slug, '', true );
 			}
+
+			$wait              = \PerfLocale\Resync\Outcome::breaker_wait( $e );
+			$this->continue_at = time() + $wait;
+
+			return $this->paced_stop( $wait );
 		}
 
-		return $auth
+		if ( 'quota' === $stop ) {
+			return AbstractProvider::no_credit_stop( $e ) . ( $this->kept_full ? ' ' . self::stop_note( $source_id, $slug, '', true ) : '' );
+		}
+
+		if ( 'no_provider' === $stop ) {
+			return AbstractProvider::no_provider_text() . ( $this->kept_full ? ' ' . self::stop_note( $source_id, $slug, '', true ) : '' );
+		}
+
+		return 'auth' === $stop
 			? __( 'The provider refused the API key or access, so the job was stopped before sending more posts. Check the key under PerfLocale > Settings > Integrations > Machine Translation (or Settings > Connectors for the WordPress AI client), then retry the job.', 'perflocale' )
 			: '';
 	}
@@ -915,6 +1008,24 @@ final class BulkTranslateJob extends AbstractJob {
 			$source_id,
 			$slug,
 			$call
+		);
+	}
+
+	/**
+	 * The stop note of a pair that failed after paid answers.
+	 *
+	 * @param int    $source_id Source post id.
+	 * @param string $slug      Target language slug.
+	 * @param string $why       The failure (escaped where it was thrown).
+	 * @return string
+	 */
+	private static function failed_note( int $source_id, string $slug, string $why ): string {
+		return sprintf(
+			/* translators: 1: post id, 2: target language slug, 3: the failure */
+			__( 'Post %1$d into %2$s failed: %3$s The parts of this post the provider already translated (and charged for) are kept, so the job stopped here. Retry the job to send only the rest of this post; the posts after it follow.', 'perflocale' ),
+			$source_id,
+			$slug,
+			rtrim( $why )
 		);
 	}
 
@@ -1088,7 +1199,7 @@ final class BulkTranslateJob extends AbstractJob {
 	 * @param int         $source_id Source post id.
 	 * @param object|null $language  Language row.
 	 * @param bool        $own       The pair is the one a deadline stopped this job inside.
-	 * @param int|null    $found     Set to the translation's id when a pending mark was read for it.
+	 * @param int|null    $found     Set to the translation's id when its pending mark makes it a redo (unfinished()).
 	 * @return bool
 	 */
 	private function has_translation( object $manager, int $source_id, ?object $language, bool $own = false, ?int &$found = null ): bool {
@@ -1099,16 +1210,69 @@ final class BulkTranslateJob extends AbstractJob {
 			return false;
 		}
 
-		$this->pending ??= self::pending_translations();
+		$this->pending ??= self::pending_translations( $this->marks, $this->saved );
 
 		if ( [] === $this->pending || ! is_string( $vars['slug'] ?? null ) ) {
 			return true;
 		}
 
 		$translation = method_exists( $manager, 'get_translation_id' ) ? $manager->get_translation_id( $source_id, $vars['slug'] ) : null;
-		$found       = is_numeric( $translation ) ? (int) $translation : null;
+		$found       = $this->unfinished( $translation, $own ) ? \PerfLocale\Util\Scalar::int( $translation ) : null;
 
 		return ! $this->unfinished( $translation, $own );
+	}
+
+	/**
+	 * Which of these pairs' existing translations a run translates again: the row loop's own checks, each translation for the
+	 * first original in the run's order only.
+	 *
+	 * @since 1.0.8.3
+	 * @internal CostEstimator.
+	 * @param array<int, array<mixed>> $pairs Rows with source_id, language_id and translation_id, in the run's order.
+	 * @return array<string, bool>|null By "<source>:<language>": whether only the after action is left; null when a read failed.
+	 */
+	public static function redone( array $pairs ): ?array {
+		$marks   = [];
+		$pending = [] === $pairs ? [] : self::pending_translations( $marks );
+		$out     = [];
+		$seen    = [];
+
+		foreach ( null === $pending || [] === $pending ? [] : $pairs as $pair ) {
+			$id     = \PerfLocale\Util\Scalar::int( $pair['translation_id'] ?? 0 );
+			$source = \PerfLocale\Util\Scalar::int( $pair['source_id'] ?? 0 );
+			$lang   = \PerfLocale\Util\Scalar::int( $pair['language_id'] ?? 0 );
+
+			if ( true !== ( $pending[ $id ] ?? null ) || isset( $seen[ $id ] ) || ! current_user_can( 'perflocale_use_mt' ) || ! \PerfLocale\Helper::user_can_copy_translation_source( $source ) || ! self::may_send( $source, 'bulk' ) || ! \PerfLocale\Util\ObjectPermission::edit_narrowed( $id ) ) {
+				continue;
+			}
+
+			$fill = \PerfLocale\Resync\Filler::owns_mark( $source, $lang, $id );
+
+			if ( null === $fill ) {
+				return null;
+			}
+
+			if ( ! $fill ) {
+				$seen[ $id ]            = true;
+				$out[ "$source:$lang" ] = TranslationService::pending_after( $marks[ $id ] ?? '' );
+			}
+		}
+
+		return null === $pending ? null : $out;
+	}
+
+	/**
+	 * Whether a run may send this source: an unread post is never sent; a host document (a form definition) is skipped like a
+	 * password-protected post.
+	 *
+	 * @param int    $source_id Source post id.
+	 * @param string $trigger   The dispatching path.
+	 * @return bool
+	 */
+	private static function may_send( int $source_id, string $trigger ): bool {
+		$post = get_post( $source_id );
+
+		return $post instanceof \WP_Post && TranslationService::may_send_post( $post, $trigger ) && ! \PerfLocale\MachineTranslation\HostDocuments::covers( $post->post_type );
 	}
 
 	/**
@@ -1127,8 +1291,8 @@ final class BulkTranslateJob extends AbstractJob {
 
 		unset( $this->pending[ $translation ] );
 
-		if ( current_user_can( 'edit_post', $translation ) ) {
-			delete_post_meta( $translation, TranslationService::PENDING_META_KEY );
+		if ( \PerfLocale\Util\ObjectPermission::edit_narrowed( $translation ) ) {
+			\PerfLocale\Database\MetaRows::delete( $translation, TranslationService::PENDING_META_KEY );
 		}
 
 		$note = sprintf(
@@ -1154,7 +1318,7 @@ final class BulkTranslateJob extends AbstractJob {
 	 * @return bool
 	 */
 	private function unfinished( mixed $translation, bool $own ): bool {
-		$this->pending ??= self::pending_translations();
+		$this->pending ??= self::pending_translations( $this->marks, $this->saved );
 		$stale           = is_numeric( $translation ) ? ( $this->pending[ (int) $translation ] ?? null ) : null;
 
 		return true === $stale || ( $own && false === $stale );
@@ -1165,9 +1329,13 @@ final class BulkTranslateJob extends AbstractJob {
 	 * more (a stopped worker's), false when younger (a live call's, or a deadline-stopped pair's); null when old and
 	 * changed or without a fingerprint (a person's now: kept). One read.
 	 *
-	 * @return array<int, bool|null>
+	 * An overwrite's mark (":o") is listed only when it is $saved, and then as true: any other run skips the finished text.
+	 *
+	 * @param array<int, string> $marks Set to each listed translation's mark value.
+	 * @param string             $saved The mark this job wrote.
+	 * @return array<int, bool|null>|null Null when the read did not run.
 	 */
-	private static function pending_translations(): array {
+	private static function pending_translations( array &$marks = [], string $saved = '' ): ?array {
 		global $wpdb;
 
 		if ( ! $wpdb instanceof \wpdb ) {
@@ -1176,28 +1344,43 @@ final class BulkTranslateJob extends AbstractJob {
 
 		$pending = [];
 
-		// The whole posts row after the mark, as TranslationService::stored_text() reads it for the fingerprint.
-		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- One indexed read per run, only when a translation exists.
-		$rows = $wpdb->get_results( $wpdb->prepare( 'SELECT m.post_id, m.meta_value, p.* FROM %i m INNER JOIN %i p ON p.ID = m.post_id WHERE m.meta_key = %s', $wpdb->postmeta, $wpdb->posts, TranslationService::PENDING_META_KEY ), ARRAY_A );
+		// The whole posts row after the mark, as TranslationService::stored_text() reads it for the fingerprint; only this
+		// statement's rows (get_results() answers a failed or cancelled read with none or the previous rows).
+		$sql  = $wpdb->prepare( 'SELECT m.post_id, m.meta_key, m.meta_value, p.* FROM %i m INNER JOIN %i p ON p.ID = m.post_id WHERE m.meta_key = %s', $wpdb->postmeta, $wpdb->posts, TranslationService::PENDING_META_KEY );
+		$rows = \PerfLocale\Database\Readback::select( $wpdb, is_string( $sql ) ? $sql : null );
 
-		foreach ( is_array( $rows ) ? $rows : [] as $row ) {
+		if ( null === $rows ) {
+			return null;
+		}
+
+		foreach ( \PerfLocale\Database\MetaRows::only( $rows, TranslationService::PENDING_META_KEY ) as $row ) {
 			$value = $row['meta_value'] ?? null;
 			$mark  = TranslationService::pending_time( $value );
 			$seal  = TranslationService::pending_seal( $value );
 
 			// The posts table has no such columns: what is left is the row.
-			unset( $row['post_id'], $row['meta_value'] );
+			unset( $row['post_id'], $row['meta_key'], $row['meta_value'] );
 
 			if ( $mark <= 0 || ! is_numeric( $row['ID'] ?? null ) ) {
+				continue;
+			}
+
+			$over = TranslationService::pending_overwrite( $value );
+
+			if ( $over && $value !== $saved ) {
 				continue;
 			}
 
 			$stale = time() - $mark >= \PerfLocale\Background\JobResume::LEASE;
 
 			if ( '' !== $seal && hash_equals( $seal, TranslationService::row_fingerprint( $row ) ) ) {
-				$pending[ (int) $row['ID'] ] = $stale;
+				$pending[ (int) $row['ID'] ] = $over || $stale;
 			} elseif ( $stale ) {
 				$pending[ (int) $row['ID'] ] = null;
+			}
+
+			if ( array_key_exists( (int) $row['ID'], $pending ) ) {
+				$marks[ (int) $row['ID'] ] = \PerfLocale\Util\Scalar::str( $value );
 			}
 		}
 
@@ -1242,7 +1425,8 @@ final class BulkTranslateJob extends AbstractJob {
 		// `perflocale_use_mt` authorizes spending the provider; WorkerRunner re-checks only
 		// `perflocale_manage_translations`. Read once here (the user cannot change in the loop) and folded into the
 		// per-row gate, so a revoked capability counts as skipped, as an unauthorized post does.
-		$can_use_mt = current_user_can( 'perflocale_use_mt' );
+		$can_use_mt   = current_user_can( 'perflocale_use_mt' );
+		$this->sender = $service;
 
 		// Drafts kept from stopped runs stay listed on the Jobs page: this result shows only the first.
 		\PerfLocale\Translation\CreationMark::hold_reports();
@@ -1298,6 +1482,15 @@ final class BulkTranslateJob extends AbstractJob {
 					return true;
 				}
 
+				// The pending list decides which existing translations run again: unread, no pair is skipped, sent or written.
+				$this->pending ??= self::pending_translations( $this->marks, $this->saved );
+
+				if ( null === $this->pending ) {
+					$this->busy( (int) $source_id, TargetLanguageGuard::slug_of( $lang_by_id[ $target_lang_id ] ?? null ), false, null === $before_pair );
+
+					return true;
+				}
+
 				// The pair a stopped worker was inside: its draft (CreationMark) is recovered, also when the pair was linked since.
 				if ( $processed === $this->cut && '' !== TargetLanguageGuard::slug_of( $lang_by_id[ $target_lang_id ] ?? null ) ) {
 					foreach ( \PerfLocale\Translation\CreationMark::recover_pair( (int) $source_id, TargetLanguageGuard::slug_of( $lang_by_id[ $target_lang_id ] ?? null ) ) as $draft => $outcome ) {
@@ -1312,18 +1505,35 @@ final class BulkTranslateJob extends AbstractJob {
 				$found       = null;
 				$overwriting = false;
 
-				if ( ! isset( $gone_ids[ (int) $target_lang_id ] ) && $this->has_translation( $manager, (int) $source_id, $lang_by_id[ $target_lang_id ] ?? null, $processed === $this->cut, $found ) ) {
-					[ $over, $why ] = $this->may_overwrite( (int) $source_id, (int) $target_lang_id, $manager, $lang_by_id[ $target_lang_id ] ?? null );
+				// The queued overwrite is checked whatever was found: unlinked since, it never becomes a new translation, and
+				// a stopped one is redone with the requester's right read again.
+				$queued = isset( $lang_by_id[ $target_lang_id ] ) && (int) $source_id === ( $this->overwrite['post'] ?? null ) && (int) $target_lang_id === $this->overwrite['lang'];
+
+				$finished = ! isset( $gone_ids[ (int) $target_lang_id ] ) && $this->has_translation( $manager, (int) $source_id, $lang_by_id[ $target_lang_id ] ?? null, $processed === $this->cut, $found );
+
+				if ( $finished || $queued ) {
+					[ $over, $why ] = $this->may_overwrite( (int) $source_id, (int) $target_lang_id, $found );
+
+					// Unread link: the run waits here, its paid answers with it.
+					if ( 'busy' === $over ) {
+						$this->busy( (int) $source_id, TargetLanguageGuard::slug_of( $lang_by_id[ $target_lang_id ] ), false, null === $before_pair );
+						$this->cut = $processed;
+
+						return true;
+					}
 
 					// One the dispatching user may not view: refused as the create routes refuse it, never named or "skipped".
 					$slug = TargetLanguageGuard::slug_of( $lang_by_id[ $target_lang_id ] ?? null );
 
-					if ( null === $found && '' !== $slug && method_exists( $manager, 'get_translation_id' ) ) {
-						$looked = $manager->get_translation_id( (int) $source_id, $slug );
-						$found  = is_numeric( $looked ) ? \PerfLocale\Util\Scalar::int( $looked ) : null;
+					// The existing translation; $found is set only for an unfinished one, so no other is a redo.
+					$existing = $found;
+
+					if ( null === $existing && '' !== $slug && method_exists( $manager, 'get_translation_id' ) ) {
+						$looked   = $manager->get_translation_id( (int) $source_id, $slug );
+						$existing = is_numeric( $looked ) ? \PerfLocale\Util\Scalar::int( $looked ) : null;
 					}
 
-					$hidden = get_current_user_id() > 0 && \PerfLocale\Api\TranslationsController::hidden_translation( (int) $source_id, $found );
+					$hidden = get_current_user_id() > 0 && \PerfLocale\Api\TranslationsController::hidden_translation( (int) $source_id, $existing );
 
 					if ( $hidden ) {
 						$over = 'denied';
@@ -1332,7 +1542,7 @@ final class BulkTranslateJob extends AbstractJob {
 
 					if ( 'ok' !== $over ) {
 						if ( ! $hidden ) {
-							$this->kept_edit( $found, (int) $source_id, $first_warning );
+							$this->kept_edit( $existing, (int) $source_id, $first_warning );
 						}
 
 						++$skipped;
@@ -1407,11 +1617,23 @@ final class BulkTranslateJob extends AbstractJob {
 					continue;
 				}
 
-				// The languages were read again: the pair's translation is looked up under the target as it is now; one
-				// marked pending is redone, as above.
-				$now = $refreshed ? $manager->get_translation_id( $source_id, $target_lang->slug ) : null;
+				$target_id = \PerfLocale\Util\Scalar::int( \PerfLocale\Util\Scalar::prop( $target_lang, 'id' ) );
 
-				if ( null !== $now && ! $this->unfinished( $now, $processed === $this->cut ) && ! ( $overwriting && is_numeric( $now ) && (int) $now === ( $this->overwrite['translation'] ?? 0 ) ) ) {
+				// The pair's translation as linked now, past every cache: one marked pending is redone, as above, but not a ReSync
+				// fill's (its own next run goes on from the answers it paid for). A queued overwrite was checked against its link.
+				$now  = $overwriting ? ( $refreshed ? $manager->get_translation_id( $source_id, $target_lang->slug ) : null ) : TranslationService::linked_now( (int) $source_id, $target_id );
+				// Unlinked since the first look: still a redo of what that found, under its mark.
+				$now  = 0 === $now && ! $refreshed ? ( $found ?? 0 ) : $now;
+				$redo = $overwriting && ! $refreshed ? $found : ( $this->unfinished( $now, $processed === $this->cut ) ? \PerfLocale\Util\Scalar::int( $now ) : null );
+				$fill = $overwriting || null === $redo ? false : \PerfLocale\Resync\Filler::owns_mark( (int) $source_id, $target_id, $redo );
+
+				if ( ! $overwriting && ( null === $now || null === $fill ) ) {
+					$this->busy( (int) $source_id, TargetLanguageGuard::slug_of( $target_lang ), false, null === $before_pair );
+
+					return true;
+				}
+
+				if ( $fill || ( is_numeric( $now ) && (int) $now > 0 && null === $redo && ! ( $overwriting && (int) $now === ( $this->overwrite['translation'] ?? 0 ) ) ) ) {
 					$this->kept_edit( is_numeric( $now ) ? (int) $now : null, (int) $source_id, $first_warning );
 					++$skipped;
 					++$processed;
@@ -1453,9 +1675,7 @@ final class BulkTranslateJob extends AbstractJob {
 				}
 
 				if ( null === $send_allowed ) {
-					$source_post  = get_post( (int) $source_id );
-					// An unread post is never sent; a host document (a form definition) is skipped like a password-protected post.
-					$send_allowed = $source_post instanceof \WP_Post && TranslationService::may_send_post( $source_post, $trigger ) && ! \PerfLocale\MachineTranslation\HostDocuments::covers( $source_post->post_type );
+					$send_allowed = self::may_send( (int) $source_id, $trigger );
 				}
 
 				// The caller's check, read again at each send: null sends; a source withdrawn, protected or moved meanwhile is not.
@@ -1472,7 +1692,7 @@ final class BulkTranslateJob extends AbstractJob {
 				$row_context = [
 					'source_id'   => (int) $source_id,
 					'target_slug' => (string) $target_lang->slug,
-					'target_id'   => (int) $target_lang->id,
+					'target_id'   => $target_id,
 					'provider'    => (string) ( $settings->get( 'mt_provider', '' ) ?: '' ),
 					'processed'   => $processed,
 					'total'       => $total,
@@ -1530,9 +1750,26 @@ final class BulkTranslateJob extends AbstractJob {
 				$row_error  = '';
 
 				// The translation found unfinished: written only while its row is the one its mark fingerprints.
-				$redo = $refreshed ? ( is_numeric( $now ) ? (int) $now : null ) : $found;
+				$marked = null === $redo ? '' : ( $this->marks[ $redo ] ?? '' );
+
+				// A redo rewrites that translation: the requester must be allowed to edit it, as an overwrite is.
+				if ( null !== $redo && ! \PerfLocale\Util\ObjectPermission::edit_narrowed( $redo ) ) {
+					++$skipped;
+					++$skipped_permission;
+					++$processed;
+					$tick( $processed );
+
+					if ( '' === $first_error ) {
+						$first_error = __( 'You do not have permission to overwrite this translation.', 'perflocale' );
+					}
+
+					continue;
+				}
 
 				$answers = null;
+
+				// Edits are replaced only in the overwrite pair whose request asked for it.
+				$replace = $overwriting && true === ( $this->overwrite['include_edited'] ?? false );
 
 				if ( null !== $checkpoint ) {
 					$slug    = TargetLanguageGuard::slug_of( $target_lang );
@@ -1540,7 +1777,7 @@ final class BulkTranslateJob extends AbstractJob {
 					$checkpoint( (int) $source_id, $slug, $this->pieces );
 				}
 
-				$service->keep_answers( $answers );
+				$service->keep_answers( $answers, true );
 
 				try {
 					// fast_fail=false lets the provider's retry loop catch transient errors (rate limit, network blip).
@@ -1550,8 +1787,8 @@ final class BulkTranslateJob extends AbstractJob {
 					// Checked again by the send gate on the copy whose text is sent (a password or a withdrawal since).
 					$row_result = \PerfLocale\MachineTranslation\SendGate::within(
 						\PerfLocale\MachineTranslation\SendOrigin::post( (int) $source_id, $trigger )->silent(),
-						static function () use ( $service, $source_id, $row_slug, $row_meta, &$inserted, $redo ): array {
-							return $service->translate_post( (int) $source_id, $row_slug, '', false, $row_meta, $inserted, null !== $redo );
+						static function () use ( $service, $source_id, $row_slug, $row_meta, &$inserted, $redo, $replace, $marked ): array {
+							return $service->translate_post( (int) $source_id, $row_slug, '', false, $row_meta, $inserted, null !== $redo, include_edited: $replace, marked: $marked );
 						}
 					);
 
@@ -1571,6 +1808,11 @@ final class BulkTranslateJob extends AbstractJob {
 							if ( $first_warning === '' ) {
 								$first_warning = $row_result['redo_note'];
 							}
+						}
+
+						// A person's title, excerpt or body the row kept.
+						if ( $first_warning === '' && is_string( $row_result['kept_note'] ?? null ) ) {
+							$first_warning = $row_result['kept_note'];
 						}
 
 						// A lost "Do not translate" section or a builder layout keeps the source content; the row
@@ -1621,6 +1863,11 @@ final class BulkTranslateJob extends AbstractJob {
 					// The site's own pacing is no provider wait: never counted toward PACED_STOPS.
 					$this->job_stop = '' !== $e->job_stop() ? $e->job_stop() : ( $e->paced() && ! $e->pacing() ? $this->paced_stop( $e->wait() ) : '' );
 
+					// Paid answers outside the checkpoint: a resume would pay them again, so the job stops here.
+					if ( '' === $this->job_stop && $this->kept_full ) {
+						$this->job_stop = self::stop_note( (int) $source_id, TargetLanguageGuard::slug_of( $target_lang ), '', true );
+					}
+
 					if ( '' !== $this->job_stop ) {
 						$this->cut = $processed;
 						$service->keep_answers( null );
@@ -1636,8 +1883,24 @@ final class BulkTranslateJob extends AbstractJob {
 
 					return true;
 				} catch ( \Throwable $e ) {
-					// An open breaker is waited for, a refused key stops the job: no pair fails for either.
-					$this->job_stop = null === $before_pair ? '' : $this->provider_stop( $e );
+					// An open breaker is waited for, a refused key or no credit stops the job: no pair fails for any of them.
+					$this->job_stop = null === $before_pair ? '' : $this->provider_stop( $e, (int) $source_id, TargetLanguageGuard::slug_of( $target_lang ) );
+
+					$waits = $e instanceof NotSentException && $e->pair_waits;
+
+					// A read that did not run: busy, never failed.
+					if ( null !== $before_pair && ! $waits && $e instanceof NotSentException && NotSentException::UNREAD === $e->getCode() ) {
+						$this->busy( (int) $source_id, TargetLanguageGuard::slug_of( $target_lang ), $this->kept_full );
+					} elseif ( null !== $before_pair && '' === $this->job_stop && $e instanceof NotSentException && null !== $answers && $answers->count() > 0 ) {
+						// A cap refusal after paid answers: the job stops with them in its checkpoint, so Retry pays only the rest.
+						$this->job_stop = $this->kept_full ? self::stop_note( (int) $source_id, TargetLanguageGuard::slug_of( $target_lang ), '', true ) : $e->getMessage();
+					}
+
+					// A failure after paid answers: the job stops with them once per new answer, so Retry pays only the rest.
+					if ( null !== $before_pair && '' === $this->job_stop && $this->continue_at <= 0 && $e instanceof \RuntimeException && ! TranslationService::refuses_answer( $e ) && TranslationService::WITHHELD !== $e->getCode() && null !== $this->pieces && $this->pieces['n'] > $this->pieces['stop'] ) {
+						$this->pieces['stop'] = $this->pieces['n'];
+						$this->job_stop       = $this->kept_full ? self::stop_note( (int) $source_id, TargetLanguageGuard::slug_of( $target_lang ), '', true ) : self::failed_note( (int) $source_id, TargetLanguageGuard::slug_of( $target_lang ), $e->getMessage() );
+					}
 
 					if ( '' !== $this->job_stop || $this->continue_at > 0 ) {
 						$this->cut          = $processed;
@@ -1655,6 +1918,17 @@ final class BulkTranslateJob extends AbstractJob {
 						// Withheld on the copy it would send: skipped, as the pair's own check skips it.
 						++$skipped;
 						$first_warning = '' === $first_warning ? $e->getMessage() : $first_warning;
+					} elseif ( $waits ) {
+						// It does not hold the other pairs; a later run takes it.
+						++$skipped;
+						$first_warning = '' === $first_warning ? $e->getMessage() : $first_warning;
+					} elseif ( $e instanceof NotSavedException && TranslationService::KEPT_EDITED === $e->getCode() ) {
+						// Kept for a person's edit: reported, not failed.
+						++$skipped;
+						$first_warning = '' === $first_warning ? $e->getMessage() : $first_warning;
+					} elseif ( null !== $redo && $e instanceof NotSavedException && TranslationService::TAKEN_ON_REDO === $e->getCode() ) {
+						// Another run holds the mark now: its pair, left as it is.
+						++$skipped;
 					} elseif ( null !== $redo && $e instanceof NotSavedException && TranslationService::KEPT_ON_REDO === $e->getCode() ) {
 						++$skipped;
 
@@ -1676,6 +1950,7 @@ final class BulkTranslateJob extends AbstractJob {
 				// The pair is done: its kept answers go with the next checkpoint.
 				$service->keep_answers( null );
 				$this->pieces = null;
+				$this->saved  = '';
 				$this->paced  = 0;
 
 				/**

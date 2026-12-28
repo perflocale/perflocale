@@ -20,7 +20,7 @@ if ( ! defined( 'ABSPATH' ) ) {
  * The payload of a held post change: title, content, excerpt, fields, its base and the hashes compared.
  * Approve validates the shape before any write and never defaults a field; an invalid payload is refused whole.
  *
- * @phpstan-type Payload array{post_title: string|null, post_content: string, post_excerpt: string|null, meta: array<string, string|null>, base_id: int, source_hash: string, base_fields_hash: string, parts: list<mixed>, parts_complete: bool, block_map: list<mixed>}
+ * @phpstan-type Payload array{post_title: string|null, post_content: string, post_excerpt: string|null, meta: array<string, string|null>, base_id: int, source_hash: string, base_fields_hash: string, parts: list<mixed>, parts_complete: bool, block_map: list<mixed>, least_source: bool}
  */
 final class PostPayload {
 
@@ -103,13 +103,14 @@ final class PostPayload {
 			'parts'            => array_values( is_array( $payload['parts'] ?? null ) ? $payload['parts'] : [] ),
 			'parts_complete'   => true === ( $payload['parts_complete'] ?? null ),
 			'block_map'        => array_values( is_array( $payload['block_map'] ?? null ) ? $payload['block_map'] : [] ),
+			'least_source'     => true === ( $payload['least_source'] ?? null ),
 		];
 	}
 
 	/**
 	 * Whether a held proposal carries source-language text: a summary count or part status says so, or a part
 	 * echoes its source (labels never decide alone). Beyond its parts, a proposal counts unless the job marked it
-	 * `parts_complete`; an import drops that marker. Review, approve() and apply() ask this same question.
+	 * `parts_complete`; an import drops that marker. Never who may see it: ChangeService::may_read_original().
 	 *
 	 * @param array<int, mixed> $parts          The payload's parts.
 	 * @param array<mixed>      $summary        The change's summary.

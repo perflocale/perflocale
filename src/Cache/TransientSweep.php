@@ -36,15 +36,15 @@ final class TransientSweep {
 	/**
 	 * Delete the L3 transients named $names or starting with one of $prefixes, with their timeout twins.
 	 *
-	 * One SELECT and one bulk DELETE, never a per-row delete_transient() loop (thousands of hreflang rows on a
-	 * crawled site). Names under a $keep prefix are neither deleted nor dropped from any cache.
+	 * One DELETE and no read of the names: nothing needs them, and a lagging read replica cannot leave rows (some never
+	 * expire). Names under a $keep prefix stay.
 	 *
 	 * @param string[] $prefixes Transient-name prefixes (the option name without `_transient_`).
 	 * @param string[] $names    Whole transient names.
 	 * @param string[] $keep     Transient-name prefixes to keep.
-	 * @return void
+	 * @return bool False when the DELETE failed.
 	 */
-	public static function run( array $prefixes, array $names = [], array $keep = [] ): void {
+	public static function run( array $prefixes, array $names = [], array $keep = [] ): bool {
 		global $wpdb;
 		/**
 		 * WordPress database access object.
@@ -76,20 +76,12 @@ final class TransientSweep {
 		// Placeholders from counts: literal parts (PHPStan) joined by calls Plugin Check follows (no array_merge(), sprintf()
 		// or literal at the end).
 		$in           = [] === $exact ? '' : implode( '', [ 'option_name IN (', implode( ', ', array_fill( 0, count( $exact ), '%s' ) ), ')' ] );
-		$any_value    = implode( ' OR ', array_filter( [ implode( ' OR ', array_fill( 0, count( $values ), 'option_name LIKE %s' ) ), $in ] ) );
 		$any_row      = implode( ' OR ', array_filter( [ implode( ' OR ', array_fill( 0, 2 * count( $values ), 'option_name LIKE %s' ) ), $in ] ) );
 		$not_values   = implode( '', array_fill( 0, count( $kept_values ), ' AND option_name NOT LIKE %s' ) );
 		$not_timeouts = implode( '', array_fill( 0, count( $kept_timeouts ), ' AND option_name NOT LIKE %s' ) );
 
-		// phpcs:disable WordPress.DB.PreparedSQL.InterpolatedNotPrepared, WordPress.DB.PreparedSQLPlaceholders, WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
-		$found = $wpdb->get_col(
-			$wpdb->prepare( "SELECT option_name FROM %i WHERE ( {$any_value} ){$not_values}", $wpdb->options, ...$values, ...$exact, ...$kept_values )
-		);
-		$rows  = array_filter( (array) $found, static fn( $n ): bool => is_string( $n ) && ! str_starts_with( $n, '_transient_timeout_' ) );
-
-		// prepare() gives null only for a malformed statement; query('')
-		// then runs nothing.
-		$wpdb->query(
+		// phpcs:disable WordPress.DB.PreparedSQL.InterpolatedNotPrepared, WordPress.DB.PreparedSQLPlaceholders, WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- Every value bound.
+		$deleted = $wpdb->query(
 			$wpdb->prepare(
 				"DELETE FROM %i WHERE ( {$any_row} ){$not_values}{$not_timeouts}",
 				$wpdb->options,
@@ -102,26 +94,14 @@ final class TransientSweep {
 		);
 		// phpcs:enable
 
-		// With a drop-in, get_transient() reads the shared `transient` group, where the hand-rolled transients
-		// (Site Health, add-on boot list, DNS) live: each swept row's object-cache copy goes too.
-		$ext_cache = wp_using_ext_object_cache();
-		$swept     = [];
-
-		foreach ( $rows as $name ) {
-			$name      = (string) $name;
-			$transient = substr( $name, strlen( '_transient_' ) );
-			$swept[]   = $name;
-			$swept[]   = '_transient_timeout_' . $transient;
-
-			wp_cache_delete( $name, 'options' );
-			wp_cache_delete( '_transient_timeout_' . $transient, 'options' );
-
-			if ( $ext_cache ) {
-				wp_cache_delete( $transient, 'transient' );
-			}
+		// Without a persistent cache the options group is this process's own: it also holds rows another process deleted.
+		// With one, live transients are not in this table: they go by name or by the generation bump.
+		if ( ! wp_using_ext_object_cache() && wp_cache_supports( 'flush_group' ) ) {
+			wp_cache_flush_group( 'options' );
+		} else {
+			wp_cache_delete( 'alloptions', 'options' );
 		}
 
-		wp_cache_delete( 'alloptions', 'options' );
-		\PerfLocale\Database\NotOptions::unlist( $swept );
+		return false !== $deleted;
 	}
 }

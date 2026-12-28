@@ -141,6 +141,13 @@ final class Aligner {
 	private array $positional = [];
 
 	/**
+	 * Whether sibling order is no proof: a signature counts over the level's unanchored blocks, not per gap.
+	 *
+	 * @var bool
+	 */
+	private bool $proof_only = false;
+
+	/**
 	 * Constructor.
 	 *
 	 * @param Segmentation $base        Base.
@@ -159,12 +166,15 @@ final class Aligner {
 	 * @param array<mixed>     $block_map          The last write's block map: `[[t_path, t_canon_hash16, b_path], ...]`, paths as {@see Segmentation::path_key()} gives them, an entry possibly followed by the person mark and the own part's hash ({@see PersonBlocks::entry()}); [] when none.
 	 * @param array<int, Unit> $base_fields        The base's title, excerpt and field units.
 	 * @param array<int, Unit> $translation_fields The translation's title, excerpt and field units.
+	 * @param bool             $proof_only         Only an anchor or a level-unique signature proves a pair (least trust).
 	 * @return Alignment
 	 * @phpstan-param list<Unit> $base_fields
 	 * @phpstan-param list<Unit> $translation_fields
 	 */
-	public static function align( Segmentation $base, Segmentation $translation, array $block_map = [], array $base_fields = [], array $translation_fields = [] ): Alignment {
+	public static function align( Segmentation $base, Segmentation $translation, array $block_map = [], array $base_fields = [], array $translation_fields = [], bool $proof_only = false ): Alignment {
 		$run = new self( $base, $translation );
+
+		$run->proof_only = $proof_only;
 
 		$run->resolve_anchors( $block_map );
 		$run->align_lists( $base->tree->nodes, $translation->tree->nodes );
@@ -870,6 +880,11 @@ final class Aligner {
 		$from_b = 0;
 		$from_t = 0;
 
+		// Under proof_only every pass counts a signature over the level's unanchored blocks: equal ones are positional.
+		$free_b = $this->proof_only ? array_values( array_diff( array_keys( $bs ), array_keys( $anchor_b ) ) ) : [];
+		$free_t = $this->proof_only ? array_values( array_diff( array_keys( $ts ), $anchor_b ) ) : [];
+		$free_n = $this->proof_only ? self::sig_counts( $free_b, $free_t, $full_b, $full_t ) : null;
+
 		foreach ( $chain as [ $to_b, $to_t ] ) {
 			$gap_b = [];
 			$gap_t = [];
@@ -925,7 +940,11 @@ final class Aligner {
 				$pair_t[ $gap_t[ $l ] ] = $gap_b[ $k ];
 			}
 
-			$this->positional( $ts, $tok_b, $tok_t, $gap_t, $lcs );
+			if ( $this->proof_only ) {
+				$this->positional_pairs( $ts, $free_b, $free_t, $full_b, $full_t, array_map( static fn( array $p ): array => [ $gap_b[ $p[0] ], $gap_t[ $p[1] ] ], $lcs ), $free_n );
+			} else {
+				$this->positional( $ts, $tok_b, $tok_t, $gap_t, $lcs );
+			}
 		}
 
 		// Leftovers with equal signatures crossed the LCS: the translator moved them. They pair in order per signature.
@@ -943,7 +962,7 @@ final class Aligner {
 				$moved_full[ $i ] = true;
 			}
 
-			$this->positional_pairs( $ts, $left_b, $left_t, $full_b, $full_t, $moved );
+			$this->positional_pairs( $ts, $this->proof_only ? $free_b : $left_b, $this->proof_only ? $free_t : $left_t, $full_b, $full_t, $moved, $free_n );
 		}
 
 		// A signature with more blocks on one side than on the other, both sides having some, was paired by guess.
@@ -989,15 +1008,29 @@ final class Aligner {
 				$moved_coarse[ $left_b[ $k ] ] = true;
 			}
 
-			$this->positional( $ts, $tok_b, $tok_t, $left_t, $lcs );
+			if ( $this->proof_only ) {
+				$all_b = [];
+				$all_t = [];
+
+				foreach ( $free_b as $i ) {
+					$all_b[ $i ] = $coarse_b[ $i ] ?? $this->signature_of( $bs[ $i ], $this->base )[1];
+				}
+
+				foreach ( $free_t as $j ) {
+					$all_t[ $j ] = $coarse_t[ $j ] ?? $this->signature_of( $ts[ $j ], $this->translation )[1];
+				}
+
+				$this->positional_pairs( $ts, $free_b, $free_t, $all_b, $all_t, array_map( static fn( array $p ): array => [ $left_b[ $p[0] ], $left_t[ $p[1] ] ], $lcs ) );
+			} else {
+				$this->positional( $ts, $tok_b, $tok_t, $left_t, $lcs );
+			}
 
 			$this->guesses( array_intersect_key( $bs, array_flip( $left_b ) ), array_intersect_key( $ts, array_flip( $left_t ) ), [], $pair_t, $coarse_b, $coarse_t, $flag_b, $flag_t );
 		}
 
-		// A pair of the two later passes that stands out of place is a guess when a block map resolved, else when it
-		// crosses a pair of its signature.
+		// A pair of the two later passes that stands out of place is a guess.
 		if ( $moved_full !== [] || $moved_coarse !== [] ) {
-			$this->misplaced( $bs, $ts, $pair_b, $full_b, $full_t, $moved_full, $moved_coarse, $flag_b, $flag_t );
+			self::misplaced( count( $bs ), count( $ts ), $pair_b, $moved_full + $moved_coarse, $flag_b, $flag_t );
 		}
 
 		foreach ( array_keys( $flag_b ) as $i ) {
@@ -1045,20 +1078,33 @@ final class Aligner {
 	 * @param array<int, string>     $sig_b  Signature per base index.
 	 * @param array<int, string>     $sig_t  Signature per translation index.
 	 * @param array<int, array{int, int}> $pairs Element index pairs.
+	 * @param array{array<string, int>, array<string, int>}|null $counts sig_counts() of the lists when already counted (once per level).
 	 * @return void
 	 * @phpstan-param list<int> $left_b
 	 * @phpstan-param list<int> $left_t
 	 * @phpstan-param list<array{int, int}> $pairs
 	 */
-	private function positional_pairs( array $ts, array $left_b, array $left_t, array $sig_b, array $sig_t, array $pairs ): void {
-		$n_b = array_count_values( array_map( static fn( int $i ): string => $sig_b[ $i ], $left_b ) );
-		$n_t = array_count_values( array_map( static fn( int $j ): string => $sig_t[ $j ], $left_t ) );
+	private function positional_pairs( array $ts, array $left_b, array $left_t, array $sig_b, array $sig_t, array $pairs, ?array $counts = null ): void {
+		[ $n_b, $n_t ] = $counts ?? self::sig_counts( $left_b, $left_t, $sig_b, $sig_t );
 
 		foreach ( $pairs as [ $i, $j ] ) {
 			if ( max( $n_b[ $sig_b[ $i ] ] ?? 0, $n_t[ $sig_t[ $j ] ] ?? 0 ) >= 2 ) {
 				$this->positional[ Segmentation::path_key( $ts[ $j ] ) ] = true;
 			}
 		}
+	}
+
+	/**
+	 * How many blocks of each signature two index lists hold.
+	 *
+	 * @param array<int, int>    $left_b Base indexes.
+	 * @param array<int, int>    $left_t Translation indexes.
+	 * @param array<int, string> $sig_b  Signature per base index.
+	 * @param array<int, string> $sig_t  Signature per translation index.
+	 * @return array{array<string, int>, array<string, int>}
+	 */
+	private static function sig_counts( array $left_b, array $left_t, array $sig_b, array $sig_t ): array {
+		return [ array_count_values( array_map( static fn( int $i ): string => $sig_b[ $i ], $left_b ) ), array_count_values( array_map( static fn( int $j ): string => $sig_t[ $j ], $left_t ) ) ];
 	}
 
 	/**
@@ -1150,40 +1196,30 @@ final class Aligner {
 	}
 
 	/**
-	 * Flag the leftover- and coarse-pass pairs that are guesses: the translation block stands outside where the pairs
-	 * around it put it, and a block map resolved to anchors or the pair crosses another of its signature. With anchors
-	 * such a pair joins a block the translator wrote or edited, so a move cannot be told from a replacement.
+	 * Flag the leftover- and coarse-pass pairs whose translation block stands outside where the pairs around it put it: a
+	 * paragraph the translator moved looks the same as one paired with another's text (a number written as a word).
 	 *
-	 * @param array<int, BlockNode> $bs           Base elements.
-	 * @param array<int, BlockNode> $ts           Translation elements.
-	 * @param array<int, int>       $pair_b       Translation index per paired base index.
-	 * @param array<int, string>    $full_b       Full signature per base index.
-	 * @param array<int, string>    $full_t       Full signature per translation index.
-	 * @param array<int, true>      $moved_full   Base indexes paired by the leftover pass.
-	 * @param array<int, true>      $moved_coarse Base indexes paired by the coarse pass.
-	 * @param array<int, true>      $flag_b       Flagged base indexes, added to.
-	 * @param array<int, true>      $flag_t       Flagged translation indexes, added to.
+	 * @param int              $total   Base elements.
+	 * @param int              $count_t Translation elements.
+	 * @param array<int, int>  $pair_b  Translation index per paired base index.
+	 * @param array<int, true> $moved   Base indexes paired by the two later passes.
+	 * @param array<int, true> $flag_b  Flagged base indexes, added to.
+	 * @param array<int, true> $flag_t  Flagged translation indexes, added to.
 	 * @return void
-	 * @phpstan-param list<BlockNode> $bs
-	 * @phpstan-param list<BlockNode> $ts
 	 */
-	private function misplaced( array $bs, array $ts, array $pair_b, array $full_b, array $full_t, array $moved_full, array $moved_coarse, array &$flag_b, array &$flag_t ): void {
-		ksort( $pair_b );
-
-		$total = count( $bs );
+	private static function misplaced( int $total, int $count_t, array $pair_b, array $moved, array &$flag_b, array &$flag_t ): void {
 		$lower = [];
 		$last  = -1;
 
 		for ( $i = 0; $i < $total; $i++ ) {
 			$lower[ $i ] = $last;
 
-			if ( isset( $pair_b[ $i ] ) && ! isset( $moved_full[ $i ] ) && ! isset( $moved_coarse[ $i ] ) ) {
+			if ( isset( $pair_b[ $i ] ) && ! isset( $moved[ $i ] ) ) {
 				$last = $pair_b[ $i ];
 			}
 		}
 
-		$out   = [];
-		$upper = count( $ts );
+		$upper = $count_t;
 
 		for ( $i = $total - 1; $i >= 0; $i-- ) {
 			if ( ! isset( $pair_b[ $i ] ) ) {
@@ -1192,75 +1228,13 @@ final class Aligner {
 
 			$j = $pair_b[ $i ];
 
-			if ( ! isset( $moved_full[ $i ] ) && ! isset( $moved_coarse[ $i ] ) ) {
+			if ( ! isset( $moved[ $i ] ) ) {
 				$upper = $j;
 			} elseif ( $j < min( $lower[ $i ], $upper ) || $j > max( $lower[ $i ], $upper ) ) {
-				$out[ $i ] = true;
+				$flag_b[ $i ] = true;
+				$flag_t[ $j ] = true;
 			}
 		}
-
-		if ( $out === [] ) {
-			return;
-		}
-
-		$crossed = [];
-
-		foreach ( $this->anchors === [] ? [ 0, 1 ] : [] as $pass ) {
-			$moved = $pass === 0 ? $moved_full : $moved_coarse;
-
-			if ( array_intersect_key( $out, $moved ) === [] ) {
-				continue;
-			}
-
-			$sig_b = [];
-			$sig_t = [];
-
-			foreach ( $pair_b as $i => $j ) {
-				$sig_b[ $i ] = $pass === 0 ? $full_b[ $i ] : $this->signature_of( $bs[ $i ], $this->base )[1];
-				$sig_t[ $i ] = $pass === 0 ? $full_t[ $j ] : $this->signature_of( $ts[ $j ], $this->translation )[1];
-			}
-
-			$crossed[ $pass ] = self::crossed_within( $pair_b, $sig_b ) + self::crossed_within( $pair_b, $sig_t );
-		}
-
-		foreach ( array_keys( $out ) as $i ) {
-			if ( $this->anchors !== [] || isset( $crossed[ isset( $moved_full[ $i ] ) ? 0 : 1 ][ $i ] ) ) {
-				$flag_b[ $i ]            = true;
-				$flag_t[ $pair_b[ $i ] ] = true;
-			}
-		}
-	}
-
-	/**
-	 * The base indexes of the pairs that cross another pair with the same key.
-	 *
-	 * @param array<int, int>    $pair_b Translation index per paired base index, ascending.
-	 * @param array<int, string> $key    Key per paired base index.
-	 * @return array<int, true>
-	 */
-	private static function crossed_within( array $pair_b, array $key ): array {
-		$max = [];
-		$out = [];
-
-		foreach ( $pair_b as $i => $j ) {
-			if ( isset( $max[ $key[ $i ] ] ) && $max[ $key[ $i ] ] > $j ) {
-				$out[ $i ] = true;
-			}
-
-			$max[ $key[ $i ] ] = max( $max[ $key[ $i ] ] ?? -1, $j );
-		}
-
-		$min = [];
-
-		foreach ( array_reverse( $pair_b, true ) as $i => $j ) {
-			if ( isset( $min[ $key[ $i ] ] ) && $min[ $key[ $i ] ] < $j ) {
-				$out[ $i ] = true;
-			}
-
-			$min[ $key[ $i ] ] = min( $min[ $key[ $i ] ] ?? PHP_INT_MAX, $j );
-		}
-
-		return $out;
 	}
 
 	/**
@@ -1350,6 +1324,11 @@ final class Aligner {
 				$this->unit_pairs[] = [ $b_units[ $k ], $t_units[ $l ] ];
 			}
 
+			// Under proof_only, units of one tag in a freeform element or region paired by order prove no place.
+			if ( $this->proof_only && self::repeated_tag( $b_units, $t_units, $across['pairs'] ) ) {
+				$this->positional[ Segmentation::path_key( $t ) ] = true;
+			}
+
 			foreach ( $across['unsure'] as $k ) {
 				$this->unsure[] = $b_units[ $k ];
 			}
@@ -1369,6 +1348,28 @@ final class Aligner {
 				$this->translation_only[] = $t;
 			}
 		}
+	}
+
+	/**
+	 * Whether a paired freeform unit's tag and role occur two or more times on a side (other units have no tag).
+	 *
+	 * @param array<int, Unit>            $b_units Base units.
+	 * @param array<int, Unit>            $t_units Translation units.
+	 * @param array<int, array{int, int}> $pairs   Unit index pairs.
+	 * @return bool
+	 */
+	private static function repeated_tag( array $b_units, array $t_units, array $pairs ): bool {
+		$key = static fn( Unit $u ): string => $u->tag . "\0" . $u->role;
+		$n_b = array_count_values( array_map( $key, $b_units ) );
+		$n_t = array_count_values( array_map( $key, $t_units ) );
+
+		foreach ( $pairs as [ $k, $l ] ) {
+			if ( '' !== $b_units[ $k ]->tag && max( $n_b[ $key( $b_units[ $k ] ) ] ?? 0, $n_t[ $key( $t_units[ $l ] ) ] ?? 0 ) >= 2 ) {
+				return true;
+			}
+		}
+
+		return false;
 	}
 
 	/**

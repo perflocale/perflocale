@@ -469,8 +469,9 @@ final class ImportReader {
 	 * Copy one slice's `export` envelope, byte for byte, to a file.
 	 *
 	 * @param int|string $site Site key from sites().
-	 * @param string     $dest Destination file (created or emptied).
-	 * @return bool False when the slice has no export object or the copy could not be written.
+	 * @param string     $dest New file, owner-only (never an existing one).
+	 * @return bool False when the slice has no export object or the copy could not be written or was refused
+	 *              (OwnerOnlyFile::refusal()).
 	 * @throws \UnexpectedValueException On invalid JSON in the slice's structure or a read error.
 	 */
 	public function copy_export( $site, string $dest ): bool {
@@ -482,34 +483,40 @@ final class ImportReader {
 
 		$cursor = self::open( $this->path );
 
-		// phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fopen -- Streaming write; WP_Filesystem has no streaming API.
-		$out = fopen( $dest, 'wb' );
+		if ( null === $cursor ) {
+			return false;
+		}
 
-		if ( null === $cursor || ! is_resource( $out ) ) {
-			if ( null !== $cursor ) {
-				$cursor->close();
-			}
+		$out = \PerfLocale\Util\OwnerOnlyFile::create( $dest );
+
+		if ( ! is_resource( $out ) ) {
+			$cursor->close();
 
 			return false;
 		}
 
-		$ok = true;
+		$stat = fstat( $out );
+		$ok   = false;
 
 		try {
 			$cursor->seek( (int) $entry['offset'] );
 			$cursor->sink = $out;
 			$cursor->value( -1 );
+			$ok = true;
 		} catch ( \UnexpectedValueException $e ) {
 			if ( self::ERR_WRITE !== $e->getCode() ) {
 				throw $e;
 			}
-
-			$ok = false;
 		} finally {
 			$cursor->sink = null;
 			$cursor->close();
 			// phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fclose -- Paired with the fopen above.
 			$ok = fclose( $out ) && $ok;
+
+			// A failed copy removes only its own file (device and inode); the caller's folder sweep takes anything else.
+			if ( ! $ok ) {
+				\PerfLocale\Util\OwnerOnlyFile::remove_own( $dest, $stat );
+			}
 		}
 
 		return $ok;

@@ -5,10 +5,9 @@
  * Triggered via data attributes (no inline JS in PHP - keeps the plugin
  * compliant with the no-inline-scripts repo rule):
  *
- *   data-perflocale-confirm="message"
- *     Intercepts clicks (anchors / buttons) and calls window.confirm()
- *     with the attribute value; preventDefault if the user cancels.
- *     Empty attribute value is a no-op (skips the prompt).
+ *   data-perflocale-confirm="message", with data-perflocale-confirm-title and data-perflocale-confirm-button
+ *     Intercepts clicks (anchors / buttons) and asks in the plugin's dialog
+ *     (confirm-dialog.js); a Yes repeats the click. Empty value: no question.
  *
  *   data-perflocale-copy="text"
  *     Copies the attribute value to the clipboard on click / Enter / Space.
@@ -36,6 +35,9 @@
 ( function () {
 	'use strict';
 
+	// The element whose repeated click is the answered one.
+	var confirmed = null;
+
 	function bindConfirm() {
 		document.addEventListener( 'click', function ( e ) {
 			var el = e.target.closest( '[data-perflocale-confirm]' );
@@ -43,10 +45,26 @@
 				return;
 			}
 			var message = el.getAttribute( 'data-perflocale-confirm' );
-			if ( message && ! window.confirm( message ) ) {
-				e.preventDefault();
+			if ( ! message || confirmed === el ) {
+				confirmed = null;
+				return;
 			}
-		} );
+			e.preventDefault();
+			e.stopImmediatePropagation();
+			if ( typeof window.perflocaleConfirm !== 'function' ) {
+				return;
+			}
+			window.perflocaleConfirm( message, {
+				danger: el.hasAttribute( 'data-perflocale-danger' ),
+				title: el.getAttribute( 'data-perflocale-confirm-title' ) || '',
+				confirm: el.getAttribute( 'data-perflocale-confirm-button' ) || '',
+			} ).then( function ( yes ) {
+				if ( yes ) {
+					confirmed = el;
+					el.click();
+				}
+			} );
+		}, true );
 	}
 
 	function flash( el ) {

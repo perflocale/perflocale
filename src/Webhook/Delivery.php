@@ -11,6 +11,7 @@ namespace PerfLocale\Webhook;
 
 use PerfLocale\Background\BackgroundEvents;
 use PerfLocale\Concurrency\Lock;
+use PerfLocale\Database\OptionRead;
 use PerfLocale\Helper;
 
 if ( ! defined( 'ABSPATH' ) ) {
@@ -295,7 +296,7 @@ final class Delivery {
 	 * @return void
 	 */
 	public static function drain(): void {
-		// Claim the batch under the lock, deliver outside it (blocking POSTs). No lock: nothing claimed, a later tick runs.
+		// Claim the batch under the lock, deliver outside it (blocking POSTs). No lock: nothing claimed.
 		$batch = [];
 		$more  = false;
 
@@ -312,13 +313,27 @@ final class Delivery {
 			}
 		);
 
-		// An unread queue was left as stored: try again later (no other tick is due for it).
-		if ( 'unread' === $claimed && ! wp_next_scheduled( Dispatcher::DRAIN_HOOK ) ) {
+		// An unread queue, or one whose lock is held (null) and that is not proven empty: try again later, no other tick is due for it.
+		if ( ( 'unread' === $claimed || ( null === $claimed && ! \PerfLocale\Database\OptionRead::of( Dispatcher::QUEUE_OPTION )->absent() ) ) && ! wp_next_scheduled( Dispatcher::DRAIN_HOOK ) ) {
 			BackgroundEvents::enqueue( Dispatcher::DRAIN_HOOK, [], self::RETRY_DELAYS[0] );
 		}
 
-		// A refused claim still delivers: the write may have committed, and a repeat keeps the same delivery ids.
 		if ( null === $claimed || is_string( $claimed ) || $batch === [] ) {
+			return;
+		}
+
+		// A refused claim still delivers when its write may have committed (a repeat keeps the delivery ids), never when
+		// the server refused the statement or a filter kept the old queue: that batch would go out on every tick.
+		$refused = false === $claimed ? \PerfLocale\Database\OptionWriter::last_failure( Dispatcher::QUEUE_OPTION ) : null;
+
+		if ( null !== $refused && 'changed' !== $refused['reason'] && ! $refused['unknown'] ) {
+			// phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log -- Deliveries wait until the queue can be written; that must never be silent.
+			error_log( sprintf( 'PerfLocale webhook: the delivery queue could not be saved (%s); nothing was sent and it is tried again later.', '' !== $refused['error'] ? $refused['error'] : $refused['reason'] ) );
+
+			if ( ! wp_next_scheduled( Dispatcher::DRAIN_HOOK ) ) {
+				BackgroundEvents::enqueue( Dispatcher::DRAIN_HOOK, [], self::RETRY_DELAYS[0] );
+			}
+
 			return;
 		}
 
@@ -345,7 +360,8 @@ final class Delivery {
 		$pending = []; // Whole batch handled - nothing for the shutdown handler.
 
 		if ( $more && ! wp_next_scheduled( Dispatcher::DRAIN_HOOK ) ) {
-			BackgroundEvents::enqueue( Dispatcher::DRAIN_HOOK, [] );
+			// An unconfirmed claim may send this batch again: not at once.
+			BackgroundEvents::enqueue( Dispatcher::DRAIN_HOOK, [], null === $refused ? 0 : self::RETRY_DELAYS[0] );
 		}
 	}
 
@@ -366,10 +382,13 @@ final class Delivery {
 			}
 		);
 
-		if ( true === $requeued && ! wp_next_scheduled( Dispatcher::DRAIN_HOOK ) ) {
-			BackgroundEvents::enqueue( Dispatcher::DRAIN_HOOK, [] );
-		} elseif ( false === $requeued || is_string( $requeued ) ) {
+		if ( true !== $requeued ) {
 			Dispatcher::schedule_unqueued( $pending );
+		}
+
+		// Also for a refused tail: the queue may hold more than this batch.
+		if ( ! wp_next_scheduled( Dispatcher::DRAIN_HOOK ) ) {
+			BackgroundEvents::enqueue( Dispatcher::DRAIN_HOOK, [], true === $requeued ? 0 : self::RETRY_DELAYS[0] );
 		}
 	}
 
@@ -399,7 +418,8 @@ final class Delivery {
 		// Whitelist again before signing: the cron argument is a stored array, and only whitelisted fields get signed.
 		$data = Dispatcher::filter_payload( $event, $data );
 
-		$webhooks = Events::stored();
+		// The row itself, not a cached list: a long worker keeps a list deleted or changed since it was cached.
+		$webhooks = Events::stored( OptionRead::of( Events::OPTION_KEY ) );
 
 		if ( null === $webhooks ) {
 			self::retry_unread( $webhook_id, $event, $data, $timestamp, $attempt, $delivery_id );
@@ -421,24 +441,29 @@ final class Delivery {
 			return;
 		}
 
-		$webhook = is_array( $webhooks[ $webhook_id ] ) ? $webhooks[ $webhook_id ] : [];
-		$secret  = '';
+		require_once __DIR__ . '/StoredRows.php';
 
-		// Only a non-empty string signs; any other stored secret, null included, stops the delivery (never unsigned or
-		// signed with a coerced key). Only a row without the key sends unsigned. Logged without the value.
-		if ( array_key_exists( 'secret', $webhook ) ) {
-			if ( ! is_string( $webhook['secret'] ) || '' === $webhook['secret'] ) {
-				self::record_failure( $webhook_id, $event, $timestamp, 'The webhook secret is damaged, so the delivery was not sent. Delete the webhook and register it again.' );
+		$stored  = $webhooks[ $webhook_id ];
+		$webhook = StoredRows::valid( [ $webhook_id => $stored ] )[ $webhook_id ] ?? null;
 
-				return;
-			}
+		// A malformed row is never sent (unsigned, or signed with a coerced key); logged without the secret.
+		if ( null === $webhook ) {
+			$keyed = is_array( $stored ) && is_string( $stored['secret'] ?? null ) && '' !== $stored['secret'];
+			self::record_failure( $webhook_id, $event, $timestamp, $keyed ? 'The webhook is damaged, so the delivery was not sent. Delete the webhook and register it again.' : 'The webhook secret is damaged, so the delivery was not sent. Delete the webhook and register it again.' );
 
-			$secret = $webhook['secret'];
+			return;
 		}
+
+		// An event the webhook no longer subscribes to is dropped, as a deleted webhook is.
+		if ( ! in_array( $event, $webhook['events'], true ) ) {
+			return;
+		}
+
+		$secret = $webhook['secret'];
 
 		// URL safety again at delivery (DNS or the filter may differ). 'unresolvable' retries like a 5xx; a policy
 		// refusal is true of the URL itself, so it is logged once and dropped.
-		$url           = \PerfLocale\Util\Scalar::str( $webhook['url'] ?? '' );
+		$url           = $webhook['url'];
 		$safety_reason = '';
 		$addresses     = [];
 
@@ -557,13 +582,7 @@ final class Delivery {
 			'X-PerfLocale-Attempt'     => (string) $attempt,
 		];
 
-		if ( '' !== $secret ) {
-			$headers['X-PerfLocale-Signature'] = 'sha256=' . hash_hmac(
-				'sha256',
-				(string) $payload,
-				$secret
-			);
-		}
+		$headers['X-PerfLocale-Signature'] = 'sha256=' . hash_hmac( 'sha256', (string) $payload, $secret );
 
 		// SSRF: no redirects (only the registered URL was judged), reject_unsafe_urls as a second layer, and the
 		// connection pinned to the addresses is_url_safe() judged.
@@ -598,7 +617,7 @@ final class Delivery {
 		$response_code = is_wp_error( $response ) ? 0 : (int) wp_remote_retrieve_response_code( $response );
 
 		$error = is_wp_error( $response )
-			? $response->get_error_message()
+			? \PerfLocale\Util\SecretMasker::transport_text( $response )
 			: sprintf( 'HTTP %d', $response_code );
 
 		// 401/403 is an auth problem no retry fixes: it trips the breaker at once. Others count toward its threshold.
@@ -699,7 +718,7 @@ final class Delivery {
 			// Control characters would break the rendered table.
 			$error = (string) preg_replace( '/[\x00-\x1F\x7F]+/', ' ', $error );
 
-			// A pre_http_request filter or custom transport can fold the signing secret into its error message.
+			// Defence: every caller passes fixed text and numbers.
 			$error = \PerfLocale\Util\SecretMasker::mask( $error );
 		}
 
@@ -707,10 +726,15 @@ final class Delivery {
 		$logged = Lock::with(
 			'webhook_failure_log',
 			5,
-			// True tells a completed section from a lock miss (null).
+			// True: recorded; false: the log could not be read; null: no lock.
 			function () use ( $webhook_id, $event, $timestamp, $error ): bool {
 				self::forget_cached_log();
-				$log = get_option( self::FAILURES_KEY, [] );
+				$log = OptionRead::value_or_null( self::FAILURES_KEY, false );
+
+				// Unread: writing now would replace the whole log.
+				if ( null === $log ) {
+					return false;
+				}
 
 				if ( ! is_array( $log ) ) {
 					$log = [];
@@ -722,6 +746,8 @@ final class Delivery {
 					'timestamp'  => $timestamp,
 					'error'      => mb_substr( $error, 0, 200 ),
 					'failed_at'  => gmdate( 'Y-m-d H:i:s' ),
+					// Site Health shows `error` only from rows with this mark: older rows kept transport text.
+					'safe'       => true,
 				];
 
 				// Keep the last 100 entries.
@@ -735,13 +761,14 @@ final class Delivery {
 			}
 		);
 
-		if ( null === $logged ) {
+		if ( true !== $logged ) {
 			// phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log
 			error_log(
 				sprintf(
-					'PerfLocale WebhookController: webhook %s failed for event %s, but the failure log was locked and the entry was not recorded.',
+					'PerfLocale WebhookController: webhook %1$s failed for event %2$s, but the failure log %3$s and the entry was not recorded.',
 					$webhook_id,
-					$event
+					$event,
+					null === $logged ? 'was locked' : 'could not be read'
 				)
 			);
 		}

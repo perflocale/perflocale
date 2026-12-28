@@ -11,9 +11,10 @@
  * go along as `expected`, a precondition only: the server reads every value
  * it writes from the database.
  *
- * The nonce, the ajax URL and the texts come from the block's
- * data-perflocale-wc-stock attribute; counts and messages are written by the
- * server. Everything is built with textContent (no HTML from a response).
+ * The check and status nonces, the ajax URL and the texts come from the
+ * block's data-perflocale-wc-stock attribute; each Align sends the nonce its
+ * row (or the check view, for Align all) carries, bound to that target.
+ * Counts and messages are written by the server. Everything is built with textContent (no HTML from a response).
  */
 ( function () {
 	'use strict';
@@ -88,11 +89,11 @@
 		}
 	}
 
-	function post( action, fields ) {
+	function post( action, fields, nonce ) {
 		var body = new URLSearchParams();
 
 		body.append( 'action', action );
-		body.append( '_nonce', data.nonce );
+		body.append( '_nonce', typeof nonce === 'string' ? nonce : ( data.nonces && data.nonces[ action ] ) || '' );
 
 		Object.keys( fields || {} ).forEach( function ( key ) {
 			body.append( key, fields[ key ] );
@@ -155,11 +156,11 @@
 		} );
 	}
 
-	function run( action, fields, kind, label ) {
+	function run( action, fields, kind, label, nonce ) {
 		setBusy( true, label );
 		say( label );
 
-		return post( action, fields ).then( function ( answer ) {
+		return post( action, fields, nonce ).then( function ( answer ) {
 			if ( answer.job ) {
 				say( answer.message );
 				return poll( answer.job, kind );
@@ -316,7 +317,8 @@
 				expected: JSON.stringify( group.expected )
 			},
 			'align',
-			t.aligning
+			t.aligning,
+			group.nonce || ''
 		).then( function ( view ) {
 			renderAlign( view, cell );
 		}, function () {
@@ -362,7 +364,8 @@
 				expected: JSON.stringify( expected )
 			},
 			'align',
-			t.aligning
+			t.aligning,
+			( lastCheck && lastCheck.alignNonce ) || ''
 		).then( function ( view ) {
 			renderAlign( view, null );
 		}, function () {} );

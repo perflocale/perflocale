@@ -62,7 +62,15 @@ final class Tab {
 	public function render(): void {
 		// The screen an operator opens after a restore: a marker beside restored values goes here at the latest.
 		Lifecycle::validate_none();
-		$this->render_page( Values::get(), Publication::dry_run( true ), self::languages() );
+		$values = Values::fresh();
+
+		// Saving the defaults a failed read would print replaces the stored bases: no form then.
+		if ( null === $values ) {
+			echo '<div class="notice notice-error inline"><p>' . esc_html__( 'Settings could not be read, so this page cannot be saved. Reload the page.', 'perflocale' ) . '</p></div>';
+			return;
+		}
+
+		$this->render_page( $values, Publication::dry_run( true ), self::languages(), self::default_name() );
 	}
 
 	/**
@@ -72,9 +80,10 @@ final class Tab {
 	 * @param ValueSet                                                 $values Values.
 	 * @param array{report: Report}                                    $build  Dry-run build.
 	 * @param array<string, string>                                    $langs  Slug => language name.
+	 * @param string                                                   $source Default language name; '' = no fallback hint.
 	 * @return void
 	 */
-	public function render_page( array $values, array $build, array $langs ): void {
+	public function render_page( array $values, array $build, array $langs, string $source = '' ): void {
 		$report = $build['report'];
 		$keys   = $report['keys'];
 
@@ -126,7 +135,7 @@ final class Tab {
 			$this->suggestions( $keys, $report, $values, $langs );
 
 			foreach ( $report['groups'] as $grp => $label ) {
-				$this->group( $grp, $label, $keys, $report, $values, $langs );
+				$this->group( $grp, $label, $keys, $report, $values, $langs, $source );
 			}
 			?>
 
@@ -478,7 +487,7 @@ final class Tab {
 				<input type="hidden" name="action" value="<?php echo esc_attr( self::ACTION ); ?>">
 				<input type="hidden" name="ub_forget" value="1">
 				<div class="perflocale-table-responsive perflocale-ub-table-wrap">
-				<table class="widefat striped perflocale-ub-kept">
+				<table class="widefat striped perflocale-stack perflocale-ub-kept">
 					<caption class="screen-reader-text"><?php echo esc_html__( 'Old addresses that redirect', 'perflocale' ); ?></caption>
 					<thead>
 						<tr>
@@ -493,9 +502,9 @@ final class Tab {
 						<?php foreach ( $kept as $row ) : ?>
 							<tr>
 								<td><?php echo esc_html( $row['label'] ); ?></td>
-								<td><?php echo esc_html( $row['lang'] ); ?></td>
-								<td><code><?php echo esc_html( $row['from'] ); ?></code></td>
-								<td><code><?php echo esc_html( $row['to'] ); ?></code><?php if ( ! $row['stop'] ) : ?><p class="description"><?php echo esc_html( $row['why'] ); ?></p><?php endif; ?></td>
+								<td data-colname="<?php echo esc_attr( __( 'Language', 'perflocale' ) ); ?>"><?php echo esc_html( $row['lang'] ); ?></td>
+								<td data-colname="<?php echo esc_attr( __( 'Old address', 'perflocale' ) ); ?>"><code><?php echo esc_html( $row['from'] ); ?></code></td>
+								<td data-colname="<?php echo esc_attr( __( 'Redirects to', 'perflocale' ) ); ?>"><code><?php echo esc_html( $row['to'] ); ?></code><?php if ( ! $row['stop'] ) : ?><p class="description"><?php echo esc_html( $row['why'] ); ?></p><?php endif; ?></td>
 								<td class="perflocale-ub-kept-action">
 									<?php
 									if ( $row['stop'] ) :
@@ -535,9 +544,10 @@ final class Tab {
 	 * @param Report                $report Report.
 	 * @param ValueSet              $values Values.
 	 * @param array<string, string> $langs  Slug => language name.
+	 * @param string                $source Default language name.
 	 * @return void
 	 */
-	private function group( string $grp, string $label, array $keys, array $report, array $values, array $langs ): void {
+	private function group( string $grp, string $label, array $keys, array $report, array $values, array $langs, string $source ): void {
 		$mine = array_filter( $keys, static fn( array $k ): bool => $k['grp'] === $grp && 'undeclared' !== $k['status'] );
 
 		if ( [] === $mine ) {
@@ -563,7 +573,7 @@ final class Tab {
 			</p>
 		<?php endif; ?>
 		<div class="perflocale-table-responsive perflocale-ub-table-wrap">
-		<table class="widefat striped perflocale-ub-table">
+		<table class="widefat striped perflocale-stack perflocale-ub-table">
 			<thead>
 				<tr>
 					<th scope="col"><?php echo esc_html__( 'Base', 'perflocale' ); ?></th>
@@ -593,7 +603,7 @@ final class Tab {
 			<tbody>
 				<?php
 				foreach ( $mine as $key => $k ) {
-					$this->row( $key, $k, $report, $values, $langs );
+					$this->row( $key, $k, $report, $values, $langs, $source );
 				}
 				?>
 			</tbody>
@@ -610,9 +620,10 @@ final class Tab {
 	 * @param Report                $report Report.
 	 * @param ValueSet              $values Values.
 	 * @param array<string, string> $langs  Languages.
+	 * @param string                $source Default language name.
 	 * @return void
 	 */
-	private function row( string $key, array $k, array $report, array $values, array $langs ): void {
+	private function row( string $key, array $k, array $report, array $values, array $langs, string $source ): void {
 		$entry   = $values['keys'][ $key ] ?? [];
 		$derived = $k['derived'];
 		$id      = 'perflocale-ub-' . sanitize_html_class( str_replace( ':', '-', $key ) );
@@ -622,7 +633,7 @@ final class Tab {
 			<td>
 				<input type="hidden" name="ub[rendered][]" value="<?php echo esc_attr( $key ); ?>">
 				<strong><?php echo esc_html( $k['label'] ); ?></strong><br>
-				<code>/<?php echo esc_html( $k['registered'] ); ?>/</code>
+				<?php self::base_chip( $k['registered'] ); ?>
 				<?php if ( 'ok' !== $k['status'] ) : ?>
 					<p class="description"><?php echo esc_html( self::status_text( $k['status'], $k['reason'], $k['detail'] ) ); ?></p>
 				<?php elseif ( $k['stale'] ) : ?>
@@ -647,7 +658,7 @@ final class Tab {
 					<?php endif; ?>
 				<?php endforeach; ?>
 			</td>
-			<td>
+			<td data-colname="<?php echo esc_attr( __( 'On', 'perflocale' ) ); ?>">
 				<label class="screen-reader-text" for="<?php echo esc_attr( $id . '-on' ); ?>">
 					<?php
 					/* translators: %s: URL base label, e.g. "Product" */
@@ -663,12 +674,12 @@ final class Tab {
 				$field = $id . '-' . sanitize_html_class( $slug );
 				$code  = $report['code'][ $key ][ $slug ] ?? null;
 				?>
-				<td>
+				<td data-colname="<?php echo esc_attr( $name ); ?>">
 					<?php if ( $derived ) : ?>
 						<code><?php echo esc_html( '' !== $value ? '/' . $value . '/' : '-' ); ?></code>
 						<p class="description"><?php echo esc_html__( 'Follows the translated Shop page.', 'perflocale' ); ?></p>
 					<?php elseif ( 'ok' === ( $code['status'] ?? '' ) ) : ?>
-						<code><?php echo esc_html( '/' . rawurldecode( '' !== $code['value'] ? $code['value'] : $k['registered'] ) . '/' ); ?></code>
+						<?php self::base_chip( '' !== $code['value'] ? $code['value'] : $k['registered'] ); ?>
 						<p class="description"><?php echo esc_html__( 'Set by code.', 'perflocale' ); ?></p>
 						<?php if ( '' !== $value ) : ?>
 							<p class="description">
@@ -690,7 +701,14 @@ final class Tab {
 							?>
 						</label>
 						<?php if ( '' === $offer ) : ?>
-							<input type="text" class="regular-text" id="<?php echo esc_attr( $field ); ?>" name="ub[keys][<?php echo esc_attr( $key ); ?>][tr][<?php echo esc_attr( $slug ); ?>]" value="<?php echo esc_attr( rawurldecode( $value ) ); ?>">
+							<?php
+							// An empty field keeps the registered base (Runtime::canonical()); the hint is never saved.
+							$falls = '' !== $source && '' !== $k['registered']
+								/* translators: 1: URL base, e.g. "category", 2: default language name, e.g. "German" */
+								? sprintf( __( '%1$s (same as %2$s)', 'perflocale' ), rawurldecode( $k['registered'] ), $source )
+								: '';
+							?>
+							<input type="text" class="regular-text" id="<?php echo esc_attr( $field ); ?>" name="ub[keys][<?php echo esc_attr( $key ); ?>][tr][<?php echo esc_attr( $slug ); ?>]" value="<?php echo esc_attr( rawurldecode( $value ) ); ?>"<?php echo '' !== $falls ? ' placeholder="' . esc_attr( $falls ) . '"' : ''; ?>>
 						<?php else : ?>
 							<input type="text" class="regular-text perflocale-ub-suggested" id="<?php echo esc_attr( $field ); ?>" name="ub[keys][<?php echo esc_attr( $key ); ?>][tr][<?php echo esc_attr( $slug ); ?>]" value="<?php echo esc_attr( $this->fill ? $offer : '' ); ?>" placeholder="<?php echo esc_attr( $offer ); ?>" data-perflocale-suggest="<?php echo esc_attr( $offer ); ?>" aria-describedby="<?php echo esc_attr( $field . '-suggest' ); ?>">
 							<?php // Shown while the field is empty; screen readers get the description below instead. ?>
@@ -947,6 +965,39 @@ final class Tab {
 	}
 
 	/**
+	 * A base as a code chip, or a muted "(empty)" when WordPress registers none.
+	 *
+	 * @param string $base Base (raw-url encoded), '' = none.
+	 * @return void
+	 */
+	private static function base_chip( string $base ): void {
+		if ( '' === $base ) {
+			echo '<em class="perflocale-ub-nobase">' . esc_html__( '(empty)', 'perflocale' ) . '</em>';
+			return;
+		}
+
+		echo '<code>' . esc_html( '/' . rawurldecode( $base ) . '/' ) . '</code>';
+	}
+
+	/**
+	 * The default language's name, '' when none is active.
+	 *
+	 * @return string
+	 */
+	private static function default_name(): string {
+		/** @var \PerfLocale\Database\Repository\LanguageRepository $repo */
+		$repo = \PerfLocale\Plugin::get_instance()->get( 'lang_repo' );
+
+		foreach ( $repo->get_active() as $lang ) {
+			if ( ! empty( get_object_vars( $lang )['is_default'] ) ) {
+				return \PerfLocale\Admin\LanguageLabel::get( $lang );
+			}
+		}
+
+		return '';
+	}
+
+	/**
 	 * The default language's slug, '' when none is active.
 	 *
 	 * @return string
@@ -976,7 +1027,25 @@ final class Tab {
 			wp_die( esc_html__( 'You are not allowed to change the URL bases.', 'perflocale' ), '', [ 'response' => 403 ] );
 		}
 
-		check_admin_referer( self::ACTION );
+		// Nothing acts on a GET (reload, prefetch, old link): back to the tab, where the form posts.
+		if ( ! \PerfLocale\Admin\PostGate::is_post() ) {
+			wp_safe_redirect( admin_url( 'admin.php?page=perflocale-settings&tab=url-routing&subtab=url-bases' ), 303 );
+			exit;
+		}
+
+		// phpcs:ignore WordPress.Security.NonceVerification, WordPress.Security.ValidatedSanitizedInput.MissingUnslash -- Read for the check below (a nonce has no slashes); an address nonce never counts.
+		$nonce = ! isset( $_GET['_wpnonce'] ) && is_string( $_POST['_wpnonce'] ?? null ) ? sanitize_key( $_POST['_wpnonce'] ) : '';
+
+		if ( '' === $nonce || false === wp_verify_nonce( $nonce, self::ACTION ) ) {
+			wp_die(
+				esc_html__( 'Security check failed.', 'perflocale' ),
+				'',
+				[
+					'response'  => 403,
+					'back_link' => true,
+				]
+			);
+		}
 
 		// phpcs:ignore WordPress.Security.ValidatedSanitizedInput.InputNotSanitized -- Each field is sanitized where save() reads it.
 		$result = self::save( Typed::map( wp_unslash( $_POST ) ) );

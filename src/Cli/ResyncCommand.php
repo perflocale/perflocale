@@ -13,9 +13,11 @@ use PerfLocale\Admin\ResyncEntry;
 use PerfLocale\Admin\ResyncLinks;
 use PerfLocale\Admin\ResyncNotices;
 use PerfLocale\Automation\ChangeService;
+use PerfLocale\Automation\KeepDecision;
 use PerfLocale\Background\CliLane;
 use PerfLocale\Background\Dispatcher;
 use PerfLocale\Background\JobState;
+use PerfLocale\Background\MigrationCacheHelper;
 use PerfLocale\Background\Jobs\ContentResyncJob;
 use PerfLocale\Database\Repository\PendingChangeRepository;
 use PerfLocale\Database\Schema;
@@ -48,12 +50,22 @@ final class ResyncCommand {
 	/** Columns of `review list`. */
 	private const FIELDS = [ 'id', 'type', 'object_id', 'source_id', 'language', 'reason', 'area', 'created_at' ];
 
+	/** Fields of `resync --dry-run --format=json` that an estimate fills. */
+	private const ESTIMATE_FIELDS = [ 'languages', 'translations', 'to_update', 'already_up_to_date', 'still_outdated', 'to_create_or_fill', 'create_as', 'missing_or_empty_left', 'needing_machine_translation', 'skipped_no_permission', 'skipped_busy', 'skipped_not_supported', 'skipped_other', 'waiting_for_review', 'parts_reused', 'parts_left_in_source_language', 'parts_machine_translated', 'characters', 'characters_accuracy', 'monthly_limit', 'monthly_used', 'monthly_remaining', 'reads_every_source_again' ];
+
 	/**
 	 * Rows printer of PerfLocaleCommand (table, csv, json).
 	 *
 	 * @var \Closure(string, \Generator<int, array<string, int|string>>, list<string>, string): int
 	 */
 	private \Closure $print_rows;
+
+	/**
+	 * `resync --dry-run --format=json` runs: every refusal is printed as its JSON object (refuse()).
+	 *
+	 * @var bool
+	 */
+	private static bool $json = false;
 
 	/**
 	 * Language id => slug, read once per id.
@@ -80,28 +92,45 @@ final class ResyncCommand {
 	 * @return void
 	 */
 	public function resync( array $args, array $assoc_args ): void {
+		$format = $assoc_args['format'] ?? null;
+
+		if ( null !== $format && ! isset( $assoc_args['dry-run'] ) ) {
+			\WP_CLI::error( '--format works only with --dry-run. Nothing was run.' );
+		}
+
+		if ( null !== $format && 'json' !== $format ) {
+			\WP_CLI::error( 'Unknown --format. Use json, or leave it out for text.' );
+		}
+
+		self::$json = null !== $format;
+
 		self::require_user();
 
 		if ( ! Store::available() ) {
-			\WP_CLI::error( self::text( Store::unavailable_text() ) );
+			self::refuse( 'not_ready', self::text( Store::unavailable_text() ) );
 		}
 
 		if ( ! ResyncSwitch::on() ) {
-			\WP_CLI::error( self::text( ResyncOff::refused_text() ) );
+			self::refuse( 'resync_off', self::text( ResyncOff::refused_text() ) );
 		}
 
 		$ids  = self::ids( $args );
 		$kind = [] === $ids ? RunRequest::KIND_DIALOG : RunRequest::KIND_BULK;
 
 		if ( ! current_user_can( RunRequest::capability( $kind ) ) ) {
-			\WP_CLI::error( 'You do not have permission to do this: the --user needs the perflocale_manage_translations capability.' );
+			self::refuse( 'no_permission', 'You do not have permission to do this: the --user needs the perflocale_manage_translations capability.' );
 		}
 
 		$args     = $this->run_args( $ids, $assoc_args );
 		$estimate = Estimator::estimate( $args );
 
 		if ( '' !== Scalar::str( $estimate['first_error'] ?? '' ) ) {
-			\WP_CLI::error( self::text( Scalar::str( $estimate['first_error'] ) ) );
+			$code = [
+				'db_error' => 'read_failed',
+				'import'   => 'import_running',
+			][ Scalar::str( $estimate['stopped'] ?? '' ) ] ?? 'estimate_stopped';
+
+			self::refuse( $code, self::text( Scalar::str( $estimate['first_error'] ) ) );
 		}
 
 		if ( '' !== $args['fill'] ) {
@@ -116,6 +145,18 @@ final class ResyncCommand {
 			],
 			''
 		);
+
+		if ( self::$json ) {
+			$refusal = self::text( $view['refusal'] );
+
+			\WP_CLI::line( (string) wp_json_encode( $this->json_estimate( '' === $refusal ? '' : self::refusal_code( $args, $estimate ), $refusal, $args, $estimate ) ) );
+
+			if ( '' !== $refusal ) {
+				\WP_CLI::halt( 1 );
+			}
+
+			return;
+		}
 
 		\WP_CLI::log( self::text( $view['title'] ) );
 
@@ -134,9 +175,114 @@ final class ResyncCommand {
 
 		\WP_CLI::confirm( 'Start this run?', $assoc_args );
 
-		$args['mt_budget'] = null;
+		$args['mt_budget'] = Estimator::ceiling( $estimate );
 
 		$this->dispatch( $kind, ContentResyncJob::normalize_args( $args ), isset( $assoc_args['async'] ) );
+	}
+
+	/**
+	 * Refuse a resync before its estimate: an error, or with --format=json the same text in the JSON object (exit code 1).
+	 *
+	 * @param string $code Stable code (documented in the command's help).
+	 * @param string $text Text.
+	 * @return never
+	 */
+	private static function refuse( string $code, string $text ): never {
+		if ( self::$json ) {
+			\WP_CLI::line( (string) wp_json_encode( self::json_fields( $code, $text ) ) );
+			\WP_CLI::halt( 1 );
+		}
+
+		\WP_CLI::error( $text );
+		exit( 1 );
+	}
+
+	/**
+	 * The code of the refusal estimate_view() gave this estimate.
+	 *
+	 * @param array<string, mixed> $args     Normalised arguments.
+	 * @param array<string, mixed> $estimate Estimator::estimate()'s envelope.
+	 * @return string
+	 */
+	private static function refusal_code( array $args, array $estimate ): string {
+		if ( '' !== ResyncEntry::machine_refusal( $args ) ) {
+			return match ( ResyncEntry::mt_unavailable() ) {
+				'mt_disabled'   => 'machine_translation_off',
+				'no_capability' => 'machine_translation_not_allowed',
+				default         => 'machine_translation_no_provider',
+			};
+		}
+
+		return empty( $estimate['unknown'] ) ? 'monthly_limit' : 'estimate_not_available';
+	}
+
+	/**
+	 * The JSON object of an estimate: the figures of the text form, from the envelope.
+	 *
+	 * @param string               $code     Refusal code, '' for none.
+	 * @param string               $text     Refusal text, '' for none.
+	 * @param array<string, mixed> $args     Normalised arguments.
+	 * @phpstan-param Args $args
+	 * @param array<string, mixed> $estimate Estimator::estimate()'s envelope, with `migration_warning`.
+	 * @return array<string, mixed>
+	 */
+	private function json_estimate( string $code, string $text, array $args, array $estimate ): array {
+		$sum     = static fn ( string ...$keys ): int => array_sum( array_map( static fn ( string $key ): int => Scalar::int( $estimate[ $key ] ?? 0 ), $keys ) );
+		$bound   = Scalar::str( $estimate['bound'] ?? '' );
+		$parts   = Estimator::BOUND_EXACT === $bound;
+		$limited = $sum( 'monthly_limit' ) > 0;
+		$usage   = $limited && empty( $estimate['usage_unread'] );
+		$warning = self::text( Scalar::str( $estimate['migration_warning'] ?? '' ) );
+
+		return array_merge(
+			self::json_fields( $code, $text ),
+			[
+				'languages'                     => array_map( $this->slug( ... ), $args['language_ids'] ),
+				'translations'                  => $sum( 'pairs' ),
+				'to_update'                     => $sum( 'proposals' ),
+				'already_up_to_date'            => $sum( 'unchanged', 'confirmed' ),
+				'still_outdated'                => $sum( 'outdated' ),
+				'to_create_or_fill'             => $sum( 'fills' ),
+				'create_as'                     => $args['fill'],
+				'missing_or_empty_left'         => $sum( 'missing', 'empty' ),
+				'needing_machine_translation'   => $sum( 'needs_mt' ),
+				'skipped_no_permission'         => $sum( 'skipped_permission' ),
+				'skipped_busy'                  => $sum( 'busy' ),
+				'skipped_not_supported'         => $sum( 'no_base', 'unsupported' ),
+				'skipped_other'                 => $parts ? $sum( 'skipped' ) : null,
+				'waiting_for_review'            => $parts ? $sum( 'held' ) : null,
+				'parts_reused'                  => $parts ? $sum( 'reused' ) : null,
+				'parts_left_in_source_language' => $parts ? $sum( 'left_source' ) : null,
+				'parts_machine_translated'      => $parts ? $sum( 'machine_translated' ) : null,
+				'characters'                    => $sum( 'chars' ),
+				'characters_accuracy'           => $bound,
+				'monthly_limit'                 => $limited ? $sum( 'monthly_limit' ) : null,
+				'monthly_used'                  => $usage ? $sum( 'monthly_used' ) : null,
+				'monthly_remaining'             => $usage ? $sum( 'monthly_remaining' ) : null,
+				'reads_every_source_again'      => ResyncOff::reread_pending(),
+				'warnings'                      => '' === $warning ? [] : [
+					[
+						'code' => 'import_not_finished',
+						'text' => $warning,
+					],
+				],
+			]
+		);
+	}
+
+	/**
+	 * Every field of the JSON object without an estimate: null, never a 0 that was not counted.
+	 *
+	 * @param string $code Refusal code, '' for none.
+	 * @param string $text Refusal text, '' for none.
+	 * @return array<string, mixed>
+	 */
+	private static function json_fields( string $code, string $text ): array {
+		return [
+			'can_start'    => '' === $code,
+			'refusal_code' => $code,
+			'refusal_text' => $text,
+		] + array_fill_keys( self::ESTIMATE_FIELDS, null ) + [ 'warnings' => [] ];
 	}
 
 	/**
@@ -147,15 +293,12 @@ final class ResyncCommand {
 	 * @return void
 	 */
 	public function review( array $args, array $assoc_args ): void {
+		self::$json = false;
+
 		$action = (string) array_shift( $args );
 
 		if ( ! in_array( $action, [ 'list', 'approve', 'reject', 'keep' ], true ) ) {
 			\WP_CLI::error( sprintf( 'Unknown action "%s". Use list, approve, reject or keep.', $action ) );
-		}
-
-		// Keep is decided one update at a time: a named id is a reviewed Keep.
-		if ( 'keep' === $action && isset( $assoc_args['all'] ) ) {
-			\WP_CLI::error( 'Keep is not available for many updates at once. Keep each one: wp perflocale review keep <id>.' );
 		}
 
 		self::require_user();
@@ -185,6 +328,15 @@ final class ResyncCommand {
 
 		if ( $all && ! ResyncSwitch::on() ) {
 			\WP_CLI::error( self::text( ResyncOff::refused_text() ) );
+		}
+
+		if ( $all && 'keep' === $action ) {
+			if ( 'string' === $type ) {
+				\WP_CLI::error( 'Keep applies to post updates only.' );
+			}
+
+			$this->keep_all( $langs, $assoc_args );
+			return;
 		}
 
 		$format = (string) ( $assoc_args['format'] ?? 'table' );
@@ -218,11 +370,11 @@ final class ResyncCommand {
 		$langs    = ResyncEntry::target_languages( self::language_ids( $assoc_args['langs'] ?? '', true ) );
 
 		if ( [] === $langs ) {
-			\WP_CLI::error( 'No target language: --langs names no active language other than the default, or the site has none.' );
+			self::refuse( 'no_target_language', 'No target language: --langs names no active language other than the default, or the site has none.' );
 		}
 
 		if ( isset( $assoc_args['fill'] ) && ! $missing ) {
-			\WP_CLI::error( '--fill works only with --missing.' );
+			self::refuse( 'fill_needs_missing', '--fill works only with --missing.' );
 		}
 
 		$fill = '';
@@ -231,14 +383,14 @@ final class ResyncCommand {
 			$fill = ResyncEntry::fill_choice( (string) ( $assoc_args['fill'] ?? ResyncEntry::default_fill() ) );
 
 			if ( '' === $fill ) {
-				\WP_CLI::error( '--fill must be empty or machine; machine needs machine translation switched on and the perflocale_use_mt capability.' );
+				self::refuse( 'fill_not_allowed', '--fill must be empty or machine; machine needs machine translation switched on and the perflocale_use_mt capability.' );
 			}
 		}
 
 		if ( [] !== $ids ) {
 			foreach ( [ 'record-in-sync', 'post-types' ] as $flag ) {
 				if ( isset( $assoc_args[ $flag ] ) ) {
-					\WP_CLI::error( "--{$flag} works only without post ids." );
+					self::refuse( 'option_not_with_ids', "--{$flag} works only without post ids." );
 				}
 			}
 
@@ -256,7 +408,7 @@ final class ResyncCommand {
 		}
 
 		if ( ! $outdated && ! $missing && ! $record ) {
-			\WP_CLI::error( 'Nothing to run: give source post ids, or pick what to update with --outdated, --missing or --record-in-sync.' );
+			self::refuse( 'nothing_selected', 'Nothing to run: give source post ids, or pick what to update with --outdated, --missing or --record-in-sync.' );
 		}
 
 		$scope = ResyncLinks::scope_types();
@@ -264,7 +416,7 @@ final class ResyncCommand {
 		$out   = array_values( array_diff( $types, $scope ) );
 
 		if ( [] !== $out || [] === $types ) {
-			\WP_CLI::error( sprintf( 'Content ReSync does not cover: %s. Covered types: %s.', implode( ', ', $out ), implode( ', ', $scope ) ) );
+			self::refuse( 'type_not_covered', sprintf( 'Content ReSync does not cover: %s. Covered types: %s.', implode( ', ', $out ), implode( ', ', $scope ) ) );
 		}
 
 		return ContentResyncJob::normalize_args(
@@ -325,18 +477,7 @@ final class ResyncCommand {
 
 		$state  = JobState::get_fresh( $job_id );
 		$result = is_array( $state['result'] ?? null ) ? $state['result'] : [];
-		$view   = ResyncNotices::result_view(
-			[
-				'kind'           => $kind,
-				'mode'           => 'sync',
-				'counts'         => $result,
-				'items'          => is_array( $result['items'] ?? null ) ? $result['items'] : [],
-				'continued'      => '',
-				'first_error'    => Scalar::str( $result['first_error'] ?? '' ),
-				'stopped'        => Scalar::str( $result['stopped'] ?? '' ),
-				'mt_unavailable' => Scalar::str( $result['mt_unavailable'] ?? '' ),
-			]
-		);
+		$view   = ResyncNotices::result_view( self::view_input( $kind, $result ) );
 
 		foreach ( $view['lines'] as $line ) {
 			\WP_CLI::log( '  ' . self::text( $line['text'] ) );
@@ -439,7 +580,7 @@ final class ResyncCommand {
 	 * @param string                $action     approve or reject.
 	 * @param list<int>             $langs      Language ids ([] = all).
 	 * @param string                $type       post, string or ''.
-	 * @param array<string, string> $assoc_args Named args (--yes).
+	 * @param array<string, string> $assoc_args Named args (--yes, --format).
 	 * @return list<array{id: int, ok: bool, code: string, message: string}>
 	 */
 	private function decide_all( string $action, array $langs, string $type, array $assoc_args ): array {
@@ -457,7 +598,12 @@ final class ResyncCommand {
 		}
 
 		if ( [] === $ids && [] === $refused ) {
-			\WP_CLI::success( 'No update you may decide is waiting.' );
+			if ( 'json' === ( $assoc_args['format'] ?? '' ) ) {
+				\WP_CLI::line( '[]' );
+			} else {
+				\WP_CLI::success( 'No update you may decide is waiting.' );
+			}
+
 			\WP_CLI::halt( 0 );
 		}
 
@@ -477,6 +623,131 @@ final class ResyncCommand {
 		}
 
 		return $out;
+	}
+
+	/**
+	 * Keep every held `human_edit` post update in scope the user may see, after one confirmation: KeepDecision::held()
+	 * page by page; those without stored proof are kept for review and listed.
+	 *
+	 * @param list<int>             $langs      Language ids ([] = all).
+	 * @param array<string, string> $assoc_args Named args (--yes, --format).
+	 * @return void
+	 */
+	private function keep_all( array $langs, array $assoc_args ): void {
+		$count = 0;
+		$read  = 0;
+
+		foreach ( $this->pending( $langs, 'post' ) as $row ) {
+			$count += 'human_edit' === $row['reason'] && self::visible( $row ) ? 1 : 0;
+
+			// Each right check caches its post.
+			if ( 0 === ++$read % self::PAGE ) {
+				MigrationCacheHelper::release_batch_memory( true );
+			}
+		}
+
+		$total = [
+			'kept'     => 0,
+			'outdated' => 0,
+			'refused'  => [],
+			'unproven' => [],
+			'unplaced' => 0,
+			'skipped'  => 0,
+			'other'    => false,
+			'ids'      => [],
+		];
+		$json  = 'json' === ( $assoc_args['format'] ?? '' );
+
+		if ( 0 === $count ) {
+			if ( $json ) {
+				\WP_CLI::line( (string) wp_json_encode( $total ) );
+			} else {
+				\WP_CLI::success( 'No update you may decide is waiting.' );
+			}
+
+			return;
+		}
+
+		/* translators: %d: number of held updates the walk may mark as up to date. */
+		\WP_CLI::confirm( sprintf( _n( 'Mark %d translation as up to date? A waiting update is kept for review when we cannot show that a person saved the translation after it, or when custom fields of the original may have changed too.', 'Mark %d translations as up to date? A waiting update is kept for review when we cannot show that a person saved the translation after it, or when custom fields of the original may have changed too.', $count, 'perflocale' ), $count ), $assoc_args );
+
+		$next   = '';
+		$failed = '';
+
+		do {
+			$page = KeepDecision::held( [], $langs, KeepDecision::BATCH, $next );
+
+			if ( ! is_array( $page ) ) {
+				$failed = null === $page ? 'The waiting updates could not be read, so the rest were not kept. Run the command again in a few minutes.' : 'The run could not continue where it stopped, so the rest were not kept. Run the command again.';
+				break;
+			}
+
+			$total['kept']     += $page['kept'];
+			$total['outdated'] += $page['outdated'];
+			$total['unplaced'] += $page['unplaced'];
+			$total['skipped']  += $page['skipped'];
+			array_push( $total['unproven'], ...$page['unproven'] );
+			$total['other']     = $total['other'] || $page['other'];
+			$total['ids']       = array_merge_recursive( $total['ids'], $page['ids'] );
+
+			foreach ( $page['refused'] as $code => $n ) {
+				$total['refused'][ $code ] = ( $total['refused'][ $code ] ?? 0 ) + $n;
+			}
+
+			$next = $page['next'];
+		} while ( '' !== $next );
+
+		if ( $json ) {
+			\WP_CLI::line( (string) wp_json_encode( $total ) );
+		} else {
+			$list = static function ( mixed $ids ): void {
+				foreach ( is_array( $ids ) ? $ids : [] as $id ) {
+					\WP_CLI::log( sprintf( '  Change %d', \PerfLocale\Util\Scalar::int( $id ) ) );
+				}
+			};
+
+			\WP_CLI::log( sprintf( 'Marked %1$d as up to date. Kept %2$d for review:', $total['kept'], count( $total['unproven'] ) ) );
+			$list( $total['unproven'] );
+
+			if ( $total['outdated'] > 0 ) {
+				\WP_CLI::log( self::text( ChangeService::outcome( 'kept_outdated' )['message'] ) . sprintf( ' (%d)', $total['outdated'] ) );
+			}
+
+			foreach ( $total['refused'] as $code => $n ) {
+				\WP_CLI::log( sprintf( 'Not kept (%s): %d. %s', $code, $n, self::text( ChangeService::outcome( $code )['message'] ) ) );
+				$list( $total['ids'][ $code ] ?? [] );
+			}
+
+			if ( $total['unplaced'] > 0 ) {
+				\WP_CLI::log( sprintf( 'Left for review one by one: %d. Some source changes could not be placed next to a person\'s text.', $total['unplaced'] ) );
+				$list( $total['ids']['unplaced'] ?? [] );
+			}
+
+			if ( [] !== $total['unproven'] || $total['unplaced'] > 0 ) {
+				\WP_CLI::log( 'An update is kept for review when it cannot be shown that a person saved the translation after its original changed, or when custom fields of the original may have changed too.' );
+			}
+
+			if ( $total['skipped'] > 0 ) {
+				\WP_CLI::log( sprintf( 'Skipped, because this user cannot edit them: %d.', $total['skipped'] ) );
+			}
+
+			if ( $total['other'] ) {
+				\WP_CLI::log( 'Only updates held because the translation was edited outside ReSync can be marked with --all. Decide the others one by one.' );
+			}
+		}
+
+		if ( '' !== $failed ) {
+			\WP_CLI::error( $failed );
+		}
+
+		if ( [] !== $total['refused'] ) {
+			\WP_CLI::warning( 'Some updates were not kept.' );
+			\WP_CLI::halt( 1 );
+		}
+
+		if ( ! $json ) {
+			\WP_CLI::success( 'Done.' );
+		}
 	}
 
 	/**
@@ -502,7 +773,9 @@ final class ResyncCommand {
 			\WP_CLI::halt( 1 );
 		}
 
-		\WP_CLI::success( sprintf( '%d decision(s) taken.', count( $outcomes ) ) );
+		if ( 'json' !== $format ) {
+			\WP_CLI::success( sprintf( '%d decision(s) taken.', count( $outcomes ) ) );
+		}
 	}
 
 	/**
@@ -596,7 +869,7 @@ final class ResyncCommand {
 	 */
 	private static function require_user(): void {
 		if ( get_current_user_id() <= 0 ) {
-			\WP_CLI::error( 'No current user; run with --user=<id>' );
+			self::refuse( 'no_user', 'No current user; run with --user=<id>' );
 		}
 	}
 
@@ -614,21 +887,21 @@ final class ResyncCommand {
 			$post = get_post( $id );
 
 			if ( ! $post instanceof \WP_Post || in_array( $post->post_status, [ 'trash', 'auto-draft' ], true ) ) {
-				\WP_CLI::error( "Post {$id} does not exist." );
+				self::refuse( 'post_not_found', "Post {$id} does not exist." );
 			}
 
 			// Uncached, false on a failed read: a post that cannot be told from a translation is refused.
 			$link = $default > 0 ? $plugin->group_repo()->find_translation_link_uncached( $id, ObjectType::Post, $default ) : false;
 
 			if ( false === $link ) {
-				\WP_CLI::error( "Post {$id}: its translations could not be read, so nothing was run. Try again." );
+				self::refuse( 'read_failed', "Post {$id}: its translations could not be read, so nothing was run. Try again." );
 			}
 
 			if ( is_array( $link ) && $link['object_id'] !== $id ) {
 				$lang = (string) array_search( $id, GroupLinks::of( $id ), true );
 				$what = '' === $lang ? 'a translation' : "a {$lang} translation";
 
-				\WP_CLI::error( "Post {$id} is {$what}. Use source post {$link['object_id']}." );
+				self::refuse( 'not_a_source', "Post {$id} is {$what}. Use source post {$link['object_id']}." );
 			}
 		}
 
@@ -648,8 +921,7 @@ final class ResyncCommand {
 			$id = Scalar::parse_int( trim( $arg ) );
 
 			if ( null === $id || $id <= 0 ) {
-				\WP_CLI::error( sprintf( 'Not an id: "%s".', $arg ) );
-				continue;
+				self::refuse( 'invalid_id', sprintf( 'Not an id: "%s".', $arg ) );
 			}
 
 			$ids[ $id ] = $id;
@@ -677,8 +949,7 @@ final class ResyncCommand {
 			$lang = $repo->find_by_slug( sanitize_key( $slug ) );
 
 			if ( null === $lang ) {
-				\WP_CLI::error( sprintf( 'Unknown language: "%s".', trim( $slug ) ) );
-				continue;
+				self::refuse( 'unknown_language', sprintf( 'Unknown language: "%s".', trim( $slug ) ) );
 			}
 
 			$ids[] = Scalar::int( Scalar::prop( $lang, 'id' ) );
@@ -698,12 +969,33 @@ final class ResyncCommand {
 	}
 
 	/**
+	 * The result notice's input for a finished foreground run, as the screen builds it from the job result.
+	 *
+	 * @param string                   $kind   Run kind.
+	 * @param array<int|string, mixed> $result The job result.
+	 * @return array<string, mixed>
+	 */
+	private static function view_input( string $kind, array $result ): array {
+		return [
+			'kind'           => $kind,
+			'mode'           => 'sync',
+			'counts'         => $result,
+			'items'          => is_array( $result['items'] ?? null ) ? $result['items'] : [],
+			'memory_items'   => $result['memory_items'] ?? null,
+			'continued'      => '',
+			'first_error'    => Scalar::str( $result['first_error'] ?? '' ),
+			'stopped'        => Scalar::str( $result['stopped'] ?? '' ),
+			'mt_unavailable' => Scalar::str( $result['mt_unavailable'] ?? '' ),
+		];
+	}
+
+	/**
 	 * Screen text as terminal text.
 	 *
 	 * @param string $text Text (may hold entities).
 	 * @return string
 	 */
 	private static function text( string $text ): string {
-		return wp_specialchars_decode( $text, ENT_QUOTES );
+		return wp_specialchars_decode( str_replace( '&nbsp;', ' ', $text ), ENT_QUOTES );
 	}
 }

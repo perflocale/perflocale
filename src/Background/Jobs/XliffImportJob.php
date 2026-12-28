@@ -23,8 +23,8 @@ if ( ! defined( 'ABSPATH' ) ) {
 
 /**
  * Applies a staged XLIFF file (args: `file`, the key stage() returned; `target`, its language) in slices of whole
- * posts, resuming after a kill from the post it stopped at. The result is the import report: imported, skipped, errors,
- * errors_more, posts.
+ * posts, resuming after a kill from the post it stopped at. The result is the import report: imported, skipped, refused
+ * (posts), errors, errors_more, posts and, with a post refused, first_error. A post refused and nothing imported fails the job.
  */
 final class XliffImportJob extends AbstractJob {
 
@@ -71,6 +71,11 @@ final class XliffImportJob extends AbstractJob {
 	/** {@inheritDoc} */
 	public function get_type(): string {
 		return 'xliff_import';
+	}
+
+	/** {@inheritDoc} */
+	public function carries_payload(): bool {
+		return true;
 	}
 
 	/**
@@ -188,8 +193,14 @@ final class XliffImportJob extends AbstractJob {
 		$key   = self::key_of( $token );
 		$path  = $dir . '/xliff-' . $token . '.xlf';
 
-		// phpcs:disable WordPress.WP.AlternativeFunctions.file_system_operations_fopen, WordPress.WP.AlternativeFunctions.file_system_operations_fwrite, WordPress.WP.AlternativeFunctions.file_system_operations_fclose, WordPress.PHP.NoSilencedErrors.Discouraged -- 'x' never opens an existing file; WP_Filesystem has no exclusive create. Failures are handled.
-		$handle  = @fopen( $path, 'xb' );
+		$handle = \PerfLocale\Util\OwnerOnlyFile::create( $path );
+
+		if ( false === $handle && '' !== \PerfLocale\Util\OwnerOnlyFile::refusal() ) {
+			// phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Plain text for REST JSON; escaped where printed.
+			throw new \RuntimeException( \PerfLocale\Util\OwnerOnlyFile::refusal() );
+		}
+
+		// phpcs:disable WordPress.WP.AlternativeFunctions.file_system_operations_fwrite, WordPress.WP.AlternativeFunctions.file_system_operations_fclose -- Paired with create(); WP_Filesystem has no handle writes. Failures are handled.
 		$written = false !== $handle && strlen( $xml ) === fwrite( $handle, $xml );
 
 		if ( false !== $handle ) {
@@ -401,6 +412,23 @@ final class XliffImportJob extends AbstractJob {
 	}
 
 	/**
+	 * Why a Retry of an import cannot run: its staged file is gone. '' when it is there or the folder could not be read.
+	 *
+	 * @param mixed $key The job's `file` arg.
+	 * @return string
+	 */
+	public static function retry_refusal( mixed $key ): string {
+		return '' === self::path_of( is_string( $key ) ? $key : '' ) ? self::gone_text() : '';
+	}
+
+	/**
+	 * @return string
+	 */
+	private static function gone_text(): string {
+		return __( 'The XLIFF file of this import is no longer on the server, so nothing more was imported. Import the file again.', 'perflocale' );
+	}
+
+	/**
 	 * Delete a staged file and its cleanup event.
 	 *
 	 * @param string $key The job's `file` arg.
@@ -440,10 +468,10 @@ final class XliffImportJob extends AbstractJob {
 		}
 
 		if ( '' === $path ) {
-			return self::refused( $from, __( 'The XLIFF file of this import is no longer on the server, so nothing more was imported. Import the file again.', 'perflocale' ) );
+			return self::refused( $from, self::gone_text() );
 		}
 
-		$importer = new XliffImporter();
+		$importer = new XliffImporter( self::payload_least( $args ) );
 
 		// One byte over the limit is enough for load() to refuse it.
 		$raw = file_get_contents( $path, false, null, 0, XliffImporter::MAX_BYTES + 1 ); // phpcs:ignore WordPress.WP.AlternativeFunctions.file_get_contents_file_get_contents -- A local file in the hardened temp folder.
@@ -476,16 +504,27 @@ final class XliffImportJob extends AbstractJob {
 		$began = microtime( true );
 		$ran   = 0;
 		$last  = $from;
+		$lost  = 0;
 
 		/**
-		 * Before each post: stop once the slice ran one and spent its budget, else store the checkpoint (a cancel stops
-		 * here).
+		 * Before each post: stop once the slice ran one and spent its budget, or when the post cannot be read, else store the
+		 * checkpoint (a cancel stops here).
 		 *
 		 * @param array<string, mixed> $state     The state before this post.
 		 * @param int                  $source_id The post.
 		 */
-		$before_post = static function ( array $state, int $source_id ) use ( $web, $began, &$ran, &$last, $progress, $target_slug ): bool {
+		$before_post = static function ( array $state, int $source_id ) use ( $web, $began, &$ran, &$last, &$lost, $progress, $target_slug ): bool {
+			global $wpdb;
+			/** @var \wpdb $wpdb */
+
 			if ( $web && $ran > 0 && ( $ran >= self::SLICE_MAX_POSTS || microtime( true ) - $began >= self::SLICE_SECONDS ) ) {
+				return true;
+			}
+
+			// get_post() gives null for a missing post and for a failed read: only the database's error tells them apart.
+			if ( null === get_post( $source_id ) && '' !== $wpdb->last_error ) {
+				$lost = $source_id;
+
 				return true;
 			}
 
@@ -523,6 +562,11 @@ final class XliffImportJob extends AbstractJob {
 			\PerfLocale\Background\MigrationCacheHelper::release_batch_memory();
 		}
 
+		if ( $lost > 0 ) {
+			/* translators: %d: post ID. */
+			return self::kept( $state, sprintf( __( 'Post %d could not be read because the database did not answer, so nothing more was imported. Retry this job in a moment.', 'perflocale' ), $lost ) );
+		}
+
 		if ( $state['done'] < $state['posts'] ) {
 			// A day after this slice, so a long import keeps its file.
 			self::arm_cleanup( $key );
@@ -530,26 +574,36 @@ final class XliffImportJob extends AbstractJob {
 			return $state + [ '__perflocale_continue' => true ];
 		}
 
+		$report = self::report( $state );
+
+		// Nothing imported: failed, and the file stays, so Retry checks the posts again.
+		if ( $report['refused'] > 0 && 0 === $report['imported'] ) {
+			return $report + [ 'run_failed' => true ];
+		}
+
 		// After the completion is stored: a run that ends before that resumes from the file.
 		self::discard_on( 'perflocale/jobs/completed', $key );
 
-		return self::report( $state );
+		return $report;
 	}
 
 	/**
 	 * The report fields of a state.
 	 *
 	 * @param array<string, mixed> $state State from XliffImporter::apply().
-	 * @return array{imported: int, skipped: int, errors: array<int, string>, errors_more: int, posts: int}
+	 * @return array{imported: int, skipped: int, refused: int, errors: array<int, string>, errors_more: int, posts: int, first_error?: string}
 	 */
 	private static function report( array $state ): array {
+		$first = is_string( $state['first_error'] ?? null ) ? $state['first_error'] : '';
+
 		return [
 			'imported'    => Typed::int( $state['imported'] ?? 0 ),
 			'skipped'     => Typed::int( $state['skipped'] ?? 0 ),
+			'refused'     => Typed::int( $state['refused'] ?? 0 ),
 			'errors'      => Typed::strs( $state['errors'] ?? [] ),
 			'errors_more' => Typed::int( $state['errors_more'] ?? 0 ),
 			'posts'       => Typed::int( $state['posts'] ?? 0 ),
-		];
+		] + ( '' === $first ? [] : [ 'first_error' => $first ] );
 	}
 
 	/**
@@ -560,13 +614,11 @@ final class XliffImportJob extends AbstractJob {
 	 * @return array<string, mixed>
 	 */
 	private static function refused( array $from, string $message ): array {
-		$report             = self::report( $from );
-		$report['errors'][] = $message;
+		$report                = self::report( $from );
+		$report['errors'][]    = $message;
+		$report['first_error'] = $message;
 
-		return $report + [
-			'run_failed'  => true,
-			'first_error' => $message,
-		];
+		return $report + [ 'run_failed' => true ];
 	}
 
 	/**

@@ -24,6 +24,11 @@ if ( ! defined( 'ABSPATH' ) ) {
  */
 final class AddonSettingsCommand {
 
+	/**
+	 * Printed for a set password or credential-named value without --reveal.
+	 */
+	private const MASK = '********';
+
 	public function __construct() {
 		if ( defined( 'WP_CLI' ) && WP_CLI ) {
 			\WP_CLI::add_command( 'perflocale addon settings', $this );
@@ -54,6 +59,9 @@ final class AddonSettingsCommand {
 	 *   - json
 	 * ---
 	 *
+	 * [--reveal]
+	 * : Print a password or credential-named setting in clear. Default: masked.
+	 *
 	 * ## EXAMPLES
 	 *
 	 * wp perflocale addon settings get woocommerce wc_sync_stock
@@ -78,12 +86,16 @@ final class AddonSettingsCommand {
 		}
 
 		// Global-storage fields live in `perflocale_settings`: read the value the addon's runtime uses.
-		$field = $this->get_field_def( $addon_id, $key );
+		$fields  = $this->fields_of( $addon_id );
+		$unknown = $this->fields_unknown( $addon_id, $fields );
+		$field   = $fields[ $key ] ?? null;
 		if ( $field !== null && AddonSettings::is_global_storage( $field ) ) {
 			$value = $this->read_global_setting( $key, $default );
 		} else {
 			$value = AddonSettings::get( $addon_id, $key, $default );
 		}
+
+		$value = $this->shown( $key, $field, $value, self::reveal( $assoc_args ), $unknown );
 
 		if ( $format === 'json' ) {
 			\WP_CLI::print_value( $value, [ 'format' => 'json' ] );
@@ -172,13 +184,13 @@ final class AddonSettingsCommand {
 				break;
 			case 'int':
 				if ( ! is_numeric( $raw ) ) {
-					\WP_CLI::error( "Value '{$raw}' is not numeric." );
+					\WP_CLI::error( "{$addon_id}.{$key} not saved: the value must be a number." );
 				}
 				$value = (int) $raw;
 				break;
 			case 'float':
 				if ( ! is_numeric( $raw ) ) {
-					\WP_CLI::error( "Value '{$raw}' is not numeric." );
+					\WP_CLI::error( "{$addon_id}.{$key} not saved: the value must be a number." );
 				}
 				$value = (float) $raw;
 				break;
@@ -196,7 +208,12 @@ final class AddonSettingsCommand {
 
 		// Global-storage fields are written through Settings::update(), so its invalidation (config cache, cron
 		// reschedules, settings listeners) runs; a raw option write would leave all of that stale.
-		$field = $this->get_field_def( $addon_id, $key );
+		// The fields decide the option: a failed read must not pick one (rule 23).
+		$fields = $this->fields_of( $addon_id );
+		if ( null === $fields ) {
+			\WP_CLI::error( "{$addon_id}.{$key} not saved: the settings fields of add-on '{$addon_id}' could not be read, so where the value is stored is unknown. Check the add-on, then run the command again." );
+		}
+		$field = $fields[ $key ] ?? null;
 		if ( $field !== null && AddonSettings::is_global_storage( $field ) ) {
 			$plugin = \PerfLocale\Plugin::get_instance();
 
@@ -207,18 +224,58 @@ final class AddonSettingsCommand {
 			/** @var \PerfLocale\Settings $settings */
 			$settings = $plugin->get( 'settings' );
 
-			// The settings screen's rule: a new agency URL must be https; the stored value stays, http or not.
-			if ( 'mt_agency_url' === $key && \PerfLocale\Util\OutboundUrl::refuses_new_plain_http( $value, $settings->get( 'mt_agency_url' ) ) ) {
-				\WP_CLI::error( 'mt_agency_url not saved: it must start with https:// (http:// only for a host added to the perflocale/mt/trusted_hosts filter). Run the command again with an https:// address.' );
+			// The settings screen's rule: a new agency or LibreTranslate URL must be https; the stored value stays, http or not.
+			$http_rule = in_array( $key, [ 'mt_agency_url', 'mt_libre_url' ], true );
+
+			if ( $http_rule && \PerfLocale\Util\OutboundUrl::refuses_new_plain_http( $value, $settings->get( $key ) ) ) {
+				\WP_CLI::error( "{$key} not saved: it must start with https:// (http:// only for a host added to the perflocale/mt/trusted_hosts filter). Run the command again with an https:// address." );
+			}
+
+			// Currency rows are checked one by one against the stored map, under the settings lock; a value that is not
+			// a map of the right shape is refused whole, as an import file's (SettingsWriter::fits_shape()).
+			if ( 'wc_currencies' === $key && ( ! is_array( $value ) || ! \PerfLocale\Util\SettingsWriter::fits_shape( $key, $value, [] ) ) ) {
+				\WP_CLI::error( 'wc_currencies not saved: each language must map to an object of plain values (currency_code, exchange_rate, base_currency, manual_rate, display, position). Nothing was changed.' );
+			}
+
+			if ( 'wc_currencies' === $key && is_array( $value ) ) {
+				require_once __DIR__ . '/../WooCommerce/CurrencyRows.php';
+				$value = \PerfLocale\WooCommerce\CurrencyRows::map( $value, 'cli' );
 			}
 
 			if ( ! $settings->update( [ $key => $value ] ) && ! \PerfLocale\Settings::last_update_was_noop() ) {
 				\WP_CLI::error( self::refusal( $key ) );
 			}
 
+			if ( $value instanceof \PerfLocale\WooCommerce\CurrencyRows ) {
+				[ $whole, $refused ] = \PerfLocale\Util\SettingsWriter::currency_refusal();
+
+				if ( 'stored-map' === $whole ) {
+					\WP_CLI::error( "wc_currencies not saved: the stored currency rows are damaged. Clear them with wp perflocale addon settings set woocommerce wc_currencies '{}' --type=json, then set them again." );
+				}
+
+				if ( '' !== $whole ) {
+					\WP_CLI::error( 'wc_currencies not saved: the store currency (woocommerce_currency) could not be read or is not a currency WooCommerce knows. Check it, then run the command again.' );
+				}
+
+				if ( [] !== $refused ) {
+					\WP_CLI::error( 'wc_currencies not saved, nothing was changed: ' . implode( '; ', \PerfLocale\WooCommerce\CurrencyRows::refused_lines( $refused ) ) . '. Fix these rows, then run the command again.' );
+				}
+
+				\WP_CLI::success( "Saved {$key} to the global perflocale_settings option." );
+				return;
+			}
+
 			// The same rule inside the settings lock: another save may have changed the stored URL since the check above.
-			if ( 'mt_agency_url' === $key && \PerfLocale\Util\OutboundUrl::refused_plain_http() ) {
-				\WP_CLI::error( 'mt_agency_url not saved: it must start with https:// (http:// only for a host added to the perflocale/mt/trusted_hosts filter). Run the command again with an https:// address.' );
+			if ( $http_rule && \PerfLocale\Util\OutboundUrl::refused_plain_http( $key ) ) {
+				\WP_CLI::error( "{$key} not saved: it must start with https:// (http:// only for a host added to the perflocale/mt/trusted_hosts filter). Run the command again with an https:// address." );
+			}
+
+			if ( 'wc_exchange_rate_auto' === $key && false === $value ) {
+				\WP_CLI::warning( 'Auto-sync is off: each language is now priced at its own saved rate, or in the store currency when it has none.' );
+			}
+
+			if ( in_array( $key, \PerfLocale\Util\OutboundUrl::cleared_keys(), true ) ) {
+				\WP_CLI::warning( "{$key} changed, so the API key saved for the old address was removed. Set a key if the new address needs one." );
 			}
 
 			$effective = $settings->get( $key );
@@ -226,7 +283,7 @@ final class AddonSettingsCommand {
 			if ( $effective !== $value ) {
 				// Sanitizer coercion or an env/constant override won.
 				\WP_CLI::warning(
-					"Saved, but the effective value of '{$key}' is " . wp_json_encode( $effective ) .
+					"Saved, but the effective value of '{$key}' is " . wp_json_encode( $this->shown( $key, $field, $effective, false ) ) .
 					' (sanitized, or overridden by an environment variable / PHP constant).'
 				);
 			}
@@ -263,6 +320,9 @@ final class AddonSettingsCommand {
 	 *   - yaml
 	 * ---
 	 *
+	 * [--reveal]
+	 * : Print password and credential-named settings in clear. Default: masked.
+	 *
 	 * ## EXAMPLES
 	 *
 	 * wp perflocale addon settings list woocommerce
@@ -283,37 +343,28 @@ final class AddonSettingsCommand {
 		$entry = AddonSettings::get_addon( $addon_id );
 
 		// Global-storage fields too: declared by the addon, stored in `perflocale_settings`.
-		$reg    = Plugin::get_instance()->has( 'addon_registry' )
-			? Plugin::get_instance()->get( 'addon_registry' )
-			: null;
-		$addons = $reg && method_exists( $reg, 'get_addons' ) ? $reg->get_addons() : [];
-		$addon  = $addons[ $addon_id ] ?? null;
-
+		$fields          = $this->fields_of( $addon_id );
+		$unknown         = $this->fields_unknown( $addon_id, $fields );
 		$declared_global = [];
-		if ( $addon && method_exists( $addon, 'get_settings_fields' ) ) {
-			try {
-				foreach ( (array) $addon->get_settings_fields() as $k => $f ) {
-					if ( is_array( $f ) && AddonSettings::is_global_storage( $f ) ) {
-						$declared_global[ (string) $k ] = $this->read_global_setting( (string) $k, $f['default'] ?? null );
-					}
-				}
-			} catch ( \Throwable $e ) {
-				unset( $e );
+		foreach ( $fields ?? [] as $k => $f ) {
+			if ( AddonSettings::is_global_storage( $f ) ) {
+				$declared_global[ $k ] = $this->read_global_setting( $k, $f['default'] ?? null );
 			}
 		}
 
-		$rows = [];
+		$reveal = self::reveal( $assoc_args );
+		$rows   = [];
 		foreach ( $entry as $k => $v ) {
 			$rows[] = [
 				'key'     => (string) $k,
-				'value'   => $this->scalarize( $v ),
+				'value'   => $this->scalarize( $this->shown( (string) $k, $fields[ (string) $k ] ?? null, $v, $reveal, $unknown ) ),
 				'storage' => 'addon',
 			];
 		}
 		foreach ( $declared_global as $k => $v ) {
 			$rows[] = [
 				'key'     => (string) $k,
-				'value'   => $this->scalarize( $v ),
+				'value'   => $this->scalarize( $this->shown( (string) $k, $fields[ (string) $k ] ?? null, $v, $reveal ) ),
 				'storage' => 'global',
 			];
 		}
@@ -332,21 +383,79 @@ final class AddonSettingsCommand {
 	}
 
 	/**
-	 * The get_settings_fields() definition of one key of one addon, or null (not registered, not declared, or it throws).
+	 * The value to print: a set value is masked unless --reveal when its field is a password, the export would drop it
+	 * (credential name at any depth, credential URL), or the add-on's fields are unknown.
 	 *
-	 * @return array<string, mixed>|null
+	 * @param string            $key     Setting key.
+	 * @param array<mixed>|null $field   Its get_settings_fields() definition, if any.
+	 * @param mixed             $value   Stored value.
+	 * @param bool              $reveal  Whether --reveal was given.
+	 * @param bool              $unknown Whether the add-on's fields are unknown (fields_unknown()).
+	 * @return mixed
 	 */
-	private function get_field_def( string $addon_id, string $key ): ?array {
+	private function shown( string $key, ?array $field, $value, bool $reveal, bool $unknown = false ) {
+		if ( $reveal || in_array( $value, [ null, '', [] ], true ) ) {
+			return $value;
+		}
+
+		$secret = $unknown
+			|| 'password' === ( $field['type'] ?? '' )
+			|| [ $key => $value ] !== \PerfLocale\Admin\DataExporter::redact_credentials( [ $key => $value ] );
+
+		return $secret ? self::MASK : $value;
+	}
+
+	/**
+	 * Whether --reveal is on: only a true value (`--reveal`, `=true`, `=1`, `=yes`, `=on`); `--reveal=false` keeps the mask.
+	 *
+	 * WriteText::to_bool(), not filter_var(): ext-filter is optional.
+	 *
+	 * @param array<string, mixed> $assoc_args Flags.
+	 */
+	private static function reveal( array $assoc_args ): bool {
+		return \PerfLocale\Util\WriteText::to_bool( $assoc_args['reveal'] ?? false );
+	}
+
+	/**
+	 * Whether the field types are unknown (unreadable, or the add-on is not active); warns once, as every set value is masked.
+	 *
+	 * @param string                           $addon_id Add-on id.
+	 * @param array<string, array<mixed>>|null $fields   fields_of() result.
+	 */
+	private function fields_unknown( string $addon_id, ?array $fields ): bool {
+		if ( null !== $fields && null !== $this->registered_addon( $addon_id ) ) {
+			return false;
+		}
+
+		\WP_CLI::warning( "Add-on '{$addon_id}' is not active on this site or its settings fields could not be read: its set values are masked unless --reveal is given, and its global settings are not shown." );
+
+		return true;
+	}
+
+	/**
+	 * A registered add-on's field definitions by key: [] when it is not registered or declares none, null when they
+	 * cannot be read (callers then mask every value).
+	 *
+	 * @param string $addon_id Add-on id.
+	 * @return array<string, array<string, mixed>>|null
+	 */
+	private function fields_of( string $addon_id ): ?array {
 		$addon = $this->registered_addon( $addon_id );
 		if ( ! $addon || ! method_exists( $addon, 'get_settings_fields' ) ) {
-			return null;
+			return [];
 		}
 		try {
-			$fields = (array) $addon->get_settings_fields();
+			$raw = (array) $addon->get_settings_fields();
 		} catch ( \Throwable $e ) {
 			return null;
 		}
-		return is_array( $fields[ $key ] ?? null ) ? $fields[ $key ] : null;
+		$fields = [];
+		foreach ( $raw as $k => $f ) {
+			if ( is_array( $f ) ) {
+				$fields[ (string) $k ] = \PerfLocale\Admin\Typed::map( $f );
+			}
+		}
+		return $fields;
 	}
 
 	/**
@@ -404,10 +513,11 @@ final class AddonSettingsCommand {
 	/**
 	 * Why a global key's save stored nothing: the settings lock, or OptionWriter's reason for the perflocale_settings row.
 	 *
+	 * @internal Also for `wp perflocale jobs pause|unpause`.
 	 * @param string $key Setting key.
 	 * @return string
 	 */
-	private static function refusal( string $key ): string {
+	public static function refusal( string $key ): string {
 		$reason = \PerfLocale\Settings::last_update_was_busy() ? 'busy' : ( \PerfLocale\Database\OptionWriter::last_failure( 'perflocale_settings' )['reason'] ?? '' );
 
 		switch ( $reason ) {

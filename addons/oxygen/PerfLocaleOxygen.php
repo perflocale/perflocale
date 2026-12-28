@@ -73,11 +73,11 @@ final class PerfLocaleOxygen implements \PerfLocale\Addon\AddonInterface {
 		add_filter( 'perflocale/translatable_meta_keys', [ $this, 'add_meta_keys' ], 10, 2 );
 		// Machine translation reports this layout as not translated (BuilderLayout).
 		add_filter( 'perflocale/mt/builder_documents', static fn( array $b ): array => [ ...$b, [ 'name' => 'Oxygen', 'keys' => [ '_ct_builder_json', 'ct_builder_json', '_ct_builder_shortcodes', 'ct_builder_shortcodes' ], 'always' => true ] ] );
-		// Only text-free keys mirror: a mirror is bidirectional and the builder documents hold the user's words.
-		add_filter( 'perflocale/sync/mirror_meta_keys', [ $this, 'add_mirror_keys' ], 10, 2 );
-
-		// A layout mirror leaves the sibling's generated CSS cache built from the old layout.
+		// No Oxygen key mirrors: a mirror is bidirectional, so one translation's save would rewrite the whole group.
+		// A key a site mirrors leaves the sibling's generated CSS cache built from the old layout.
 		add_action( 'perflocale/sync/after_mirror', [ $this, 'invalidate_css_cache' ], 10, 3 );
+		// A late seed of the flags or settings (seed-only) is a layout change for the sibling too.
+		add_action( 'perflocale/sync/after_seed', [ $this, 'invalidate_css_cache' ], 10, 3 );
 
 		// Register Oxygen custom post types as translatable.
 		add_filter( 'perflocale/translatable_post_types', [ $this, 'add_post_types' ] );
@@ -120,31 +120,14 @@ final class PerfLocaleOxygen implements \PerfLocale\Addon\AddonInterface {
 	}
 
 	/**
-	 * Add Oxygen keys that keep full-mirror semantics: the text-free ones only.
-	 *
-	 * See docs-ai/11-code-rationale.md, "PerfLocaleOxygen: text-free mirror keys".
-	 *
-	 * @param array<int, string> $keys Meta keys.
-	 * @param string             $post_type Post type.
-	 * @return array<int, string>
-	 */
-	public function add_mirror_keys( array $keys, string $post_type ): array {
-		foreach ( self::META_KEYS['page_settings'] as $key ) {
-			$keys[] = $key;
-		}
-
-		return $keys;
-	}
-
-	/**
-	 * Drop the sibling's generated Oxygen CSS cache after a layout mirror.
+	 * Drop the sibling's generated Oxygen CSS cache after a layout mirror or a late seed.
 	 *
 	 * Oxygen rewrites a post's cached CSS only on its own save. Not oxygen_vsb_delete_css_file():
 	 * it warns on entries flagged 'empty', which must be cleared too.
 	 *
 	 * @param int                $source_id   Source post ID.
-	 * @param int                $target_id   Sibling post ID whose layout meta was overwritten.
-	 * @param array<int, string> $mirror_keys Mirror meta keys just written to the sibling.
+	 * @param int                $target_id   Sibling post ID whose layout meta was written.
+	 * @param array<int, string> $mirror_keys Mirror or seed meta keys just written to the sibling.
 	 * @return void
 	 */
 	public function invalidate_css_cache( int $source_id, int $target_id, array $mirror_keys ): void {

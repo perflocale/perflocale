@@ -23,6 +23,18 @@ if ( ! defined( 'ABSPATH' ) ) {
  */
 final class AdminForms {
 
+	/** Transient prefix of a staged Replace import awaiting its confirm page. */
+	private const IMPORT_REPLACE = 'perflocale_import_replace_';
+
+	/** Cleanup delay of a staged Replace file: past its token's hour, so no claim can still take it. */
+	private const REPLACE_CLEANUP_DELAY = 5400;
+
+	/** Transient prefix (+ user id) of the one staged Replace PO import awaiting its confirm page. */
+	private const PO_REPLACE = 'perflocale_po_replace_';
+
+	/** File name of a staged Replace PO import in the temp folder. */
+	private const PO_REPLACE_NAME = '/^po-replace-[a-f0-9]{32}\.po\z/';
+
 	/**
 	 * The slug form_slug() saved when it differs from what was typed ('' otherwise), for the "Slug saved as" notice.
 	 *
@@ -54,8 +66,8 @@ final class AdminForms {
 	}
 
 	/**
-	 * Reschedule the exchange-rate sync with its first run now and queue a new-base refresh, when the WooCommerce
-	 * add-on is booted. The refresh is separate: a running Action Scheduler sync counts as scheduled.
+	 * Reschedule the exchange-rate sync with its first run now, queue a new-base refresh and clear the cached widget prices,
+	 * when the WooCommerce add-on is booted. The refresh is separate: a running Action Scheduler sync counts as scheduled.
 	 *
 	 * @return void
 	 */
@@ -66,6 +78,8 @@ final class AdminForms {
 		if ( $registry instanceof \PerfLocale\Addon\AddonRegistry && $registry->is_booted( 'woocommerce' ) ) {
 			( new \PerfLocale\WooCommerce\ExchangeRateSync( $this->settings ) )->maybe_reschedule();
 			\PerfLocale\WooCommerce\ExchangeRateRefresh::queue( $this->settings );
+			// Rates set for the old store currency stop counting now.
+			\PerfLocale\WooCommerce\ExchangeRateSync::clear_widget_cache();
 		}
 	}
 
@@ -81,14 +95,10 @@ final class AdminForms {
 			return;
 		}
 
-		// Regenerate translation files (a nonce'd GET link): nonce first, then capability.
+		// Regenerate translation files: only the confirm page's POST; any other method goes to that page.
 		// phpcs:ignore WordPress.Security.NonceVerification.Recommended
 		if ( ! empty( $_GET['perflocale_regenerate'] ) ) {
-			check_admin_referer( 'perflocale_regenerate_translations' );
-
-			if ( ! current_user_can( 'manage_options' ) ) {
-				wp_die( esc_html__( 'Insufficient permissions.', 'perflocale' ), '', [ 'response' => 403 ] );
-			}
+			PostGate::require_post( 'regenerate', [], current_user_can( 'manage_options' ) );
 
 			$plugin    = \PerfLocale\Plugin::get_instance();
 			$cache     = $plugin->get( 'cache' );
@@ -118,19 +128,19 @@ final class AdminForms {
 			exit;
 		}
 
-		// Settings save: nonce first, then capability.
+		// Settings save: capability first, then nonce.
 		if ( empty( $_POST['perflocale_settings_tab'] ) ) {
 			return;
 		}
 
 		$nonce = isset( $_POST['_wpnonce'] ) ? sanitize_text_field( wp_unslash( $_POST['_wpnonce'] ) ) : '';
 
-		if ( ! wp_verify_nonce( $nonce, 'perflocale_save_settings' ) ) {
-			wp_die( esc_html__( 'Security check failed.', 'perflocale' ), '', [ 'response' => 403 ] );
-		}
-
 		if ( ! current_user_can( 'manage_options' ) ) {
 			wp_die( esc_html__( 'Insufficient permissions.', 'perflocale' ), '', [ 'response' => 403 ] );
+		}
+
+		if ( ! wp_verify_nonce( $nonce, 'perflocale_save_settings' ) ) {
+			wp_die( esc_html__( 'Security check failed.', 'perflocale' ), '', [ 'response' => 403 ] );
 		}
 
 		$tab    = sanitize_key( wp_unslash( $_POST['perflocale_settings_tab'] ) );
@@ -140,11 +150,14 @@ final class AdminForms {
 
 		// wpdb refuses a too-long or invalid-UTF-8 value instead of storing it, so the notice carries the real result;
 		// update() also returns false for a save that changed nothing, hence the no-op signal.
-		$settings_saved = $this->settings->update( $values ) || \PerfLocale\Settings::last_update_was_noop();
-		$network_cap    = 'machine-translation' === $tab ? self::save_network_mt_cap() : true;
+		// A currency table refused by its guard stores nothing of this save.
+		$currency_refused = Pages\SettingsPage::last_currency_refusal();
+		$settings_saved   = '' === $currency_refused && ( $this->settings->update( $values ) || \PerfLocale\Settings::last_update_was_noop() );
+		// Nothing else runs on a save that stored nothing: its notice says nothing was changed.
+		$network_cap = 'machine-translation' === $tab && $settings_saved ? self::save_network_mt_cap() : true;
 
 		// The performance tab may change the string translation mode.
-		if ( $tab === 'performance' ) {
+		if ( $tab === 'performance' && $settings_saved ) {
 			$plugin = \PerfLocale\Plugin::get_instance();
 			$cache  = $plugin->get( 'cache' );
 
@@ -174,7 +187,7 @@ final class AdminForms {
 			'settings-updated' => $settings_saved ? 'true' : 'false',
 		];
 
-		$save_failed = $settings_saved ? '' : self::settings_save_failure();
+		$save_failed = $settings_saved ? '' : ( '' !== $currency_refused ? $currency_refused : self::settings_save_failure() );
 
 		if ( '' !== $save_failed ) {
 			$redirect_args['save-failed'] = $save_failed;
@@ -182,6 +195,17 @@ final class AdminForms {
 
 		if ( [] !== \PerfLocale\Settings::last_update_refused_addresses() ) {
 			$redirect_args['mt-address-refused'] = '1';
+		}
+
+		if ( class_exists( \PerfLocale\MachineTranslation\MtAddressMark::class, false ) && \PerfLocale\MachineTranslation\MtAddressMark::box_unfit() ) {
+			UserNotice::queue( 'warning', __( 'The network\'s API key was not approved for the address, because it changed after this page was opened. Check the address, then tick the box and save again.', 'perflocale' ) );
+			$redirect_args += UserNotice::args();
+		}
+
+		foreach ( $settings_saved ? \PerfLocale\Util\OutboundUrl::cleared_keys() : [] as $url_key ) {
+			/* translators: %s: setting name, for example "Agency Endpoint URL". */
+			UserNotice::queue( 'warning', __( '%s changed, so the API key saved for the old address was removed. Enter a key if the new address needs one.', 'perflocale' ), [ DataExporter::setting_labels()[ $url_key ] ?? $url_key ] );
+			$redirect_args += UserNotice::args();
 		}
 
 		// Loaded only by a save that turned Content ReSync on.
@@ -195,6 +219,10 @@ final class AdminForms {
 
 		if ( \PerfLocale\Util\OutboundUrl::refused_microsoft_endpoint() ) {
 			$redirect_args['mt-ms-endpoint'] = '1';
+		}
+
+		if ( \PerfLocale\Util\OutboundUrl::refused_plain_http( 'mt_libre_url' ) ) {
+			$redirect_args['mt-libre-http'] = '1';
 		}
 
 		// A refused domain save: kept per user on the server, the redirect names the record.
@@ -215,12 +243,27 @@ final class AdminForms {
 			$redirect_args += UserNotice::args();
 		}
 
-		// Both currency writers run on this save; either may refuse a row.
-		$addon_refused = class_exists( 'PerfLocaleWooCommerceAdmin', false ) ? Typed::strs( \PerfLocaleWooCommerceAdmin::$refused_rates ) : [];
-		$rates_refused = array_unique( array_merge( \PerfLocale\Util\SettingsWriter::last_refused_rates(), $addon_refused ) );
+		// Currency rows the locked write refused keep their stored rows; the rest of the save stands.
+		[ $currency_whole, $currency_rows ] = $settings_saved ? \PerfLocale\Util\SettingsWriter::currency_refusal() : [ '', [] ];
 
-		if ( [] !== $rates_refused ) {
-			$redirect_args['rate-refused'] = rawurlencode( implode( ',', $rates_refused ) );
+		if ( '' !== $currency_whole || [] !== $currency_rows ) {
+			UserNotice::queue(
+				'error',
+				'stored-map' === $currency_whole
+					? __( 'Currency rows and auto-sync were not saved, because the saved rows are damaged. Ask your developer to reset them, then enter them again.', 'perflocale' )
+					: ( '' !== $currency_whole
+					? __( 'Currency rows were not saved: the store currency is missing, unknown or just changed. Reload the page and save again.', 'perflocale' )
+					/* translators: %s: the refused rows, each "slug (CODE): reason", as a list (wp_sprintf %l). */
+					: sprintf( __( 'Currency rows not saved, their stored rows are unchanged: %s.', 'perflocale' ), wp_sprintf( '%l', \PerfLocale\WooCommerce\CurrencyRows::refused_lines( $currency_rows ) ) ) )
+			);
+			$redirect_args['currency-refused'] = '1';
+			$redirect_args                    += UserNotice::args();
+		}
+
+		if ( $settings_saved && Pages\SettingsPage::last_switch_kept_off() ) {
+			UserNotice::queue( 'error', __( 'Per-language currency was not switched on: this page showed no currency table, and the shop has saved rates. The table needs at least two active languages. Reload the page, check the rates, then switch it on.', 'perflocale' ) );
+			$redirect_args['currency-refused'] = '1';
+			$redirect_args                    += UserNotice::args();
 		}
 
 		// A change to how language paths are built: the notice names the root posts a language prefix now takes.
@@ -344,14 +387,46 @@ final class AdminForms {
 	 * @param int    $lang_id Language being edited (0 on add).
 	 * @param string $code    Message code of the screen.
 	 * @param string $text    Refusal text (plain).
-	 * @return void
+	 * @return never
 	 */
-	private static function refuse_language_form( string $action, int $lang_id, string $code, string $text ): void {
+	private static function refuse_language_form( string $action, int $lang_id, string $code, string $text ): never {
+		UserNotice::queue( 'error', $text );
+		self::back_to_language_form( $action, $lang_id, $code );
+	}
+
+	/**
+	 * Whether a typed flag shows none: plain letters or digits that are no two-letter code. A pasted flag passes.
+	 *
+	 * @param string $flag Typed flag.
+	 * @return bool
+	 */
+	private static function no_flag( string $flag ): bool {
+		return '' !== $flag && 1 !== preg_match( '/^[a-z]{2}$|[^\x00-\x7F]/i', $flag );
+	}
+
+	/**
+	 * Back to the form with its typed fields kept; the screen words the refusal from the code and its arguments.
+	 *
+	 * @param string                $action  'add' or 'edit'.
+	 * @param int                   $lang_id Language being edited (0 on add).
+	 * @param string                $code    Message code of the screen.
+	 * @param array<string, string> $args    What the message names, URL-encoded.
+	 * @return never
+	 */
+	private static function back_to_language_form( string $action, int $lang_id, string $code, array $args = [] ): never {
 		$fields = [];
 
 		foreach ( LanguageFormKeep::FIELDS as $field ) {
 			// phpcs:ignore WordPress.Security.NonceVerification.Missing -- Nonce verified by the caller.
 			$fields[ $field ] = isset( $_POST[ $field ] ) && is_string( $_POST[ $field ] ) ? sanitize_text_field( wp_unslash( $_POST[ $field ] ) ) : '';
+		}
+
+		// A field not touched in an edit form comes back as it is stored now, not as the older form had it.
+		$stored = 'edit' === $action ? \PerfLocale\Plugin::get_instance()->lang_repo()->find( $lang_id ) : null;
+
+		// phpcs:ignore WordPress.Security.NonceVerification.Missing, WordPress.Security.ValidatedSanitizedInput.InputNotSanitized -- Nonce verified by the caller; only the field names are used.
+		foreach ( array_keys( LanguageFormKeep::untouched( wp_unslash( $_POST ) ) ) as $field ) {
+			$fields[ $field ] = null !== $stored ? LanguageFormKeep::printed( $stored, $field ) : $fields[ $field ];
 		}
 
 		// The ticked rename boxes, by the slug each would rename.
@@ -360,19 +435,17 @@ final class AdminForms {
 		$fields['perflocale_rename'] = implode( ',', array_filter( array_map( static fn( $old ): string => sanitize_key( (string) $old ), $ticked ) ) );
 
 		LanguageFormKeep::keep( $action, $lang_id, $fields );
-		UserNotice::queue( 'error', $text );
 
 		wp_safe_redirect(
-			add_query_arg(
+			self::list_url(
+				'perflocale-languages',
 				array_filter(
 					[
-						'page'        => 'perflocale-languages',
 						'action'      => $action,
 						'language_id' => 'edit' === $action ? $lang_id : 0,
 						'message'     => $code,
 					]
-				) + UserNotice::args(),
-				admin_url( 'admin.php' )
+				) + $args + UserNotice::args()
 			)
 		);
 		exit;
@@ -392,6 +465,87 @@ final class AdminForms {
 		UserNotice::queue( 'success', __( 'Slug saved as %s.', 'perflocale' ), [ self::$slug_saved_as ] );
 
 		return UserNotice::args();
+	}
+
+	/**
+	 * The Languages list with a notice code and the language it names.
+	 *
+	 * @param string $message     Notice code (LanguagesPage::render_admin_notice()).
+	 * @param int    $language_id Language named in the notice, or 0.
+	 * @return string
+	 */
+	private static function languages_url( string $message, int $language_id = 0 ): string {
+		return self::list_url( 'perflocale-languages', [ 'message' => $message ] + ( $language_id > 0 ? [ 'language_id' => $language_id ] : [] ) );
+	}
+
+	/**
+	 * A list screen on the page the form was sent from, as core's list actions use wp_get_referer(); the screen clamps it.
+	 *
+	 * @param string                    $page Screen slug.
+	 * @param array<string, int|string> $args Query args.
+	 * @return string
+	 */
+	private static function list_url( string $page, array $args = [] ): string {
+		parse_str( (string) wp_parse_url( (string) wp_get_referer(), PHP_URL_QUERY ), $from );
+
+		foreach ( $page === ( $from['page'] ?? '' ) ? [ 'paged', 'stopped_paged' ] : [] as $key ) {
+			$number = absint( is_string( $from[ $key ] ?? null ) ? $from[ $key ] : 0 );
+			$args  += $number > 1 ? [ $key => $number ] : [];
+		}
+
+		return add_query_arg( [ 'page' => $page ] + $args, admin_url( 'admin.php' ) );
+	}
+
+	/**
+	 * Turn a language off or on, then back to the list (no return). Off keeps every translation; the default is refused.
+	 * Repeating it changes nothing: a language already in that state writes nothing.
+	 *
+	 * @param bool $on      True to turn on.
+	 * @param int  $lang_id Language ID.
+	 * @return void
+	 */
+	private function toggle_language( bool $on, int $lang_id ): void {
+		if ( ! current_user_can( 'perflocale_manage_languages' ) ) {
+			wp_die( esc_html__( 'Insufficient permissions.', 'perflocale' ), '', [ 'response' => 403 ] );
+		}
+
+		if ( ! PostGate::is_post() ) {
+			wp_safe_redirect( admin_url( 'admin.php?page=perflocale-languages' ), 303 );
+			exit;
+		}
+
+		PostGate::require_body_nonce( $on ? 'language_on' : 'language_off', $lang_id );
+
+		$repo     = \PerfLocale\Plugin::get_instance()->lang_repo();
+		$language = $repo->find( $lang_id );
+
+		// A failed or empty read changes nothing.
+		if ( ! $language ) {
+			wp_safe_redirect( self::languages_url( 'toggle_failed', $lang_id ) );
+			exit;
+		}
+
+		if ( $on !== ! empty( $language->is_active ) ) {
+			$slug   = isset( $language->slug ) && is_string( $language->slug ) ? $language->slug : '';
+			$locale = isset( $language->locale ) && is_string( $language->locale ) ? $language->locale : '';
+			// Turning on takes the language's root paths, as the edit form's activation does.
+			$dup = $on ? self::code_clash( $slug, $locale ) : '';
+
+			if ( '' !== $dup ) {
+				wp_safe_redirect( self::list_url( 'perflocale-languages', [ 'message' => 'slug_used_by_content', 'dup' => rawurlencode( $dup ) ] ) );
+				exit;
+			}
+
+			// update() refuses deactivating the default under its write: the one refusal, also for a default set since the read.
+			if ( ! $repo->update( $lang_id, [ 'is_active' => $on ? 1 : 0 ] ) ) {
+				$why = \PerfLocale\Database\Repository\LanguageWrites::refused();
+				wp_safe_redirect( self::languages_url( 'default_inactive' === $why ? 'default_refused' : 'toggle_failed', $lang_id ) );
+				exit;
+			}
+		}
+
+		wp_safe_redirect( self::languages_url( $on ? 'turned_on' : 'turned_off', $lang_id ) );
+		exit;
 	}
 
 	/**
@@ -418,13 +572,14 @@ final class AdminForms {
 	}
 
 	/**
-	 * Store the posted network MT cap (MtBudget); only a super admin may. The caller checked the nonce and manage_options.
+	 * Store the posted network MT cap (MtBudget); only a super admin may; as printed keeps the stored one. The caller checked
+	 * the nonce and manage_options.
 	 *
 	 * @return bool False when a posted value was refused (not a whole number).
 	 */
 	private static function save_network_mt_cap(): bool {
 		// phpcs:ignore WordPress.Security.NonceVerification.Missing -- The settings save verified the nonce.
-		if ( ! isset( $_POST['mt_network_char_limit'] ) || ! is_multisite() || ! is_super_admin() ) {
+		if ( ! isset( $_POST['mt_network_char_limit'] ) || ! is_multisite() || ! is_super_admin() || Pages\SettingsPage::unchanged( 'mt_network_char_limit' ) ) {
 			return true;
 		}
 
@@ -511,8 +666,8 @@ final class AdminForms {
 		return ' ' . sprintf(
 			/* translators: %d: number of imported rows (string translations, languages, translated slugs) the filters changed */
 			_n(
-				'%d imported item was changed by the filters that apply to accounts without the unfiltered_html capability (disallowed markup such as scripts is removed; other values may be reformatted the way the PerfLocale screens save them).',
-				'%d imported items were changed by the filters that apply to accounts without the unfiltered_html capability (disallowed markup such as scripts is removed; other values may be reformatted the way the PerfLocale screens save them).',
+				'%d imported item was cleaned before it was saved (characters that cannot be stored safely are removed; for accounts without the unfiltered_html capability, disallowed markup such as scripts is removed too, and other values may be reformatted the way the PerfLocale screens save them).',
+				'%d imported items were cleaned before they were saved (characters that cannot be stored safely are removed; for accounts without the unfiltered_html capability, disallowed markup such as scripts is removed too, and other values may be reformatted the way the PerfLocale screens save them).',
 				$count,
 				'perflocale'
 			),
@@ -526,9 +681,12 @@ final class AdminForms {
 	 *
 	 * @internal
 	 *
-	 * @param string $path    Readable PO file.
-	 * @param string $lang    Target language slug.
-	 * @param bool   $replace Replace mode, as PoSync::import_from_file().
+	 * @param string     $path      Readable PO file.
+	 * @param string     $lang      Target language slug.
+	 * @param bool       $replace   Replace mode, as PoSync::import_from_file().
+	 * @param bool       $plan      Only count what a Replace deletes, as there.
+	 * @param array|null $confirmed What the user confirmed, as there; a Replace without it changes nothing.
+	 * @phpstan-param array{unlisted: int, links: int, domains: list<string>, language: int}|null $confirmed
 	 * @return array{
 	 *     imported:int,
 	 *     skipped:int,
@@ -541,14 +699,383 @@ final class AdminForms {
 	 *     total_entries:int,
 	 *     sanitized:int,
 	 *     sanitized_empty:int,
+	 *     unlisted?:int,
+	 *     links?:int,
+	 *     domains?:list<string>,
+	 *     language?:int,
+	 *     note?:string,
+	 *     kept_forms?:string,
 	 * } PoSync::import_from_file() result.
 	 */
-	public static function import_po_upload( string $path, string $lang, bool $replace ): array {
+	public static function import_po_upload( string $path, string $lang, bool $replace, bool $plan = false, ?array $confirmed = null ): array {
 		$sanitize = current_user_can( 'unfiltered_html' )
 			? null
 			: [ \PerfLocale\Strings\UntrustedTranslation::class, 'clean' ];
 
-		return \PerfLocale\Admin\PoSync::import_from_file( $path, $lang, $replace, $sanitize, \PerfLocale\Strings\Domains::restricted_for_current_user() );
+		return \PerfLocale\Admin\PoSync::import_from_file( $path, $lang, $replace, $sanitize, \PerfLocale\Strings\Domains::restricted_for_current_user(), $plan, $confirmed );
+	}
+
+	/**
+	 * A staged Replace import the current user confirmed on this site: its file and choices; null when none or expired.
+	 *
+	 * @param string $pending Confirm page token.
+	 * @return array{path: string, same_ids: bool, addon_choices: list<string>|null}|null
+	 */
+	public static function import_replace_pending( string $pending ): ?array {
+		$staged = 1 === preg_match( '/^[a-f0-9]{32}$/', $pending ) ? get_transient( self::IMPORT_REPLACE . $pending ) : false;
+
+		if ( ! is_array( $staged ) || ( $staged['user'] ?? 0 ) !== get_current_user_id() || ( $staged['blog'] ?? 0 ) !== get_current_blog_id()
+			|| ! is_string( $staged['path'] ?? null ) || ! is_file( $staged['path'] ) ) {
+			return null;
+		}
+
+		$choices = $staged['addon_choices'] ?? null;
+
+		return [
+			'path'          => $staged['path'],
+			'same_ids'      => ! empty( $staged['same_ids'] ),
+			'addon_choices' => is_array( $choices ) ? array_values( array_filter( $choices, 'is_string' ) ) : null,
+		];
+	}
+
+	/**
+	 * Stage a Replace import for its confirm page: its token, or '' when it could not be stored (the file is then deleted).
+	 *
+	 * @param string            $path          Staged file.
+	 * @param bool              $same_ids      The file's site is a copy of this one.
+	 * @param list<string>|null $addon_choices Add-on data to import.
+	 * @return string
+	 */
+	private static function stage_replace( string $path, bool $same_ids, ?array $addon_choices ): string {
+		$pending = bin2hex( random_bytes( 16 ) );
+		$stored  = set_transient(
+			self::IMPORT_REPLACE . $pending,
+			[
+				'user'          => get_current_user_id(),
+				'blog'          => get_current_blog_id(),
+				'path'          => $path,
+				'same_ids'      => $same_ids,
+				'addon_choices' => $addon_choices,
+			],
+			HOUR_IN_SECONDS
+		);
+
+		if ( true !== $stored ) {
+			self::discard_staged( $path );
+
+			return '';
+		}
+
+		return $pending;
+	}
+
+	/**
+	 * Take a staged Replace import once: under its lock, read again, and only a delete that removed it makes the claimant.
+	 *
+	 * A busy lock, a gone entry or a failed delete is someone else's claim: the caller touches nothing.
+	 *
+	 * @param string $pending Confirm page token.
+	 * @return array{path: string, same_ids: bool, addon_choices: list<string>|null}|null
+	 */
+	private static function import_replace_claim( string $pending ): ?array {
+		$lock = self::IMPORT_REPLACE . $pending;
+
+		if ( 1 !== preg_match( '/^[a-f0-9]{32}$/', $pending ) || ! \PerfLocale\Concurrency\Lock::acquire( $lock, 30 ) ) {
+			return null;
+		}
+
+		try {
+			$staged = self::import_replace_pending( $pending );
+
+			return null !== $staged && true === delete_transient( self::IMPORT_REPLACE . $pending ) ? $staged : null;
+		} finally {
+			\PerfLocale\Concurrency\Lock::release( $lock );
+		}
+	}
+
+	/**
+	 * The current user's staged Replace PO import on this site under $token: its file, language and what it deletes
+	 * (PoSync::import_from_file()); null when none.
+	 *
+	 * @param string $token Confirm page token.
+	 * @return array{path: string, lang: string, unlisted: int, links: int, domains: list<string>, language: int}|null
+	 */
+	public static function po_replace_pending( string $token ): ?array {
+		$staged = 1 === preg_match( '/^[a-f0-9]{32}$/', $token ) ? get_transient( self::PO_REPLACE . get_current_user_id() ) : false;
+		$dir    = \PerfLocale\Helper::uploads_temp_dir();
+
+		if ( ! is_array( $staged ) || ! is_string( $staged['token'] ?? null ) || ! hash_equals( $staged['token'], $token )
+			|| ( $staged['blog'] ?? 0 ) !== get_current_blog_id() || ! is_string( $staged['lang'] ?? null ) || '' === $staged['lang']
+			|| ! is_int( $staged['unlisted'] ?? null ) || ! is_int( $staged['links'] ?? null ) || ! is_array( $staged['domains'] ?? null )
+			|| ! is_int( $staged['language'] ?? null )
+			|| ! is_string( $staged['path'] ?? null ) || '' === $dir || dirname( $staged['path'] ) !== $dir
+			|| 1 !== preg_match( self::PO_REPLACE_NAME, basename( $staged['path'] ) ) || ! is_file( $staged['path'] ) ) {
+			return null;
+		}
+
+		return [
+			'path'     => $staged['path'],
+			'lang'     => $staged['lang'],
+			'unlisted' => $staged['unlisted'],
+			'links'    => $staged['links'],
+			'domains'  => array_values( array_filter( $staged['domains'], 'is_string' ) ),
+			'language' => $staged['language'],
+		];
+	}
+
+	/**
+	 * Stage a copy of a .po for its Replace confirm page: its token, or '' when it could not be stored (nothing left behind).
+	 *
+	 * One per user: a newer staging deletes the older file, so staged files never pile up.
+	 *
+	 * @param string $tmp_path PHP's upload, or a claimed staged file.
+	 * @param string $lang     Language slug.
+	 * @param array  $goes     What the Replace deletes, as the page shows.
+	 * @phpstan-param array{unlisted: int, links: int, domains: list<string>, language: int} $goes
+	 * @return string
+	 */
+	private static function stage_po_replace( string $tmp_path, string $lang, array $goes ): string {
+		$dir = \PerfLocale\Helper::uploads_temp_dir();
+
+		if ( '' === $dir || ! wp_mkdir_p( $dir ) ) {
+			return '';
+		}
+
+		\PerfLocale\Helper::harden_directory( $dir );
+
+		$path = $dir . '/po-replace-' . bin2hex( random_bytes( 16 ) ) . '.po';
+		$data = file_get_contents( $tmp_path ); // phpcs:ignore WordPress.WP.AlternativeFunctions.file_get_contents_file_get_contents -- PHP's upload, size-checked by the caller.
+		$dest = false === $data ? false : \PerfLocale\Util\OwnerOnlyFile::create( $path );
+
+		if ( false === $dest ) {
+			return '';
+		}
+
+		// phpcs:disable WordPress.WP.AlternativeFunctions.file_system_operations_fwrite, WordPress.WP.AlternativeFunctions.file_system_operations_fclose -- Paired with create().
+		$written = strlen( (string) $data ) === fwrite( $dest, (string) $data );
+		$written = fclose( $dest ) && $written;
+		// phpcs:enable
+
+		if ( ! $written ) {
+			wp_delete_file( $path );
+
+			return '';
+		}
+
+		\PerfLocale\Background\Jobs\DataImportJob::arm_cleanup( $path, self::REPLACE_CLEANUP_DELAY );
+
+		$key = self::PO_REPLACE . get_current_user_id();
+
+		if ( ! \PerfLocale\Concurrency\Lock::acquire( $key, 30 ) ) {
+			self::discard_staged( $path );
+
+			return '';
+		}
+
+		try {
+			$old   = self::po_replace_pending( \PerfLocale\Util\Scalar::str( ( (array) get_transient( $key ) )['token'] ?? '' ) );
+			$token = bin2hex( random_bytes( 16 ) );
+			$saved = set_transient(
+				$key,
+				[
+					'token'    => $token,
+					'blog'     => get_current_blog_id(),
+					'path'     => $path,
+					'lang'     => $lang,
+					'unlisted' => $goes['unlisted'],
+					'links'    => $goes['links'],
+					'domains'  => $goes['domains'],
+					'language' => $goes['language'],
+				],
+				HOUR_IN_SECONDS
+			);
+
+			if ( true !== $saved ) {
+				self::discard_staged( $path );
+
+				return '';
+			}
+
+			if ( null !== $old ) {
+				self::discard_staged( $old['path'] );
+			}
+
+			return $token;
+		} finally {
+			\PerfLocale\Concurrency\Lock::release( $key );
+		}
+	}
+
+	/**
+	 * Take the current user's staged Replace PO import once, under its lock: only a delete that removed it claims.
+	 *
+	 * @param string $token Confirm page token.
+	 * @return array{path: string, lang: string, unlisted: int, links: int, domains: list<string>, language: int}|null
+	 */
+	private static function po_replace_claim( string $token ): ?array {
+		$key = self::PO_REPLACE . get_current_user_id();
+
+		if ( 1 !== preg_match( '/^[a-f0-9]{32}$/', $token ) || ! \PerfLocale\Concurrency\Lock::acquire( $key, 30 ) ) {
+			return null;
+		}
+
+		try {
+			$staged = self::po_replace_pending( $token );
+
+			return null !== $staged && true === delete_transient( $key ) ? $staged : null;
+		} finally {
+			\PerfLocale\Concurrency\Lock::release( $key );
+		}
+	}
+
+	/**
+	 * Delete a staged import file this request owns, its safety-net event and its upload's quota slot.
+	 *
+	 * @param string $path Staged file.
+	 * @return void
+	 */
+	private static function discard_staged( string $path ): void {
+		wp_delete_file( $path );
+		\PerfLocale\Background\Jobs\DataImportJob::disarm_cleanup( $path );
+		ImportUpload::release_path( $path );
+	}
+
+	/**
+	 * End a refused backup request: the string-domain text when only that is missing, else the plain refusal.
+	 *
+	 * @param string $core Core capability: export or import.
+	 * @return never
+	 */
+	private static function backup_refused( string $core ): never {
+		$why = BackupAccess::domain_refusal( $core );
+
+		wp_die( esc_html( '' !== $why ? $why : __( 'Insufficient permissions.', 'perflocale' ) ), '', [ 'response' => 403 ] );
+	}
+
+	/**
+	 * The notice when a staged Replace import is no longer there to take.
+	 *
+	 * @internal
+	 * @return string
+	 */
+	public static function replace_gone_message(): string {
+		return __( 'This import was already started or canceled, or it has expired. Choose the file and import it again.', 'perflocale' );
+	}
+
+	/**
+	 * Run a staged import (inline or queued) and redirect with its outcome.
+	 *
+	 * @param string            $persisted_path Staged file.
+	 * @param bool              $replace        Replace mode.
+	 * @param bool              $same_ids       The file's site is a copy of this one.
+	 * @param list<string>|null $addon_choices  Add-on data to import (null: all the file has).
+	 * @param string            $redirect_url   The Export & Import tab.
+	 * @return never
+	 */
+	private static function dispatch_import( string $persisted_path, bool $replace, bool $same_ids, ?array $addon_choices, string $redirect_url ): never {
+		// Through Dispatcher: inline below the threshold (counts on the redirect), else a job (estimated from file size).
+		$import_job  = new \PerfLocale\Background\Jobs\DataImportJob();
+		$import_args = [
+			'file_path'         => $persisted_path,
+			'replace'           => $replace,
+			'allow_foreign_ids' => $same_ids,
+			'addon_choices'     => $addon_choices,
+		];
+		$refused     = \PerfLocale\Background\WebLimit::refusal( $import_job, $import_args, 'wp perflocale import <file>' );
+
+		if ( '' !== $refused ) {
+			wp_delete_file( $persisted_path );
+			\PerfLocale\Background\Jobs\DataImportJob::disarm_cleanup( $persisted_path );
+			wp_safe_redirect( ImportNotice::url( $redirect_url, 'error', $refused ) );
+			exit;
+		}
+
+		// A queued import is created under the staging lock after one more live-import check; an inline run holds the
+		// import lock instead, for longer than the staging lock lives.
+		$settings = \PerfLocale\Plugin::get_instance()->get( 'settings' );
+		$dispatch = static fn(): array => \PerfLocale\Background\Dispatcher::dispatch( $import_job, $import_args );
+		$result   = $settings instanceof \PerfLocale\Settings && $import_job->should_run_async( $import_args, $settings )
+			? \PerfLocale\Admin\ImportUpload::dispatch_alone( $dispatch )
+			: $dispatch();
+
+		if ( $result['mode'] === 'async' ) {
+			wp_safe_redirect( add_query_arg( 'perflocale_notice', 'import_queued', admin_url( 'admin.php?page=perflocale-jobs' ) ) );
+			exit;
+		}
+
+		$r = is_array( $result['result'] ?? null ) ? $result['result'] : [];
+
+		// Inline run done: delete the file and its safety-net event. A job row that names the file keeps both, for Retry.
+		if ( empty( $result['unconfirmed'] ) ) {
+			if ( file_exists( $persisted_path ) ) {
+				wp_delete_file( $persisted_path );
+			}
+			\PerfLocale\Background\Jobs\DataImportJob::disarm_cleanup( $persisted_path );
+		}
+
+		// Every outcome but async lands here; a thrown inline run, `denied` and `error` report only `error`, with no result,
+		// which must not end at the success notice. After the file cleanup, as on success.
+		if ( ! empty( $result['error'] ) ) {
+			wp_safe_redirect( ImportNotice::url( $redirect_url, 'error', (string) $result['error'] ) );
+			exit;
+		}
+
+		// Said whether or not errors were reported: the rows were stored.
+		$sanitized_note = '';
+
+		if ( (int) ( $r['sanitized'] ?? 0 ) > 0 ) {
+			$sanitized_note = ' ' . sprintf(
+				/* translators: %d: number of imported rows (string translations, languages, translated slugs) the filters changed */
+				_n(
+					'%d imported item was cleaned before it was saved (characters that cannot be stored safely are removed; for accounts without the unfiltered_html capability, disallowed markup such as scripts is removed too, and other values may be reformatted the way the PerfLocale screens save them).',
+					'%d imported items were cleaned before they were saved (characters that cannot be stored safely are removed; for accounts without the unfiltered_html capability, disallowed markup such as scripts is removed too, and other values may be reformatted the way the PerfLocale screens save them).',
+					(int) $r['sanitized'],
+					'perflocale'
+				),
+				(int) $r['sanitized']
+			);
+		}
+
+		// A merge import leaves the file's configuration unapplied; the importer's notice says so and points to Replace.
+		$not_applied_note = isset( $r['notice'] ) && is_string( $r['notice'] ) && '' !== $r['notice'] ? ' ' . $r['notice'] : '';
+
+		// A provider address the settings update refused is named too.
+		if ( isset( $r['address_notice'] ) && is_string( $r['address_notice'] ) && '' !== $r['address_notice'] ) {
+			$not_applied_note .= ' ' . $r['address_notice'];
+		}
+
+		// What the import left out, kept or changed on purpose, one sentence each.
+		foreach ( (array) ( $r['notes'] ?? [] ) as $note ) {
+			if ( is_string( $note ) && '' !== $note ) {
+				$not_applied_note .= ' ' . $note;
+			}
+		}
+
+		// rawurlencode(): translated text that may carry the file's own error text; a raw `&`, `#` or `+` would cut it.
+		if ( ! empty( $r['errors'] ) ) {
+			// A merge that wrote rows and hit errors says how far it got (the notice shows three errors); a refused file only
+			// says why.
+			$errors   = Typed::strs( $r['errors'] );
+			$imported = Typed::int( $r['imported'] ?? 0 );
+			$skipped  = Typed::int( $r['skipped'] ?? 0 );
+			$counts   = $imported + $skipped > 0
+				? sprintf(
+					/* translators: 1: number of errors, 2: imported count, 3: skipped count */
+					_n( 'Import finished with %1$d error (%2$d items imported, %3$d skipped):', 'Import finished with %1$d errors (%2$d items imported, %3$d skipped):', count( $errors ), 'perflocale' ),
+					count( $errors ),
+					$imported,
+					$skipped
+				) . ' '
+				: '';
+			$msg = $counts . implode( '; ', array_slice( $errors, 0, 3 ) ) . $sanitized_note . $not_applied_note;
+			wp_safe_redirect( ImportNotice::url( $redirect_url, 'error', $msg ) );
+		} else {
+			/* translators: %1$d: imported count, %2$d: skipped count */
+			$msg = sprintf( __( 'Import complete. %1$d items imported, %2$d skipped.', 'perflocale' ), (int) ( $r['imported'] ?? 0 ), (int) ( $r['skipped'] ?? 0 ) ) . $sanitized_note . $not_applied_note;
+			wp_safe_redirect( ImportNotice::url( $redirect_url, 'success', $msg ) );
+		}
+
+		exit;
 	}
 
 	/**
@@ -606,7 +1133,7 @@ final class AdminForms {
 	 * @return void
 	 */
 	public function process_export_import(): void {
-		// Route guard; capability and nonce per action below, nonce first.
+		// Route guard; capability and nonce per action below, capability first.
 		// phpcs:ignore WordPress.Security.NonceVerification.Missing
 		if ( empty( $_POST['perflocale_action'] ) ) {
 			return;
@@ -618,13 +1145,13 @@ final class AdminForms {
 
 		// Export.
 		if ( $action === 'export' ) {
-			if ( ! wp_verify_nonce( sanitize_key( $_POST['_wpnonce'] ?? '' ), 'perflocale_export_data' ) ) {
-				wp_die( esc_html__( 'Security check failed.', 'perflocale' ), '', [ 'response' => 403 ] );
+			// Core's export capability with the backup's own (BackupAccess), as the background export and the download.
+			if ( ! BackupAccess::may_export() ) {
+				self::backup_refused( 'export' );
 			}
 
-			// The two capabilities the background export, the download and every import require.
-			if ( ! current_user_can( 'manage_options' ) || ! current_user_can( 'perflocale_import_export' ) ) {
-				wp_die( esc_html__( 'Insufficient permissions.', 'perflocale' ), '', [ 'response' => 403 ] );
+			if ( ! wp_verify_nonce( sanitize_key( $_POST['_wpnonce'] ?? '' ), 'perflocale_export_data' ) ) {
+				wp_die( esc_html__( 'Security check failed.', 'perflocale' ), '', [ 'response' => 403 ] );
 			}
 
 			$sections = isset( $_POST['export_sections'] )
@@ -674,13 +1201,13 @@ final class AdminForms {
 
 		// Import.
 		if ( $action === 'import' ) {
-			if ( ! wp_verify_nonce( sanitize_key( $_POST['_wpnonce'] ?? '' ), 'perflocale_import_data' ) ) {
-				wp_die( esc_html__( 'Security check failed.', 'perflocale' ), '', [ 'response' => 403 ] );
+			// As the upload and the job: before anything is staged.
+			if ( ! BackupAccess::may_import() ) {
+				self::backup_refused( 'import' );
 			}
 
-			// As the upload, the export and the job: before anything is staged.
-			if ( ! current_user_can( 'manage_options' ) || ! current_user_can( 'perflocale_import_export' ) ) {
-				wp_die( esc_html__( 'Insufficient permissions.', 'perflocale' ), '', [ 'response' => 403 ] );
+			if ( ! wp_verify_nonce( sanitize_key( $_POST['_wpnonce'] ?? '' ), 'perflocale_import_data' ) ) {
+				wp_die( esc_html__( 'Security check failed.', 'perflocale' ), '', [ 'response' => 403 ] );
 			}
 
 			// A file sent in pieces (ImportUpload): the form carries the token, the assembled copy is staged; taking it ends the
@@ -828,14 +1355,10 @@ final class AdminForms {
 				}
 			}
 
-			// Safety-net cleanup through the importer's own hook, in case the background run never comes.
-			\PerfLocale\Background\BackgroundEvents::enqueue(
-				'perflocale_cleanup_temp_import',
-				[ $persisted_path ],
-				DAY_IN_SECONDS
-			);
-
 			$replace = ( sanitize_key( $_POST['perflocale_import_mode'] ?? 'merge' ) === 'replace' );
+
+			// Safety-net cleanup through the importer's own hook; a staged Replace is released soon after its token expires.
+			\PerfLocale\Background\Jobs\DataImportJob::arm_cleanup( $persisted_path, $replace ? self::REPLACE_CLEANUP_DELAY : DAY_IN_SECONDS );
 
 			// The "this site is a copy of the source" checkbox (same post and term ids); in the job args so an async run keeps it.
 			$same_ids = ! empty( $_POST['perflocale_import_same_ids'] );
@@ -843,121 +1366,66 @@ final class AdminForms {
 			// The add-on data to import (shared and per group); null (all the file has) for a post not from such a form.
 			$addon_choices = self::posted_addon_choices( 'perflocale_import_addon', true );
 
-			// Through Dispatcher: inline below the threshold (counts on the redirect), else a job (estimated from file size).
-			$import_job  = new \PerfLocale\Background\Jobs\DataImportJob();
-			$import_args = [
-				'file_path'         => $persisted_path,
-				'replace'           => $replace,
-				'allow_foreign_ids' => $same_ids,
-				'addon_choices'     => $addon_choices,
-			];
-			$refused     = \PerfLocale\Background\WebLimit::refusal( $import_job, $import_args, 'wp perflocale import <file>' );
+			// Replace clears this site's rows: it runs only from its confirm page; the file stays staged until then.
+			if ( $replace ) {
+				$pending = self::stage_replace( $persisted_path, $same_ids, $addon_choices );
 
-			if ( '' !== $refused ) {
-				wp_delete_file( $persisted_path );
-				\PerfLocale\Background\BackgroundEvents::unschedule( 'perflocale_cleanup_temp_import', [ $persisted_path ] );
-				wp_safe_redirect( ImportNotice::url( $redirect_url, 'error', $refused ) );
-				exit;
-			}
-
-			// A queued import is created under the staging lock after one more live-import check; an inline run holds the
-			// import lock instead, for longer than the staging lock lives.
-			$settings = \PerfLocale\Plugin::get_instance()->get( 'settings' );
-			$dispatch = static fn(): array => \PerfLocale\Background\Dispatcher::dispatch( $import_job, $import_args );
-			$result   = $settings instanceof \PerfLocale\Settings && $import_job->should_run_async( $import_args, $settings )
-				? \PerfLocale\Admin\ImportUpload::dispatch_alone( $dispatch )
-				: $dispatch();
-
-			if ( $result['mode'] === 'async' ) {
-				wp_safe_redirect( add_query_arg( 'perflocale_notice', 'import_queued', admin_url( 'admin.php?page=perflocale-jobs' ) ) );
-				exit;
-			}
-
-			$r = is_array( $result['result'] ?? null ) ? $result['result'] : [];
-
-			// Inline run done: delete the file and its safety-net event.
-			if ( file_exists( $persisted_path ) ) {
-				wp_delete_file( $persisted_path );
-			}
-			\PerfLocale\Background\BackgroundEvents::unschedule(
-				'perflocale_cleanup_temp_import',
-				[ $persisted_path ]
-			);
-
-			// Every outcome but async lands here; a thrown inline run, `denied` and `error` report only `error`, with no result,
-			// which must not end at the success notice. After the file cleanup, as on success.
-			if ( ! empty( $result['error'] ) ) {
-				wp_safe_redirect( ImportNotice::url( $redirect_url, 'error', (string) $result['error'] ) );
-				exit;
-			}
-
-			// Said whether or not errors were reported: the rows were stored.
-			$sanitized_note = '';
-
-			if ( (int) ( $r['sanitized'] ?? 0 ) > 0 ) {
-				$sanitized_note = ' ' . sprintf(
-					/* translators: %d: number of imported rows (string translations, languages, translated slugs) the filters changed */
-					_n(
-						'%d imported item was changed by the filters that apply to accounts without the unfiltered_html capability (disallowed markup such as scripts is removed; other values may be reformatted the way the PerfLocale screens save them).',
-						'%d imported items were changed by the filters that apply to accounts without the unfiltered_html capability (disallowed markup such as scripts is removed; other values may be reformatted the way the PerfLocale screens save them).',
-						(int) $r['sanitized'],
-						'perflocale'
-					),
-					(int) $r['sanitized']
-				);
-			}
-
-			// A merge import leaves the file's configuration unapplied; the importer's notice says so and points to Replace.
-			$not_applied_note = isset( $r['notice'] ) && is_string( $r['notice'] ) && '' !== $r['notice'] ? ' ' . $r['notice'] : '';
-
-			// A provider address the settings update refused is named too.
-			if ( isset( $r['address_notice'] ) && is_string( $r['address_notice'] ) && '' !== $r['address_notice'] ) {
-				$not_applied_note .= ' ' . $r['address_notice'];
-			}
-
-			// What the import left out, kept or changed on purpose, one sentence each.
-			foreach ( (array) ( $r['notes'] ?? [] ) as $note ) {
-				if ( is_string( $note ) && '' !== $note ) {
-					$not_applied_note .= ' ' . $note;
+				if ( '' === $pending ) {
+					wp_safe_redirect( ImportNotice::url( $redirect_url, 'error', __( 'Could not stage uploaded file.', 'perflocale' ) ) );
+					exit;
 				}
+
+				wp_safe_redirect( Pages\ConfirmPage::url( 'import_replace', [ 'upload' => $pending ] ), 303 );
+				exit;
 			}
 
-			// rawurlencode(): translated text that may carry the file's own error text; a raw `&`, `#` or `+` would cut it.
-			if ( ! empty( $r['errors'] ) ) {
-				// A merge that wrote rows and hit errors says how far it got (the notice shows three errors); a refused file only
-				// says why.
-				$errors   = Typed::strs( $r['errors'] );
-				$imported = Typed::int( $r['imported'] ?? 0 );
-				$skipped  = Typed::int( $r['skipped'] ?? 0 );
-				$counts   = $imported + $skipped > 0
-					? sprintf(
-						/* translators: 1: number of errors, 2: imported count, 3: skipped count */
-						_n( 'Import finished with %1$d error (%2$d items imported, %3$d skipped):', 'Import finished with %1$d errors (%2$d items imported, %3$d skipped):', count( $errors ), 'perflocale' ),
-						count( $errors ),
-						$imported,
-						$skipped
-					) . ' '
-					: '';
-				$msg = $counts . implode( '; ', array_slice( $errors, 0, 3 ) ) . $sanitized_note . $not_applied_note;
-				wp_safe_redirect( ImportNotice::url( $redirect_url, 'error', $msg ) );
-			} else {
-				/* translators: %1$d: imported count, %2$d: skipped count */
-				$msg = sprintf( __( 'Import complete. %1$d items imported, %2$d skipped.', 'perflocale' ), (int) ( $r['imported'] ?? 0 ), (int) ( $r['skipped'] ?? 0 ) ) . $sanitized_note . $not_applied_note;
-				wp_safe_redirect( ImportNotice::url( $redirect_url, 'success', $msg ) );
+			self::dispatch_import( $persisted_path, false, $same_ids, $addon_choices, $redirect_url );
+		}
+
+		// The Replace import its confirm page posts: one use of the staged file.
+		if ( $action === 'import_replace' ) {
+			$pending = isset( $_POST['perflocale_import_pending'] ) && is_string( $_POST['perflocale_import_pending'] ) ? sanitize_key( wp_unslash( $_POST['perflocale_import_pending'] ) ) : '';
+			$can     = BackupAccess::may_import() && null !== self::import_replace_pending( $pending );
+
+			PostGate::require_post( 'import_replace', [ 'upload' => $pending ], $can );
+
+			$staged = self::import_replace_claim( $pending );
+
+			if ( null === $staged ) {
+				wp_safe_redirect( ImportNotice::url( $redirect_url, 'error', self::replace_gone_message() ) );
+				exit;
 			}
 
+			// The import (or a Retry of its job) reads the file: the normal safety net from here.
+			\PerfLocale\Background\Jobs\DataImportJob::disarm_cleanup( $staged['path'] );
+			\PerfLocale\Background\Jobs\DataImportJob::arm_cleanup( $staged['path'], DAY_IN_SECONDS );
+
+			self::dispatch_import( $staged['path'], true, $staged['same_ids'], $staged['addon_choices'], $redirect_url );
+		}
+
+		// Cancel on the Replace confirm page: the claimant deletes the staged file.
+		if ( $action === 'import_replace_cancel' ) {
+			$pending = isset( $_POST['perflocale_import_pending'] ) && is_string( $_POST['perflocale_import_pending'] ) ? sanitize_key( wp_unslash( $_POST['perflocale_import_pending'] ) ) : '';
+			$can     = BackupAccess::may_import() && null !== self::import_replace_pending( $pending );
+
+			PostGate::require_post( 'import_replace_cancel', [ 'upload' => $pending ], $can );
+
+			$staged = self::import_replace_claim( $pending );
+
+			if ( null === $staged ) {
+				wp_safe_redirect( ImportNotice::url( $redirect_url, 'error', self::replace_gone_message() ) );
+				exit;
+			}
+
+			self::discard_staged( $staged['path'] );
+			wp_safe_redirect( ImportNotice::url( $redirect_url, 'success', __( 'The import was canceled and its file deleted.', 'perflocale' ) ) );
 			exit;
 		}
 
 		// Migrate from WPML.
 		if ( $action === 'migrate_wpml' ) {
-			if ( ! wp_verify_nonce( sanitize_key( $_POST['_wpnonce'] ?? '' ), 'perflocale_migrate_wpml' ) ) {
-				wp_die( esc_html__( 'Security check failed.', 'perflocale' ), '', [ 'response' => 403 ] );
-			}
-
-			if ( ! current_user_can( 'manage_options' ) ) {
-				wp_die( esc_html__( 'Insufficient permissions.', 'perflocale' ), '', [ 'response' => 403 ] );
-			}
+			// Site-wide and hard to undo: only the confirm page's POST runs it.
+			PostGate::require_post( 'migrate_wpml', [], current_user_can( 'manage_options' ) );
 
 			// Through Dispatcher: small sites inline (results at once), large ones as a job on the Jobs screen.
 			$migration = new \PerfLocale\Background\Jobs\WpmlMigrationJob();
@@ -1008,13 +1476,8 @@ final class AdminForms {
 
 		// Migrate from Polylang.
 		if ( $action === 'migrate_polylang' ) {
-			if ( ! wp_verify_nonce( sanitize_key( $_POST['_wpnonce'] ?? '' ), 'perflocale_migrate_polylang' ) ) {
-				wp_die( esc_html__( 'Security check failed.', 'perflocale' ), '', [ 'response' => 403 ] );
-			}
-
-			if ( ! current_user_can( 'manage_options' ) ) {
-				wp_die( esc_html__( 'Insufficient permissions.', 'perflocale' ), '', [ 'response' => 403 ] );
-			}
+			// Site-wide and hard to undo: only the confirm page's POST runs it.
+			PostGate::require_post( 'migrate_polylang', [], current_user_can( 'manage_options' ) );
 
 			$migration = new \PerfLocale\Background\Jobs\PolylangMigrationJob();
 			$refused   = \PerfLocale\Background\WebLimit::refusal( $migration, [], 'wp perflocale migrate polylang' );
@@ -1087,13 +1550,8 @@ final class AdminForms {
 
 		// Migrate from TranslatePress.
 		if ( $action === 'migrate_translatepress' ) {
-			if ( ! wp_verify_nonce( sanitize_key( $_POST['_wpnonce'] ?? '' ), 'perflocale_migrate_translatepress' ) ) {
-				wp_die( esc_html__( 'Security check failed.', 'perflocale' ), '', [ 'response' => 403 ] );
-			}
-
-			if ( ! current_user_can( 'manage_options' ) ) {
-				wp_die( esc_html__( 'Insufficient permissions.', 'perflocale' ), '', [ 'response' => 403 ] );
-			}
+			// Site-wide and hard to undo: only the confirm page's POST runs it.
+			PostGate::require_post( 'migrate_translatepress', [], current_user_can( 'manage_options' ) );
 
 			$migration = new \PerfLocale\Background\Jobs\TranslatePressMigrationJob();
 			$refused   = \PerfLocale\Background\WebLimit::refusal( $migration, [], 'wp perflocale migrate translatepress' );
@@ -1123,7 +1581,7 @@ final class AdminForms {
 			if ( ! empty( $r['run_failed'] ) ) {
 				$reason = $r['first_error'] ?? '';
 
-				wp_safe_redirect( ImportNotice::url( $redirect_url, 'error', is_string( $reason ) ? $reason : '' ) );
+				wp_safe_redirect( ImportNotice::url( $redirect_url, 'error', trim( implode( ' ', array_merge( [ is_string( $reason ) ? $reason : '' ], \PerfLocale\Migration\MigrationRunner::skipped_lines( 'translatepress', $r ) ) ) ) ) );
 				exit;
 			}
 
@@ -1143,7 +1601,7 @@ final class AdminForms {
 				);
 			}
 
-			$clashes = \PerfLocale\Migration\MigrationRunner::clash_lines( $r );
+			$clashes = array_merge( \PerfLocale\Migration\MigrationRunner::skipped_lines( 'translatepress', $r ), \PerfLocale\Migration\MigrationRunner::clash_lines( $r ) );
 
 			wp_safe_redirect( ImportNotice::url( $redirect_url, [] !== $clashes ? 'warning' : 'success', implode( ' ', array_merge( [ $msg ], $clashes ) ) ) );
 			exit;
@@ -1156,44 +1614,35 @@ final class AdminForms {
 	 * @return void
 	 */
 	public function process_language_forms(): void {
-		// Route guard; capability and nonce per branch below, nonce first.
+		// Route guard; capability and nonce per branch below, capability first.
 		// phpcs:ignore WordPress.Security.NonceVerification.Recommended
 		if ( ! isset( $_GET['page'] ) || $_GET['page'] !== 'perflocale-languages' ) {
 			return;
 		}
 
-		// set_default via GET.
+		// Set as Default: only the confirm page's POST, its nonce bound to the language; any other method goes to that page.
 		// phpcs:ignore WordPress.Security.NonceVerification.Recommended
 		if ( isset( $_GET['action'] ) && $_GET['action'] === 'set_default' && isset( $_GET['language_id'] ) ) {
-			$nonce = isset( $_GET['_wpnonce'] ) ? sanitize_text_field( wp_unslash( $_GET['_wpnonce'] ) ) : '';
+			$lang_id = absint( $_GET['language_id'] ); // phpcs:ignore WordPress.Security.NonceVerification.Recommended -- The target of the nonce PostGate verifies next; nothing acts before.
 
-			if ( ! wp_verify_nonce( $nonce, 'perflocale_set_default_language' ) ) {
-				wp_die( esc_html__( 'Security check failed.', 'perflocale' ), '', [ 'response' => 403 ] );
-			}
+			PostGate::require_post( 'set_default', [ 'language_id' => $lang_id ], current_user_can( 'perflocale_manage_languages' ) );
 
-			if ( ! current_user_can( 'perflocale_manage_languages' ) ) {
-				wp_die( esc_html__( 'Insufficient permissions.', 'perflocale' ), '', [ 'response' => 403 ] );
-			}
-
-			$plugin  = \PerfLocale\Plugin::get_instance();
-			$cache   = $plugin->get( 'cache' );
-			$repo    = new \PerfLocale\Database\Repository\LanguageRepository( $cache );
-			$lang_id = absint( $_GET['language_id'] );
+			$plugin = \PerfLocale\Plugin::get_instance();
+			$cache  = $plugin->get( 'cache' );
+			$repo   = new \PerfLocale\Database\Repository\LanguageRepository( $cache );
 
 			$new_lang = $repo->find( $lang_id );
+
+			// The default already: nothing to change, and the front page and rules are left alone.
+			if ( $new_lang && ! empty( $new_lang->is_default ) ) {
+				wp_safe_redirect( self::languages_url( 'already_default', $lang_id ) );
+				exit;
+			}
 
 			// set_default() refuses a missing or inactive target (an inactive default would resolve to null everywhere):
 			// everything below runs only when the promotion landed.
 			if ( ! $new_lang || ! $repo->set_default( $lang_id ) ) {
-				wp_safe_redirect(
-					add_query_arg(
-						[
-							'page'    => 'perflocale-languages',
-							'message' => 'default_change_failed',
-						],
-						admin_url( 'admin.php' )
-					)
-				);
+				wp_safe_redirect( self::languages_url( 'default_change_failed' ) );
 				exit;
 			}
 
@@ -1219,57 +1668,41 @@ final class AdminForms {
 				);
 			}
 
-			wp_safe_redirect(
-				add_query_arg(
-					[
-						'page'    => 'perflocale-languages',
-						'message' => 'default_changed',
-					],
-					admin_url( 'admin.php' )
-				)
-			);
+			wp_safe_redirect( self::languages_url( 'default_changed' ) );
 			exit;
 		}
 
-		// Delete via GET is 'confirm-delete'; 'delete' renders the read-only preview (LanguagesPage::render_delete_preview()),
-		// so an old bookmark shows the preview.
-		// phpcs:ignore WordPress.Security.NonceVerification.Recommended
-		if ( isset( $_GET['action'] ) && $_GET['action'] === 'confirm-delete' && isset( $_GET['language_id'] ) ) {
-			$nonce = isset( $_GET['_wpnonce'] ) ? sanitize_text_field( wp_unslash( $_GET['_wpnonce'] ) ) : '';
-
-			if ( ! wp_verify_nonce( $nonce, 'perflocale_delete_language' ) ) {
-				wp_die( esc_html__( 'Security check failed.', 'perflocale' ), '', [ 'response' => 403 ] );
-			}
+		// Delete: only the preview's form POST (LanguagesPage::render_delete_preview()), its nonce bound to the language.
+		// phpcs:ignore WordPress.Security.NonceVerification.Missing
+		if ( isset( $_POST['action'] ) && $_POST['action'] === 'confirm-delete' && isset( $_POST['language_id'] ) ) {
+			$lang_id = absint( $_POST['language_id'] ); // phpcs:ignore WordPress.Security.NonceVerification.Missing -- The target of the nonce PostGate verifies below; nothing acts before.
 
 			if ( ! current_user_can( 'perflocale_manage_languages' ) ) {
 				wp_die( esc_html__( 'Insufficient permissions.', 'perflocale' ), '', [ 'response' => 403 ] );
 			}
 
+			PostGate::require_body_nonce( 'delete_language', $lang_id );
+
 			$plugin   = \PerfLocale\Plugin::get_instance();
 			$cache    = $plugin->get( 'cache' );
 			$repo     = new \PerfLocale\Database\Repository\LanguageRepository( $cache );
-			$lang_id  = absint( $_GET['language_id'] );
 			$language = $repo->find( $lang_id );
 
-			// delete() returns false after its ROLLBACK and that is reported; a missing or default language is refused with a
-			// message too, not a silent re-render.
-			$deletable = $language && ! $language->is_default;
+			// The default is refused by name, as core refuses its default category (edit-tags.php).
+			if ( $language && ! empty( $language->is_default ) ) {
+				wp_safe_redirect( self::languages_url( 'default_refused', $lang_id ) );
+				exit;
+			}
+
+			// delete() returns false after its ROLLBACK and that is reported; a missing language is refused with a message too.
+			$deletable = (bool) $language;
 
 			// A language with posts is refused (LanguageRepository::delete_blockers()), checked again here since content can be
 			// added after the preview; a failed count refuses too.
 			$blockers = $deletable ? $repo->delete_blockers( $lang_id ) : null;
 
 			if ( $deletable && is_array( $blockers ) && $blockers['posts'] !== [] ) {
-				wp_safe_redirect(
-					add_query_arg(
-						[
-							'page'        => 'perflocale-languages',
-							'message'     => 'delete_blocked',
-							'language_id' => $lang_id,
-						],
-						admin_url( 'admin.php' )
-					)
-				);
+				wp_safe_redirect( self::languages_url( 'delete_blocked', $lang_id ) );
 				exit;
 			}
 
@@ -1278,35 +1711,41 @@ final class AdminForms {
 				: false;
 			// Refused while it has URL bases data a table without transactions could not release with it, or not confirmed.
 			$why     = ! $deleted && $deletable && is_array( $blockers ) ? \PerfLocale\Database\Repository\LanguageWrites::refused() : '';
-			$message = 'delete_data' === $why ? 'delete_url_bases' : ( 'delete_unknown' === $why ? 'delete_unknown' : 'delete_failed' );
+			$message = [
+				'delete_data'    => 'delete_url_bases',
+				'delete_default' => 'default_refused',
+				'delete_unknown' => 'delete_unknown',
+			][ $why ] ?? 'delete_failed';
 
-			wp_safe_redirect(
-				add_query_arg(
-					[
-						'page'    => 'perflocale-languages',
-						'message' => $deleted ? 'deleted' : $message,
-					],
-					admin_url( 'admin.php' )
-				)
-			);
+			wp_safe_redirect( self::languages_url( $deleted ? 'deleted' : $message ) );
 			exit;
 		}
 
-		// Add or edit via POST.
-		if ( empty( $_POST['perflocale_language_action'] ) ) {
-			return;
+		// Turn off / Turn on: a POST from the list or the delete screen, its nonce bound to the operation and the language.
+		// phpcs:ignore WordPress.Security.NonceVerification.Missing
+		$toggle = isset( $_POST['action'] ) && is_string( $_POST['action'] ) ? sanitize_key( wp_unslash( $_POST['action'] ) ) : '';
+
+		// phpcs:ignore WordPress.Security.NonceVerification.Missing -- Presence check only; toggle_language() verifies the nonce.
+		if ( ( 'language_off' === $toggle || 'language_on' === $toggle ) && isset( $_POST['language_id'] ) ) {
+			$this->toggle_language( 'language_on' === $toggle, absint( is_scalar( $_POST['language_id'] ) ? $_POST['language_id'] : 0 ) ); // phpcs:ignore WordPress.Security.NonceVerification.Missing -- The target of the nonce toggle_language() verifies.
 		}
 
-		$nonce = isset( $_POST['_wpnonce'] ) ? sanitize_text_field( wp_unslash( $_POST['_wpnonce'] ) ) : '';
-
-		if ( ! wp_verify_nonce( $nonce, 'perflocale_save_language' ) ) {
-			wp_die( esc_html__( 'Security check failed.', 'perflocale' ), '', [ 'response' => 403 ] );
+		// Add or edit via POST.
+		// phpcs:ignore WordPress.Security.NonceVerification.Missing -- Route guard; the nonce is verified below.
+		if ( empty( $_POST['perflocale_language_action'] ) ) {
+			return;
 		}
 
 		if ( ! current_user_can( 'perflocale_manage_languages' ) ) {
 			wp_die( esc_html__( 'Insufficient permissions.', 'perflocale' ), '', [ 'response' => 403 ] );
 		}
 
+		// Bound to this site, the operation and the language, so one site's form saves nothing on another.
+		// phpcs:ignore WordPress.Security.NonceVerification.Missing -- The target of the nonce PostGate verifies next; nothing acts before.
+		$bound = 'edit' === $_POST['perflocale_language_action'] ? [ 'edit_language', absint( is_scalar( $_POST['language_id'] ?? 0 ) ? $_POST['language_id'] ?? 0 : 0 ) ] : [ 'add_language' ];
+		PostGate::require_body_nonce( ...$bound );
+
+		// phpcs:disable WordPress.Security.NonceVerification.Missing -- nonce verified above.
 		$data = [
 			'slug'           => isset( $_POST['slug'] ) ? sanitize_key( wp_unslash( $_POST['slug'] ) ) : '',
 			'locale'         => isset( $_POST['locale'] ) ? sanitize_text_field( wp_unslash( $_POST['locale'] ) ) : '',
@@ -1321,79 +1760,44 @@ final class AdminForms {
 			'time_format'    => isset( $_POST['time_format'] ) ? sanitize_text_field( wp_unslash( $_POST['time_format'] ) ) : '',
 			'is_active'      => isset( $_POST['is_active'] ) ? 1 : 0,
 		];
+		// phpcs:enable WordPress.Security.NonceVerification.Missing
 
 		$plugin      = \PerfLocale\Plugin::get_instance();
 		$cache       = $plugin->get( 'cache' );
 		$repo        = new \PerfLocale\Database\Repository\LanguageRepository( $cache );
-		$action_type = sanitize_text_field( wp_unslash( $_POST['perflocale_language_action'] ) );
+		$action_type = sanitize_text_field( wp_unslash( $_POST['perflocale_language_action'] ) ); // phpcs:ignore WordPress.Security.NonceVerification.Missing -- nonce verified above.
 
 		if ( $action_type === 'add' ) {
 			// LanguageSlugInput: normalized, or refused with the typed fields kept (no return).
 			$data['slug'] = $this->form_slug( 'add', 0, '', $data['locale'], $repo );
 
+			if ( '' === $data['name'] || '' === $data['native_name'] ) {
+				self::refuse_language_form( 'add', 0, 'no_name', __( 'Enter the English name and the native name. Nothing was saved.', 'perflocale' ) );
+			}
+
 			if ( ! \PerfLocale\Database\Repository\LanguageWrites::locale_ok( $data['locale'] ) ) {
-				wp_safe_redirect(
-					add_query_arg(
-						[
-							'page'    => 'perflocale-languages',
-							'action'  => 'add',
-							'message' => 'invalid_locale',
-							'dup'     => rawurlencode( $data['locale'] ),
-						],
-						admin_url( 'admin.php' )
-					)
-				);
-				exit;
+				self::back_to_language_form( 'add', 0, 'invalid_locale', [ 'dup' => rawurlencode( $data['locale'] ) ] );
 			}
 
 			$long = \PerfLocale\Database\Repository\LanguageWrites::too_long( $data );
 
 			if ( '' !== $long ) {
-				wp_safe_redirect(
-					add_query_arg(
-						[
-							'page'    => 'perflocale-languages',
-							'action'  => 'add',
-							'message' => 'too_long',
-							'field'   => $long,
-						],
-						admin_url( 'admin.php' )
-					)
-				);
-				exit;
+				self::back_to_language_form( 'add', 0, 'too_long', [ 'field' => $long ] );
+			}
+
+			if ( self::no_flag( $data['flag'] ) ) {
+				self::refuse_language_form( 'add', 0, 'invalid_flag', __( 'There is no flag for this code. Use the two letters of a country, for example "us".', 'perflocale' ) );
 			}
 
 			// Locale is UNIQUE: a friendly notice instead of the raw "Duplicate entry" SQL error (the slug was checked above).
 			if ( $data['locale'] !== '' && $repo->find_by_locale( $data['locale'] ) ) {
-				wp_safe_redirect(
-					add_query_arg(
-						[
-							'page'    => 'perflocale-languages',
-							'action'  => 'add',
-							'message' => 'duplicate_locale',
-							'dup'     => rawurlencode( $data['locale'] ),
-						],
-						admin_url( 'admin.php' )
-					)
-				);
-				exit;
+				self::back_to_language_form( 'add', 0, 'duplicate_locale', [ 'dup' => rawurlencode( $data['locale'] ) ] );
 			}
 
 			$dup = 1 === $data['is_active'] ? self::code_clash( $data['slug'], $data['locale'] ) : '';
 
 			if ( '' !== $dup ) {
-				wp_safe_redirect(
-					add_query_arg(
-						[
-							'page'    => 'perflocale-languages',
-							'action'  => 'add',
-							'message' => 'slug_used_by_content',
-							'dup'     => rawurlencode( $dup ),
-						],
-						admin_url( 'admin.php' )
-					)
-				);
-				exit;
+				self::back_to_language_form( 'add', 0, 'slug_used_by_content', [ 'dup' => rawurlencode( $dup ) ] );
 			}
 
 			// Ticked rename boxes, `perflocale_rename[old_slug] = new_slug`, unslashed and sanitize_key()'d; empty and no-op
@@ -1403,7 +1807,7 @@ final class AdminForms {
 			// phpcs:ignore WordPress.Security.NonceVerification.Missing -- nonce verified earlier in this branch.
 			if ( isset( $_POST['perflocale_rename'] ) && is_array( $_POST['perflocale_rename'] ) ) {
 				// wp_unslash() recurses, so one call covers every key and value; each pair is sanitize_key()'d below.
-				// phpcs:ignore WordPress.Security.ValidatedSanitizedInput.InputNotSanitized -- sanitized per-element via sanitize_key() in the foreach below.
+				// phpcs:ignore WordPress.Security.NonceVerification.Missing, WordPress.Security.ValidatedSanitizedInput.InputNotSanitized -- nonce verified above; sanitized per-element via sanitize_key() in the foreach below.
 				$rename_raw = wp_unslash( (array) $_POST['perflocale_rename'] );
 
 				foreach ( $rename_raw as $old => $new ) {
@@ -1423,6 +1827,14 @@ final class AdminForms {
 				}
 			}
 
+			// The new language and each rename need a slug of their own: refused before the first rename.
+			$wanted = [ $data['slug'], ...array_values( $rename_payload ) ];
+
+			foreach ( array_keys( array_diff( array_count_values( $wanted ), [ 1 ] ) ) as $twice ) {
+				/* translators: %s: a language slug. */
+				self::refuse_language_form( 'add', 0, 'slug_refused', sprintf( __( 'Two languages would get the slug %s, so nothing was saved. Each language needs its own slug.', 'perflocale' ), (string) $twice ) );
+			}
+
 			// A renamed active language takes its new prefix's root path, as an added one does: refused before any write.
 			foreach ( $rename_payload as $old_slug => $new_slug ) {
 				$candidate = $repo->find_by_slug( $old_slug );
@@ -1430,18 +1842,7 @@ final class AdminForms {
 				$dup       = $candidate && ! empty( $candidate->is_active ) ? self::code_clash( $new_slug, $locale, self::paths_of( $old_slug, $locale ) ) : '';
 
 				if ( '' !== $dup ) {
-					wp_safe_redirect(
-						add_query_arg(
-							[
-								'page'    => 'perflocale-languages',
-								'action'  => 'add',
-								'message' => 'slug_used_by_content',
-								'dup'     => rawurlencode( $dup ),
-							],
-							admin_url( 'admin.php' )
-						)
-					);
-					exit;
+					self::back_to_language_form( 'add', 0, 'slug_used_by_content', [ 'dup' => rawurlencode( $dup ) ] );
 				}
 			}
 
@@ -1456,20 +1857,11 @@ final class AdminForms {
 
 				if ( $repo->rename_slug( (int) $candidate->id, $new_slug ) ) {
 					++$renamed_count;
+					// Said with every outcome of the add, also when it then fails.
+					/* translators: 1: the old language slug, 2: the new language slug. */
+					UserNotice::queue( 'success', __( 'The slug %1$s was changed to %2$s.', 'perflocale' ), [ $old_slug, $new_slug ] );
 				} elseif ( '' !== \PerfLocale\Database\Repository\LanguageWrites::refused() ) {
-					wp_safe_redirect(
-						add_query_arg(
-							[
-								'page'    => 'perflocale-languages',
-								'action'  => 'add',
-								'message' => 'rename_refused',
-								'reason'  => \PerfLocale\Database\Repository\LanguageWrites::refused(),
-								'dup'     => rawurlencode( $new_slug ),
-							],
-							admin_url( 'admin.php' )
-						)
-					);
-					exit;
+					self::back_to_language_form( 'add', 0, 'rename_refused', [ 'reason' => \PerfLocale\Database\Repository\LanguageWrites::refused(), 'dup' => rawurlencode( $new_slug ) ] );
 				}
 			}
 
@@ -1493,16 +1885,36 @@ final class AdminForms {
 						[
 							'page'    => 'perflocale-languages',
 							'message' => $renamed_count > 0 ? 'added_renamed' : 'added',
-						] + self::saved_as_args(),
+						] + self::saved_as_args() + UserNotice::args(),
 						admin_url( 'admin.php' )
 					)
 				);
 				exit;
 			}
+
+			$named = sprintf( '%1$s (%2$s)', $data['name'], $data['slug'] );
+
+			// Not confirmed either way: the list shows what was stored.
+			if ( 'add_unknown' === \PerfLocale\Database\Repository\LanguageWrites::refused() ) {
+				UserNotice::queue( 'warning', \PerfLocale\Database\Repository\LanguageWrites::refusal( 'add_unknown', $named ) );
+				wp_safe_redirect(
+					add_query_arg(
+						[
+							'page'    => 'perflocale-languages',
+							'message' => 'add_unknown',
+						] + UserNotice::args(),
+						admin_url( 'admin.php' )
+					)
+				);
+				exit;
+			}
+
+			self::refuse_language_form( 'add', 0, 'add_failed', \PerfLocale\Database\Repository\LanguageWrites::refusal( 'add_failed', $named ) );
 		}
 
+		// phpcs:ignore WordPress.Security.NonceVerification.Missing -- nonce verified above.
 		if ( $action_type === 'edit' && isset( $_POST['language_id'] ) ) {
-			$lang_id = absint( $_POST['language_id'] );
+			$lang_id = absint( $_POST['language_id'] ); // phpcs:ignore WordPress.Security.NonceVerification.Missing -- nonce verified above.
 			$before  = $repo->find( $lang_id );
 
 			// A failed read never saves: the slug checks need the stored row, and a later read could succeed.
@@ -1516,61 +1928,58 @@ final class AdminForms {
 			$old          = is_string( $old ) ? $old : '';
 			$locale       = $before->locale ?? null;
 			$locale       = is_string( $locale ) ? $locale : '';
-			$data['slug'] = $this->form_slug( 'edit', $lang_id, $old, '' !== $data['locale'] ? $data['locale'] : $locale, $repo );
-			$code         = '' !== $data['slug'] ? $data['slug'] : $old;
+
+			// Active is written only when it was changed in this form: an older form never undoes another tab's change. The
+			// default language's form has no choice to send.
+			// phpcs:ignore WordPress.Security.NonceVerification.Missing -- nonce verified above.
+			if ( ! isset( $_POST['was_active'] ) || ( '1' === $_POST['was_active'] ) === ( 1 === $data['is_active'] ) ) {
+				unset( $data['is_active'] );
+			}
+
+			$active = $data['is_active'] ?? ( empty( $before->is_active ) ? 0 : 1 );
+
+			// The other fields alike; one changed here and somewhere else is refused.
+			$post = wp_unslash( $_POST ); // phpcs:ignore WordPress.Security.NonceVerification.Missing -- nonce verified above.
+
+			if ( LanguageFormKeep::conflicts( $post, $before ) ) {
+				self::refuse_language_form( 'edit', $lang_id, 'changed', __( 'This language was changed somewhere else at the same time, so nothing was saved. Check it and try again.', 'perflocale' ) );
+			}
+
+			$same           = LanguageFormKeep::untouched( $post );
+			$data['locale'] = isset( $same['locale'] ) ? $locale : $data['locale'];
+			$data['slug']   = isset( $same['slug'] ) ? $old : $this->form_slug( 'edit', $lang_id, $old, '' !== $data['locale'] ? $data['locale'] : $locale, $repo );
+			$code           = '' !== $data['slug'] ? $data['slug'] : $old;
+
+			if ( ( ! isset( $same['name'] ) && '' === $data['name'] ) || ( ! isset( $same['native_name'] ) && '' === $data['native_name'] ) ) {
+				self::refuse_language_form( 'edit', $lang_id, 'no_name', __( 'Enter the English name and the native name. Nothing was saved.', 'perflocale' ) );
+			}
+
+			// Off and the default at once: refused before anything is written, as set_default() would after it.
+			// phpcs:ignore WordPress.Security.NonceVerification.Missing -- nonce verified above.
+			if ( 0 === $active && ! empty( $_POST['is_default'] ) && empty( $before->is_default ) ) {
+				self::back_to_language_form( 'edit', $lang_id, 'default_change_failed' );
+			}
 
 			// A changed locale must have the locale shape; an unchanged legacy one keeps saving the other columns.
 			if ( $data['locale'] !== $locale && ! \PerfLocale\Database\Repository\LanguageWrites::locale_ok( $data['locale'] ) ) {
-				wp_safe_redirect(
-					add_query_arg(
-						[
-							'page'        => 'perflocale-languages',
-							'action'      => 'edit',
-							'language_id' => $lang_id,
-							'message'     => 'invalid_locale',
-							'dup'         => rawurlencode( $data['locale'] ),
-						],
-						admin_url( 'admin.php' )
-					)
-				);
-				exit;
+				self::back_to_language_form( 'edit', $lang_id, 'invalid_locale', [ 'dup' => rawurlencode( $data['locale'] ) ] );
 			}
 
-			$long = \PerfLocale\Database\Repository\LanguageWrites::too_long( $data );
+			$long = \PerfLocale\Database\Repository\LanguageWrites::too_long( array_diff_key( $data, $same ) );
 
 			if ( '' !== $long ) {
-				wp_safe_redirect(
-					add_query_arg(
-						[
-							'page'        => 'perflocale-languages',
-							'action'      => 'edit',
-							'language_id' => $lang_id,
-							'message'     => 'too_long',
-							'field'       => $long,
-						],
-						admin_url( 'admin.php' )
-					)
-				);
-				exit;
+				self::back_to_language_form( 'edit', $lang_id, 'too_long', [ 'field' => $long ] );
+			}
+
+			if ( ! isset( $same['flag'] ) && self::no_flag( $data['flag'] ) && $data['flag'] !== ( $before->flag ?? '' ) ) {
+				self::refuse_language_form( 'edit', $lang_id, 'invalid_flag', __( 'There is no flag for this code. Use the two letters of a country, for example "us".', 'perflocale' ) );
 			}
 
 			// An activation takes the language's root paths; a new code or locale its new ones.
-			$dup = 1 === $data['is_active'] ? self::code_clash( $code, '' !== $data['locale'] ? $data['locale'] : $locale, empty( $before->is_active ) ? [] : self::paths_of( $old, $locale ) ) : '';
+			$dup = 1 === $active ? self::code_clash( $code, '' !== $data['locale'] ? $data['locale'] : $locale, empty( $before->is_active ) ? [] : self::paths_of( $old, $locale ) ) : '';
 
 			if ( '' !== $dup ) {
-				wp_safe_redirect(
-					add_query_arg(
-						[
-							'page'        => 'perflocale-languages',
-							'action'      => 'edit',
-							'language_id' => $lang_id,
-							'message'     => 'slug_used_by_content',
-							'dup'         => rawurlencode( $dup ),
-						],
-						admin_url( 'admin.php' )
-					)
-				);
-				exit;
+				self::back_to_language_form( 'edit', $lang_id, 'slug_used_by_content', [ 'dup' => rawurlencode( $dup ) ] );
 			}
 
 			// The add branch's duplicate check, excluding this row: otherwise update() fails with a raw SQL error and the
@@ -1579,19 +1988,7 @@ final class AdminForms {
 				$slug_match = $repo->find_by_slug( $data['slug'] );
 
 				if ( $slug_match && (int) $slug_match->id !== $lang_id ) {
-					wp_safe_redirect(
-						add_query_arg(
-							[
-								'page'        => 'perflocale-languages',
-								'action'      => 'edit',
-								'language_id' => $lang_id,
-								'message'     => 'duplicate_slug',
-								'dup'         => rawurlencode( $data['slug'] ),
-							],
-							admin_url( 'admin.php' )
-						)
-					);
-					exit;
+					self::refuse_language_form( 'edit', $lang_id, 'duplicate_slug', \PerfLocale\Database\Repository\LanguageSlugInput::duplicate_text( $data['slug'], \PerfLocale\Admin\LanguageLabel::get( $slug_match ) ) );
 				}
 			}
 
@@ -1599,117 +1996,29 @@ final class AdminForms {
 				$locale_match = $repo->find_by_locale( $data['locale'] );
 
 				if ( $locale_match && (int) $locale_match->id !== $lang_id ) {
-					wp_safe_redirect(
-						add_query_arg(
-							[
-								'page'        => 'perflocale-languages',
-								'action'      => 'edit',
-								'language_id' => $lang_id,
-								'message'     => 'duplicate_locale',
-								'dup'         => rawurlencode( $data['locale'] ),
-							],
-							admin_url( 'admin.php' )
-						)
-					);
-					exit;
+					self::back_to_language_form( 'edit', $lang_id, 'duplicate_locale', [ 'dup' => rawurlencode( $data['locale'] ) ] );
 				}
 			}
 
-			$result = $repo->update( $lang_id, $data );
+			$result = $repo->update( $lang_id, array_diff_key( $data, $same ) );
 
 			if ( $result !== false ) {
-				// "Set as default" only after a confirmed save, so a failed rename cannot swap the default and front page.
-				if ( ! empty( $_POST['is_default'] ) ) {
-					$current_default = $repo->get_default();
+				// "Default language" ticked: saved first, then the same question the list's button asks.
+				// phpcs:ignore WordPress.Security.NonceVerification.Missing -- nonce verified above.
+				$ask = ! empty( $_POST['is_default'] ) && empty( $before->is_default ) ? [ 'action' => 'default', 'language_id' => $lang_id ] : [];
 
-					if ( ! $current_default || (int) $current_default->id !== $lang_id ) {
-						// set_default() refuses an inactive target, which one submit can create (Active unticked, default ticked): the
-						// promotion is reported as failed like the GET branch, and its side effects skipped; the row edit stays.
-						if ( ! $repo->set_default( $lang_id ) ) {
-							wp_safe_redirect(
-								add_query_arg(
-									[
-										'page'    => 'perflocale-languages',
-										'message' => 'default_change_failed',
-									],
-									admin_url( 'admin.php' )
-								)
-							);
-							exit;
-						}
-
-						$new_default = $repo->find( $lang_id );
-
-						if ( $new_default ) {
-							$this->swap_front_page_to_language( $new_default );
-						}
-
-						// Expires the language cookie of this browser on this host only: no response reaches other hosts' or visitors' cookies.
-						if ( ! headers_sent() ) {
-							setcookie(
-								'perflocale_lang',
-								'',
-								[
-									'expires'  => time() - 3600,
-									'path'     => COOKIEPATH,
-									'domain'   => COOKIE_DOMAIN,
-									'secure'   => is_ssl(),
-									'httponly' => true,
-									'samesite' => 'Lax',
-								]
-							);
-						}
-
-						// Flush rewrite rules for the new default prefix.
-						update_option( 'perflocale_flush_rules', 1, true );
-					}
-				}
-
-				wp_safe_redirect(
-					add_query_arg(
-						[
-							'page'    => 'perflocale-languages',
-							'message' => 'updated',
-						] + self::saved_as_args(),
-						admin_url( 'admin.php' )
-					)
-				);
+				wp_safe_redirect( self::list_url( 'perflocale-languages', $ask + [ 'message' => 'updated' ] + self::saved_as_args() ) );
 				exit;
 			}
 
 			// A slug change not done: refused before its row write, or not confirmed after it (refused() says which).
 			if ( '' !== \PerfLocale\Database\Repository\LanguageWrites::refused() ) {
-				wp_safe_redirect(
-					add_query_arg(
-						[
-							'page'        => 'perflocale-languages',
-							'action'      => 'edit',
-							'language_id' => $lang_id,
-							'message'     => 'rename_refused',
-							'reason'      => \PerfLocale\Database\Repository\LanguageWrites::refused(),
-							'dup'         => rawurlencode( $data['slug'] ),
-						],
-						admin_url( 'admin.php' )
-					)
-				);
-				exit;
+				self::back_to_language_form( 'edit', $lang_id, 'rename_refused', [ 'reason' => \PerfLocale\Database\Repository\LanguageWrites::refused(), 'dup' => rawurlencode( $data['slug'] ) ] );
 			}
 
 			// update() refuses a slug routing cannot express before writing anything (the other changes go with it): name it,
 			// as the duplicate checks do.
-			wp_safe_redirect(
-				add_query_arg(
-					[
-						'page'        => 'perflocale-languages',
-						'action'      => 'edit',
-						'language_id' => $lang_id,
-						'message'     => 'invalid_slug',
-						'dup'         => rawurlencode( $data['slug'] ),
-					],
-					admin_url( 'admin.php' )
-				)
-			);
-			exit;
+			self::refuse_language_form( 'edit', $lang_id, 'invalid_slug', \PerfLocale\Database\Repository\LanguageSlugInput::refusal( $data['locale'] ) );
 		}
 	}
 
@@ -1725,6 +2034,10 @@ final class AdminForms {
 
 		// The form's nonce action marks a page that sends the record of what it showed (it cannot be dropped like a field);
 		// the old action is a page rendered before the record existed, and its nonce expires within a day.
+		if ( ! current_user_can( 'perflocale_manage_translations' ) ) {
+			wp_die( esc_html__( 'Insufficient permissions.', 'perflocale' ), '', [ 'response' => 403 ] );
+		}
+
 		$nonce    = sanitize_key( $_POST['_wpnonce'] ?? '' );
 		$recorded = (bool) wp_verify_nonce( $nonce, \PerfLocale\Admin\Pages\StringsPage::SAVE_NONCE );
 
@@ -1732,20 +2045,18 @@ final class AdminForms {
 			wp_die( esc_html__( 'Security check failed.', 'perflocale' ), '', [ 'response' => 403 ] );
 		}
 
-		if ( ! current_user_can( 'perflocale_manage_translations' ) ) {
-			wp_die( esc_html__( 'Insufficient permissions.', 'perflocale' ), '', [ 'response' => 403 ] );
-		}
-
 		// wp_kses_post, not sanitize_textarea_field(): originals carry markup (`<a href="%s">`, entities), which that
 		// would strip with the placeholder inside, and %xx; kses keeps post-safe markup and drops <script> and on*.
-		$translations = isset( $_POST['perflocale_str_trans'] ) ? map_deep( wp_unslash( $_POST['perflocale_str_trans'] ), 'wp_kses_post' ) : []; // phpcs:ignore WordPress.Security.ValidatedSanitizedInput.InputNotSanitized
+		// Stored with "\n", as gettext: a browser posts CRLF.
+		$clean        = static fn( $text ): string => \PerfLocale\Admin\Pages\StringsPage::line_ends( wp_kses_post( Typed::str( $text ) ) );
+		$translations = isset( $_POST['perflocale_str_trans'] ) ? map_deep( wp_unslash( $_POST['perflocale_str_trans'] ), $clean ) : []; // phpcs:ignore WordPress.Security.ValidatedSanitizedInput.InputNotSanitized
 
 		if ( ! is_array( $translations ) ) {
 			return;
 		}
 
 		// Extra plural forms 2..N, [string_id][lang_id] = [form2, ...], with the same markup handling.
-		$extra_forms_post = isset( $_POST['perflocale_str_extra'] ) ? map_deep( wp_unslash( $_POST['perflocale_str_extra'] ), 'wp_kses_post' ) : []; // phpcs:ignore WordPress.Security.ValidatedSanitizedInput.InputNotSanitized
+		$extra_forms_post = isset( $_POST['perflocale_str_extra'] ) ? map_deep( wp_unslash( $_POST['perflocale_str_extra'] ), $clean ) : []; // phpcs:ignore WordPress.Security.ValidatedSanitizedInput.InputNotSanitized
 		$extra_forms_post = is_array( $extra_forms_post ) ? $extra_forms_post : [];
 
 		// What each cell showed at render (StringsPage::render_shown_field()); null on a page rendered before the field
@@ -1858,13 +2169,20 @@ final class AdminForms {
 		// Without unfiltered_html no raw `"` the original lacks (L-9224 stopgap; remove with MUST #10, L-9225).
 		if ( ! \PerfLocale\Strings\UntrustedTranslation::trusted() ) {
 			foreach ( $translations as $string_id => $lang_translations ) {
-				$quotes = static fn( $value ) => is_string( $value ) ? \PerfLocale\Strings\UntrustedTranslation::quotes( $value, $tuples[ absint( $string_id ) ][2] ?? '' ) : $value;
+				foreach ( [ &$translations, &$extra_forms_post ] as &$posted ) {
+					$texts = $posted[ $string_id ] ?? null;
 
-				$translations[ $string_id ] = map_deep( $lang_translations, $quotes );
+					if ( ! is_array( $texts ) ) {
+						continue;
+					}
 
-				if ( isset( $extra_forms_post[ $string_id ] ) ) {
-					$extra_forms_post[ $string_id ] = map_deep( $extra_forms_post[ $string_id ], $quotes );
+					foreach ( $texts as $lang_id => $value ) {
+						$texts[ $lang_id ] = map_deep( $value, static fn( $text ) => is_string( $text ) ? \PerfLocale\Strings\UntrustedTranslation::quotes( $text, $tuples[ absint( $string_id ) ][2] ?? '', absint( $lang_id ) ) : $text );
+					}
+
+					$posted[ $string_id ] = $texts;
 				}
+				unset( $posted );
 			}
 		}
 
@@ -2018,7 +2336,7 @@ final class AdminForms {
 				// Last, on the forms as stored (L-8970): one the theme's sprintf() would throw on fatals every page printing it.
 				require_once __DIR__ . '/../Strings/Placeholders.php';
 				$why = isset( $tuples[ $string_id ] )
-					? \PerfLocale\Strings\Placeholders::refusal_forms( $tuples[ $string_id ][2], array_merge( [ $value ], Typed::strs( json_decode( (string) $posted_extra_json, true ) ) ), $lang_id )
+					? \PerfLocale\Strings\Placeholders::row_refusal( $tuples[ $string_id ][0], $tuples[ $string_id ][1], $tuples[ $string_id ][2], array_merge( [ $value ], Typed::strs( json_decode( (string) $posted_extra_json, true ) ) ), $lang_id, $string_id )
 					: 'original';
 
 				if ( '' !== $why ) {
@@ -2122,7 +2440,7 @@ final class AdminForms {
 			$all_langs = $lang_repo->get_active();
 
 			foreach ( $all_langs as $lang ) {
-				$cache->delete( "all_str2_translations_{$lang->id}", 'perflocale_strings' );
+				$cache->delete( "all_str3_translations_{$lang->id}", 'perflocale_strings' );
 			}
 
 			require_once __DIR__ . '/../Cache/CacheDiagnostics.php';
@@ -2249,11 +2567,11 @@ final class AdminForms {
 	 */
 	private static function kses_emptied( string $value, string $raw_text, $row_extra, array $raw_forms ): bool {
 		if ( '' === $value ) {
-			return '' !== $raw_text; // Form 1 submitted empty clears the whole cell: its plural forms do not matter.
+			return '' !== \PerfLocale\Admin\Pages\StringsPage::line_ends( $raw_text ); // Form 1 submitted empty clears the whole cell: its plural forms do not matter.
 		}
 
 		foreach ( array_values( Typed::arr( $row_extra ) ) as $i => $form ) {
-			if ( '' === Typed::str( $form ) && '' !== ( $raw_forms[ $i ] ?? '' ) ) {
+			if ( '' === Typed::str( $form ) && '' !== \PerfLocale\Admin\Pages\StringsPage::line_ends( $raw_forms[ $i ] ?? '' ) ) {
 				return true;
 			}
 		}
@@ -2262,20 +2580,16 @@ final class AdminForms {
 	}
 
 	/**
-	 * The Strings save's redirect args plus the filters the form posted.
+	 * The Strings save's redirect args plus the filters the form posted, encoded for add_query_arg().
 	 *
 	 * @param array<string, int|string> $args Redirect args.
 	 * @return array<string, int|string>
 	 */
 	private static function strings_filters( array $args ): array {
 		// phpcs:disable WordPress.Security.NonceVerification.Missing -- The callers verified the nonce.
-		if ( ! empty( $_POST['domain_filter'] ) ) {
-			$args['domain_filter'] = sanitize_text_field( wp_unslash( $_POST['domain_filter'] ) );
-		}
-
-		if ( ! empty( $_POST['search'] ) ) {
-			$args['s'] = sanitize_text_field( wp_unslash( $_POST['search'] ) );
-		}
+		// The form posts the search text as `search`.
+		// phpcs:ignore WordPress.Security.ValidatedSanitizedInput.InputNotSanitized -- filter_args() sanitizes each filter.
+		$args += array_map( 'rawurlencode', \PerfLocale\Admin\Pages\StringsPage::filter_args( wp_unslash( [ 's' => $_POST['search'] ?? '' ] + $_POST ) ) );
 
 		if ( ! empty( $_POST['paged'] ) ) {
 			$args['paged'] = absint( $_POST['paged'] );
@@ -2374,12 +2688,12 @@ final class AdminForms {
 			return;
 		}
 
-		if ( ! wp_verify_nonce( sanitize_key( $_POST['_wpnonce'] ?? '' ), 'perflocale_translations_bulk' ) ) {
-			wp_die( esc_html__( 'Security check failed.', 'perflocale' ), '', [ 'response' => 403 ] );
-		}
-
 		if ( ! current_user_can( 'perflocale_manage_translations' ) ) {
 			wp_die( esc_html__( 'Insufficient permissions.', 'perflocale' ), '', [ 'response' => 403 ] );
+		}
+
+		if ( ! wp_verify_nonce( sanitize_key( $_POST['_wpnonce'] ?? '' ), 'perflocale_translations_bulk' ) ) {
+			wp_die( esc_html__( 'Security check failed.', 'perflocale' ), '', [ 'response' => 403 ] );
 		}
 
 		// Completeness before branching, for site_translate too: the form ends with `perflocale_form_end`, and PHP drops
@@ -2434,7 +2748,7 @@ final class AdminForms {
 
 		// Keep the filters so the redirect returns to the same view.
 		$preserve = [];
-		foreach ( [ 'post_type_filter', 'status_filter', 'source_filter', 's', 'perflocale_lang', 'paged', 'orderby', 'order' ] as $arg ) {
+		foreach ( [ 'post_type_filter', 'status_filter', 'source_filter', 'source_status', 's', 'perflocale_lang', 'paged', 'orderby', 'order' ] as $arg ) {
 			if ( isset( $_POST[ $arg ] ) && $_POST[ $arg ] !== '' ) {
 				$preserve[ $arg ] = sanitize_text_field( wp_unslash( (string) $_POST[ $arg ] ) );
 			}
@@ -2506,8 +2820,25 @@ final class AdminForms {
 				break;
 
 			case 'resync_keep':
-				// Not offered on the screen; a form left open from an older version can still post it.
-				$redirect( 'bulk_keep_one_by_one' );
+				// "Mark as up to date": KeepDecision keeps only holds with stored proof; ResyncKeepNotice reads the counts back.
+				if ( ! \PerfLocale\Util\ResyncSwitch::on() ) {
+					\PerfLocale\Util\ResyncOff::refuse();
+				}
+
+				// The confirm step's own nonce, bound to this action; a post without it (an older form) keeps nothing.
+				// phpcs:ignore WordPress.Security.ValidatedSanitizedInput.InputNotSanitized -- sanitize_key() is the sanitiser; Scalar::str() only types the value for it.
+				if ( ! wp_verify_nonce( sanitize_key( \PerfLocale\Util\Scalar::str( wp_unslash( $_POST['perflocale_keep_nonce'] ?? '' ) ) ), 'perflocale_resync_keep' ) ) {
+					$redirect( 'bulk_keep_unconfirmed' );
+				}
+
+				// The previous press's token (the redirect's keep_next, sent back by the confirm box) continues its walk.
+				// phpcs:ignore WordPress.Security.ValidatedSanitizedInput.InputNotSanitized -- token() keeps only its own alphabet.
+				$keep_next = \PerfLocale\Admin\ResyncKeepNotice::token( wp_unslash( $_POST['perflocale_keep_next'] ?? '' ) );
+
+				// Marked Outdated without a held update, counted before the keep (which decides holds only); said on the first press.
+				$no_hold = '' === $keep_next ? array_filter( \PerfLocale\Database\Repository\PendingChangeReads::flagged_without_hold( $ids, $target_lang_ids ) ?? [], [ \PerfLocale\Helper::class, 'user_can_edit_object' ] ) : [];
+
+				$redirect( 'bulk_resync_kept', [ 'keep_no_hold' => count( $no_hold ) ] + \PerfLocale\Admin\ResyncKeepNotice::args( \PerfLocale\Automation\KeepDecision::held_pages( $ids, $target_lang_ids, $keep_next ) ) );
 				// The redirect closure exits: no break.
 
 			case 'mt_translate':
@@ -2718,12 +3049,12 @@ final class AdminForms {
 		$action = sanitize_key( wp_unslash( $_POST['perflocale_strings_action'] ) );
 
 		if ( $action === 'po_export' ) {
-			if ( ! wp_verify_nonce( sanitize_key( $_POST['_wpnonce'] ?? '' ), 'perflocale_strings_po_export' ) ) {
-				wp_die( esc_html__( 'Security check failed.', 'perflocale' ), '', [ 'response' => 403 ] );
-			}
-
 			if ( ! current_user_can( 'perflocale_import_export' ) ) {
 				wp_die( esc_html__( 'Insufficient permissions.', 'perflocale' ), '', [ 'response' => 403 ] );
+			}
+
+			if ( ! wp_verify_nonce( sanitize_key( $_POST['_wpnonce'] ?? '' ), 'perflocale_strings_po_export' ) ) {
+				wp_die( esc_html__( 'Security check failed.', 'perflocale' ), '', [ 'response' => 403 ] );
 			}
 
 			$lang = sanitize_key( wp_unslash( $_POST['lang'] ?? '' ) );
@@ -2757,12 +3088,12 @@ final class AdminForms {
 		}
 
 		if ( $action === 'po_import' ) {
-			if ( ! wp_verify_nonce( sanitize_key( $_POST['_wpnonce'] ?? '' ), 'perflocale_strings_po_import' ) ) {
-				wp_die( esc_html__( 'Security check failed.', 'perflocale' ), '', [ 'response' => 403 ] );
-			}
-
 			if ( ! current_user_can( 'perflocale_import_export' ) ) {
 				wp_die( esc_html__( 'Insufficient permissions.', 'perflocale' ), '', [ 'response' => 403 ] );
+			}
+
+			if ( ! wp_verify_nonce( sanitize_key( $_POST['_wpnonce'] ?? '' ), 'perflocale_strings_po_import' ) ) {
+				wp_die( esc_html__( 'Security check failed.', 'perflocale' ), '', [ 'response' => 403 ] );
 			}
 
 			$lang = sanitize_key( wp_unslash( $_POST['lang'] ?? '' ) );
@@ -2800,7 +3131,7 @@ final class AdminForms {
 			$replace = ! empty( $_POST['replace_mode'] );
 			// tmp_name is a server path: is_uploaded_file() is the check, sanitize_text_field() could break it.
 			// phpcs:ignore WordPress.Security.ValidatedSanitizedInput.InputNotSanitized -- guarded by is_uploaded_file() below.
-			$tmp_path = wp_unslash( $_FILES['po_file']['tmp_name'] );
+			$tmp_path = \PerfLocale\Util\Scalar::str( wp_unslash( $_FILES['po_file']['tmp_name'] ) );
 
 			if ( ! is_uploaded_file( $tmp_path ) ) {
 				wp_safe_redirect( admin_url( 'admin.php?page=perflocale-strings&po_message=invalid_upload' ) );
@@ -2822,41 +3153,240 @@ final class AdminForms {
 				exit;
 			}
 
-			$result = self::import_po_upload( $tmp_path, $lang, $replace );
+			// Replace deletes rows, so it runs only from its confirm page; a file that can replace nothing is answered now.
+			if ( $replace ) {
+				$plan = self::import_po_upload( $tmp_path, $lang, true, true );
 
-			// The full breakdown in a per-user transient (deleted on first read), not URL params, as the string scanner does.
-			set_transient(
-				'perflocale_po_import_result_' . get_current_user_id(),
-				[
-					'imported'        => (int) $result['imported'],
-					'skipped'         => (int) $result['skipped'],
-					'errors'          => count( $result['errors'] ),
-					'inserted'        => (int) $result['inserted'],
-					'updated'         => (int) $result['updated'],
-					'unchanged'       => (int) $result['unchanged'],
-					'no_translation'  => (int) $result['no_translation'],
-					'fuzzy_skipped'   => (int) $result['fuzzy_skipped'],
-					'total_entries'   => (int) $result['total_entries'],
-					'sanitized'       => (int) $result['sanitized'],
-					'sanitized_empty' => (int) $result['sanitized_empty'],
-					// The first messages, so the notice says which entries failed or were partly imported.
-					'error_messages'  => array_slice( array_map( 'strval', $result['errors'] ), 0, 3 ),
-					'lang'            => $lang,
-				],
-				MINUTE_IN_SECONDS * 5
-			);
+				// Without a named domain nothing is deleted, so nothing is asked; the plan's "nothing" is what is confirmed.
+				if ( [] === ( $plan['domains'] ?? null ) ) {
+					$plan = self::import_po_upload( $tmp_path, $lang, true, false, self::po_goes( $plan ) );
+				}
 
-			wp_safe_redirect( admin_url( 'admin.php?page=perflocale-strings' ) );
+				self::po_replace_confirm( $tmp_path, $lang, $plan );
+			}
+
+			self::po_import_done( self::import_po_upload( $tmp_path, $lang, false ), $lang );
+		}
+
+		// The confirm page's Replace or Cancel: one use of the staged file.
+		if ( $action === 'po_import_replace' || $action === 'po_import_replace_cancel' ) {
+			$token = isset( $_POST['perflocale_po_pending'] ) && is_string( $_POST['perflocale_po_pending'] ) ? sanitize_key( wp_unslash( $_POST['perflocale_po_pending'] ) ) : '';
+
+			// A token that is not staged any more is answered after the claim, or by the confirm page: started or expired.
+			PostGate::require_post( $action, [ 'upload' => $token ], current_user_can( 'perflocale_import_export' ) );
+
+			$staged = self::po_replace_claim( $token );
+
+			if ( null === $staged ) {
+				wp_safe_redirect( admin_url( 'admin.php?page=perflocale-strings&po_message=replace_gone' ) );
+				exit;
+			}
+
+			if ( $action === 'po_import_replace_cancel' ) {
+				self::discard_staged( $staged['path'] );
+				wp_safe_redirect( admin_url( 'admin.php?page=perflocale-strings&po_message=replace_canceled' ) );
+				exit;
+			}
+
+			$result = self::import_po_upload( $staged['path'], $staged['lang'], true, false, self::po_goes( $staged ) );
+
+			// Other numbers or domains than the confirmed ones deleted nothing: the page asks again with the current ones.
+			self::po_replace_confirm( $staged['path'], $staged['lang'], $result, true );
+		}
+	}
+
+	/**
+	 * What a Replace deletes, from a PoSync result or a staged record; null when it holds none.
+	 *
+	 * @param array $from Result or record.
+	 * @phpstan-param array{unlisted?: int, links?: int, domains?: list<string>, language?: int, ...} $from
+	 * @return array{unlisted: int, links: int, domains: list<string>, language: int}|null
+	 */
+	private static function po_goes( array $from ): ?array {
+		return isset( $from['unlisted'], $from['links'], $from['domains'], $from['language'] ) ? [
+			'unlisted' => $from['unlisted'],
+			'links'    => $from['links'],
+			'domains'  => $from['domains'],
+			'language' => $from['language'],
+		] : null;
+	}
+
+	/**
+	 * End a Replace request: to the confirm page while the result counts what is still to be confirmed, else to its outcome.
+	 *
+	 * @param string $path    PHP's upload, or a claimed staged file.
+	 * @param string $lang    Language slug.
+	 * @param array  $result  import_po_upload() result.
+	 * @param bool   $discard Whether $path is a staged file to delete.
+	 * @return never
+	 * @phpstan-param array{imported: int, skipped: int, errors: array<int, string>, inserted: int, updated: int, unchanged: int, no_translation: int, fuzzy_skipped: int, total_entries: int, sanitized: int, sanitized_empty: int, unlisted?: int, links?: int, domains?: list<string>, language?: int, note?: string, kept_forms?: string} $result
+	 */
+	private static function po_replace_confirm( string $path, string $lang, array $result, bool $discard = false ): never {
+		$goes  = self::po_goes( $result );
+		$token = null !== $goes ? self::stage_po_replace( $path, $lang, $goes ) : '';
+
+		if ( $discard ) {
+			self::discard_staged( $path );
+		}
+
+		if ( null === $goes ) {
+			self::po_import_done( $result, $lang );
+		}
+
+		if ( '' === $token ) {
+			wp_safe_redirect( admin_url( 'admin.php?page=perflocale-strings&po_message=stage_fail' ) );
 			exit;
 		}
+
+		wp_safe_redirect( Pages\ConfirmPage::url( 'po_import_replace', [ 'upload' => $token ] ), 303 );
+		exit;
+	}
+
+	/**
+	 * Store a PO import's outcome for the Strings screen and go there.
+	 *
+	 * @param array  $result import_po_upload() result.
+	 * @param string $lang   Language slug.
+	 * @return never
+	 * @phpstan-param array{imported: int, skipped: int, errors: array<int, string>, inserted: int, updated: int, unchanged: int, no_translation: int, fuzzy_skipped: int, total_entries: int, sanitized: int, sanitized_empty: int, note?: string, kept_forms?: string} $result
+	 */
+	private static function po_import_done( array $result, string $lang ): never {
+		// The full breakdown in a per-user transient (deleted on first read), not URL params, as the string scanner does.
+		set_transient(
+			'perflocale_po_import_result_' . get_current_user_id(),
+			[
+				'imported'        => (int) $result['imported'],
+				'skipped'         => (int) $result['skipped'],
+				'errors'          => count( $result['errors'] ),
+				'inserted'        => (int) $result['inserted'],
+				'updated'         => (int) $result['updated'],
+				'unchanged'       => (int) $result['unchanged'],
+				'no_translation'  => (int) $result['no_translation'],
+				'fuzzy_skipped'   => (int) $result['fuzzy_skipped'],
+				'total_entries'   => (int) $result['total_entries'],
+				'sanitized'       => (int) $result['sanitized'],
+				'sanitized_empty' => (int) $result['sanitized_empty'],
+				// The first messages, so the notice says which entries failed or were partly imported.
+				'error_messages'  => array_slice( array_map( 'strval', $result['errors'] ), 0, 3 ),
+				'note'            => $result['note'] ?? '',
+				'kept_forms'      => $result['kept_forms'] ?? '',
+				'lang'            => $lang,
+			],
+			MINUTE_IN_SECONDS * 5
+		);
+
+		wp_safe_redirect( admin_url( 'admin.php?page=perflocale-strings' ) );
+		exit;
+	}
+
+	/**
+	 * Back to the Jobs screen with why nothing was done; a page of its own when the notice cannot be kept.
+	 *
+	 * @param string $message Plain text.
+	 * @return never
+	 */
+	private static function jobs_error( string $message ): never {
+		if ( ! UserNotice::queue( 'error', $message ) ) {
+			wp_die( esc_html( $message ), '', [ 'response' => 409, 'back_link' => true ] );
+		}
+
+		wp_safe_redirect( self::list_url( 'perflocale-jobs', UserNotice::args() ) );
+		exit;
+	}
+
+	/**
+	 * Admin-post `perflocale_job_retry` / `perflocale_job_delete`: the Jobs page's Retry and Delete, posted from their
+	 * confirm page; the REST handler does the work and its own checks.
+	 *
+	 * @param string $op retry or delete.
+	 * @return never
+	 */
+	public static function handle_job_action( string $op ): never {
+		// phpcs:ignore WordPress.Security.NonceVerification.Recommended -- The target of the nonce PostGate verifies next; nothing acts before.
+		$job_id = isset( $_GET['job'] ) && is_string( $_GET['job'] ) ? sanitize_key( wp_unslash( $_GET['job'] ) ) : '';
+		$job    = '' !== $job_id && current_user_can( 'perflocale_translate' ) ? \PerfLocale\Background\JobState::read( $job_id ) : null;
+
+		// A failed read is busy, not a refusal.
+		if ( false === $job ) {
+			self::jobs_error( __( 'The job could not be read or deleted right now. Try again in a moment.', 'perflocale' ) );
+		}
+
+		PostGate::require_post( 'job_' . $op, [ 'job' => $job_id ], self::may_handle_job( $job, 'retry' === $op ) );
+
+		$request = new \WP_REST_Request( 'retry' === $op ? 'POST' : 'DELETE', '/perflocale/v1/jobs/' . $job_id );
+		$request->set_url_params( [ 'id' => $job_id ] );
+		$jobs   = new \PerfLocale\Api\JobsController();
+		$result = 'retry' === $op ? $jobs->retry_job( $request ) : $jobs->delete_job( $request );
+
+		// The routes answer 429 and 503 as a response, not a WP_Error.
+		if ( $result instanceof \WP_REST_Response && $result->is_error() ) {
+			$result = $result->as_error();
+		}
+
+		if ( is_wp_error( $result ) ) {
+			self::jobs_error( $result->get_error_message() );
+		}
+
+		set_transient( 'perflocale_scan_queued_notice_' . get_current_user_id(), 'retry' === $op ? __( 'The job was queued again.', 'perflocale' ) : __( 'The job was deleted.', 'perflocale' ), 60 );
+		wp_safe_redirect( self::list_url( 'perflocale-jobs' ) );
+		exit;
+	}
+
+	/**
+	 * Sync Now (admin-post `perflocale_sync_rates`): the confirm page's POST syncs the rates, then back to the WooCommerce tab.
+	 *
+	 * @return never
+	 */
+	public static function handle_rate_sync(): never {
+		// Site-wide (shop prices): a GET goes to the confirm page.
+		PostGate::require_post( 'rates_sync', [], current_user_can( 'manage_options' ) );
+
+		$sync = new \PerfLocale\WooCommerce\ExchangeRateSync( \PerfLocale\Plugin::get_instance()->settings() );
+		$back = admin_url( 'admin.php?page=perflocale-settings&tab=integrations&subtab=woocommerce' );
+
+		if ( [] === $sync->sync_rates() ) {
+			// This run's own text, never an option read: a callback may have left this site.
+			$msg = $sync->run_error();
+
+			// Nothing failed and nothing is left to do: no "Needs attention:" before it.
+			if ( $sync->all_manual() ) {
+				wp_safe_redirect( ImportNotice::url( $back, 'success', __( 'No rates to sync. Every currency has a manual rate or is the shop\'s own currency.', 'perflocale' ) ) );
+				exit;
+			}
+
+			wp_safe_redirect( ImportNotice::url( $back, 'error', '' !== $msg ? $msg : __( 'No rates returned. Check your provider settings and API key.', 'perflocale' ) ) );
+			exit;
+		}
+
+		// The source's note names currencies it does not publish, which keep their stored rate.
+		$note = $sync->fetch_note();
+
+		wp_safe_redirect( ImportNotice::url( $back, 'success', __( 'Exchange rates updated successfully.', 'perflocale' ) . ( '' !== $note ? ' ' . $note : '' ) ) );
+		exit;
+	}
+
+	/**
+	 * Whether the user may retry (JobAccess::may_retry()) or delete (may_handle() and may_delete()) this job; a missing
+	 * job: no.
+	 *
+	 * @param array<string, mixed>|null $job   Job row.
+	 * @param bool                      $retry A retry.
+	 * @return bool
+	 */
+	private static function may_handle_job( ?array $job, bool $retry ): bool {
+		if ( null === $job ) {
+			return false;
+		}
+
+		return $retry ? \PerfLocale\Background\JobAccess::may_retry( $job ) : \PerfLocale\Background\JobAccess::may_handle( $job ) && \PerfLocale\Background\JobAccess::may_delete( $job );
 	}
 
 	/**
 	 * Stream a finished `data_export` job's file as a download (admin_init, `perflocale_export_download=<JOB_ID>`).
 	 *
-	 * Gates: the per-job nonce, `perflocale_import_export` (as DataExportJob requires; Jobs screen users may lack it),
-	 * `manage_options` or JobAccess::may_handle() for the job, a complete data_export job with a `path`, and its realpath
-	 * inside uploads/perflocale/exports/. Deleted after.
+	 * Gates: the per-job nonce, JobAccess::may_handle() on the row as read (for a backup: BackupAccess, owner or super
+	 * admin), JobAccess::may_download(), a complete data_export job with a `path`, and its realpath inside
+	 * uploads/perflocale/exports/. Deleted after.
 	 *
 	 * @return void
 	 */
@@ -2873,34 +3403,33 @@ final class AdminForms {
 			return;
 		}
 
-		if ( ! wp_verify_nonce( sanitize_key( wp_unslash( (string) ( $_GET['_wpnonce'] ?? '' ) ) ), 'perflocale_export_download_' . $job_id ) ) {
-			wp_die( esc_html__( 'Security check failed.', 'perflocale' ), '', [ 'response' => 403 ] );
-		}
-
-		// DataExportJob's own capability, so dispatch and download use the same one (also when delegated through
-		// perflocale/roles/cap_roles).
-		if ( ! current_user_can( 'perflocale_import_export' ) ) {
-			wp_die( esc_html__( 'Insufficient permissions.', 'perflocale' ), '', [ 'response' => 403 ] );
-		}
+		// The capabilities first (a GET reads nothing); after the nonce the row decides, on the one read it is served from.
+		PostGate::require_post( 'export_download', [ 'job' => $job_id ], BackupAccess::may_export() );
 
 		$job = \PerfLocale\Background\JobState::get( $job_id );
 
-		// Another user's export also needs manage_options (the export form's capability) or the job supervisor rights.
-		if ( is_array( $job ) && ! current_user_can( 'manage_options' ) && ! \PerfLocale\Background\JobAccess::may_handle( $job ) ) {
+		if ( ! is_array( $job ) ) {
+			self::jobs_error( __( 'Export not ready.', 'perflocale' ) );
+		}
+
+		if ( ! \PerfLocale\Background\JobAccess::may_handle( $job ) ) {
+			wp_die( esc_html__( 'You do not have permission to do this.', 'perflocale' ), '', [ 'response' => 403 ] );
+		}
+
+		if ( ! \PerfLocale\Background\JobAccess::may_download( $job ) ) {
 			wp_die( esc_html__( 'Insufficient permissions.', 'perflocale' ), '', [ 'response' => 403 ] );
 		}
 
-		if ( ! is_array( $job )
-			|| ( $job['type'] ?? '' ) !== 'data_export'
+		if ( ( $job['type'] ?? '' ) !== 'data_export'
 			|| ( $job['status'] ?? '' ) !== 'complete' ) {
-			wp_die( esc_html__( 'Export not ready.', 'perflocale' ), '', [ 'response' => 404 ] );
+			self::jobs_error( __( 'Export not ready.', 'perflocale' ) );
 		}
 
 		$result    = is_array( $job['result'] ?? null ) ? $job['result'] : [];
 		$file_path = isset( $result['path'] ) ? (string) $result['path'] : '';
 
 		if ( $file_path === '' || ! file_exists( $file_path ) ) {
-			wp_die( esc_html__( 'Export file is no longer available.', 'perflocale' ), '', [ 'response' => 410 ] );
+			self::jobs_error( __( 'Export file is no longer available.', 'perflocale' ) );
 		}
 
 		// The file must be inside uploads/perflocale/exports/.
@@ -2910,21 +3439,17 @@ final class AdminForms {
 
 		if ( $real_dir === false || $real_path === false
 			|| ! str_starts_with( $real_path, rtrim( $real_dir, '/' ) . DIRECTORY_SEPARATOR ) ) {
-			wp_die( esc_html__( 'Export file is no longer available.', 'perflocale' ), '', [ 'response' => 410 ] );
+			self::jobs_error( __( 'Export file is no longer available.', 'perflocale' ) );
 		}
 
 		// The file is owner-only: a job run by another system account (a system cron) wrote it for that account alone.
 		if ( ! is_readable( $real_path ) ) {
-			wp_die(
-				esc_html(
-					sprintf(
-						/* translators: %s: export file name */
-						__( 'Export file %s cannot be read by this website. Most likely another server account, the one that runs background jobs, wrote it and only that account can read it. Run background jobs as the web server\'s account, then export again.', 'perflocale' ),
-						basename( $real_path )
-					)
-				),
-				'',
-				[ 'response' => 403 ]
+			self::jobs_error(
+				sprintf(
+					/* translators: %s: export file name */
+					__( 'Export file %s cannot be read by this website. Most likely another server account, the one that runs background jobs, wrote it and only that account can read it. Run background jobs as the web server\'s account, then export again.', 'perflocale' ),
+					basename( $real_path )
+				)
 			);
 		}
 
@@ -2953,7 +3478,7 @@ final class AdminForms {
 			if ( is_resource( $stream ) ) {
 				fclose( $stream ); // phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fclose -- Local stream.
 			}
-			wp_die( esc_html__( 'Export file is no longer available.', 'perflocale' ), '', [ 'response' => 410 ] );
+			self::jobs_error( __( 'Export file is no longer available.', 'perflocale' ) );
 		}
 
 		nocache_headers();
@@ -2995,12 +3520,12 @@ final class AdminForms {
 			return;
 		}
 
-		if ( ! wp_verify_nonce( sanitize_key( $_POST['_wpnonce'] ?? '' ), 'perflocale_scan_strings' ) ) {
-			wp_die( esc_html__( 'Security check failed.', 'perflocale' ), '', [ 'response' => 403 ] );
-		}
-
 		if ( ! current_user_can( 'manage_options' ) ) {
 			wp_die( esc_html__( 'Insufficient permissions.', 'perflocale' ), '', [ 'response' => 403 ] );
+		}
+
+		if ( ! wp_verify_nonce( sanitize_key( $_POST['_wpnonce'] ?? '' ), 'perflocale_scan_strings' ) ) {
+			wp_die( esc_html__( 'Security check failed.', 'perflocale' ), '', [ 'response' => 403 ] );
 		}
 
 		// mode='all' always runs as a background job (StringScanJob::should_run_async()).
@@ -3051,23 +3576,18 @@ final class AdminForms {
 	 * @return void
 	 */
 	public function handle_create_translation(): void {
-		$source_id   = absint( $_GET['source_id'] ?? 0 );
-		$target_lang = sanitize_key( $_GET['target_lang'] ?? '' );
+		$source_id   = absint( $_GET['source_id'] ?? 0 ); // phpcs:ignore WordPress.Security.NonceVerification.Recommended -- The target of the nonce PostGate verifies below; nothing acts before.
+		$target_lang = sanitize_key( $_GET['target_lang'] ?? '' ); // phpcs:ignore WordPress.Security.NonceVerification.Recommended -- The target of the nonce PostGate verifies below; nothing acts before.
 
 		if ( $source_id === 0 || $target_lang === '' ) {
 			wp_die( esc_html__( 'Invalid request.', 'perflocale' ), '', [ 'response' => 400 ] );
 		}
 
-		// Nonce.
-		if ( ! wp_verify_nonce( sanitize_key( $_GET['_wpnonce'] ?? '' ), 'perflocale_create_' . $source_id ) ) {
-			wp_die( esc_html__( 'Security check failed.', 'perflocale' ), '', [ 'response' => 403 ] );
-		}
+		// As the REST create route: the capability, then edit rights through the Helper (a `map_meta_cap => false` host
+		// type answers a bare edit_post false); then only the confirm page's POST, its nonce bound to source and language.
+		$can = current_user_can( 'perflocale_translate' ) && \PerfLocale\Helper::user_can_edit_object( $source_id );
 
-		// As the REST create route: the capability first, then edit rights through the Helper (a `map_meta_cap => false`
-		// host type answers a bare edit_post false); a host may widen edit rights, never translation rights.
-		if ( ! current_user_can( 'perflocale_translate' ) || ! \PerfLocale\Helper::user_can_edit_object( $source_id ) ) {
-			wp_die( esc_html__( 'You do not have permission to do this.', 'perflocale' ), '', [ 'response' => 403 ] );
-		}
+		PostGate::require_post( 'create_translation', [ 'source_id' => $source_id, 'target_lang' => $target_lang ], $can );
 
 		$plugin   = \PerfLocale\Plugin::get_instance();
 		$cache    = $plugin->get( 'cache' );
@@ -3184,22 +3704,19 @@ final class AdminForms {
 	 * @return void
 	 */
 	public function handle_create_term_translation(): void {
-		$source_id   = absint( $_GET['source_id'] ?? 0 );
-		$taxonomy    = sanitize_key( $_GET['taxonomy'] ?? '' );
-		$target_lang = sanitize_key( $_GET['target_lang'] ?? '' );
+		$source_id   = absint( $_GET['source_id'] ?? 0 ); // phpcs:ignore WordPress.Security.NonceVerification.Recommended -- The target of the nonce PostGate verifies below; nothing acts before.
+		$taxonomy    = sanitize_key( $_GET['taxonomy'] ?? '' ); // phpcs:ignore WordPress.Security.NonceVerification.Recommended -- The target of the nonce PostGate verifies below; nothing acts before.
+		$target_lang = sanitize_key( $_GET['target_lang'] ?? '' ); // phpcs:ignore WordPress.Security.NonceVerification.Recommended -- The target of the nonce PostGate verifies below; nothing acts before.
 
 		if ( $source_id === 0 || $taxonomy === '' || $target_lang === '' ) {
 			wp_die( esc_html__( 'Invalid request.', 'perflocale' ), '', [ 'response' => 400 ] );
 		}
 
-		if ( ! wp_verify_nonce( sanitize_key( $_GET['_wpnonce'] ?? '' ), 'perflocale_create_term_' . $source_id ) ) {
-			wp_die( esc_html__( 'Security check failed.', 'perflocale' ), '', [ 'response' => 403 ] );
-		}
+		// perflocale_translate, as for posts (edit rights on the term are not translation rights); then only the confirm
+		// page's POST, its nonce bound to source, taxonomy and language (a language slug has no underscore).
+		$can = current_user_can( 'perflocale_translate' ) && current_user_can( 'edit_term', $source_id );
 
-		// perflocale_translate, as for posts: edit rights on the term are not translation rights.
-		if ( ! current_user_can( 'perflocale_translate' ) || ! current_user_can( 'edit_term', $source_id ) ) {
-			wp_die( esc_html__( 'You do not have permission to do this.', 'perflocale' ), '', [ 'response' => 403 ] );
-		}
+		PostGate::require_post( 'create_term_translation', [ 'source_id' => $source_id, 'taxonomy' => $taxonomy, 'target_lang' => $target_lang ], $can );
 
 		$plugin  = \PerfLocale\Plugin::get_instance();
 		$cache   = $plugin->get( 'cache' );
@@ -3241,7 +3758,7 @@ final class AdminForms {
 	 * @return void
 	 */
 	public function handle_reset_breaker_action(): void {
-		$key = isset( $_GET['key'] ) ? sanitize_text_field( wp_unslash( $_GET['key'] ) ) : '';
+		$key = isset( $_GET['key'] ) ? sanitize_text_field( wp_unslash( $_GET['key'] ) ) : ''; // phpcs:ignore WordPress.Security.NonceVerification.Recommended -- The target of the nonce PostGate verifies below; nothing acts before.
 		// Breaker::sanitize_key()'s rule, so nonce and reset target the same key.
 		$key = strtolower( $key );
 		$key = (string) preg_replace( '/[^a-z0-9_-]+/', '_', $key );
@@ -3250,13 +3767,7 @@ final class AdminForms {
 			wp_die( esc_html__( 'Invalid breaker key.', 'perflocale' ), '', [ 'response' => 400 ] );
 		}
 
-		if ( ! current_user_can( 'manage_options' ) ) {
-			wp_die( esc_html__( 'You do not have permission to reset circuit breakers.', 'perflocale' ), '', [ 'response' => 403 ] );
-		}
-
-		if ( ! wp_verify_nonce( sanitize_key( $_GET['_wpnonce'] ?? '' ), 'perflocale_reset_breaker_' . $key ) ) {
-			wp_die( esc_html__( 'Security check failed.', 'perflocale' ), '', [ 'response' => 403 ] );
-		}
+		PostGate::require_post( 'reset_breaker', [ 'key' => $key ], current_user_can( 'manage_options' ) );
 
 		\PerfLocale\Concurrency\Breaker::reset( $key );
 
@@ -3292,12 +3803,12 @@ final class AdminForms {
 			wp_die( esc_html__( 'Invalid addon.', 'perflocale' ), '', [ 'response' => 400 ] );
 		}
 
-		if ( ! wp_verify_nonce( sanitize_key( $_POST['_wpnonce'] ?? '' ), 'perflocale_save_addon_settings_' . $addon_id ) ) {
-			wp_die( esc_html__( 'Security check failed.', 'perflocale' ), '', [ 'response' => 403 ] );
-		}
-
 		if ( ! current_user_can( 'perflocale_manage_addons' ) ) {
 			wp_die( esc_html__( 'You do not have permission to update addon settings.', 'perflocale' ), '', [ 'response' => 403 ] );
+		}
+
+		if ( ! wp_verify_nonce( sanitize_key( $_POST['_wpnonce'] ?? '' ), 'perflocale_save_addon_settings_' . $addon_id ) ) {
+			wp_die( esc_html__( 'Security check failed.', 'perflocale' ), '', [ 'response' => 403 ] );
 		}
 
 		$plugin = \PerfLocale\Plugin::get_instance();
@@ -3400,12 +3911,12 @@ final class AdminForms {
 			wp_die( esc_html__( 'Invalid addon.', 'perflocale' ), '', [ 'response' => 400 ] );
 		}
 
-		if ( ! wp_verify_nonce( sanitize_key( $_POST['_wpnonce'] ?? '' ), 'perflocale_toggle_addon_' . $addon_id ) ) {
-			wp_die( esc_html__( 'Security check failed.', 'perflocale' ), '', [ 'response' => 403 ] );
-		}
-
 		if ( ! current_user_can( 'perflocale_manage_addons' ) ) {
 			wp_die( esc_html__( 'You do not have permission to toggle addons.', 'perflocale' ), '', [ 'response' => 403 ] );
+		}
+
+		if ( ! wp_verify_nonce( sanitize_key( $_POST['_wpnonce'] ?? '' ), 'perflocale_toggle_addon_' . $addon_id ) ) {
+			wp_die( esc_html__( 'Security check failed.', 'perflocale' ), '', [ 'response' => 403 ] );
 		}
 
 		// Nonce and capability passed: read the rest.
@@ -3464,7 +3975,8 @@ final class AdminForms {
 			// Only a published translation may become the front page: Generate Missing Translations creates drafts, and a draft
 			// front page breaks the site. Otherwise the option stays on the old page.
 			if ( $translated && $translated !== $front_page_id && get_post_status( $translated ) === 'publish' ) {
-				update_option( 'page_on_front', $translated );
+				// A string, as the Reading screen saves it: an object cache keeps the type, and WooCommerce compares strictly.
+				update_option( 'page_on_front', (string) $translated );
 			}
 		}
 
@@ -3476,7 +3988,7 @@ final class AdminForms {
 
 			// Same rule: a draft posts page is no posts page.
 			if ( $translated && $translated !== $blog_page_id && get_post_status( $translated ) === 'publish' ) {
-				update_option( 'page_for_posts', $translated );
+				update_option( 'page_for_posts', (string) $translated );
 			}
 		}
 	}
@@ -3501,12 +4013,12 @@ final class AdminForms {
 		// phpcs:ignore WordPress.Security.NonceVerification.Missing -- Verified next, before any work.
 		$action = is_string( $_POST['perflocale_dashboard_action'] ) ? sanitize_key( wp_unslash( $_POST['perflocale_dashboard_action'] ) ) : '';
 
-		// Nonce first (check_admin_referer() dies on failure), then capability.
-		check_admin_referer( 'perflocale_dashboard_action' );
-
 		if ( ! current_user_can( 'manage_options' ) ) {
 			wp_die( esc_html__( 'Insufficient permissions.', 'perflocale' ), '', [ 'response' => 403 ] );
 		}
+
+		// The nonce names the button's own action (DR-6: a form POST, no confirm page).
+		PostGate::require_body_nonce( 'dashboard_' . $action );
 
 		$redirect = admin_url( 'admin.php?page=perflocale' );
 
@@ -3515,11 +4027,9 @@ final class AdminForms {
 			$cache  = $plugin->get( 'cache' );
 
 			// PerfLocale's caches only: other plugins' and WordPress's data and flush_all()'s kept state records stay.
-			if ( $cache instanceof \PerfLocale\Cache\CacheManager ) {
-				$cache->flush_all();
-			}
+			$cleared = ! $cache instanceof \PerfLocale\Cache\CacheManager || $cache->flush_all();
 
-			$redirect = add_query_arg( 'perflocale_notice', 'cache_cleared', $redirect );
+			$redirect = add_query_arg( 'perflocale_notice', $cleared ? 'cache_cleared' : 'cache_not_cleared', $redirect );
 		} elseif ( $action === 'flush_permalinks' ) {
 			// The deferred flush (one claimer, on the next request's init), asked at most every 10 seconds: repeated clicks
 			// make one flush.
@@ -3541,12 +4051,10 @@ final class AdminForms {
 	 * @return void
 	 */
 	public static function handle_review( string $kind ): void {
-		$id = \PerfLocale\Util\Scalar::int( $_POST['change'] ?? 0 ); // phpcs:ignore WordPress.Security.NonceVerification.Missing, WordPress.Security.ValidatedSanitizedInput -- A non-negative integer through Scalar::int(), never output or stored as text; it scopes the nonce action verified next, and nothing is acted upon before.
-		check_admin_referer( 'perflocale_review_' . $kind . '_' . $id );
+		$id   = \PerfLocale\Util\Scalar::int( $_POST['change'] ?? 0 ); // phpcs:ignore WordPress.Security.NonceVerification.Missing, WordPress.Security.ValidatedSanitizedInput -- A non-negative integer through Scalar::int(), never output or stored as text; it scopes the nonce action verified next, and nothing is acted upon before.
+		$base = current_user_can( 'perflocale_translate' ) || current_user_can( 'perflocale_manage_translations' );
+		$row  = $base && $id > 0 ? ( new \PerfLocale\Database\Repository\PendingChangeRepository() )->find( $id ) : null;
 
-		$row = ( new \PerfLocale\Database\Repository\PendingChangeRepository() )->find( $id );
-
-		// A change the user may not see answers as a missing one; one they see but may not decide gets decide()'s outcome.
 		$action = [
 			'apply'  => 'approve',
 			'reject' => 'reject',
@@ -3554,16 +4062,26 @@ final class AdminForms {
 			'keep'   => 'keep',
 		][ $kind ] ?? '';
 
-		if ( null === $row || ! current_user_can( 'string' === $row['object_type'] ? 'perflocale_manage_translations' : 'perflocale_translate' )
-			|| ! ( \PerfLocale\Automation\ChangeService::may_act_on( $row, $action ) || ( 'undo' === $action && \PerfLocale\Automation\ChangeService::may_see( $row ) ) ) ) {
+		// The row's own right before the nonce; a change the user may not see answers after it as a missing one.
+		$may = null !== $row && current_user_can( 'string' === $row['object_type'] ? 'perflocale_manage_translations' : 'perflocale_translate' )
+			&& ( \PerfLocale\Automation\ChangeService::may_act_on( $row, $action ) || ( 'undo' === $action && \PerfLocale\Automation\ChangeService::may_see( $row ) ) );
+		$can = $base && ( $may || null === $row || ! \PerfLocale\Automation\ChangeService::may_see( $row ) );
+
+		if ( ! $can ) {
+			wp_die( esc_html__( 'You do not have permission to do this.', 'perflocale' ), '', [ 'response' => 403 ] );
+		}
+
+		PostGate::require_body_nonce( 'review_' . $kind, $id );
+
+		if ( ! $may ) {
 			wp_die( esc_html__( 'The change no longer exists.', 'perflocale' ), '', [ 'response' => 404 ] );
 		}
 
 		if ( 'keep' === $kind ) {
 			$outcome = \PerfLocale\Automation\ChangeService::keep( $id, true );
 		} elseif ( 'apply' === $kind ) {
-			$kses_ok = '1' === \PerfLocale\Util\Scalar::str( wp_unslash( $_POST['kses_ok'] ?? '' ) ); // phpcs:ignore WordPress.Security.ValidatedSanitizedInput.InputNotSanitized -- Compared as string === '1' only; never output, stored or used in SQL.
-			$edit    = '1' === \PerfLocale\Util\Scalar::str( wp_unslash( $_POST['edit'] ?? '' ) ); // phpcs:ignore WordPress.Security.ValidatedSanitizedInput.InputNotSanitized -- Compared as string === '1' only; never output, stored or used in SQL.
+			$kses_ok = '1' === \PerfLocale\Util\Scalar::str( wp_unslash( $_POST['kses_ok'] ?? '' ) ); // phpcs:ignore WordPress.Security.NonceVerification.Missing, WordPress.Security.ValidatedSanitizedInput.InputNotSanitized -- PostGate verified the nonce above. Compared as string === '1' only; never output, stored or used in SQL.
+			$edit    = '1' === \PerfLocale\Util\Scalar::str( wp_unslash( $_POST['edit'] ?? '' ) ); // phpcs:ignore WordPress.Security.NonceVerification.Missing, WordPress.Security.ValidatedSanitizedInput.InputNotSanitized -- PostGate verified the nonce above. Compared as string === '1' only; never output, stored or used in SQL.
 			$outcome = \PerfLocale\Automation\ChangeService::approve( $id, null, $kses_ok );
 			$link    = $outcome['ok'] && $edit && 'post' === $row['object_type'] ? ObjectLinks::edit_url( $row['object_id'] ) : '';
 

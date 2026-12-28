@@ -37,6 +37,56 @@ final class JobRunnerFactory {
 	private static array $memoized = [];
 
 	/**
+	 * The only values a worker takes from its event, as ints; the args come from the job row.
+	 */
+	private const ENGINE_KEYS = [ '__perflocale_blog_id', '__perflocale_type_busy_count', '__perflocale_lock_busy_count' ];
+
+	/** Longest args (JSON) an event holds: Action Scheduler refuses more than 8,000 characters with the job id. */
+	private const EVENT_ARGS_MAX = 7900;
+
+	/** Backup jobs: no event names a file or what is in it. */
+	private const BACKUP_HOOKS = [ 'perflocale_job_run_data_import', 'perflocale_job_run_data_export' ];
+
+	/**
+	 * What a runner stores next to the job id. This version reads only the engine keys; 1.0.8.2 (after a rollback) runs the
+	 * job with the array it gets, so an event holds the full args, or a JSON string of the engine keys, which it refuses.
+	 *
+	 * @param array<mixed> $args Worker args.
+	 * @param string       $hook Worker hook.
+	 * @return array<mixed>|string
+	 */
+	public static function queued_args( array $args, string $hook ): array|string {
+		$keys = self::engine_keys( $args );
+		$json = [] === array_diff_key( $args, $keys ) || in_array( $hook, self::BACKUP_HOOKS, true ) ? false : wp_json_encode( $args );
+
+		if ( is_string( $json ) && strlen( $json ) <= self::EVENT_ARGS_MAX ) {
+			return $args;
+		}
+
+		return [] === $keys ? '{}' : (string) wp_json_encode( $keys );
+	}
+
+	/**
+	 * The engine keys (blog sentinel, busy counters) of an event (queued_args(), an older version or a custom runner).
+	 *
+	 * @param array<mixed>|string $args Second argument of the event.
+	 * @return array<string, int>
+	 */
+	public static function engine_keys( array|string $args ): array {
+		$args = is_string( $args ) ? json_decode( $args, true ) : $args;
+		$args = is_array( $args ) ? $args : [];
+		$keys = [];
+
+		foreach ( self::ENGINE_KEYS as $key ) {
+			if ( is_numeric( $args[ $key ] ?? null ) ) {
+				$keys[ $key ] = (int) $args[ $key ];
+			}
+		}
+
+		return $keys;
+	}
+
+	/**
 	 * Forget every blog's memoized runner; called when the engine setting changes mid-request.
 	 *
 	 * @return void

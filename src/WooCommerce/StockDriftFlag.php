@@ -14,11 +14,14 @@ if ( ! defined( 'ABSPATH' ) ) {
 }
 
 /**
- * One non-autoloaded option per blog: count, last time, up to IDS copies whose stock change was not mirrored and up to
- * IDS whose stock status or shop data was not refreshed. Written only when StockRelativeWrite gave up, with plain SQL
- * compare-and-set on every try (concurrent writers keep each other's ids). Loaded on first use.
+ * One non-autoloaded option per blog: count, last time, up to IDS copies each whose stock change was not mirrored, whose
+ * stock status or shop data was not refreshed, and whose tax fields a save could not copy, and up to IDS products whose
+ * own change missed a copy (another save held a lock), with a hash per field. Written only when a copy write gave up,
+ * with plain SQL compare-and-set on every try (concurrent writers keep each other's ids). Loaded on first use.
  *
  * @internal Internal to PerfLocale; not a public API.
+ *
+ * @phpstan-type DriftFlag array{count: int, last: int, ids: list<int>, refresh: list<int>, tax: list<int>, missed: array<int, array<string, string>>}
  */
 final class StockDriftFlag {
 
@@ -40,14 +43,14 @@ final class StockDriftFlag {
 	/**
 	 * Notes that lost every try, per blog, for flush().
 	 *
-	 * @var array<int, list<callable(array{count: int, last: int, ids: list<int>, refresh: list<int>}): (array<string, mixed>|null)>>
+	 * @var array<int, list<callable(DriftFlag): (array<string, mixed>|null)>>
 	 */
 	private static array $deferred = [];
 
 	/**
 	 * Changes of note_on() that lost every try, per blog, for flush() on that blog's table.
 	 *
-	 * @var array<int, list<callable(array{count: int, last: int, ids: list<int>, refresh: list<int>}): (array<string, mixed>|null)>>
+	 * @var array<int, list<callable(DriftFlag): (array<string, mixed>|null)>>
 	 */
 	private static array $direct = [];
 
@@ -59,15 +62,17 @@ final class StockDriftFlag {
 	private static array $noted = [];
 
 	/**
-	 * Record copies whose stock change was not mirrored, or whose status / lookup row was not refreshed.
+	 * Record copies whose stock change was not mirrored, whose status / lookup row was not refreshed, or whose tax fields
+	 * a save could not copy.
 	 *
 	 * @param list<int> $ids     Copies whose stock may differ.
 	 * @param list<int> $refresh Copies whose status or lookup row may be stale.
+	 * @param list<int> $tax     Copies whose tax status, tax class or sold individually may differ.
 	 * @return void
 	 */
-	public static function note( array $ids, array $refresh = [] ): void {
+	public static function note( array $ids, array $refresh = [], array $tax = [] ): void {
 		$blog = get_current_blog_id();
-		$keys = array_merge( array_map( static fn( int $id ): string => 's' . $id, $ids ), array_map( static fn( int $id ): string => 'r' . $id, $refresh ) );
+		$keys = array_merge( array_map( static fn( int $id ): string => 's' . $id, $ids ), array_map( static fn( int $id ): string => 'r' . $id, $refresh ), array_map( static fn( int $id ): string => 't' . $id, $tax ) );
 
 		if ( [] === array_diff_key( array_flip( $keys ), self::$noted[ $blog ] ?? [] ) ) {
 			return;
@@ -75,7 +80,7 @@ final class StockDriftFlag {
 
 		self::$noted[ $blog ] = ( self::$noted[ $blog ] ?? [] ) + array_fill_keys( $keys, true );
 
-		self::write( static fn( array $flag ): ?array => self::adding( $flag, $ids, $refresh ), $keys );
+		self::write( static fn( array $flag ): ?array => self::adding( $flag, $ids, $refresh, $tax ), $keys );
 	}
 
 	/**
@@ -93,25 +98,28 @@ final class StockDriftFlag {
 	/**
 	 * The flag with $ids and $refresh added; null when it already says so (written lately).
 	 *
-	 * @param array{count: int, last: int, ids: list<int>, refresh: list<int>} $flag    The stored flag.
-	 * @param list<int>                                                        $ids     Copies whose stock may differ.
-	 * @param list<int>                                                        $refresh Copies whose status or lookup row may be stale.
+	 * @param DriftFlag $flag    The stored flag.
+	 * @param list<int> $ids     Copies whose stock may differ.
+	 * @param list<int> $refresh Copies whose status or lookup row may be stale.
+	 * @param list<int> $tax     Copies whose tax fields may differ.
 	 * @return array<string, mixed>|null
 	 */
-	private static function adding( array $flag, array $ids, array $refresh ): ?array {
+	private static function adding( array $flag, array $ids, array $refresh, array $tax = [] ): ?array {
 		$new = [
 			'ids'     => self::merge( $ids, $flag['ids'] ),
 			'refresh' => self::merge( $refresh, $flag['refresh'] ),
+			'tax'     => self::merge( $tax, $flag['tax'] ),
 		];
 
-		if ( $flag['count'] > 0 && [] === array_diff( $ids, $flag['ids'] ) && [] === array_diff( $refresh, $flag['refresh'] ) && time() - $flag['last'] < self::NOTE_EVERY ) {
+		// A tax note always writes: clear_tax() compares the count and time it read.
+		if ( $flag['count'] > 0 && [] === $tax && [] === array_diff( $ids, $flag['ids'] ) && [] === array_diff( $refresh, $flag['refresh'] ) && [] === array_diff( $tax, $flag['tax'] ) && time() - $flag['last'] < self::NOTE_EVERY ) {
 			return null;
 		}
 
 		return [
-			'count' => $flag['count'] + count( $ids ) + count( $refresh ),
+			'count' => $flag['count'] + count( $ids ) + count( $refresh ) + count( $tax ),
 			'last'  => time(),
-		] + $new;
+		] + $new + $flag;
 	}
 
 	/**
@@ -410,9 +418,9 @@ final class StockDriftFlag {
 	/**
 	 * Keep a note that lost every try for flush(), and forget its ids so a later note in this request tries again.
 	 *
-	 * @param int                                                                                                     $blog   Blog id.
-	 * @param callable(array{count: int, last: int, ids: list<int>, refresh: list<int>}): (array<string, mixed>|null) $change The note.
-	 * @param list<string>                                                                                            $keys   Its memo keys.
+	 * @param int                                              $blog   Blog id.
+	 * @param callable(DriftFlag): (array<string, mixed>|null) $change The note.
+	 * @param list<string>                                     $keys   Its memo keys.
 	 * @return void
 	 */
 	private static function defer( int $blog, callable $change, array $keys ): void {
@@ -453,15 +461,77 @@ final class StockDriftFlag {
 					return null;
 				}
 
-				return [] === $left['ids'] && [] === $left['refresh'] ? [] : $left + $flag;
+				return [] === $left['ids'] && [] === $left['refresh'] && [] === $flag['tax'] && [] === $flag['missed'] ? [] : $left + $flag;
 			}
+		);
+	}
+
+	/**
+	 * Drop copies from the tax list once a save copied every tax field to them; the row goes once every list is empty.
+	 *
+	 * @param list<int>                                         $ids  Copies now in step.
+	 * @param array{count: int, last: int, tax: list<int>}|null $seen The flag read before the copies were locked: a newer note
+	 *                                                                (count or last time: the count restarts once the row
+	 *                                                                goes) keeps them (rule 23), so one it does not list is not read again.
+	 * @return bool Whether any was listed (its lookup row is then rebuilt too).
+	 */
+	public static function clear_tax( array $ids, ?array $seen = null ): bool {
+		if ( [] === $ids || [] === array_intersect( $ids, ( $seen ?? self::read() )['tax'] ) ) {
+			return false;
+		}
+
+		unset( self::$noted[ get_current_blog_id() ] );
+
+		self::write(
+			static function ( array $flag ) use ( $ids, $seen ): ?array {
+				$tax = array_values( array_diff( $flag['tax'], $ids ) );
+
+				if ( $tax === $flag['tax'] || ( null !== $seen && ( $flag['count'] !== $seen['count'] || $flag['last'] !== $seen['last'] ) ) ) {
+					return null;
+				}
+
+				return [] === $flag['ids'] && [] === $flag['refresh'] && [] === $tax && [] === $flag['missed'] ? [] : [ 'tax' => $tax ] + $flag;
+			}
+		);
+
+		return true;
+	}
+
+	/**
+	 * Record a product's own changes that missed a copy, and drop the ones settled: only as read, so a newer miss stays.
+	 *
+	 * @param int                   $id      Saved product or variation ID.
+	 * @param array<string, string> $missed  Meta key => hash of the value that missed.
+	 * @param array<string, string> $settled Recorded ones no longer waiting, as read before the save's copies.
+	 * @return void
+	 */
+	public static function missed( int $id, array $missed, array $settled = [] ): void {
+		if ( [] === $missed && [] === $settled ) {
+			return;
+		}
+
+		self::write(
+			static function ( array $flag ) use ( $id, $missed, $settled ): ?array {
+				$was = $flag['missed'][ $id ] ?? [];
+				$now = $missed + array_diff_assoc( $was, $settled );
+
+				if ( [] === array_diff_assoc( $now, $was ) && [] === array_diff_assoc( $was, $now ) ) {
+					return null;
+				}
+
+				$all = [] === $now ? [] : [ $id => $now ];
+				$all = array_slice( $all + array_diff_key( $flag['missed'], [ $id => true ] ), 0, self::IDS, true );
+
+				return [] === $all && [] === $flag['ids'] && [] === $flag['refresh'] && [] === $flag['tax'] ? [] : [ 'missed' => $all ] + $flag;
+			},
+			[]
 		);
 	}
 
 	/**
 	 * The stored flag (count 0 when none), read from the table: concurrent writers must see each other.
 	 *
-	 * @return array{count: int, last: int, ids: list<int>, refresh: list<int>}
+	 * @return DriftFlag
 	 */
 	public static function read(): array {
 		return self::raw()[0];
@@ -471,10 +541,10 @@ final class StockDriftFlag {
 	 * Apply $change to the stored flag with compare-and-set on the row's value on every try, so a concurrent note or
 	 * clear is never overwritten. $change returns null for "no write" and [] for "delete the row".
 	 *
-	 * @param callable(array{count: int, last: int, ids: list<int>, refresh: list<int>}): (array<string, mixed>|null) $change Change.
-	 * @param list<string>|null                                                                                       $keys   A note's memo keys: when every try lost, kept for flush().
-	 * @param int|null                                                                                                $blog   Write $blog's table by name (no switch); null: the current blog's.
-	 * @param bool                                                                                                    $later  With $blog: when every try lost, kept for flush() on that table.
+	 * @param callable(DriftFlag): (array<string, mixed>|null) $change Change.
+	 * @param list<string>|null                                $keys   A note's memo keys: when every try lost, kept for flush().
+	 * @param int|null                                         $blog   Write $blog's table by name (no switch); null: the current blog's.
+	 * @param bool                                             $later  With $blog: when every try lost, kept for flush() on that table.
 	 * @return bool False when every try lost its race (or failed).
 	 */
 	private static function write( callable $change, ?array $keys = null, ?int $blog = null, bool $later = false ): bool {
@@ -507,8 +577,8 @@ final class StockDriftFlag {
 	/**
 	 * One compare-and-set try of write().
 	 *
-	 * @param callable(array{count: int, last: int, ids: list<int>, refresh: list<int>}): (array<string, mixed>|null) $change Change.
-	 * @param int|null                                                                                                $blog   As write().
+	 * @param callable(DriftFlag): (array<string, mixed>|null) $change Change.
+	 * @param int|null                                         $blog   As write().
 	 * @return bool Whether it is stored (or nothing was to write).
 	 */
 	private static function try_once( callable $change, ?int $blog = null ): bool {
@@ -555,7 +625,7 @@ final class StockDriftFlag {
 	 * The stored flag and the row's raw value (null when there is no row).
 	 *
 	 * @param string|null $table Options table; null: the current blog's.
-	 * @return array{0: array{count: int, last: int, ids: list<int>, refresh: list<int>}, 1: string|null}
+	 * @return array{0: DriftFlag, 1: string|null}
 	 */
 	private static function raw( ?string $table = null ): array {
 		global $wpdb;
@@ -577,6 +647,8 @@ final class StockDriftFlag {
 				'last'    => is_numeric( $flag['last'] ?? null ) ? (int) $flag['last'] : 0,
 				'ids'     => self::ids( $flag['ids'] ?? null ),
 				'refresh' => self::ids( $flag['refresh'] ?? null ),
+				'tax'     => self::ids( $flag['tax'] ?? null ),
+				'missed'  => self::hashes( $flag['missed'] ?? null ),
 			],
 			$raw,
 		];
@@ -601,7 +673,30 @@ final class StockDriftFlag {
 			'actions'     => '',
 		];
 
-		if ( 0 === $flag['count'] ) {
+		if ( 0 === $flag['count'] && [] === $flag['missed'] ) {
+			$plugin = \PerfLocale\Plugin::get_instance();
+
+			// Inventory Sync off: only the tax fields are copied.
+			if ( $plugin->has( 'settings' ) && ! (bool) $plugin->settings()->get( 'wc_sync_stock', true ) ) {
+				$result['label']       = __( 'Tax settings are copied to every language', 'perflocale' );
+				$result['description'] = '<p>' . esc_html__( 'Every recent product save copied its tax status, tax class and "Sold individually" to all language copies.', 'perflocale' ) . '</p>';
+			}
+
+			return $result;
+		}
+
+		/* translators: %s: product ids */
+		$tax = [] === $flag['tax'] ? '' : sprintf( __( 'Tax status, tax class or "Sold individually" may differ from the other languages on: %s. Save the product again in the default language to copy them.', 'perflocale' ), '#' . implode( ', #', $flag['tax'] ) );
+
+		$result['status'] = 'recommended';
+		$missed           = __( 'A change in this language was not copied to another language. Compare the languages and save the change again.', 'perflocale' );
+		$extra            = ( '' === $tax ? '' : '<p>' . esc_html( $tax ) . '</p>' ) . ( [] === $flag['missed'] ? '' : '<p>' . esc_html( '#' . implode( ', #', array_keys( $flag['missed'] ) ) . ': ' . $missed ) . '</p>' );
+
+		// Check stock compares neither tax nor prices, and it is not there with Inventory Sync off.
+		if ( [] === $flag['ids'] && [] === $flag['refresh'] ) {
+			$result['label']       = '' === $tax ? $missed : __( 'Tax settings may differ between language copies', 'perflocale' );
+			$result['description'] = $extra;
+
 			return $result;
 		}
 
@@ -610,8 +705,8 @@ final class StockDriftFlag {
 		$text   = sprintf(
 			/* translators: 1: number of stock changes, 2: date and time of the last one */
 			_n(
-				'%1$d stock change (last on %2$s) did not fully reach a language copy because the database stayed busy.',
-				'%1$d stock changes (last on %2$s) did not fully reach a language copy because the database stayed busy.',
+				'%1$d stock change (last on %2$s) may not have fully reached a language copy.',
+				'%1$d stock changes (last on %2$s) may not have fully reached a language copy.',
 				$flag['count'],
 				'perflocale'
 			),
@@ -629,9 +724,8 @@ final class StockDriftFlag {
 			$text .= ' ' . sprintf( __( 'Stock status or shop data may be stale: %s.', 'perflocale' ), '#' . implode( ', #', $flag['refresh'] ) );
 		}
 
-		$result['status']      = 'recommended';
 		$result['label']       = __( 'Stock differences suspected: run Check stock', 'perflocale' );
-		$result['description'] = '<p>' . esc_html( $text ) . '</p><p>' . esc_html__( 'Check stock lists the copies that differ and refreshes stale stock statuses; Align sets the stock to the default language.', 'perflocale' ) . '</p>';
+		$result['description'] = '<p>' . esc_html( $text ) . '</p><p>' . esc_html__( 'Check stock lists the copies that differ and refreshes stale stock statuses; Align sets the stock to the default language.', 'perflocale' ) . '</p>' . $extra;
 		$result['actions']     = '<p><a href="' . esc_url( admin_url( 'admin.php?page=perflocale-settings&tab=integrations&subtab=woocommerce' ) ) . '">' . esc_html__( 'Check stock', 'perflocale' ) . '</a></p>';
 
 		return $result;
@@ -660,6 +754,32 @@ final class StockDriftFlag {
 		foreach ( is_array( $value ) ? $value : [] as $id ) {
 			if ( is_numeric( $id ) && (int) $id > 0 ) {
 				$out[] = (int) $id;
+			}
+		}
+
+		return $out;
+	}
+
+	/**
+	 * The stored missed changes: positive product ids, each with its fields' hashes.
+	 *
+	 * @param mixed $value Stored value.
+	 * @return array<int, array<string, string>>
+	 */
+	private static function hashes( mixed $value ): array {
+		$out = [];
+
+		foreach ( is_array( $value ) ? $value : [] as $id => $fields ) {
+			$kept = [];
+
+			foreach ( is_array( $fields ) ? $fields : [] as $key => $hash ) {
+				if ( is_string( $key ) && is_string( $hash ) ) {
+					$kept[ $key ] = $hash;
+				}
+			}
+
+			if ( is_int( $id ) && $id > 0 && [] !== $kept ) {
+				$out[ $id ] = $kept;
 			}
 		}
 

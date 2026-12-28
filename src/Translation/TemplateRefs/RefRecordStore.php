@@ -9,6 +9,7 @@ declare( strict_types=1 );
 
 namespace PerfLocale\Translation\TemplateRefs;
 
+use PerfLocale\Database\MetaRows;
 use PerfLocale\Database\Readback;
 
 if ( ! defined( 'ABSPATH' ) ) {
@@ -27,6 +28,7 @@ final class RefRecordStore {
 	public const ERROR  = 'error';
 	public const ABSENT = 'absent';
 	public const ROW    = 'row';
+	public const MANY   = 'many';
 
 	/**
 	 * Deepest nesting decode() accepts.
@@ -39,9 +41,10 @@ final class RefRecordStore {
 	 * @since 1.0.8.1
 	 * @param int    $post_id Post id.
 	 * @param string $key     Meta key.
+	 * @param bool   $many    Answer 'many' for more than one row, for a caller that goes on without the record.
 	 * @return array{state: string, meta_id: int, raw: string}
 	 */
-	public static function read( int $post_id, string $key ): array {
+	public static function read( int $post_id, string $key, bool $many = false ): array {
 		global $wpdb;
 
 		$error = [
@@ -54,11 +57,13 @@ final class RefRecordStore {
 			return $error;
 		}
 
-		$sql  = $wpdb->prepare( 'SELECT meta_id, meta_value FROM %i WHERE post_id = %d AND meta_key = %s ORDER BY meta_id LIMIT 2', $wpdb->postmeta, $post_id, $key );
+		$sql  = $wpdb->prepare( 'SELECT meta_id, meta_key, meta_value FROM %i WHERE post_id = %d AND meta_key = %s ORDER BY meta_id', $wpdb->postmeta, $post_id, $key );
 		$rows = Readback::select( $wpdb, is_string( $sql ) ? $sql : null );
 
+		$rows = null === $rows ? null : MetaRows::only( $rows, $key );
+
 		if ( null === $rows || count( $rows ) > 1 ) {
-			return $error;
+			return null !== $rows && $many ? [ 'state' => self::MANY ] + $error : $error;
 		}
 
 		if ( [] === $rows ) {
@@ -102,13 +107,14 @@ final class RefRecordStore {
 
 		// FROM (SELECT 1): the same text on MySQL, MariaDB and SQLite (no DUAL).
 		$sql  = $wpdb->prepare(
-			'INSERT INTO %i (post_id, meta_key, meta_value) SELECT %d, %s, %s FROM (SELECT 1) AS x WHERE NOT EXISTS (SELECT 1 FROM %i WHERE post_id = %d AND meta_key = %s)',
+			'INSERT INTO %i (post_id, meta_key, meta_value) SELECT %d, %s, %s FROM (SELECT 1) AS x WHERE NOT EXISTS (SELECT 1 FROM %i WHERE post_id = %d AND meta_key = %s AND CAST(meta_key AS BINARY) = CAST(%s AS BINARY))',
 			$wpdb->postmeta,
 			$post_id,
 			$key,
 			$raw,
 			$wpdb->postmeta,
 			$post_id,
+			$key,
 			$key
 		);
 		$rows = self::write( $wpdb, $sql, $condition );

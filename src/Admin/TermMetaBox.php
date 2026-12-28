@@ -174,15 +174,15 @@ final class TermMetaBox {
 				echo '+ ' . esc_html__( 'Create', 'perflocale' );
 				echo '</span>';
 			} else {
-				$create_url = add_query_arg(
+				$target_lang = $lang->slug;
+				// The term form is open around this panel: Create goes through its confirm page, which posts.
+				$create_url  = Pages\ConfirmPage::url(
+					'create_term_translation',
 					[
-						'action'      => 'perflocale_create_term_translation',
 						'source_id'   => $term->term_id,
-						'taxonomy'    => $taxonomy,
-						'target_lang' => $lang->slug,
-						'_wpnonce'    => wp_create_nonce( 'perflocale_create_term_' . $term->term_id ),
-					],
-					admin_url( 'admin-post.php' )
+						'taxonomy'    => sanitize_key( $taxonomy ),
+						'target_lang' => sanitize_key( is_string( $target_lang ) ? $target_lang : '' ),
+					]
 				);
 
 				echo '<a href="' . esc_url( $create_url ) . '" class="perflocale-mb__create">';

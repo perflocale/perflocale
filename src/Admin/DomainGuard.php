@@ -9,6 +9,7 @@ declare( strict_types=1 );
 
 namespace PerfLocale\Admin;
 
+use PerfLocale\Router\BrowserUrl;
 use PerfLocale\Router\HostMap;
 use PerfLocale\Router\LanguageRouter;
 
@@ -17,6 +18,7 @@ if ( ! defined( 'ABSPATH' ) ) {
 }
 
 require_once __DIR__ . '/DomainHost.php';
+require_once __DIR__ . '/../Router/BrowserUrl.php';
 require_once __DIR__ . '/../Router/HostMap.php';
 
 /**
@@ -156,16 +158,17 @@ final class DomainGuard {
 
 		$keys = [];
 
+		// Each row as the links write it, then its host: a row written blank (a default or leading-zero port) claims none.
 		foreach ( $domains as $slug => $value ) {
-			$keys[ $slug ] = self::key( $value );
+			$keys[ $slug ] = self::key( BrowserUrl::authority( $value ) );
 		}
 
 		// The home host as a browser sends it (an expanded IPv6 address arrives compressed).
-		$home  = self::key( $snap['home'] );
+		$home  = self::key( BrowserUrl::authority( $snap['home'] ) );
 		$hosts = HostMap::build( $snap['default'], $home, $keys, $snap['slugs'] );
 
 		foreach ( $snap['slugs'] as $slug ) {
-			$key = LanguageRouter::normalize_host( $keys[ $slug ] ?? '' );
+			$key = $keys[ $slug ] ?? '';
 
 			if ( '' !== $key && ( $hosts[ $key ] ?? null ) !== $slug ) {
 				return [ 'shared', (string) ( $hosts[ $key ] ?? '' ), $slug, $key ];

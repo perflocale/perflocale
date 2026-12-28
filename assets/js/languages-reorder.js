@@ -45,6 +45,7 @@
 
 		var endpoint = settings.restUrl + 'languages/reorder';
 		var nonce    = settings.restNonce || '';
+		var intent   = settings.restIntent || '';
 
 		var dragging = null;
 		var snapshot = null; // pre-drop ID order for revert-on-error.
@@ -325,7 +326,8 @@
 				credentials: 'same-origin',
 				headers: {
 					'Content-Type': 'application/json',
-					'X-WP-Nonce': nonce
+					'X-WP-Nonce': nonce,
+					'X-PerfLocale-Intent': intent
 				},
 				body: JSON.stringify( { order: order, offset: offset } )
 			} )

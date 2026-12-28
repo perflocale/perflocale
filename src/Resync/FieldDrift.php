@@ -318,6 +318,21 @@ final class FieldDrift {
 	}
 
 	/**
+	 * The keys outside a base's list whose non-empty unit still has the rows the base's `seen` map recorded.
+	 *
+	 * @param int                   $post_id The source post.
+	 * @param list<string>          $keys    Meta keys.
+	 * @param array<string, string> $seen    The base's `seen` map.
+	 * @return array<string, string> Value per key.
+	 */
+	public static function unmoved( int $post_id, array $keys, array $seen ): array {
+		$keys = array_values( array_filter( $keys, static fn ( string $key ): bool => isset( $seen[ $key ] ) && ! self::unit_moved( $post_id, [ $key ], $seen ) ) );
+
+		// No unit is not moved either: only a value counts.
+		return array_filter( PostTarget::field_values( $post_id, $keys ), static fn ( ?string $value ): bool => null !== $value && '' !== $value );
+	}
+
+	/**
 	 * The `seen` map a base stores: the row digest of each source key outside its list that may become eligible and
 	 * holds a non-empty unit (keys_added()); a key either sensitive list names is never eligible and never stored.
 	 *
@@ -366,24 +381,48 @@ final class FieldDrift {
 	}
 
 	/**
-	 * Whether a base key off the list has a value other than the base's: a removed ACF row, or a field that left and was edited.
+	 * The map a hold carries (KeepDecision): seen() of the fields a resync may write outside its list; '' for one with no unit.
+	 *
+	 * @param \WP_Post           $source Source.
+	 * @param array<int, string> $listed The hold's keys.
+	 * @return array<string, string>|false|null As seen().
+	 */
+	public static function held_seen( \WP_Post $source, array $listed ): array|false|null {
+		$seen = self::seen( $source->ID, $listed );
+		$keys = is_array( $seen ) ? array_fill_keys( array_diff( self::source_keys( $source ), $listed ), '' ) : [];
+
+		return is_array( $seen ) ? array_intersect_key( $seen, $keys ) + $keys : $seen;
+	}
+
+	/**
+	 * The base keys off the list with a value other than the base's: a removed ACF row, or a field that left and was edited.
 	 *
 	 * @param array<int, string>    $base_keys   The base's keys.
 	 * @param array<string, string> $base_values The base's values.
 	 * @param array<int, string>    $keys        The keys the run covers.
 	 * @param int                   $source_id   The source post.
-	 * @return bool
+	 * @return array<string, string|null> The value now, per key; null for one with no single row.
 	 */
-	public static function left_moved( array $base_keys, array $base_values, array $keys, int $source_id ): bool {
-		$left = array_values( array_diff( $base_keys, $keys ) );
+	public static function left_keys( array $base_keys, array $base_values, array $keys, int $source_id ): array {
+		$now = PostTarget::field_values( $source_id, array_values( array_diff( $base_keys, $keys ) ) );
 
-		foreach ( PostTarget::field_values( $source_id, $left ) as $key => $value ) {
-			if ( ( $base_values[ $key ] ?? null ) !== $value ) {
-				return true;
-			}
-		}
+		return array_filter( $now, static fn ( ?string $value, int|string $key ): bool => ( $base_values[ $key ] ?? null ) !== $value, ARRAY_FILTER_USE_BOTH );
+	}
 
-		return false;
+	/**
+	 * Those of left_keys() a translation may have to catch up with: not one removed or emptied, as in FieldMerge. Without
+	 * a single row only a checked read tells a removed one from several rows; a failed one counts.
+	 *
+	 * @param array<string, string|null> $left      left_keys()'s answer.
+	 * @param int                        $source_id The source post.
+	 * @return list<string>
+	 */
+	public static function left_open( array $left, int $source_id ): array {
+		$unread = array_map( 'strval', array_keys( $left, null, true ) );
+		$gone   = [] === $unread ? [] : PostTarget::rowless_keys( $source_id, $unread );
+		$open   = array_map( 'strval', array_keys( array_filter( $left, static fn ( ?string $value ): bool => '' !== $value ) ) );
+
+		return array_values( array_diff( $open, false === $gone ? [] : $gone ) );
 	}
 
 	/**

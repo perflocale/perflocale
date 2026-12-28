@@ -41,6 +41,14 @@ final class WorkerRunner {
 	private static ?array $in_execute = null;
 
 	/**
+	 * The user the running job acts for (0: none). Kept apart from $in_execute, which the shutdown guard clears while
+	 * that user is still current.
+	 *
+	 * @var int
+	 */
+	private static int $job_user = 0;
+
+	/**
 	 * Whether release_on_shutdown() is registered in this process.
 	 *
 	 * @var bool
@@ -62,14 +70,13 @@ final class WorkerRunner {
 	private static array $lease_lost = [];
 
 	/**
-	 * Hook callback: both runners (WpCronRunner, ActionSchedulerRunner) pass `(string $job_id, array $args)`, the shape
-	 * serialized into their queues.
+	 * Hook callback (WorkerRegistry::run()). The args are the job row's; the event gives only its engine keys.
 	 *
-	 * @param string               $job_id Job identifier.
-	 * @param array<string, mixed> $args   Worker args.
+	 * @param string              $job_id Job identifier.
+	 * @param array<mixed>|string $args   Second argument of the event (JobRunnerFactory::engine_keys()).
 	 * @return void
 	 */
-	public static function run( string $job_id, array $args ): void {
+	public static function run( string $job_id, array|string $args ): void {
 		if ( ! JobState::is_safe_id( $job_id ) ) {
 			return;
 		}
@@ -77,9 +84,8 @@ final class WorkerRunner {
 		// The jobs table is per blog: switch to the dispatching blog (the args sentinel) before reading state. Both
 		// runners normally run there, but a network-admin runner, a custom runner or a shared-table queue would not,
 		// and silently. Why: docs-ai/11-code-rationale.md, "WorkerRunner: blog, claim and resume".
-		$target_blog = isset( $args['__perflocale_blog_id'] )
-			? (int) $args['__perflocale_blog_id']
-			: 0;
+		$args        = JobRunnerFactory::engine_keys( $args );
+		$target_blog = $args['__perflocale_blog_id'] ?? 0;
 		unset( $args['__perflocale_blog_id'] );
 
 		$switched_blog = false;
@@ -132,12 +138,12 @@ final class WorkerRunner {
 	/**
 	 * The worker body on the dispatching blog, apart so run() wraps it in one switch_to_blog() pair.
 	 *
-	 * @param string               $job_id      Job identifier.
-	 * @param array<string, mixed> $args        Worker args (sentinel stripped).
-	 * @param int                  $target_blog Blog ID we switched into (0 = none).
+	 * @param string             $job_id      Job identifier.
+	 * @param array<string, int> $keys        The event's busy counters.
+	 * @param int                $target_blog Blog ID we switched into (0 = none).
 	 * @return void
 	 */
-	private static function run_on_current_blog( string $job_id, array $args, int $target_blog ): void {
+	private static function run_on_current_blog( string $job_id, array $keys, int $target_blog ): void {
 		$state = JobState::get( $job_id );
 
 		if ( ! $state ) {
@@ -150,6 +156,17 @@ final class WorkerRunner {
 		if ( JobState::is_terminal( (string) $state['status'] ) ) {
 			return;
 		}
+
+		// Run without its args, a job could do more than was asked (a full export).
+		if ( ! empty( $state['args_unreadable'] ) ) {
+			/** @var non-empty-array<string, mixed>&array{type: string} $state As JobState::hydrate() builds it. */
+			// OWNER-STRING.
+			self::fail_for_good( $job_id, (string) $state['type'], __( 'The stored settings of this job cannot be read, so it was not run. Retry cannot repair it; please start a new job.', 'perflocale' ) );
+			return;
+		}
+
+		/** @var array<string, mixed> $args Never the event's: anybody who can write an event could change what runs. */
+		$args = $keys + (array) $state['args'];
 
 		// A job another process holds for `wp perflocale jobs run` runs there; this event waits until the hold lapses.
 		$held = JobLock::cli_lane_elsewhere( $job_id );
@@ -167,7 +184,7 @@ final class WorkerRunner {
 				__( 'Worker paused by operator; re-queued.', 'perflocale' )
 			);
 			self::schedule_recording_engine(
-				time() + (int) apply_filters( 'perflocale/jobs/pause_recheck_seconds', 300 ),
+				time() + self::pause_recheck_seconds(),
 				Dispatcher::worker_hook( (string) $state['type'] ),
 				WorkerRegistry::with_blog_sentinel( $args, $target_blog ),
 				$job_id
@@ -313,7 +330,7 @@ final class WorkerRunner {
 			 * @param float $seconds Default 600.
 			 */
 			$max_delay = max( $min_delay, (int) \PerfLocale\Util\FilterCount::clamp_seconds( apply_filters( 'perflocale/jobs/lock_busy_max_seconds', 600.0 ), 600.0, false ) );
-			$base      = max( 1, min( $max_delay, $min_delay * (int) pow( 2, max( 0, $busy_count - 1 ) ) ) );
+			$base      = max( 1, min( $max_delay, $min_delay * (int) pow( 2, min( 20, max( 0, $busy_count - 1 ) ) ) ) );
 			try {
 				$jitter = random_int( 0, max( 1, (int) ( $min_delay / 2 ) ) );
 			} catch ( \Throwable $e ) {
@@ -360,6 +377,7 @@ final class WorkerRunner {
 		$worker_args   = $args;
 		$prev_user     = (int) get_current_user_id();
 		$outer_execute = self::$in_execute;
+		$outer_job     = self::$job_user;
 		$continue_job  = false;
 		$continue_at   = 0;
 		$generation    = -1;
@@ -368,9 +386,34 @@ final class WorkerRunner {
 		$lease_lost    = false;
 
 		try {
+			// A copied database holds the original's paid jobs: they wait for a person's Retry here. Unread: later.
+			$here = JobSite::is_here( $args );
+
+			if ( null === $here ) {
+				if ( ! in_array( 'site_unread', array_column( (array) $state['log'], 'k' ), true ) ) {
+					// OWNER-STRING.
+					JobState::append_log( $job_id, __( 'The address of this site could not be read, so this job waits. It is tried again every 5 minutes.', 'perflocale' ), 'site_unread' );
+				}
+
+				self::schedule_recording_engine( time() + 300, Dispatcher::worker_hook( $type ), WorkerRegistry::with_blog_sentinel( $args, $target_blog ), $job_id );
+				$waiting = true;
+				return;
+			}
+
+			if ( ! $here ) {
+				// OWNER-STRING.
+				self::fail_for_good( $job_id, $type, __( 'This job was started on another address, so it was not run here. Press Retry to run it on this site.', 'perflocale' ) );
+				return;
+			}
+
+			unset( $args[ JobSite::KEY ], $worker_args[ JobSite::KEY ] );
+
 			// Re-validate the capability against the stored `created_by`: the user may be deleted or downgraded since
 			// dispatch.
 			$created_by = (int) ( $state['created_by'] ?? 0 );
+
+			// As the job's user from here on (0: nobody): Action Scheduler may run this inside another person's request.
+			wp_set_current_user( $created_by );
 
 			$required_cap = $job->required_capability_for( $args );
 			if ( ! is_string( $required_cap ) || $required_cap === '' ) {
@@ -393,8 +436,19 @@ final class WorkerRunner {
 				return;
 			}
 
-			// execute() runs as the dispatcher (cron runs as user 0).
-			wp_set_current_user( $created_by );
+			// A backup holds every string domain: refused for a dispatcher who no longer sees them all.
+			if ( JobAccess::is_backup( $type ) && ! \PerfLocale\Admin\BackupAccess::sees_all_strings() ) {
+				self::fail_for_good( $job_id, $type, __( 'Permission revoked: the dispatching user no longer sees every text domain, which a backup holds.', 'perflocale' ) );
+				return;
+			}
+
+			// Core leaves no user current when it cannot read this one: the job must not go on as the site.
+			if ( get_current_user_id() !== $created_by ) {
+				self::fail_for_good( $job_id, $type, __( 'Permission revoked or dispatching user no longer has access.', 'perflocale' ) );
+				return;
+			}
+
+			self::$job_user = $created_by;
 
 			// The dispatcher's locale, so strings the worker emits (errors, log lines) are in their admin language;
 			// restored in `finally`.
@@ -711,15 +765,16 @@ final class WorkerRunner {
 				if ( $failed ) {
 					$failure = new \RuntimeException( $run_failed_reason );
 					$counts  = self::result_counts( $result );
+					$context = self::hook_context( [ 'perflocale/jobs/failed', 'perflocale/jobs/ended_failed' ], $job_id, null, $counts );
 
 					/** This action is documented in src/Background/WorkerRunner.php */
-					do_action( 'perflocale/jobs/failed', $job_id, $type, $failure, $generation, $counts );
+					do_action( 'perflocale/jobs/failed', $job_id, $type, $failure, $generation, $counts, $context );
 
 					// Not retried automatically: a one-time job records the failure.
 					OneTimeDispatch::job_ended( $job_id, $type, 'failed' );
 
 					if ( has_action( 'perflocale/jobs/ended_failed' ) ) {
-						JobFailedHooks::ended( $job_id, $type, $failure, $generation, $counts );
+						JobFailedHooks::ended( $job_id, $type, $failure, $generation, $counts, $context );
 					}
 				}
 			} elseif ( JobState::mark_complete( $job_id, is_array( $result ) ? $result : [], $generation ) ) {
@@ -731,11 +786,14 @@ final class WorkerRunner {
 				 * Fires after a background job finishes successfully.
 				 *
 				 * @hook perflocale/jobs/completed
-				 * @param string $job_id Identifier of the completed job.
-				 * @param string $type   Job type slug.
-				 * @param array  $result Result payload (already stored on the job row).
+				 * @since 1.0.0
+				 * @param string $job_id  Identifier of the completed job.
+				 * @param string $type    Job type slug.
+				 * @param array  $result  Result payload (already stored on the job row).
+				 * @param array  $context `engine`, `blog_id`, `created_by` (0: system), `attempts`, `started_at`, `ended_at`
+				 *                        (Unix), `duration_s` and `counts` (as `perflocale/jobs/failed`). Since 1.0.8.3.
 				 */
-				do_action( 'perflocale/jobs/completed', $job_id, $type, is_array( $result ) ? $result : [] );
+				do_action( 'perflocale/jobs/completed', $job_id, $type, is_array( $result ) ? $result : [], self::hook_context( [ 'perflocale/jobs/completed' ], $job_id, null, self::result_counts( $result ) ) );
 			} else {
 				// The row did not move to complete, so the hook must not say it did: report what is stored. Never throw
 				// here, or the catch below would fail finished work and schedule a re-run.
@@ -792,17 +850,21 @@ final class WorkerRunner {
 				 * monitoring.
 				 *
 				 * @hook perflocale/jobs/canceled
-				 * @param string $job_id
-				 * @param string $type
+				 * @since 1.0.0
+				 * @param string $job_id  Identifier of the canceled job.
+				 * @param string $type    Job type slug.
+				 * @param array  $context The keys of `perflocale/jobs/completed`'s $context, and `canceled_by` (user id; 0:
+				 *                        system or unknown). Since 1.0.8.3. A running job that goes back to the queue in the
+				 *                        same moment is canceled without this action.
 				 */
-				do_action( 'perflocale/jobs/canceled', $job_id, $type );
+				do_action( 'perflocale/jobs/canceled', $job_id, $type, self::hook_context( [ 'perflocale/jobs/canceled' ], $job_id, $fresh_state ?: null, self::counts_or_null( $canceled_at ) ) );
 			} else {
 				JobState::append_log(
 					$job_id,
 					__( 'Worker paused by operator; re-queued.', 'perflocale' )
 				);
 
-				$recheck = time() + (int) apply_filters( 'perflocale/jobs/pause_recheck_seconds', 300 );
+				$recheck = time() + self::pause_recheck_seconds();
 
 				if ( $resumes ) {
 					// A pause is not a kill: the slice is closed, and the event replaces the dead-man.
@@ -853,8 +915,9 @@ final class WorkerRunner {
 			 * @param \Throwable $e       The thrown exception, or the stored error as one.
 			 * @param int        $attempt The attempt (-1: unknown). Since 1.0.8.1.
 			 * @param array      $counts  `processed` and `failed` (int, or null when unknown). Since 1.0.8.1.
+			 * @param array      $context The keys of `perflocale/jobs/completed`'s $context. Since 1.0.8.3.
 			 */
-			do_action( 'perflocale/jobs/failed', $job_id, $type, $e, $generation, $counts );
+			do_action( 'perflocale/jobs/failed', $job_id, $type, $e, $generation, $counts, self::hook_context( [ 'perflocale/jobs/failed' ], $job_id, null, $counts ) );
 
 			// The retry event replaces the dead-man (WP-Cron refuses an identical event within 10 minutes).
 			if ( $resumes ) {
@@ -872,6 +935,7 @@ final class WorkerRunner {
 				restore_previous_locale();
 			}
 			wp_set_current_user( $prev_user );
+			self::$job_user = $outer_job;
 			JobLock::release( $job_id );
 			// Release by the flag captured at acquisition, not the filter again, which could answer differently and
 			// leak it.
@@ -921,7 +985,7 @@ final class WorkerRunner {
 		 * @param float $seconds Default 600.
 		 */
 		$max_delay = (int) \PerfLocale\Util\FilterCount::clamp_seconds( apply_filters( 'perflocale/jobs/type_busy_max_seconds', 600.0 ), 600.0, false );
-		$base      = max( 1, min( $max_delay, $min_delay * (int) pow( 2, max( 0, $busy_count - 1 ) ) ) );
+		$base      = max( 1, min( $max_delay, $min_delay * (int) pow( 2, min( 20, max( 0, $busy_count - 1 ) ) ) ) );
 		try {
 			$jitter = random_int( 0, max( 1, (int) ( $min_delay / 2 ) ) );
 		} catch ( \Throwable $e ) {
@@ -1073,15 +1137,16 @@ final class WorkerRunner {
 		if ( JobState::mark_failed( $job_id, $reason, $generation ) ) {
 			$failure = new \RuntimeException( $reason );
 			$counts  = self::result_counts( $result );
+			$context = self::hook_context( [ 'perflocale/jobs/failed', 'perflocale/jobs/ended_failed' ], $job_id, null, $counts );
 
 			/** This action is documented in src/Background/WorkerRunner.php */
-			do_action( 'perflocale/jobs/failed', $job_id, $type, $failure, $generation, $counts );
+			do_action( 'perflocale/jobs/failed', $job_id, $type, $failure, $generation, $counts, $context );
 
 			// Not retried automatically: a one-time job records the failure.
 			OneTimeDispatch::job_ended( $job_id, $type, 'failed' );
 
 			if ( has_action( 'perflocale/jobs/ended_failed' ) ) {
-				JobFailedHooks::ended( $job_id, $type, $failure, $generation, $counts );
+				JobFailedHooks::ended( $job_id, $type, $failure, $generation, $counts, $context );
 			}
 		}
 
@@ -1156,7 +1221,7 @@ final class WorkerRunner {
 		self::cancel_queued_successor( $job_id, $type, $result );
 
 		/** This action is documented in src/Background/WorkerRunner.php */
-		do_action( 'perflocale/jobs/canceled', $job_id, $type );
+		do_action( 'perflocale/jobs/canceled', $job_id, $type, self::hook_context( [ 'perflocale/jobs/canceled' ], $job_id, null, self::result_counts( $result ) ) );
 	}
 
 	/**
@@ -1179,6 +1244,18 @@ final class WorkerRunner {
 	 */
 	public static function executing(): bool {
 		return null !== self::$in_execute;
+	}
+
+	/**
+	 * The user the running job acts for; 0 outside a job and for a job without a user.
+	 *
+	 * @internal For ObjectPermission.
+	 *
+	 * @since 1.0.8.3
+	 * @return int
+	 */
+	public static function job_user(): int {
+		return self::$job_user;
 	}
 
 	/**
@@ -1224,6 +1301,10 @@ final class WorkerRunner {
 			$message = is_array( $error ) && in_array( $error['type'], self::FATAL_ERROR_TYPES, true )
 				? self::redact_paths( $error['message'] )
 				: '';
+
+			if ( 'data_import' === $record['type'] && '' !== $message ) {
+				$message = Jobs\DataImportJob::without_file_name( $record['job_id'], $message );
+			}
 
 			// The row fails before the locks go, so a queued duplicate cannot resume it in between. A job that
 			// resumes after a kill stays running: its dead-man event continues it from its checkpoint.
@@ -1356,9 +1437,12 @@ final class WorkerRunner {
 		}
 
 		$failure = new \RuntimeException( $error );
+		$row     = null === $counts ? ( JobState::get( $job_id ) ?? [] ) : null;
+		$counts ??= [ 'processed' => is_int( $row['processed'] ?? null ) ? $row['processed'] : null ];
+		$context = JobHookContext::for( $job_id, $row, $counts );
 
-		JobFailedHooks::attempt( $job_id, $type, $failure, $generation, $counts );
-		JobFailedHooks::ended( $job_id, $type, $failure, $generation, $counts );
+		JobFailedHooks::attempt( $job_id, $type, $failure, $generation, $counts, $context );
+		JobFailedHooks::ended( $job_id, $type, $failure, $generation, $counts, $context );
 	}
 
 	/**
@@ -1372,6 +1456,37 @@ final class WorkerRunner {
 			'processed' => is_array( $result ) && is_int( $result['processed'] ?? null ) ? $result['processed'] : null,
 			'failed'    => is_array( $result ) && is_int( $result['failed'] ?? null ) ? $result['failed'] : null,
 		];
+	}
+
+	/**
+	 * A result's counts, or null when it carries no `processed` (the context then takes the row's).
+	 *
+	 * @param mixed $result The result in memory.
+	 * @return array<string, int|null>|null
+	 */
+	private static function counts_or_null( mixed $result ): ?array {
+		$counts = self::result_counts( $result );
+
+		return null === $counts['processed'] ? null : $counts;
+	}
+
+	/**
+	 * The end actions' context (JobHookContext) when one of the actions has a listener, else [] with nothing loaded.
+	 *
+	 * @param string[]                     $hooks  The actions about to fire.
+	 * @param string                       $job_id Job identifier.
+	 * @param array<string, mixed>|null    $row    The hydrated row when in memory.
+	 * @param array<string, int|null>|null $counts Counts in memory.
+	 * @return array<string, mixed>
+	 */
+	private static function hook_context( array $hooks, string $job_id, ?array $row = null, ?array $counts = null ): array {
+		foreach ( $hooks as $hook ) {
+			if ( has_action( $hook ) ) {
+				return JobHookContext::for( $job_id, $row, $counts );
+			}
+		}
+
+		return [];
 	}
 
 	/**
@@ -1396,7 +1511,7 @@ final class WorkerRunner {
 
 		// Never resurrect a canceled or completed job (an exception racing an operator cancel); 'failed' is the state
 		// this path recovers from.
-		$current_status = (string) ( $state['status'] ?? '' );
+		$current_status = \PerfLocale\Util\Scalar::str( $state['status'] ?? '' );
 		if ( $current_status === 'canceled' || $current_status === 'complete' ) {
 			return 'none';
 		}
@@ -1519,7 +1634,7 @@ final class WorkerRunner {
 	private static function cancel_successor_held( string $job_id, string $next, string $type ): bool {
 		$next_state = JobState::get_fresh( $next );
 
-		if ( ! $next_state || ( $next_state['type'] ?? null ) !== $type || ! JobState::cancel( $next ) ) {
+		if ( ! $next_state || ( $next_state['type'] ?? null ) !== $type || ! JobState::cancel( $next, 0 ) ) {
 			return false;
 		}
 
@@ -1545,6 +1660,15 @@ final class WorkerRunner {
 		);
 
 		return true;
+	}
+
+	/**
+	 * How long a job waits before it looks again whether the queue is still paused.
+	 *
+	 * @return int Seconds.
+	 */
+	public static function pause_recheck_seconds(): int {
+		return (int) apply_filters( 'perflocale/jobs/pause_recheck_seconds', 300 );
 	}
 
 	/**

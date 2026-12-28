@@ -68,15 +68,23 @@ final class HeldMarkup {
 		$out = '';
 		$at  = 0;
 
-		// Without core's KSES loaded (a bare process): script and style elements only.
-		$units = function_exists( 'wp_kses_allowed_html' ) ? self::units( $text, true ) : array_map( static fn( int $start, array $span ): array => [ $start, $span[0], true ], array_keys( TranslationService::raw_text_spans( $text ) ), TranslationService::raw_text_spans( $text ) );
-
-		foreach ( $units as [ $start, $end ] ) {
+		foreach ( self::held( $text ) as [ $start, $end ] ) {
 			$out .= substr( $text, $at, $start - $at ) . $hold( substr( $text, $start, $end - $start ) );
 			$at   = $end;
 		}
 
 		return 0 === $at ? $text : $out . substr( $text, $at );
+	}
+
+	/**
+	 * The whole units hold() replaces, in order.
+	 *
+	 * @param string $text Text.
+	 * @return list<array{0: int, 1: int, 2: bool}> [ start, end, whole ].
+	 */
+	public static function held( string $text ): array {
+		// Without core's KSES loaded (a bare process): script and style elements only.
+		return function_exists( 'wp_kses_allowed_html' ) ? self::units( $text, true ) : array_map( static fn( int $start, array $span ): array => [ $start, $span[0], true ], array_keys( TranslationService::raw_text_spans( $text ) ), TranslationService::raw_text_spans( $text ) );
 	}
 
 	/**
@@ -285,20 +293,20 @@ final class HeldMarkup {
 
 	/**
 	 * Unit candidates in order, read as a browser reads the text: [ start, end, whole, changed for sure ].
+	 * One at a time: a list of them would double the memory of the scan.
 	 *
 	 * @param string               $html    HTML.
 	 * @param bool                 $whole   Only whole elements.
 	 * @param array<string, mixed> $allowed The MT allowlist.
-	 * @return list<array{0: int, 1: int, 2: bool, 3: bool}>
+	 * @return \Generator<int, array{0: int, 1: int, 2: bool, 3: bool}>
 	 */
-	private static function candidates( string $html, bool $whole, array $allowed ): array {
+	private static function candidates( string $html, bool $whole, array $allowed ): \Generator {
 		if ( ! str_contains( $html, '<' ) ) {
-			return [];
+			return;
 		}
 
 		[ $tokens, $stop ] = TranslationService::markup_tokens( $html );
 		$closers           = self::closers( $tokens, $allowed );
-		$out               = [];
 		$n                 = count( $tokens );
 		$inert             = 0;
 
@@ -313,19 +321,19 @@ final class HeldMarkup {
 				$close = self::template_closer( $tokens, $i );
 
 				if ( null === $close ) {
-					$out[] = [ $start, strlen( $html ), true, true ];
+					yield [ $start, strlen( $html ), true, true ];
 
-					return $out;
+					return;
 				}
 
-				$out[] = [ $start, $tokens[ $close ][1], true, true ];
+				yield [ $start, $tokens[ $close ][1], true, true ];
 				$i     = $close;
 				$inert = 0;
 				continue;
 			}
 
 			if ( 0 === $before && 'other' === $kind && str_starts_with( substr( $html, $start, 4 ), '<!--' ) && false !== strpos( substr( $html, $start + 4, $end - $start - 4 ), '<' ) ) {
-				$out[] = [ $start, $end, true, true ];
+				yield [ $start, $end, true, true ];
 				continue;
 			}
 
@@ -334,28 +342,26 @@ final class HeldMarkup {
 			}
 
 			if ( 'whole' === $kind || ( 'open' === $kind && $foreign && in_array( $name, self::VOID, true ) ) ) {
-				$out[] = [ $start, $end, true, $foreign ];
+				yield [ $start, $end, true, $foreign ];
 				continue;
 			}
 
 			// A refused element (object, applet, an SVG animation ...) whole to its closer.
 			if ( 'open' === $kind && $foreign && isset( $closers[ $i ] ) && in_array( $name, TranslationService::REFUSED_ELEMENTS, true ) ) {
-				$out[] = [ $start, $tokens[ $closers[ $i ] ][1], true, true ];
+				yield [ $start, $tokens[ $closers[ $i ] ][1], true, true ];
 				$i     = $closers[ $i ];
 				continue;
 			}
 
 			if ( ! $whole ) {
-				$out[] = [ $start, $end, false, $foreign ];
+				yield [ $start, $end, false, $foreign ];
 			}
 		}
 
 		// The rest past where the scan stopped (svg, select ... it cannot model) is one whole unit: never sent.
 		if ( $stop < strlen( $html ) ) {
-			$out[] = [ $stop, strlen( $html ), true, true ];
+			yield [ $stop, strlen( $html ), true, true ];
 		}
-
-		return $out;
 	}
 
 	/**

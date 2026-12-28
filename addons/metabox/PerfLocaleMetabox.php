@@ -121,6 +121,14 @@ final class PerfLocaleMetabox implements \PerfLocale\Addon\AddonInterface {
 		add_action( 'perflocale/translation/created', [ $this, 'drop_group_password_values' ], 5, 2 );
 		add_filter( 'perflocale/sync/seed_meta_value', [ $this, 'seed_without_password_sub_fields' ], 10, 3 );
 
+		// Forms list what is stored, on every screen that draws a field (the media window has no form); else nothing loads.
+		add_filter( 'rwmb_field_meta', [ $this, 'serve_forms' ], 0 );
+
+		// Post lists without a drawn field: the search, revisions.
+		if ( is_admin() ) {
+			add_filter( 'perflocale/query/include_all_languages', [ $this, 'form_post_lists' ], 10, 2 );
+		}
+
 		if ( ! is_admin() ) {
 			add_filter( 'rwmb_get_value', [ $this, 'translate_field_value' ], 10, 4 );
 
@@ -148,6 +156,36 @@ final class PerfLocaleMetabox implements \PerfLocale\Addon\AddonInterface {
 		$post_id = is_object( $form ) ? ( get_object_vars( $form )['post_id'] ?? 0 ) : 0;
 
 		\PerfLocale\Translation\ContentSync::note_pre_save_row( $post_id );
+	}
+
+	/**
+	 * `rwmb_field_meta`, right before a field's list: the lists of Meta Box forms.
+	 *
+	 * @param mixed $meta Stored value, passed through.
+	 * @return mixed
+	 */
+	public function serve_forms( mixed $meta = null ): mixed {
+		require_once __DIR__ . '/PerfLocaleMetaboxForms.php';
+		\PerfLocaleMetaboxForms::serve();
+
+		return $meta;
+	}
+
+	/**
+	 * `perflocale/query/include_all_languages` in admin AJAX: Meta Box's own post lists.
+	 *
+	 * @param mixed $all   Whether every language is included.
+	 * @param mixed $query The query.
+	 * @return mixed
+	 */
+	public function form_post_lists( mixed $all, mixed $query = null ): mixed {
+		if ( $all || ! $query instanceof \WP_Query || '' === $query->get( 'mb_field_id' ) ) {
+			return $all;
+		}
+
+		require_once __DIR__ . '/PerfLocaleMetaboxForms.php';
+
+		return \PerfLocaleMetaboxForms::all_languages( $all, $query );
 	}
 
 	/**

@@ -81,7 +81,7 @@ final class BootstrapRare {
 	}
 
 	/**
-	 * Boot while a conflicting multilingual plugin is active: the admin notice, and the dormant record.
+	 * Boot while a conflicting multilingual plugin is active: the admin notice, the WXR export skip and the dormant record.
 	 *
 	 * No cache listener runs then, so hreflang may go stale. Only the first dormant boot writes
 	 * Bootstrap::DORMANT_KEY, at plugins_loaded, when the option-update listeners can run.
@@ -110,6 +110,18 @@ final class BootstrapRare {
 		// network-activated conflicting plugin is managed from Network Admin.
 		add_action( 'admin_notices', $notice );
 		add_action( 'network_admin_notices', $notice );
+
+		// Tools > Export and `wp export` still run while dormant: their files leave out stored MT error text.
+		if ( defined( 'WP_CLI' ) && WP_CLI ) {
+			add_filter( 'wxr_export_skip_postmeta', [ BootstrapAdmin::class, 'skip_wxr_meta' ], 10, 2 );
+		} elseif ( is_admin() ) {
+			add_action(
+				'load-export.php',
+				static function (): void {
+					add_filter( 'wxr_export_skip_postmeta', [ BootstrapAdmin::class, 'skip_wxr_meta' ], 10, 2 );
+				}
+			);
+		}
 
 		$stored = get_option( 'perflocale_settings' );
 

@@ -55,6 +55,8 @@ final class Proposal {
 	 * @phpstan-param list<Unit> $person_removed
 	 * @param array<int, string>             $withheld      On a guarded proposal: 'title', 'excerpt' and the field keys whose source change it leaves out.
 	 * @phpstan-param list<string> $withheld
+	 * @param array<int, string>             $fields_open   Field keys the source changed and the translation has not caught up with ({@see FieldMerge::merge()}'s `open`).
+	 * @phpstan-param list<string> $fields_open
 	 */
 	public function __construct(
 		public readonly string $status,
@@ -75,6 +77,7 @@ final class Proposal {
 		public readonly int $person_changed = 0,
 		public readonly array $person_units = [],
 		public readonly array $person_removed = [],
-		public readonly array $withheld = []
+		public readonly array $withheld = [],
+		public readonly array $fields_open = []
 	) {}
 }

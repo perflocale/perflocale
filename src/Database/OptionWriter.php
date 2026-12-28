@@ -23,7 +23,7 @@ final class OptionWriter {
 	/**
 	 * DbErrorCode codes of a statement the server refused (rolled back or never applied).
 	 */
-	private const REFUSED = [ 'duplicate_key', 'too_long', 'bad_value', 'not_null', 'missing_table', 'missing_column', 'deadlock', 'lock_timeout', 'key_too_long', 'denied', 'syntax' ];
+	private const REFUSED = [ 'duplicate_key', 'too_long', 'bad_value', 'not_null', 'missing_table', 'missing_column', 'deadlock', 'lock_timeout', 'key_too_long', 'denied', 'syntax', 'packet' ];
 
 	/**
 	 * Why the last compare_and_set() of each option wrote nothing (see last_failure()); per option, so a listener's
@@ -213,11 +213,12 @@ final class OptionWriter {
 	 * @param string    $condition ConnectionGuard::condition() of the caller's transaction, added to the write; '' for none.
 	 * @param ?\Closure $settle    Runs on the value after the filters (not on one they turned into $old_value): the
 	 *                             value to write, or null to write nothing. Filters cannot undo the caller's checks.
+	 * @param bool      $digest    Match $expected by length and MD5, so a long value is sent once (max_allowed_packet).
 	 * @phpstan-param (\Closure(mixed): mixed)|null $settle
 	 * @return bool|null True when written; false when there was nothing to write; null when the row did not
 	 *                   hold $expected, when a row was added after the read that found none (or the write failed).
 	 */
-	public static function compare_and_set( string $option, mixed $value, mixed $old_value, ?string $expected, ?bool $autoload = null, bool $same_end = false, string $condition = '', ?\Closure $settle = null ): ?bool {
+	public static function compare_and_set( string $option, mixed $value, mixed $old_value, ?string $expected, ?bool $autoload = null, bool $same_end = false, string $condition = '', ?\Closure $settle = null, bool $digest = false ): ?bool {
 		global $wpdb;
 
 		if ( ! $wpdb instanceof \wpdb ) {
@@ -257,7 +258,12 @@ final class OptionWriter {
 		do_action( 'update_option', $option, $old_value, $value );
 		self::touch( $option );
 
-		if ( null === $autoload ) {
+		// ASCII without NUL only: LENGTH() and MD5() then answer alike on every engine and column charset (RowCas).
+		if ( $digest && 0 === preg_match( '/[^\x01-\x7F]/', $expected ) ) {
+			$set = ( $wpdb->prepare( 'UPDATE %i SET option_value = %s', $wpdb->options, $serialized ) ?? '' ) . ( null === $autoload ? '' : (string) $wpdb->prepare( ', autoload = %s', $autoload ) );
+			// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.NotPrepared, PluginCheck.Security.DirectDB.UnescapedDBParameter -- As below; $set is prepared above. $guard: see guard().
+			$affected = $wpdb->query( $set . ( $wpdb->prepare( ' WHERE option_name = %s AND LENGTH(option_value) = %d AND MD5(option_value) = %s', $option, strlen( $expected ), md5( $expected ) ) ?? '' ) . $guard );
+		} elseif ( null === $autoload ) {
 			// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.NotPrepared, PluginCheck.Security.DirectDB.UnescapedDBParameter -- Compare-and-set write of the option; the options cache is updated below. $guard: see guard().
 			$affected = $wpdb->query( ( $wpdb->prepare( 'UPDATE %i SET option_value = %s WHERE option_name = %s AND CAST(option_value AS BINARY) = CAST(%s AS BINARY)', $wpdb->options, $serialized, $option, $expected ) ?? '' ) . $guard );
 		} else {
@@ -544,11 +550,14 @@ final class OptionWriter {
 	/**
 	 * Forget the last failure of $option, so a save refused before its first compare_and_set() reports no earlier reason.
 	 *
-	 * @param string $option Option name.
+	 * @param string     $option Option name.
+	 * @param array|null $as     A failure to put back instead (last_failure()).
+	 * @phpstan-param array{option: string, reason: string, error: string, unknown: bool}|null $as
 	 * @return void
 	 */
-	public static function clear_failure( string $option ): void {
+	public static function clear_failure( string $option, ?array $as = null ): void {
 		unset( self::$failures[ $option ] );
+		self::$failures += null !== $as ? [ $option => $as ] : [];
 	}
 
 	/**

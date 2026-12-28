@@ -9,9 +9,11 @@ declare( strict_types=1 );
 
 namespace PerfLocale\Admin;
 
+use PerfLocale\Background\JobHookContext;
 use PerfLocale\Database\DataRegistry;
 use PerfLocale\Database\Schema;
 use PerfLocale\Settings;
+use PerfLocale\Util\Scalar;
 
 if ( ! defined( 'ABSPATH' ) ) {
 	exit;
@@ -150,6 +152,23 @@ final class PrivacyIntegration {
 				];
 			}
 
+			// The remembered language of the post lists, one row per site: its name, not the id.
+			$list_rows = self::own_rows( (int) $user->ID, [], [ DataRegistry::to_regex( ListLanguage::META_PREFIX . '{id}' ) ] );
+
+			if ( null === $list_rows ) {
+				return new \WP_Error(
+					'perflocale_export_preferences_failed',
+					__( 'PerfLocale could not read the saved preferences of this user. Run the export again.', 'perflocale' )
+				);
+			}
+
+			foreach ( $list_rows as $meta_key ) {
+				$meta_fields[] = [
+					'name'  => $meta_key,
+					'value' => self::list_language_name( (int) $user->ID, $meta_key ),
+				];
+			}
+
 			if ( ! empty( $meta_fields ) ) {
 				$data[] = [
 					'group_id'    => 'perflocale-user-prefs',
@@ -160,16 +179,17 @@ final class PrivacyIntegration {
 			}
 		}
 
-		// The jobs the eraser anonymises. OFFSET paging, as core's comments exporter: a row deleted between
+		// The jobs the eraser anonymises: the user's own and those the user canceled. OFFSET paging, as core's comments exporter: a row deleted between
 		// pages skips one later row; see docs-ai/11-code-rationale.md, "PrivacyIntegration: export and erasure".
 		$jobs_table = Schema::table( 'jobs' );
 
 		// phpcs:disable WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, PluginCheck.Security.DirectDB.UnescapedDBParameter -- $jobs_table is Schema::table('jobs'), bound as a %i identifier.
 		$found = $wpdb->query(
 			$wpdb->prepare(
-				'SELECT uuid, type, status, created_at FROM %i WHERE created_by = %d ORDER BY id ASC LIMIT %d OFFSET %d',
+				'SELECT uuid, type, status, created_at, created_by, log FROM %i WHERE created_by = %d OR log LIKE %s ORDER BY id ASC LIMIT %d OFFSET %d',
 				$jobs_table,
 				(int) $user->ID,
+				'%' . $wpdb->esc_like( '"' . JobHookContext::CANCELED_BY . (int) $user->ID . '"' ) . '%',
 				self::EXPORT_JOBS_PER_PAGE,
 				( $page - 1 ) * self::EXPORT_JOBS_PER_PAGE
 			) ?? ''
@@ -187,24 +207,41 @@ final class PrivacyIntegration {
 		$job_rows = (array) $wpdb->last_result;
 
 		foreach ( $job_rows as $job ) {
+			$fields = [
+				[
+					'name'  => __( 'Job type', 'perflocale' ),
+					'value' => (string) ( $job->type ?? '' ),
+				],
+			];
+
+			// Another person's job the user canceled: only the type and when, never whose it is or how it ended.
+			if ( (int) $user->ID === Scalar::int( $job->created_by ?? 0 ) ) {
+				$fields[] = [
+					'name'  => __( 'Status', 'perflocale' ),
+					'value' => (string) ( $job->status ?? '' ),
+				];
+				$fields[] = [
+					'name'  => __( 'Dispatched at', 'perflocale' ),
+					'value' => (string) ( $job->created_at ?? '' ),
+				];
+			}
+
+			foreach ( JobHookContext::canceled_at( Scalar::str( $job->log ?? '' ), (int) $user->ID ) as $time ) {
+				$fields[] = [
+					'name'  => __( 'Canceled', 'perflocale' ),
+					'value' => gmdate( 'Y-m-d H:i:s', $time ),
+				];
+			}
+
+			if ( 1 === count( $fields ) ) {
+				continue;
+			}
+
 			$data[] = [
 				'group_id'    => 'perflocale-jobs',
 				'group_label' => __( 'PerfLocale Background Jobs', 'perflocale' ),
 				'item_id'     => 'perflocale-job-' . (string) ( $job->uuid ?? '' ),
-				'data'        => [
-					[
-						'name'  => __( 'Job type', 'perflocale' ),
-						'value' => (string) ( $job->type ?? '' ),
-					],
-					[
-						'name'  => __( 'Status', 'perflocale' ),
-						'value' => (string) ( $job->status ?? '' ),
-					],
-					[
-						'name'  => __( 'Dispatched at', 'perflocale' ),
-						'value' => (string) ( $job->created_at ?? '' ),
-					],
-				],
+				'data'        => $fields,
 			];
 		}
 
@@ -323,6 +360,33 @@ final class PrivacyIntegration {
 		$kept = null === $left ? count( $targets ) : count( array_intersect_key( $targets, $left ) );
 
 		return [ count( $targets ) - $kept, $kept ];
+	}
+
+	/**
+	 * The name of a remembered list language, from the languages of its own site; the id when it has none.
+	 *
+	 * @param int    $user_id  User.
+	 * @param string $meta_key ListLanguage::META_PREFIX and the blog id.
+	 * @return string
+	 */
+	private static function list_language_name( int $user_id, string $meta_key ): string {
+		global $wpdb;
+
+		$id = \PerfLocale\Util\Scalar::int( get_user_meta( $user_id, $meta_key, true ) );
+
+		if ( ! $wpdb instanceof \wpdb ) {
+			return (string) $id;
+		}
+
+		$table = $wpdb->get_blog_prefix( (int) substr( $meta_key, strlen( ListLanguage::META_PREFIX ) ) ) . 'perflocale_languages';
+
+		// The table of a site that is gone answers with an error: then the id is shown.
+		$quiet = $wpdb->suppress_errors();
+		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- Another site's table on a network; read once for a data export.
+		$name = $wpdb->get_var( $wpdb->prepare( 'SELECT name FROM %i WHERE id = %d', $table, $id ) );
+		$wpdb->suppress_errors( $quiet );
+
+		return is_string( $name ) && '' !== $name ? $name : (string) $id;
 	}
 
 	/**
@@ -530,8 +594,28 @@ final class PrivacyIntegration {
 			return;
 		}
 
+		// On AJAX only core's change check reads the text, and only for a user who can edit the policy page.
+		if ( wp_doing_ajax() ) {
+			$page = \PerfLocale\Util\Scalar::int( get_option( 'wp_page_for_privacy_policy' ) );
+
+			if ( $page <= 0 || ! current_user_can( 'edit_post', $page ) ) {
+				return;
+			}
+		}
+
 		wp_add_privacy_policy_content( 'PerfLocale', $this->build_privacy_policy_content() );
 	}
+
+	/**
+	 * Names of the built-in machine-translation providers, as their get_name() gives them.
+	 */
+	private const MT_PROVIDER_NAMES = [
+		'deepl'           => 'DeepL',
+		'google'          => 'Google Translate',
+		'microsoft'       => 'Microsoft Translator',
+		'libretranslate'  => 'LibreTranslate',
+		'external_agency' => 'External Agency',
+	];
 
 	/**
 	 * Who receives machine-translation content, as escaped HTML: the provider's label, or for the AI Client
@@ -549,10 +633,11 @@ final class PrivacyIntegration {
 			return esc_html__( 'the AI provider connected under Settings → Connectors', 'perflocale' );
 		}
 
-		$label  = $provider;
+		$label  = self::MT_PROVIDER_NAMES[ $provider ] ?? $provider;
 		$plugin = \PerfLocale\Plugin::get_instance();
 
-		if ( $plugin->has( 'cache' ) ) {
+		// admin_init runs on every wp-admin request: the service and its providers load only when a filter may name them otherwise.
+		if ( has_filter( 'perflocale/machine_translation/providers' ) && $plugin->has( 'cache' ) ) {
 			try {
 				$service   = new \PerfLocale\MachineTranslation\TranslationService( $this->settings, $plugin->get( 'cache' ) );
 				$providers = $service->get_providers();

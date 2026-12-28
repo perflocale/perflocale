@@ -21,7 +21,7 @@ if ( ! defined( 'ABSPATH' ) ) {
  * the counts, flags and completeness. No database, no post, no provider: machine outputs come in as texts.
  *
  * @phpstan-type Document array{content?: string, title?: string, excerpt?: string, fields?: array<string, mixed>}
- * @phpstan-type Options array{keep_exceptions?: bool, threshold?: int, role_thresholds?: array<string, int>, fields_thresholds?: array<string, int>, block_map?: array<mixed>, anchor_map?: array<mixed>, post_type?: string, segment?: array<string, mixed>, fields_owned?: array<string, string>, fields_unknown?: list<string>, fields_absent?: list<string>, seed_cleared?: array<string, mixed>, base_known?: bool, texts?: array<int, string>, field_texts?: array<string, string>, reference?: (callable(string): array<mixed>)|null, person_edited?: bool, person_automatic?: array<string, int>|null, sticky?: bool|null, person_marks?: list<list<string>>}
+ * @phpstan-type Options array{keep_exceptions?: bool, threshold?: int, role_thresholds?: array<string, int>, fields_thresholds?: array<string, int>, block_map?: array<mixed>, anchor_map?: array<mixed>, post_type?: string, segment?: array<string, mixed>, fields_owned?: array<string, string>, fields_unknown?: list<string>, fields_recorded?: list<string>, fields_absent?: list<string>, fields_own?: array<string, mixed>|null, seed_cleared?: array<string, mixed>, base_known?: bool, proof_only?: bool, drop_origins?: bool, texts?: array<int, string>, field_texts?: array<string, string>, reference?: (callable(string): array<mixed>)|null, person_edited?: bool, person_automatic?: array<string, int>|null, sticky?: bool|null, person_marks?: list<list<string>>, link_table?: array{href?: array<string, string>, url?: array<string, string>, id?: array<int, int>}}
  */
 final class Engine {
 
@@ -82,6 +82,39 @@ final class Engine {
 	 */
 	private const PEAK_PER_SEGMENTED_BYTE = 2.25;
 
+	/**
+	 * Peak of kses per filtered byte, core's default pre_kses chain (it parses every block): the terms below cover at least
+	 * 1.25 times every shape measured on WordPress 6.4.15 and 7.2, PHP 8.1 and 8.4 (rlt-r6 logs/r6/kses-peak-*).
+	 */
+	private const PEAK_PER_FILTERED_BYTE = 10;
+
+	/** See {@see self::PEAK_PER_FILTERED_BYTE}: per `&` (an `&amp;` is 5 bytes, copied again by each block level). */
+	private const PEAK_PER_FILTERED_AMP = 27;
+
+	/** See {@see self::PEAK_PER_FILTERED_BYTE}: per lone `<` (wp_pre_kses_less_than() writes `&lt;`, each block copies it). */
+	private const PEAK_PER_FILTERED_LT = 15;
+
+	/** See {@see self::PEAK_PER_FILTERED_BYTE}: per `>` (a lone one becomes `&gt;`; in attribute JSON more). */
+	private const PEAK_PER_FILTERED_GT = 5;
+
+	/** See {@see self::PEAK_PER_FILTERED_BYTE}: per block opener (the parsed block, its nesting). */
+	private const PEAK_PER_FILTERED_BLOCK = 2400;
+
+	/** See {@see self::PEAK_PER_FILTERED_BYTE}: per byte of a block opener (its attributes, decoded and copied). */
+	private const PEAK_PER_FILTERED_OPENER_BYTE = 24;
+
+	/** See {@see self::PEAK_PER_FILTERED_BYTE}: per `[` or `{` in an opener (an array each, two copies alive). */
+	private const PEAK_PER_FILTERED_CONTAINER = 1000;
+
+	/** See {@see self::PEAK_PER_FILTERED_BYTE}: per `,` in an opener (an attribute value each). */
+	private const PEAK_PER_FILTERED_ELEMENT = 80;
+
+	/** See {@see self::PEAK_PER_FILTERED_BYTE}: per attribute of the tag with the most (core frees each tag's list before the next). */
+	private const PEAK_PER_FILTERED_ATTRIBUTE = 900;
+
+	/** PCRE's `\s` without the u modifier, as core's block parser matches it. */
+	private const PCRE_SPACE = " \t\n\x0B\f\r";
+
 	/** Memory a run leaves unused under the limit, for the request that runs it. */
 	public const MEMORY_RESERVE = 16777216;
 
@@ -94,7 +127,7 @@ final class Engine {
 	 * @param array<string, mixed> $base        The base: `content`, `title`, `excerpt`, `fields` (values per key).
 	 * @param array<string, mixed> $translation The translation, same shape.
 	 * @param array<string, mixed> $source      The new source, same shape.
-	 * @param array<string, mixed> $options     `keep_exceptions` (default true), `threshold` (default 100), `role_thresholds` (title and excerpt), `fields_thresholds` (per custom-field key), `block_map`, `post_type` (default `post`), `segment` (segmenter options), `fields_owned`, `fields_unknown`, `fields_absent` (keys proven to have no row on both posts), `seed_cleared`, `base_known`, `texts` (machine outputs per unit index of the matching, content units first, then title and excerpt), `field_texts` (machine outputs per key), `reference` (a reference parse for the scanner's parity guard), `person_edited` (rule 1: a person edited the translation since the last automatic write, {@see PersonBlocks}), `person_automatic` (for a translation without a block map, the own parts of the last automatic write's blocks, {@see PersonBlocks::owns()}), `sticky` (see complete()), `person_marks` (see complete()).
+	 * @param array<string, mixed> $options     `keep_exceptions` (default true), `threshold` (default 100), `role_thresholds` (title and excerpt), `fields_thresholds` (per custom-field key), `block_map`, `post_type` (default `post`), `segment` (segmenter options), `fields_owned`, `fields_unknown`, `fields_recorded`, `fields_absent`, `fields_own` (all four: {@see FieldMerge::merge()}), `seed_cleared`, `base_known`, `proof_only` (least trust: only an anchor or a level-unique signature places a change), `drop_origins` (the block map names no source path), `texts` (machine outputs per unit index of the matching, content units first, then title and excerpt), `field_texts` (machine outputs per key), `reference` (a reference parse for the scanner's parity guard), `person_edited` (rule 1: a person edited the translation since the last automatic write, {@see PersonBlocks}), `person_automatic` (for a translation without a block map, the own parts of the last automatic write's blocks, {@see PersonBlocks::owns()}), `sticky` (see complete()), `person_marks` (see complete()).
 	 * @return Proposal
 	 * @phpstan-param Document $base
 	 * @phpstan-param Document $translation
@@ -227,7 +260,7 @@ final class Engine {
 		$fields_n = self::field_units( $source, $post_type );
 
 		// `anchor_map` aligns only; ownership reads `block_map` alone (PersonBlocks::of()).
-		$alignment = Aligner::align( $seg_b, $seg_t, array_merge( (array) ( $options['block_map'] ?? [] ), (array) ( $options['anchor_map'] ?? [] ) ), $fields_b, $fields_t );
+		$alignment = Aligner::align( $seg_b, $seg_t, array_merge( (array) ( $options['block_map'] ?? [] ), (array) ( $options['anchor_map'] ?? [] ) ), $fields_b, $fields_t, true === ( $options['proof_only'] ?? false ) );
 		$matching  = Matcher::match( $seg_n, $seg_b, $alignment, $threshold, $fields_n, $fields_b, $options['role_thresholds'] ?? [] );
 
 		$source_bytes      = strlen( (string) ( $source['content'] ?? '' ) );
@@ -279,11 +312,13 @@ final class Engine {
 	 * @param array<int, string>       $verbatim      Machine mode: the keys of the custom fields with nothing to translate ({@see UnitTranslator::verbatim()}), which take the source's value as the same as the source.
 	 * @param bool|null                $sticky        Whether text outside blocks may hold a person's text ({@see Proof::for_engine()}); null: not.
 	 * @param array<mixed>             $person_marks  Title and excerpt marks this run found ({@see PersonMarks::part_marks()}), carried like the map's.
+	 * @param \Closure|null           $used          Called with each unit index whose text the content, title or excerpt places (the request plan).
 	 * @return Proposal
 	 * @phpstan-param list<string> $verbatim
 	 * @phpstan-param list<list<string>> $person_marks
+	 * @phpstan-param (\Closure(int): void)|null $used
 	 */
-	public static function complete( Prepared $prepared, array $texts = [], array $field_texts = [], bool $person_edited = false, ?array $person_automatic = null, array $verbatim = [], ?bool $sticky = null, array $person_marks = [] ): Proposal {
+	public static function complete( Prepared $prepared, array $texts = [], array $field_texts = [], bool $person_edited = false, ?array $person_automatic = null, array $verbatim = [], ?bool $sticky = null, array $person_marks = [], ?\Closure $used = null ): Proposal {
 		$options   = $prepared->options;
 		$keep      = (bool) ( $options['keep_exceptions'] ?? true );
 		$segment   = $options['segment'] ?? [];
@@ -292,7 +327,7 @@ final class Engine {
 		$alignment = $prepared->alignment;
 
 		try {
-			$composition = Composer::compose( $prepared->seg_n, $prepared->seg_b, $prepared->seg_t, $alignment, $matching, $texts, $keep );
+			$composition = Composer::compose( $prepared->seg_n, $prepared->seg_b, $prepared->seg_t, $alignment, $matching, $texts, $keep, $used, (array) ( $prepared->options['link_table'] ?? [] ) );
 		} catch ( ComposeError $e ) {
 			return new Proposal( Proposal::STATUS_COMPOSE_ERROR, $e->getMessage() );
 		}
@@ -313,8 +348,8 @@ final class Engine {
 		$counts[ Matcher::STATUS_REMOVED ] = count( $matching->removed_units );
 		$counts['unknown_base']            = 0;
 
-		$title   = self::field( $prepared->fields_n, Keys::ROLE_TITLE, (string) ( $prepared->translation['title'] ?? '' ), $matching, $texts, $counts, $flags );
-		$excerpt = self::field( $prepared->fields_n, Keys::ROLE_EXCERPT, (string) ( $prepared->translation['excerpt'] ?? '' ), $matching, $texts, $counts, $flags );
+		$title   = self::field( $prepared->fields_n, Keys::ROLE_TITLE, (string) ( $prepared->translation['title'] ?? '' ), $matching, $texts, $counts, $flags, $used );
+		$excerpt = self::field( $prepared->fields_n, Keys::ROLE_EXCERPT, (string) ( $prepared->translation['excerpt'] ?? '' ), $matching, $texts, $counts, $flags, $used );
 
 		$merged = $field_texts === [] && $verbatim === [] ? $prepared->field_plan : self::merge_fields( $prepared->base, $prepared->translation, $prepared->source, $options, $field_texts, $verbatim );
 
@@ -334,9 +369,12 @@ final class Engine {
 		$complete  = $counts['left_source'] === 0 && $counts[ Matcher::STATUS_FUZZY ] === 0 && $counts['unknown_base'] === 0 && $flag_list === [];
 		$person    = PersonBlocks::of( $prepared, $person_edited, $person_automatic, true === $sticky, $person_marks );
 
-		[ $block_map, $own_by_origin ] = self::block_map( $verified['segmentation'], $composition, $person );
+		$proof_only = true === ( $options['proof_only'] ?? false );
 
-		$guarded = $person->changed( $own_by_origin, true );
+		[ $block_map, $own_by_origin ] = self::block_map( $verified['segmentation'], $composition, $person, $proof_only, true === ( $options['drop_origins'] ?? false ) );
+
+		// Under proof_only a guess guards every block, whoever wrote it.
+		$guarded = $person->changed( $own_by_origin, true, $proof_only, $composition->freeform );
 
 		// A guess would change a person's block: place nothing, so the person translates by hand and Keeps.
 		if ( $guarded > 0 ) {
@@ -353,7 +391,7 @@ final class Engine {
 				array_map( 'strval', array_keys( $merged['values'] ) )
 			);
 
-			return new Proposal( Proposal::STATUS_PROPOSAL, '', (string) ( $prepared->translation['content'] ?? '' ), (string) ( $prepared->translation['title'] ?? '' ), (string) ( $prepared->translation['excerpt'] ?? '' ), [], [], [], $counts, $flag_list, $flags, false, $block_map, $alignment->one_to_one(), self::reordered( $alignment ), $guarded, [], [], $withheld );
+			return new Proposal( Proposal::STATUS_PROPOSAL, '', (string) ( $prepared->translation['content'] ?? '' ), (string) ( $prepared->translation['title'] ?? '' ), (string) ( $prepared->translation['excerpt'] ?? '' ), [], [], [], $counts, $flag_list, $flags, false, $block_map, $alignment->one_to_one(), self::reordered( $alignment ), $guarded, [], [], $withheld, $merged['open'] );
 		}
 
 		$block_map = array_merge( $block_map, $person->part_entries( $title, $excerpt ) );
@@ -381,8 +419,210 @@ final class Engine {
 			self::reordered( $alignment ),
 			$person->changed( $own_by_origin ) + $person->sticky_changed( $verified['segmentation'] ) + $person->parts_changed( $title, $excerpt ),
 			$person->units(),
-			$person->removed( $verified['segmentation'] )
+			$person->removed( $verified['segmentation'] ),
+			[],
+			$merged['open']
 		);
+	}
+
+	/**
+	 * Whether kses can filter documents' content, title and excerpt (least trust) within memory, before prepare()'s checks:
+	 * the sum of their projections, as each filtered copy is held while the next part is filtered.
+	 *
+	 * @param array<string, mixed> ...$docs Engine documents.
+	 * @return bool
+	 */
+	public static function filter_fits( array ...$docs ): bool {
+		$peak = 0;
+
+		foreach ( $docs as $doc ) {
+			$peak += self::filter_peak_of( $doc );
+		}
+
+		return $peak < self::MEMORY_CHECK_BYTES || self::fits_passing( $peak );
+	}
+
+	/**
+	 * Projected kses peak for a document's content, title and excerpt.
+	 *
+	 * @param array<string, mixed> $doc Engine document.
+	 * @return int Bytes.
+	 */
+	public static function filter_peak_of( array $doc ): int {
+		$peak = 0;
+
+		foreach ( [ 'content', 'title', 'excerpt' ] as $part ) {
+			$peak += is_string( $doc[ $part ] ?? null ) ? self::filter_peak( $doc[ $part ] ) : 0;
+		}
+
+		return $peak;
+	}
+
+	/**
+	 * Project the kses peak including attributes on closers, decoded by 6.4-7.1 and retained on void blocks.
+	 * Resume at the first `-->` for 7.2 and reuse longer attribute spans to keep both searches linear.
+	 *
+	 * @param string $text Text.
+	 * @return int Bytes.
+	 */
+	public static function filter_peak( string $text ): int {
+		$length = strlen( $text );
+		$peak   = $length * self::PEAK_PER_FILTERED_BYTE + substr_count( $text, '&' ) * self::PEAK_PER_FILTERED_AMP
+			+ self::lone_lt( $text ) * self::PEAK_PER_FILTERED_LT + substr_count( $text, '>' ) * self::PEAK_PER_FILTERED_GT
+			+ self::most_attributes( $text ) * self::PEAK_PER_FILTERED_ATTRIBUTE;
+		$first  = -1;
+		$valid  = -1;
+		$at     = strpos( $text, '<!--' );
+
+		while ( false !== $at ) {
+			$name   = $at + 4 + strspn( $text, self::PCRE_SPACE, $at + 4 );
+			$closer = $name < $length && '/' === $text[ $name ];
+
+			if ( $closer ) {
+				++$name;
+			}
+
+			if ( $name + 3 > $length || 0 !== substr_compare( $text, 'wp:', $name, 3 ) ) {
+				$at = strpos( $text, '<!--', $at + 4 );
+				continue;
+			}
+
+			$after = $name + 3 + strspn( $text, 'abcdefghijklmnopqrstuvwxyz0123456789_-/', $name + 3 );
+			$open  = $after + strspn( $text, self::PCRE_SPACE, $after );
+			$first = $first >= $open ? $first : strpos( $text, '-->', $open );
+
+			// No `-->` left: no later candidate can close either.
+			if ( false === $first ) {
+				break;
+			}
+
+			if ( $open < $length && '{' === $text[ $open ] ) {
+				$reuse = -1 !== $valid && ( false === $valid || $valid >= $open );
+				$valid = $reuse ? $valid : self::attributes_close( $text, $open, $first );
+				// Inside an earlier opener's billed 6.4 span: only 7.2's read, to its first `-->` (keeps the scan linear).
+				$end = false === $valid ? false : ( $reuse ? $first : $valid ) + 3;
+			} else {
+				// Without attributes 6.4 reads only whitespace, an optional `/` and `-->`; it rescans any other candidate from inside.
+				$end = ! $closer && $open > $after && $open + ( $open < $length && '/' === $text[ $open ] ? 1 : 0 ) === $first ? $first + 3 : false;
+			}
+
+			if ( false === $end ) {
+				$at = strpos( $text, '<!--', $at + 4 );
+				continue;
+			}
+
+			$bytes = $end - $at;
+			$peak += ( ! $closer || '/' === $text[ $end - 4 ] ? self::PEAK_PER_FILTERED_BLOCK : 0 )
+				+ $bytes * self::PEAK_PER_FILTERED_OPENER_BYTE
+				+ ( substr_count( $text, '[', $at, $bytes ) + substr_count( $text, '{', $at, $bytes ) ) * self::PEAK_PER_FILTERED_CONTAINER
+				+ substr_count( $text, ',', $at, $bytes ) * self::PEAK_PER_FILTERED_ELEMENT;
+			$at    = strpos( $text, '<!--', $first + 3 );
+		}
+
+		return $peak;
+	}
+
+	/**
+	 * `<` that wp_pre_kses_less_than() escapes: no `>` before the next `<` or the end. Every `<` if the count fails.
+	 *
+	 * @param string $text Text.
+	 * @return int
+	 */
+	private static function lone_lt( string $text ): int {
+		$lone = str_contains( $text, '<' ) ? preg_match_all( '/<(?=[^<>]*+(?:<|\z))/', $text ) : 0;
+
+		return false === $lone ? substr_count( $text, '<' ) : $lone;
+	}
+
+	/**
+	 * The attributes of the tag that has the most, counted as the HTML tokenizer reads them: a quoted `>` ends no tag.
+	 * One pass; comments are skipped.
+	 *
+	 * @param string $text Text.
+	 * @return int
+	 */
+	private static function most_attributes( string $text ): int {
+		$most = 0;
+		$end  = strlen( $text );
+		$at   = strpos( $text, '<' );
+
+		while ( false !== $at ) {
+			if ( 0 === substr_compare( $text, '<!--', $at, 4 ) ) {
+				$close = strpos( $text, '-->', $at + 2 );
+				$at    = false === $close ? false : strpos( $text, '<', $close );
+				continue;
+			}
+
+			// Before 7.2 whitespace may stand before the name.
+			$i = $at + 1 + strspn( $text, self::PCRE_SPACE, $at + 1 );
+
+			if ( $i >= $end || ! \PerfLocale\Helper::is_ascii_alpha( $text[ $i ] ) ) {
+				$at = strpos( $text, '<', $at + 1 );
+				continue;
+			}
+
+			$i    += strcspn( $text, self::PCRE_SPACE . '/>', $i );
+			$count = 0;
+
+			while ( true ) {
+				$i += strspn( $text, self::PCRE_SPACE . '/', $i );
+
+				if ( $i >= $end || '>' === $text[ $i ] ) {
+					break;
+				}
+
+				++$count;
+				$i += 1 + strcspn( $text, self::PCRE_SPACE . '/>=', $i + 1 );
+				$i += strspn( $text, self::PCRE_SPACE, $i );
+
+				if ( $i >= $end || '=' !== $text[ $i ] ) {
+					continue;
+				}
+
+				$i += 1 + strspn( $text, self::PCRE_SPACE, $i + 1 );
+
+				if ( $i < $end && ( '"' === $text[ $i ] || "'" === $text[ $i ] ) ) {
+					$quote = strpos( $text, $text[ $i ], $i + 1 );
+					$i     = false === $quote ? $end : $quote + 1;
+				} else {
+					$i += strcspn( $text, self::PCRE_SPACE . '>', $i );
+				}
+			}
+
+			$most = max( $most, $count );
+			$at   = $i < $end ? strpos( $text, '<', $i ) : false;
+		}
+
+		return $most;
+	}
+
+	/**
+	 * The first `-->` from $close on that closes an attribute opener (`}`, whitespace, an optional `/` before it); false
+	 * when none: a later attribute opener then has none either.
+	 *
+	 * @param string $text  Text.
+	 * @param int    $open  Offset of the opener's `{`.
+	 * @param int    $close Offset of the first `-->` after it.
+	 * @return int|false
+	 */
+	private static function attributes_close( string $text, int $open, int $close ): int|false {
+		while ( false !== $close ) {
+			$q = $close - 1;
+			$q = $q > $open && '/' === $text[ $q ] ? $q - 1 : $q;
+			$w = $q;
+
+			while ( $w > $open && false !== strpos( self::PCRE_SPACE, $text[ $w ] ) ) {
+				--$w;
+			}
+
+			if ( $w < $q && '}' === $text[ $w ] ) {
+				return $close;
+			}
+
+			$close = strpos( $text, '-->', $close + 1 );
+		}
+
+		return false;
 	}
 
 	/**
@@ -492,7 +732,7 @@ final class Engine {
 	 * @phpstan-param Document $source
 	 * @phpstan-param Options $options
 	 * @phpstan-param list<string> $verbatim
-	 * @phpstan-return array{values: array<string, string>, status: array<string, string>, edited: list<string>, flags: list<string>, counts: array<string, int>}
+	 * @phpstan-return array{values: array<string, string>, status: array<string, string>, edited: list<string>, open: list<string>, flags: list<string>, counts: array<string, int>}
 	 */
 	private static function merge_fields( array $base, array $translation, array $source, array $options, array $field_texts, array $verbatim = [] ): array {
 		return FieldMerge::merge(
@@ -502,6 +742,7 @@ final class Engine {
 			[
 				'owned'        => $options['fields_owned'] ?? [],
 				'unknown'      => $options['fields_unknown'] ?? [],
+				'recorded'     => $options['fields_recorded'] ?? [],
 				'seed_cleared' => $options['seed_cleared'] ?? [],
 				'threshold'    => (int) ( $options['threshold'] ?? 100 ),
 				'thresholds'   => $options['fields_thresholds'] ?? [],
@@ -509,6 +750,7 @@ final class Engine {
 				'verbatim'     => $verbatim,
 				'base_known'   => (bool) ( $options['base_known'] ?? true ),
 				'absent'       => $options['fields_absent'] ?? [],
+				'own'          => $options['fields_own'] ?? null,
 			]
 		);
 	}
@@ -569,10 +811,12 @@ final class Engine {
 	 * @param array<int, string>          $texts       Machine outputs per unit index.
 	 * @param array<string, int>          $counts      Counts, updated.
 	 * @param array<string, list<string>> $flags       Flags, updated.
+	 * @param \Closure|null               $used        Called with the unit index when the field places its text.
 	 * @return string
 	 * @phpstan-param list<Unit> $source
+	 * @phpstan-param (\Closure(int): void)|null $used
 	 */
-	private static function field( array $source, string $role, string $current, Matching $matching, array $texts, array &$counts, array &$flags ): string {
+	private static function field( array $source, string $role, string $current, Matching $matching, array $texts, array &$counts, array &$flags, ?\Closure $used = null ): string {
 		foreach ( $source as $unit ) {
 			if ( $unit->role !== $role ) {
 				continue;
@@ -599,6 +843,10 @@ final class Engine {
 			}
 
 			$index = array_search( $match, $matching->units, true );
+
+			if ( is_int( $index ) && null !== $used ) {
+				$used( $index );
+			}
 
 			if ( $index !== false && isset( $texts[ $index ] ) ) {
 				if ( Verifier::accepts_for( $unit, $texts[ $index ] ) ) {
@@ -643,9 +891,11 @@ final class Engine {
 	 * @param Segmentation      $output      The composed content, segmented.
 	 * @param Composition       $composition The composition.
 	 * @param PersonBlocks|null $person The pair's person's blocks; null for none.
+	 * @param bool              $owns_all Return the own-part hashes with no person's block too (proof_only).
+	 * @param bool              $unnamed  Name no origin (drop_origins: the source's paths are not the recorded base's).
 	 * @return array{list<list<string>>, array<string, string>}
 	 */
-	private static function block_map( Segmentation $output, Composition $composition, ?PersonBlocks $person = null ): array {
+	private static function block_map( Segmentation $output, Composition $composition, ?PersonBlocks $person = null, bool $owns_all = false, bool $unnamed = false ): array {
 		$nodes  = [];
 		$canons = [];
 
@@ -676,7 +926,7 @@ final class Engine {
 				continue;
 			}
 
-			if ( $tracks ) {
+			if ( $tracks || $owns_all ) {
 				$owns[ $origin ] ??= '' === $own ? $hash16 : $own;
 			}
 
@@ -684,7 +934,7 @@ final class Engine {
 			// anchor (ownership still judges by the real one).
 			$from  = $composition->carried[ $origin ] ?? null;
 			$guess = isset( $guessed[ $origin ] ) || ( null !== $person && ( ( $strict && $person->on_guess( $origin ) ) || $person->from_guess( $origin, '' === $own ? $hash16 : $own ) ) );
-			$map[] = PersonBlocks::entry( Segmentation::path_key( $node ), $hash16, $guess ? '' : $origin, $tracks && $person->keeps( $origin, $from ), $own );
+			$map[] = PersonBlocks::entry( Segmentation::path_key( $node ), $hash16, $guess || $unnamed ? '' : $origin, $tracks && $person->keeps( $origin, $from ), $own );
 		}
 
 		return [ $map, $owns ];

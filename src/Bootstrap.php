@@ -196,7 +196,8 @@ final class Bootstrap {
 		);
 
 		// URL bases: only when this blog has a compiled map (absent = inactive, nothing loads).
-		self::url_bases( wp_load_alloptions() );
+		$options = wp_load_alloptions();
+		self::url_bases( $options );
 
 		// GeoIP redirect: redirect visitors based on IP country.
 		if ( (bool) $plugin->get( 'settings' )->get( 'redirect_geo_enabled' ) ) {
@@ -221,14 +222,28 @@ final class Bootstrap {
 			is_admin() || Helper::is_rest_request() || ( defined( 'WP_CLI' ) && WP_CLI )
 		);
 
+		// Core's calendar cache holds finished HTML with no language in its key; only a persistent object cache keeps it.
+		if ( wp_using_ext_object_cache() ) {
+			add_filter( 'get_calendar_args', [ Cache\LanguageCacheKeys::class, 'key_args' ] );
+		}
+
+		// Every other request only queues a pending upgrade; a current site pays for this comparison alone.
+		if ( Settings::code_changed( $options ) ) {
+			require_once __DIR__ . '/Database/UpgradeEvent.php';
+			Database\UpgradeEvent::register( $options );
+		}
+
 		// Decided once for the service registrations below that depend on it. A REST read boots them on the first
 		// write, as a page view does; RestRead loads only when the URL may be REST.
 		$writer        = Helper::is_write_context();
 		$write_context = $writer && ( ! Helper::is_rest_request() || Util\RestRead::writes() );
 		self::$writes  = $write_context;
+		// A cart or checkout request of WooCommerce's blocks mostly saves no content: the content services wait for a first write there too.
+		$content_write = $write_context && ! ( self::$rest && Util\RestRead::is_store() );
 
-		// Account mails in the recipient's language: a GET page view or REST read sends none; the mail code loads on first use.
-		if ( $write_context || 'POST' === ( $_SERVER['REQUEST_METHOD'] ?? '' ) ) { // phpcs:ignore WordPress.Security.ValidatedSanitizedInput -- Compared with a literal only.
+		// Account mails in the recipient's language: a GET page view or REST read sends none, but for WooCommerce's resend link; the
+		// mail code loads on first use.
+		if ( $write_context || 'POST' === ( $_SERVER['REQUEST_METHOD'] ?? '' ) || isset( $_GET['wc-resend-set-password'] ) ) { // phpcs:ignore WordPress.Security.ValidatedSanitizedInput, WordPress.Security.NonceVerification.Recommended -- Compared with a literal, or only looked for.
 			Mail\UserMailHooks::register();
 		}
 
@@ -241,7 +256,7 @@ final class Bootstrap {
 				$p->get( 'settings' ),
 				$p->get( 'cache' ),
 			),
-			$write_context
+			$content_write
 		);
 
 		// Allow duplicate post slugs across languages (global: WP checks uniqueness on save).
@@ -253,6 +268,9 @@ final class Bootstrap {
 		// Remove a permanently deleted post's translation link, or its group keeps an orphan ID.
 		add_action( 'before_delete_post', [ self::class, 'cleanup_translation_link_on_delete' ] );
 
+		// Keep a deleted attachment's files that another attachment uses (class loads only then).
+		add_action( 'delete_attachment', [ Translation\SharedAttachmentFiles::class, 'on_delete' ], PHP_INT_MIN );
+
 		// Auto-create translation stubs when a post is published.
 		if ( (bool) $plugin->get( 'settings' )->get( 'auto_create_stubs' ) ) {
 			add_action( 'transition_post_status', [ self::class, 'auto_create_translation_stubs' ], 20, 3 );
@@ -261,10 +279,12 @@ final class Bootstrap {
 		// Auto-translate on publish: a background job per post, so publishing is instant.
 		if ( $plugin->get( 'settings' )->mt_enabled() && (bool) $plugin->get( 'settings' )->get( 'mt_auto_translate_on_publish' ) ) {
 			add_action( 'transition_post_status', [ self::class, 'auto_translate_on_publish' ], 25, 3 );
+			add_action( 'pre_post_update', [ Background\Jobs\AutoTranslateJob::class, 'note_save' ], PHP_INT_MIN, 1 );
+			add_action( 'wp_after_insert_post', [ Background\Jobs\AutoTranslateJob::class, 'forget_save' ], PHP_INT_MAX, 1 );
 		}
 
 		// Always registered, so events scheduled before the upgrade still run.
-		add_action( self::AUTO_TRANSLATE_CRON, [ self::class, 'process_auto_translate' ], 10, 2 );
+		add_action( self::AUTO_TRANSLATE_CRON, [ BootstrapWrites::class, 'process_auto_translate' ], 10, 2 );
 
 		// Add language labels to page dropdowns (Reading Settings, etc.). Admin only: a theme's or widget's dropdown
 		// would load the admin code for an unchanged result.
@@ -283,7 +303,7 @@ final class Bootstrap {
 		);
 
 		// Auto-assign default language to new terms (all contexts).
-		add_action( 'created_term', [ self::class, 'auto_assign_default_term_language' ], 5, 4 );
+		add_action( 'created_term', [ BootstrapWrites::class, 'auto_assign_default_term_language' ], 5, 4 );
 
 		// Language Switcher Gutenberg block - must register on all requests.
 		$plugin->register(
@@ -304,13 +324,14 @@ final class Bootstrap {
 		$plugin->register(
 			'block_skip_filter',
 			fn() => new Translation\BlockSkipFilter(),
-			$write_context
+			$content_write
 		);
 
 		// Every translation save keeps "Do not translate" blocks that match its source byte for
 		// byte. Class-string callbacks: the class loads on the first post save, never on a view.
 		add_filter( 'wp_insert_post_data', [ Translation\BlockSkipFilter::class, 'keep_on_save' ], PHP_INT_MAX, 3 );
-		add_filter( 'wp_insert_attachment_data', [ Translation\BlockSkipFilter::class, 'keep_on_save' ], PHP_INT_MAX, 3 );
+		// Attachments pass through CacheInvalidator: it also hooks attachment_updated (visibility loss).
+		add_filter( 'wp_insert_attachment_data', [ Cache\CacheInvalidator::class, 'keep_attachment_save' ], PHP_INT_MAX, 3 );
 		add_filter( '_wp_post_revision_fields', [ Translation\BlockSkipFilter::class, 'note_restore' ], PHP_INT_MAX, 2 );
 		add_action( 'wp_restore_post_revision', [ MachineTranslation\ProtectedBlockSave::class, 'restore_done' ] );
 
@@ -336,7 +357,7 @@ final class Bootstrap {
 				$p->get( 'settings' ),
 				$p->get( 'cache' ),
 			),
-			$write_context
+			$content_write
 		);
 
 		// Menu translation manager - per-language nav menus.
@@ -440,13 +461,14 @@ final class Bootstrap {
 				$p->get( 'cache' ),
 				$p->get( 'settings' ),
 			),
-			$write_context
+			$content_write
 		);
 
 		// Writes also happen outside write contexts (front-end POST forms, XML-RPC, WP-Cron inside
 		// a page view), known only later: there the three services above boot on the first write.
-		if ( ! $write_context ) {
-			self::boot_write_services_on_first_write( $plugin );
+		if ( ! $content_write ) {
+			$boot = self::boot_write_services_on_first_write( $plugin );
+			$write_context && Util\RestRead::boot_on_store_signals( $boot, $plugin );
 		}
 
 		// The shared "Translations" panel renderer and its mount registry. Always registered (and
@@ -575,13 +597,13 @@ final class Bootstrap {
 		// Files mode compiles active non-default languages only, so activating one, changing its
 		// locale or changing the default queues one full regeneration at request end.
 		// See queue_files_regeneration().
-		add_action( 'perflocale/language/updated', [ self::class, 'regenerate_files_after_language_update' ], 20, 2 );
+		add_action( 'perflocale/language/updated', [ BootstrapWrites::class, 'regenerate_files_after_language_update' ], 20, 2 );
 		add_action( 'perflocale/default_language/changed', [ self::class, 'queue_files_regeneration' ], 20, 0 );
 
 		// After a plugin update in files mode: one full regeneration in the background, never in
 		// the request that noticed the update.
 		add_action( 'perflocale/updated', [ self::class, 'queue_files_regeneration_after_update' ], 10, 0 );
-		add_action( self::FILES_REGENERATE_HOOK, [ self::class, 'regenerate_files_in_background' ], 10, 0 );
+		add_action( self::FILES_REGENERATE_HOOK, [ BootstrapWrites::class, 'regenerate_files_in_background' ], 10, 0 );
 
 		// Webhook delivery runs on WP-Cron so the originating request is not blocked.
 		add_action( 'perflocale_deliver_webhook', [ BootstrapMaintenance::class, 'deliver_webhook' ], 10, 4 );
@@ -695,7 +717,9 @@ final class Bootstrap {
 		// run_recurring_for_blog() switches to it.
 		add_action(
 			'perflocale_jobs_gc',
-			[ BootstrapMaintenance::class, 'jobs_gc' ]
+			[ BootstrapMaintenance::class, 'jobs_gc' ],
+			10,
+			2
 		);
 
 		// String identity switch-over: one run of the per-blog chain (cold class, loaded when the event fires).
@@ -707,11 +731,14 @@ final class Bootstrap {
 		// Schedule both recurring events under the current engine: admin_init only (the drift
 		// probe queries the schedule store), which runs after AS's init@1 hook. Not on AJAX (heartbeat).
 		if ( is_admin() && ! wp_doing_ajax() ) {
-			add_action( 'admin_init', [ self::class, 'ensure_recurring_schedules_throttled' ] );
+			add_action( 'admin_init', [ BootstrapMaintenance::class, 'ensure_recurring_schedules_throttled' ] );
 		}
 
 		// Engine flip: move the recurring events to the new engine at once.
 		add_action( 'update_option_perflocale_settings', [ self::class, 'maybe_remigrate_engine' ], 10, 2 );
+
+		// A provider's key or endpoint changed: its breaker closes (cold class, loaded on a save).
+		add_action( 'update_option_perflocale_settings', [ BootstrapWrites::class, 'reset_changed_breakers' ], 10, 2 );
 
 		// Settings change: (un)schedule recurring features at once. Priority 20, after the memo
 		// reset (1) and engine remigration (10).
@@ -795,7 +822,7 @@ final class Bootstrap {
 					'default'           => '',
 					'show_in_rest'      => true,
 					'sanitize_callback' => static fn( $value ): string => 'yes' === $value ? 'yes' : '',
-					'auth_callback'     => static fn( $allowed, $meta_key, $post_id ): bool => current_user_can( 'edit_post', (int) $post_id ),
+					'auth_callback'     => static fn( $allowed, $meta_key, $post_id ): bool => Util\ObjectPermission::edit_narrowed( (int) $post_id ),
 				];
 
 				// REST writes `meta` after save_post has fired, so the opt-out flag is stored early
@@ -807,7 +834,7 @@ final class Bootstrap {
 					register_post_meta( $post_type, Helper::SEO_EXCLUDE_META, $flag_args );
 
 					if ( $early_optout && is_string( $post_type ) ) {
-						add_filter( 'rest_pre_insert_' . $post_type, [ self::class, 'apply_rest_sync_optout' ], 10, 2 );
+						add_filter( 'rest_pre_insert_' . $post_type, [ BootstrapWrites::class, 'apply_rest_sync_optout' ], 10, 2 );
 					}
 				}
 			},
@@ -899,15 +926,6 @@ final class Bootstrap {
 	 */
 	public static function reset_static_state(): void {
 		BootstrapRare::reset_static_state();
-	}
-
-	/**
-	 * Throttled ensure_recurring_schedules() for admin_init: full run on engine drift, else every 6 hours.
-	 *
-	 * @return void
-	 */
-	public static function ensure_recurring_schedules_throttled(): void {
-		BootstrapMaintenance::ensure_recurring_schedules_throttled();
 	}
 
 	/**
@@ -1110,46 +1128,25 @@ final class Bootstrap {
 	}
 
 	/**
-	 * Store a sync opt-out flag sent in a REST update before the post is saved.
-	 *
-	 * @param \stdClass|\WP_Error   $prepared_post Post prepared for the database.
-	 * @param \WP_REST_Request|null $request       Request being handled.
-	 * @return \stdClass|\WP_Error The prepared post, unchanged.
-	 */
-	public static function apply_rest_sync_optout( $prepared_post, $request = null ) {
-		return BootstrapWrites::apply_rest_sync_optout( $prepared_post, $request );
-	}
-
-	/**
 	 * Boot the write-hook services on the first write they act on, in a request that was not a write context.
 	 *
 	 * A meta write boots them only for a key they act on, or once ContentSync is loaded (its static state may be
-	 * in use). See docs-ai/11-code-rationale.md, "Bootstrap: write services on first write".
+	 * in use); a save of a type nobody sees (an order's placeholder) does not. See docs-ai/11-code-rationale.md,
+	 * "Bootstrap: write services on first write".
 	 *
 	 * @param Plugin $plugin Service container.
-	 * @return void
+	 * @return \Closure Boots them; returns its first argument.
 	 */
-	private static function boot_write_services_on_first_write( Plugin $plugin ): void {
+	private static function boot_write_services_on_first_write( Plugin $plugin ): \Closure {
 		$booted = false;
 
 		$boot = static function ( mixed $value = null ) use ( $plugin, &$booted ): mixed {
-			if ( $booted ) {
+			if ( $booted || Translation\SaveHookGuards::is_internal( $value ) ) {
 				return $value;
 			}
 
 			$booted = true;
-
-			foreach ( [ 'content_sync', 'content_change_detector', 'term_assignment_filter' ] as $id ) {
-				if ( ! $plugin->has( $id ) ) {
-					continue;
-				}
-
-				$service = $plugin->get( $id );
-
-				if ( method_exists( $service, 'register_hooks' ) ) {
-					$service->register_hooks();
-				}
-			}
+			Translation\SaveHookGuards::boot_content_services( $plugin );
 
 			return $value;
 		};
@@ -1157,7 +1154,8 @@ final class Bootstrap {
 		$boot_meta = static function ( mixed $check = null, mixed $object_id = 0, mixed $meta_key = '' ) use ( $plugin, $boot, &$booted ): mixed {
 			if ( ! $booted && ( class_exists( Translation\ContentSync::class, false ) || ( is_string( $meta_key )
 				&& ( Translation\SyncMeta::is_seed_clear_tracked( $meta_key )
-					|| Translation\SyncMeta::may_sync_meta_key( $meta_key, (array) $plugin->settings()->get( 'sync_fields', [] ) ) ) ) ) ) {
+					|| Translation\SyncMeta::may_sync_meta_key( $meta_key, (array) $plugin->settings()->get( 'sync_fields', [] ) )
+					|| ( ( has_filter( 'perflocale/sync_fields' ) || has_filter( 'perflocale/sync/mirror_meta_keys' ) ) && BootstrapWrites::a_filter_may_sync( $meta_key ) ) ) ) ) ) {
 				$boot();
 			}
 
@@ -1168,15 +1166,19 @@ final class Bootstrap {
 		add_filter( 'add_post_metadata', $boot_meta, PHP_INT_MIN, 3 );
 		add_filter( 'update_post_metadata', $boot_meta, PHP_INT_MIN, 3 );
 		add_filter( 'delete_post_metadata', $boot_meta, PHP_INT_MIN, 3 );
-		$boot_action = static function () use ( $boot ): void {
-			$boot();
+		$boot_action = static function ( mixed ...$args ) use ( $boot ): void {
+			$boot( end( $args ) );
 		};
 
 		add_action( 'edit_terms', $boot_action, PHP_INT_MIN );
+		// Before wp_delete_term() moves its posts to another term: TermAssignmentFilter must know which one goes.
+		add_action( 'pre_delete_term', $boot_action, PHP_INT_MIN );
 		add_action( 'set_object_terms', $boot_action, PHP_INT_MIN );
 		// wp_publish_post() passes no data filter and fires this before save_post.
-		add_action( 'transition_post_status', $boot_action, PHP_INT_MIN );
+		add_action( 'transition_post_status', $boot_action, PHP_INT_MIN, 3 );
 		add_action( 'future_to_publish', $boot_action, PHP_INT_MIN );
+
+		return $boot;
 	}
 
 	/**
@@ -1204,12 +1206,12 @@ final class Bootstrap {
 	/**
 	 * Auto-create empty translation stubs when a post is first published.
 	 *
-	 * @param string   $new_status New post status.
-	 * @param string   $old_status Previous post status.
-	 * @param \WP_Post $post Post object.
+	 * @param string        $new_status New post status.
+	 * @param string        $old_status Previous post status.
+	 * @param \WP_Post|null $post       Post object.
 	 * @return void
 	 */
-	public static function auto_create_translation_stubs( string $new_status, string $old_status, \WP_Post $post ): void {
+	public static function auto_create_translation_stubs( string $new_status, string $old_status, ?\WP_Post $post ): void {
 		BootstrapWrites::auto_create_translation_stubs( $new_status, $old_status, $post );
 	}
 
@@ -1251,17 +1253,6 @@ final class Bootstrap {
 	public const FILES_REGENERATE_HOOK = 'perflocale_regenerate_translation_files';
 
 	/**
-	 * Queue a full file regeneration when a language update leaves a language without files.
-	 *
-	 * @param mixed $language Language row after the update (null when it could not be read).
-	 * @param mixed $before   Language row before the update, as an array.
-	 * @return void
-	 */
-	public static function regenerate_files_after_language_update( $language, $before = [] ): void {
-		BootstrapWrites::regenerate_files_after_language_update( $language, $before );
-	}
-
-	/**
 	 * Queue one full regeneration of this blog's compiled files for request end (files mode).
 	 *
 	 * @return void
@@ -1289,15 +1280,6 @@ final class Bootstrap {
 	}
 
 	/**
-	 * Handler of FILES_REGENERATE_HOOK: one full regeneration while still in files mode.
-	 *
-	 * @return void
-	 */
-	public static function regenerate_files_in_background(): void {
-		BootstrapWrites::regenerate_files_in_background();
-	}
-
-	/**
 	 * Hook of the auto-translate events 1.0.7.3 and earlier scheduled; each now queues a job.
 	 */
 	public const AUTO_TRANSLATE_CRON = 'perflocale_auto_translate_post';
@@ -1305,36 +1287,13 @@ final class Bootstrap {
 	/**
 	 * transition_post_status: queue auto-translation of a newly published post (Background\Jobs\AutoTranslateJob).
 	 *
-	 * @param string   $new_status New post status.
-	 * @param string   $old_status Previous post status.
-	 * @param \WP_Post $post       Post object.
+	 * @param string        $new_status New post status.
+	 * @param string        $old_status Previous post status.
+	 * @param \WP_Post|null $post       Post object.
 	 * @return void
 	 */
-	public static function auto_translate_on_publish( string $new_status, string $old_status, \WP_Post $post ): void {
+	public static function auto_translate_on_publish( string $new_status, string $old_status, ?\WP_Post $post ): void {
 		BootstrapWrites::auto_translate_on_publish( $new_status, $old_status, $post );
-	}
-
-	/**
-	 * AUTO_TRANSLATE_CRON: run an event an earlier version scheduled as a job.
-	 *
-	 * @param int $post_id Post ID.
-	 * @param int $attempt Handoffs tried before.
-	 * @return void
-	 */
-	public static function process_auto_translate( int $post_id, int $attempt = 0 ): void {
-		BootstrapWrites::process_auto_translate( $post_id, $attempt );
-	}
-
-	/**
-	 * Auto-assign the default language to new translatable terms.
-	 *
-	 * @param int    $term_id Term ID.
-	 * @param int    $tt_id Term taxonomy ID.
-	 * @param string $taxonomy Taxonomy slug.
-	 * @return void
-	 */
-	public static function auto_assign_default_term_language( int $term_id, int $tt_id, string $taxonomy, array $args = [] ): void {
-		BootstrapWrites::auto_assign_default_term_language( $term_id, $tt_id, $taxonomy, $args );
 	}
 
 	/**

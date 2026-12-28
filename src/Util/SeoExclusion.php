@@ -28,6 +28,13 @@ final class SeoExclusion {
 	private static array $memo = [];
 
 	/**
+	 * Whether a read failed in this request.
+	 *
+	 * @var bool
+	 */
+	private static bool $unread = false;
+
+	/**
 	 * Whether the meta-write listeners are attached.
 	 *
 	 * @var bool
@@ -39,9 +46,9 @@ final class SeoExclusion {
 	 *
 	 * One query per blog: sitemaps do not meta-prime siblings, so get_post_meta() would query each.
 	 *
-	 * @return array<int, true>
+	 * @return array<int, true>|null Null when the read failed; the next call reads again.
 	 */
-	public static function ids(): array {
+	public static function ids(): ?array {
 		$blog_id = get_current_blog_id();
 
 		if ( isset( self::$memo[ $blog_id ] ) ) {
@@ -61,18 +68,19 @@ final class SeoExclusion {
 
 		/** @var \wpdb $wpdb */
 		// phpcs:disable WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- single indexed lookup, memoised per request; WP has no batch "all posts with this meta" API short of WP_Query overhead.
-		$ids = $wpdb->get_col(
-			$wpdb->prepare(
-				"SELECT post_id FROM %i WHERE meta_key = %s AND meta_value = 'yes'",
-				$wpdb->postmeta,
-				Helper::SEO_EXCLUDE_META
-			)
-		);
+		$sql = $wpdb->prepare( "SELECT post_id FROM %i WHERE meta_key = %s AND meta_value = 'yes'", $wpdb->postmeta, Helper::SEO_EXCLUDE_META );
+
+		// Not get_col(): it answers a failed or cancelled read with an empty or older result.
+		if ( ! is_string( $sql ) || false === $wpdb->query( $sql ) ) { // phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared -- Prepared above.
+			self::$unread = true;
+
+			return null;
+		}
 		// phpcs:enable WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
 
 		$set = [];
 
-		foreach ( $ids as $id ) {
+		foreach ( array_column( (array) $wpdb->last_result, 'post_id' ) as $id ) {
 			if ( is_numeric( $id ) ) {
 				$set[ (int) $id ] = true;
 			}
@@ -81,6 +89,15 @@ final class SeoExclusion {
 		self::$memo[ $blog_id ] = $set;
 
 		return $set;
+	}
+
+	/**
+	 * Whether a read failed in this request: what was built from it is not to be stored, also after a later good one.
+	 *
+	 * @return bool
+	 */
+	public static function unread(): bool {
+		return self::$unread;
 	}
 
 	/**
@@ -105,6 +122,7 @@ final class SeoExclusion {
 	 * @return void
 	 */
 	public static function reset(): void {
-		self::$memo = [];
+		self::$memo   = [];
+		self::$unread = false;
 	}
 }

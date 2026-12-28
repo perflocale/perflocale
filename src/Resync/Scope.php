@@ -123,14 +123,14 @@ final class Scope {
 	}
 
 	/**
-	 * Whether a source is in scope: its type is listed and the filter agrees.
+	 * Whether a source is in scope: its type is listed, no child type (asked now, the list is kept) and the filter agrees.
 	 *
 	 * @param \WP_Post             $source The source.
 	 * @param array<string, mixed> $args   The run's facts.
 	 * @return bool
 	 */
 	public static function includes( \WP_Post $source, array $args = [] ): bool {
-		if ( ! in_array( $source->post_type, self::object_types( $args ), true ) ) {
+		if ( ! in_array( $source->post_type, self::object_types( $args ), true ) || \PerfLocale\BootstrapWrites::inherits_parent_language( $source->post_type ) ) {
 			return false;
 		}
 

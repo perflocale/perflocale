@@ -36,13 +36,14 @@ final class Events {
 	/**
 	 * Add the event listeners when webhooks may fire on this request.
 	 *
+	 * @param \PerfLocale\Database\OptionRead|null $row The row as the caller just read it past the caches, or null.
 	 * @return void
 	 */
-	public static function register(): void {
+	public static function register( ?\PerfLocale\Database\OptionRead $row = null ): void {
 		// No webhooks, no listeners. Single site only: on multisite this blog's option says nothing about blogs
 		// the request may switch into, so Dispatcher::fire() decides per blog.
 		if ( ! is_multisite() ) {
-			$webhooks = self::stored();
+			$webhooks = self::stored( $row );
 
 			// Unread: listened to, so an event waits for the list (Dispatcher::fire()) instead of being lost.
 			if ( [] === $webhooks ) {
@@ -61,6 +62,7 @@ final class Events {
 		add_action( 'perflocale/translation/linked', [ self::class, 'translation_linked' ], 10, 3 );
 		add_action( 'perflocale/translation/status_changed', [ self::class, 'status_changed' ], 10, 3 );
 		add_action( 'perflocale/content/changed', [ self::class, 'content_changed' ], 10, 3 );
+		add_action( 'perflocale/strings/changed', [ self::class, 'strings_changed' ], 10, 0 );
 	}
 
 	/**
@@ -79,7 +81,7 @@ final class Events {
 			return;
 		}
 
-		self::register();
+		self::register( $row );
 	}
 
 	/**
@@ -122,14 +124,22 @@ final class Events {
 		}
 
 		require_once __DIR__ . '/Dispatcher.php';
-		Dispatcher::fire(
-			'translation.updated',
-			[
-				'group_id'    => $group_id,
-				'object_id'   => $object_id,
-				'language_id' => $language_id,
-			]
-		);
+		Dispatcher::linked( $group_id, $object_id, $language_id );
+	}
+
+	/**
+	 * `perflocale/strings/changed` listener.
+	 *
+	 * @return void
+	 */
+	public static function strings_changed(): void {
+		// Our files were replaced in this request: load nothing from them.
+		if ( defined( 'PERFLOCALE_FILES_REPLACED' ) ) {
+			return;
+		}
+
+		require_once __DIR__ . '/Dispatcher.php';
+		Dispatcher::strings_changed();
 	}
 
 	/**
@@ -183,14 +193,16 @@ final class Events {
 	}
 
 	/**
-	 * The stored webhooks of the current blog; null when the list could not be read or is damaged.
+	 * The current blog's webhooks; null when the list could not be read or is damaged.
 	 *
-	 * Core's get_option() answers a failed read, and an absence it cached (notoptions), with the default.
+	 * $row null: get_option() first, so filters and caches apply (listing and listener wiring only); every send
+	 * decision passes a row. Core's get_option() answers a failed read, and a cached absence, with the default.
 	 *
+	 * @param \PerfLocale\Database\OptionRead|null $row The row as the caller just read it past the caches, or null.
 	 * @return array<mixed>|null
 	 */
-	public static function stored(): ?array {
-		$webhooks = get_option( self::OPTION_KEY, false );
+	public static function stored( ?\PerfLocale\Database\OptionRead $row = null ): ?array {
+		$webhooks = null === $row ? get_option( self::OPTION_KEY, false ) : false;
 
 		// A switched blog's list is moved out of alloptions when its event fires (get_option() loaded them).
 		if ( is_multisite() ) {
@@ -201,7 +213,7 @@ final class Events {
 			return $webhooks;
 		}
 
-		$row = \PerfLocale\Database\OptionRead::of( self::OPTION_KEY );
+		$row ??= \PerfLocale\Database\OptionRead::of( self::OPTION_KEY );
 
 		if ( $row->failed ) {
 			return null;

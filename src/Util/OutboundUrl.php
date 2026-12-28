@@ -32,6 +32,15 @@ final class OutboundUrl {
 	];
 
 	/**
+	 * Free-form provider addresses that must be https (both requests carry text and key), mapped to their key setting.
+	 * The Microsoft endpoint has its own host rule (MicrosoftEndpoint::canonical()).
+	 */
+	private const MT_HTTPS_URL_KEYS = [
+		'mt_libre_url'  => 'mt_libre_api_key',
+		'mt_agency_url' => 'mt_agency_api_key',
+	];
+
+	/**
 	 * Public provider hosts that skip the SSRF lookup (gethostbyname() has no timeout and hangs on a broken resolver).
 	 */
 	private const MT_TRUSTED_HOSTS = [
@@ -42,11 +51,11 @@ final class OutboundUrl {
 	];
 
 	/**
-	 * Set by provider_address_rules(); read by refused_plain_http().
+	 * Address settings provider_address_rules() refused as plain http; read by refused_plain_http().
 	 *
-	 * @var bool
+	 * @var array<int, string>
 	 */
-	private static bool $refused_plain_http = false;
+	private static array $refused_plain_http = [];
 
 	/**
 	 * Set by provider_address_rules(); read by refused_microsoft_endpoint().
@@ -54,6 +63,13 @@ final class OutboundUrl {
 	 * @var bool
 	 */
 	private static bool $refused_ms_endpoint = false;
+
+	/**
+	 * Address settings whose change cleared a stored key; set by provider_address_rules(), read by cleared_keys().
+	 *
+	 * @var list<string>
+	 */
+	private static array $cleared_keys = [];
 
 	/**
 	 * True when `$ip` is a syntactically valid IPv6 literal.
@@ -183,8 +199,8 @@ final class OutboundUrl {
 	}
 
 	/**
-	 * Lowercase hosts machine-translation requests trust (no SSRF address or DNS check); the agency URL's http rule
-	 * reads the same list.
+	 * Lowercase hosts machine-translation requests trust (no SSRF address or DNS check); the agency and LibreTranslate
+	 * URLs' http rule reads the same list.
 	 *
 	 * @since 1.0.7.5
 	 *
@@ -193,7 +209,7 @@ final class OutboundUrl {
 	public static function mt_trusted_hosts(): array {
 		/**
 		 * Filter the hosts that skip the SSRF address and DNS checks: the way to reach a provider on an internal network.
-		 * Hosts added here may also serve the Agency Endpoint URL over http://.
+		 * Hosts added here may also serve the Agency Endpoint and LibreTranslate URLs over http://.
 		 *
 		 * A full exemption, IP literals included (add only hosts you control); localhost, 127.0.0.1, 0.0.0.0 and [::1]
 		 * only when listed exactly.
@@ -249,12 +265,15 @@ final class OutboundUrl {
 	}
 
 	/**
-	 * Whether the last Settings::update() that took its lock refused a new agency URL that is not https.
+	 * Whether the last Settings::update() that took its lock refused a new provider URL that is not https.
 	 *
 	 * @since 1.0.7.5
+	 * @since 1.0.8.3 The `$url_key` parameter; mt_libre_url follows the same rule.
+	 *
+	 * @param string $url_key mt_agency_url or mt_libre_url.
 	 */
-	public static function refused_plain_http(): bool {
-		return self::$refused_plain_http;
+	public static function refused_plain_http( string $url_key = 'mt_agency_url' ): bool {
+		return in_array( $url_key, self::$refused_plain_http, true );
 	}
 
 	/**
@@ -263,8 +282,36 @@ final class OutboundUrl {
 	 * @since 1.0.7.5
 	 */
 	public static function forget_refusal(): void {
-		self::$refused_plain_http  = false;
+		self::$refused_plain_http  = [];
 		self::$refused_ms_endpoint = false;
+		self::$cleared_keys        = [];
+	}
+
+	/**
+	 * The refusals and cleared keys of the last Settings::update(), as one set; puts $set back when given (SettingsWriter).
+	 *
+	 * @internal
+	 *
+	 * @param array{0: array<int, string>, 1: bool, 2: list<string>}|null $set An earlier answer.
+	 * @return array{0: array<int, string>, 1: bool, 2: list<string>}
+	 */
+	public static function answers( ?array $set = null ): array {
+		if ( null !== $set ) {
+			[ self::$refused_plain_http, self::$refused_ms_endpoint, self::$cleared_keys ] = $set;
+		}
+
+		return [ self::$refused_plain_http, self::$refused_ms_endpoint, self::$cleared_keys ];
+	}
+
+	/**
+	 * Address settings whose change in the last Settings::update() cleared the key stored for the old address.
+	 *
+	 * @since 1.0.8.3
+	 *
+	 * @return list<string>
+	 */
+	public static function cleared_keys(): array {
+		return self::$cleared_keys;
 	}
 
 	/**
@@ -279,10 +326,10 @@ final class OutboundUrl {
 	/**
 	 * Settings::update()'s provider address rules, judged against the row read inside its lock.
 	 *
-	 * A new agency URL must be https and a new Microsoft endpoint a Microsoft host, else it and the key typed with it are
-	 * dropped. A changed address clears a stored key unless the update carries one; on multisite only a super admin or
-	 * WP-CLI may re-point an externally supplied key, and only their saves mark an address for a network-supplied key
-	 * (MtAddressMark).
+	 * A new agency or LibreTranslate URL must be https and a new Microsoft endpoint a Microsoft host, else it and the key
+	 * typed with it are dropped. A changed address clears a stored key unless the update carries one; on multisite only a
+	 * super admin or WP-CLI may re-point an externally supplied key. `_mt_address_allow` (the settings screen's) approves an
+	 * address for a network-supplied key (MtAddressMark).
 	 *
 	 * @since 1.0.7.5
 	 *
@@ -295,12 +342,17 @@ final class OutboundUrl {
 		$refused = [];
 
 		// Only on_save() below writes the address marks.
-		unset( $sanitized[ \PerfLocale\MachineTranslation\MtAddressMark::SETTING ] );
+		$allow = is_array( $sanitized['_mt_address_allow'] ?? null ) ? $sanitized['_mt_address_allow'] : [];
+		unset( $sanitized[ \PerfLocale\MachineTranslation\MtAddressMark::SETTING ], $sanitized['_mt_address_allow'] );
 
-		self::$refused_plain_http = array_key_exists( 'mt_agency_url', $sanitized ) && self::refuses_new_plain_http( $sanitized['mt_agency_url'], $current['mt_agency_url'] ?? '' );
+		self::$refused_plain_http = [];
+		self::$cleared_keys       = [];
 
-		if ( self::$refused_plain_http ) {
-			unset( $sanitized['mt_agency_url'], $sanitized['mt_agency_api_key'] );
+		foreach ( self::MT_HTTPS_URL_KEYS as $url_key => $secret_key ) {
+			if ( array_key_exists( $url_key, $sanitized ) && self::refuses_new_plain_http( $sanitized[ $url_key ], $current[ $url_key ] ?? '' ) ) {
+				unset( $sanitized[ $url_key ], $sanitized[ $secret_key ] );
+				self::$refused_plain_http[] = $url_key;
+			}
 		}
 
 		// The Microsoft key goes only to a Microsoft host: a new endpoint is stored in its canonical form or refused.
@@ -325,29 +377,29 @@ final class OutboundUrl {
 				continue;
 			}
 
-			if ( $settings->is_overridden( $secret_key ) ) {
-				if ( is_multisite() && ! ( defined( 'WP_CLI' ) && WP_CLI ) && ! is_super_admin() ) {
-					unset( $sanitized[ $url_key ] );
-					$refused[] = $url_key;
+			if ( $settings->is_overridden( $secret_key ) && is_multisite() && ! ( defined( 'WP_CLI' ) && WP_CLI ) && ! is_super_admin() ) {
+				unset( $sanitized[ $url_key ] );
+				$refused[] = $url_key;
 
-					if ( 'mt_microsoft_endpoint' === $url_key ) {
-						unset( $sanitized['mt_microsoft_region'] );
-					}
-				} elseif ( 'mt_microsoft_endpoint' === $url_key ) {
-					// Removing the override must not send the old resource's database key to the new host.
-					$sanitized[ $secret_key ] = '';
+				if ( 'mt_microsoft_endpoint' === $url_key ) {
+					unset( $sanitized['mt_microsoft_region'] );
 				}
 
 				continue;
 			}
 
+			// Under an override too: removing it must not send the old address's database key to the new one.
 			if ( '' === ( $sanitized[ $secret_key ] ?? '' ) ) {
 				$sanitized[ $secret_key ] = '';
+
+				if ( '' !== ( $current[ $secret_key ] ?? '' ) ) {
+					self::$cleared_keys[] = $url_key;
+				}
 			}
 		}
 
 		if ( is_multisite() ) {
-			$sanitized = \PerfLocale\MachineTranslation\MtAddressMark::on_save( $current, $sanitized );
+			$sanitized = \PerfLocale\MachineTranslation\MtAddressMark::on_save( $current, $sanitized, $allow );
 		}
 
 		return [ $sanitized, $refused ];
@@ -478,7 +530,7 @@ final class OutboundUrl {
 	/**
 	 * Run wp_remote_request() pinned to addresses the caller already judged, against DNS rebinding.
 	 *
-	 * cURL gets CURLOPT_RESOLVE; fsockopen https re-checks the lookup, since a rewritten socket breaks SNI.
+	 * cURL gets CURLOPT_RESOLVE; fsockopen https re-checks every A and AAAA answer, since a rewritten socket breaks SNI.
 	 * Nothing is pinned without a valid `$ip` or behind a proxy; see docs-ai/11-code-rationale.md.
 	 * Never follows a redirect: only `$url` was judged and pinned.
 	 *
@@ -542,6 +594,7 @@ final class OutboundUrl {
 
 		$proxy = new \WP_HTTP_Proxy();
 
+		// Behind a configured proxy the proxy resolves the host, so no pin; same as core WP_Http.
 		if ( $proxy->is_enabled() && $proxy->send_through_proxy( $url ) ) {
 			return [];
 		}
@@ -581,7 +634,7 @@ final class OutboundUrl {
 					return;
 				}
 
-				if ( $https && 'ssl://' . $host . ':' . $port === $socket && ! self::is_public_outbound_address( gethostbyname( $host ) ) ) {
+				if ( $https && 'ssl://' . $host . ':' . $port === $socket && ! self::answers_public( $host ) ) {
 					// The throw skips Requests' own restore of its connect error handler.
 					restore_error_handler();
 
@@ -589,6 +642,39 @@ final class OutboundUrl {
 				}
 			},
 		];
+	}
+
+
+	/**
+	 * Whether every A and AAAA answer for $host is public now; no answer is false. Fresh lookups: a cached one misses a rebind.
+	 * A failed lookup of one family counts as no answer for it (AAAA as Delivery::resolve_aaaa(); core checks one A
+	 * lookup and refuses its failure in wp_http_validate_url(); A Q33-F2 a).
+	 *
+	 * @param string $host Host name the socket will resolve.
+	 * @return bool
+	 */
+	private static function answers_public( string $host ): bool {
+		$all = gethostbynamel( $host );
+		$all = is_array( $all ) ? $all : [];
+
+		if ( function_exists( 'dns_get_record' ) ) {
+			// phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged -- dns_get_record() warns on a resolver failure; no AAAA answer then.
+			$records = @dns_get_record( $host, DNS_AAAA );
+
+			foreach ( is_array( $records ) ? $records : [] as $record ) {
+				if ( is_string( $record['ipv6'] ?? null ) && '' !== $record['ipv6'] ) {
+					$all[] = $record['ipv6'];
+				}
+			}
+		}
+
+		foreach ( $all as $ip ) {
+			if ( ! self::is_public_outbound_address( $ip ) ) {
+				return false;
+			}
+		}
+
+		return [] !== $all;
 	}
 
 

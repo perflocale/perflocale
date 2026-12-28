@@ -75,6 +75,12 @@ final class MigrationCacheHelper {
 						BackgroundEvents::enqueue( \PerfLocale\Bootstrap::FILES_REGENERATE_HOOK );
 					}
 				}
+			},
+			// Last: flush_all() dropped the slug flag. Not loaded = this process wrote no slug.
+			static function (): void {
+				if ( class_exists( \PerfLocale\Database\Repository\SlugTranslationWrites::class, false ) ) {
+					\PerfLocale\Database\Repository\SlugTranslationWrites::mark_after_flush();
+				}
 			}
 		);
 	}

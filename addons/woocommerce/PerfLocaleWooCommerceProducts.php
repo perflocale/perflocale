@@ -26,6 +26,13 @@ final class PerfLocaleWooCommerceProducts {
 	private array $created_product_types = [];
 
 	/**
+	 * Products per site-estimate read: bounds the variation texts held at once, as core chunks ID lists.
+	 *
+	 * @var int
+	 */
+	private const ESTIMATE_CHUNK = 100;
+
+	/**
 	 * The addon's term translation manager.
 	 *
 	 * @var \Closure(): \PerfLocale\Translation\TermTranslationManager
@@ -134,14 +141,28 @@ final class PerfLocaleWooCommerceProducts {
 			// Translation siblings share SKUs by design; suspend WC's
 			// unique-SKU validation for the duration of the clone only.
 			add_filter( 'wc_product_has_unique_sku', '__return_false', 999 );
+			require_once dirname( __DIR__, 2 ) . '/src/Translation/KsesFailed.php';
+			$refused = [];
+
+			$sync  = \PerfLocale\WooCommerce\InventorySyncHooks::instance();
+			$pairs = [];
 
 			try {
+				if ( null !== $sync ) {
+					$sync->cloning_into = (int) $new_id;
+				}
+
 				foreach ( $source->get_children() as $variation_id ) {
+					// Read as stored now: a sale since this request first read it would be undone in the copy.
+					wp_cache_delete( (int) $variation_id, 'post_meta' );
 					$sv = wc_get_product( (int) $variation_id );
 
 					if ( ! $sv instanceof \WC_Product_Variation ) {
 						continue;
 					}
+
+					// WooCommerce 10.5+ can answer with the object it kept.
+					$sv->get_data_store()->read( $sv );
 
 					$nv = new \WC_Product_Variation();
 					$nv->set_parent_id( (int) $new_id );
@@ -184,7 +205,12 @@ final class PerfLocaleWooCommerceProducts {
 					$nv->set_menu_order( (int) $sv->get_menu_order( 'edit' ) );
 					$nv->set_image_id( (int) $sv->get_image_id( 'edit' ) );
 					// Description seeds the translation; the translator owns it after. WooCommerce's own rule for every user.
-					$nv->set_description( wp_kses_post( (string) $sv->get_description( 'edit' ) ) );
+					// One kses cannot clean (it failed) is not copied as '': the variation is cloned without it, the reason recorded.
+					try {
+						$nv->set_description( \PerfLocale\Translation\KsesFailed::unless_cleaned( 'wp_kses_post', (string) $sv->get_description( 'edit' ) ) );
+					} catch ( \PerfLocale\Translation\KsesFailed $e ) {
+						$refused[] = $e->getMessage();
+					}
 
 					$sku = (string) $sv->get_sku( 'edit' );
 
@@ -193,11 +219,25 @@ final class PerfLocaleWooCommerceProducts {
 					}
 
 					$nv->save();
+
+					if ( true === $sv->get_manage_stock( 'edit' ) ) {
+						$pairs[ (int) $variation_id ] = (int) $nv->get_id();
+					}
+
 					require_once __DIR__ . '/PerfLocaleWooCommerceVariationText.php';
 					\PerfLocaleWooCommerceVariationText::keep_backslashes( $nv );
 				}
 			} finally {
 				remove_filter( 'wc_product_has_unique_sku', '__return_false', 999 );
+
+				if ( null !== $sync ) {
+					$sync->cloning_into = 0;
+					\PerfLocale\WooCommerce\StockCreateRace::flag_unequal( $pairs, (int) $source_id, (int) $new_id, $sync );
+				}
+			}
+
+			if ( [] !== $refused ) {
+				\PerfLocale\MachineTranslation\MetaTranslator::record_meta_errors( (int) $new_id, array_values( array_unique( $refused ) ) );
 			}
 
 			// Rebuild the parent's price range / stock rollups + lookup row.
@@ -265,7 +305,7 @@ final class PerfLocaleWooCommerceProducts {
 	 *
 	 * Only values still holding the source's copy, never Sync Fields or emptied keys. Translated options
 	 * are mirrored to the variation values with a translated => original map, so stock sync keeps
-	 * pairing variations. Failures never fail the post translation.
+	 * pairing variations. Failures never fail the post translation; in a job a stop reaches the job.
 	 *
 	 * @param int|mixed      $source_id   Source post ID.
 	 * @param string         $provider_id Provider that translated the post.
@@ -274,9 +314,10 @@ final class PerfLocaleWooCommerceProducts {
 	 * @param string         $source_slug Source language slug.
 	 * @param \WP_Post|mixed $source_post Source post as translate_post() read it.
 	 *                                    Its post type is used when its ID is $source_id.
+	 * @param mixed          $service     The service that translated (its job's kept answers); since 1.0.8.3.
 	 * @return void
 	 */
-	public function translate_variation_texts( $source_id = 0, $provider_id = '', $result = [], $target_slug = '', $source_slug = '', $source_post = null ): void {
+	public function translate_variation_texts( $source_id = 0, $provider_id = '', $result = [], $target_slug = '', $source_slug = '', $source_post = null, $service = null ): void {
 		$source_id = (int) $source_id;
 		$target_id = is_array( $result ) ? (int) ( $result['post_id'] ?? 0 ) : 0;
 
@@ -319,10 +360,13 @@ final class PerfLocaleWooCommerceProducts {
 			return;
 		}
 
-		try {
-			$service = new \PerfLocale\MachineTranslation\TranslationService( $settings, $plugin->get( 'cache' ) );
-		} catch ( \Throwable $e ) {
-			return;
+		// The job's service keeps each paid answer for the next run.
+		if ( ! $service instanceof \PerfLocale\MachineTranslation\TranslationService ) {
+			try {
+				$service = new \PerfLocale\MachineTranslation\TranslationService( $settings, $plugin->get( 'cache' ) );
+			} catch ( \Throwable $e ) {
+				return;
+			}
 		}
 
 		// One check for both batches, so a limit that covers only one of them
@@ -339,10 +383,11 @@ final class PerfLocaleWooCommerceProducts {
 			}
 		}
 
-		// A run's character limit (AbstractProvider::with_send_cap()) covers both batches the same way.
+		// A run's character limit (its open total or a request cap: AbstractProvider::send_left()) covers both batches the same way.
 		$left = \PerfLocale\MachineTranslation\AbstractProvider::send_left();
 
-		if ( $service->would_exceed_limit( $needed ) ) {
+		// A job's kept_batch() checks only the unanswered requests, and its refusal stops the job.
+		if ( ! $service->refusal_stops() && $service->would_exceed_limit( $needed ) ) {
 			$descriptions = [];
 			$options      = [];
 			$errors[]     = sprintf(
@@ -447,6 +492,7 @@ final class PerfLocaleWooCommerceProducts {
 					$terms[] = 'outofstock';
 				}
 
+				// 0 on a new translation (ForeignStateKeys), unless another plugin gave it one.
 				$rating = min( 5, (int) round( (float) get_post_meta( $new_id, '_wc_average_rating', true ) ) );
 
 				if ( $rating > 0 ) {
@@ -539,6 +585,7 @@ final class PerfLocaleWooCommerceProducts {
 		$local = get_post_meta( $target->get_id(), \PerfLocale\WooCommerce\InventorySync::LOCAL_ATTR_SOURCE_META, true );
 		$local = is_array( $local ) ? $local : [];
 
+		$exact        = [];
 		$by_signature = [];
 
 		foreach ( $target_children as $child_id ) {
@@ -549,13 +596,18 @@ final class PerfLocaleWooCommerceProducts {
 			}
 
 			$attrs = [];
+			$held  = $child->get_attributes();
 
-			foreach ( $child->get_attributes() as $key => $value ) {
+			// Both sides as target terms: a copy can still hold a source term's slug.
+			$terms = $this->translate_variation_attributes( $held, $target_slug );
+
+			foreach ( $terms as $key => $value ) {
 				$key   = (string) $key;
-				$value = (string) $value;
+				$value = \PerfLocale\Util\Scalar::str( $value );
 
-				if ( isset( $local[ $key ][ $value ] ) && is_string( $local[ $key ][ $value ] ) ) {
-					$value = $local[ $key ][ $value ];
+				// A digits-only original ("1000") is stored as an int.
+				if ( isset( $local[ $key ][ $value ] ) && ( is_string( $local[ $key ][ $value ] ) || is_int( $local[ $key ][ $value ] ) ) ) {
+					$value = (string) $local[ $key ][ $value ];
 				}
 
 				$attrs[ $key ] = $value;
@@ -566,6 +618,11 @@ final class PerfLocaleWooCommerceProducts {
 
 			if ( ! isset( $by_signature[ $sig ] ) ) {
 				$by_signature[ $sig ] = $child_id;
+			}
+
+			// The one that holds the target terms themselves goes first.
+			if ( ! isset( $exact[ $sig ] ) && $terms === $held ) {
+				$exact[ $sig ] = $child_id;
 			}
 		}
 
@@ -578,12 +635,12 @@ final class PerfLocaleWooCommerceProducts {
 				continue;
 			}
 
-			$attrs = array_map( 'strval', $this->translate_variation_attributes( $child->get_attributes(), $target_slug ) );
+			$attrs = array_map( [ \PerfLocale\Util\Scalar::class, 'str' ], $this->translate_variation_attributes( $child->get_attributes(), $target_slug ) );
 			ksort( $attrs );
 			$sig = (string) wp_json_encode( $attrs );
 
 			if ( isset( $by_signature[ $sig ] ) ) {
-				$pairs[ $child_id ] = $by_signature[ $sig ];
+				$pairs[ $child_id ] = $exact[ $sig ] ?? $by_signature[ $sig ];
 			}
 		}
 
@@ -714,12 +771,12 @@ final class PerfLocaleWooCommerceProducts {
 
 	/**
 	 * Count the characters translate_variation_texts() can send with each product of a page: every candidate it selects
-	 * from, read in two queries for the page (`perflocale/mt/estimate_extra_chars`).
+	 * from, read in two queries per chunk of products (`perflocale/mt/estimate_extra_chars`).
 	 *
 	 * An upper bound: the translation's own state only removes candidates, and its copy holds them on creation.
 	 *
 	 * @param array<int, string>|mixed $types Post type by source post ID.
-	 * @param callable|mixed           $add   add( int $post_id, ?int $chars ); null = unread.
+	 * @param callable|mixed           $add   add( int $post_id, ?int $chars, int $texts ); null = unread.
 	 * @return void
 	 */
 	public function estimate_extra_chars( $types = [], $add = null ): void {
@@ -732,53 +789,108 @@ final class PerfLocaleWooCommerceProducts {
 		}
 
 		[ $sends_descriptions, $sends_options ] = self::sends( \PerfLocale\Plugin::get_instance()->settings() );
-		$ph                                     = implode( ',', array_fill( 0, count( $ids ), '%d' ) );
-		$texts                                  = [];
 
-		// phpcs:disable WordPress.DB.PreparedSQL.InterpolatedNotPrepared, WordPress.DB.PreparedSQLPlaceholders.UnfinishedPrepare, WordPress.DB.PreparedSQLPlaceholders.ReplacementsWrongNumber -- One placeholder per id.
-		// The children get_children() lists (WooCommerce reads publish and private variations).
-		$descriptions = $sends_descriptions ? \PerfLocale\Database\Readback::select(
-			$wpdb,
-			$wpdb->prepare(
-				"SELECT p.post_parent AS product_id, m.meta_value AS text FROM %i p INNER JOIN %i m ON m.post_id = p.ID AND m.meta_key = '_variation_description'
-				 WHERE p.post_parent IN ({$ph}) AND p.post_type = 'product_variation' AND p.post_status IN ('publish', 'private')",
-				array_merge( [ $wpdb->posts, $wpdb->postmeta ], $ids )
-			)
-		) : [];
-		$attributes   = $sends_options ? \PerfLocale\Database\Readback::select(
-			$wpdb,
-			$wpdb->prepare( "SELECT post_id AS product_id, meta_value FROM %i WHERE meta_key = '_product_attributes' AND post_id IN ({$ph})", array_merge( [ $wpdb->postmeta ], $ids ) )
-		) : [];
-		// phpcs:enable
+		foreach ( array_chunk( $ids, self::ESTIMATE_CHUNK ) as $chunk ) {
+			$read = self::chunk_chars( $wpdb, $chunk, $sends_descriptions, $sends_options );
 
-		foreach ( $descriptions ?? [] as $row ) {
-			$text = \PerfLocale\Util\Scalar::str( $row['text'] ?? '' );
+			foreach ( $chunk as $id ) {
+				// A failed read is unknown, never 0 (CODING-RULES A).
+				$add( $id, null === $read ? null : ( $read[0][ $id ] ?? 0 ), $read[1][ $id ] ?? 0 );
+			}
+		}
+	}
 
-			if ( '' !== trim( $text ) ) {
-				$texts[ \PerfLocale\Util\Scalar::int( $row['product_id'] ?? 0 ) ][] = $text;
+	/**
+	 * Characters, and number of texts (each is a call of its own), of the variation descriptions and local options of one chunk
+	 * of products, by product ID.
+	 *
+	 * @param \wpdb      $wpdb               Database.
+	 * @param list<int>  $ids                Product IDs.
+	 * @param bool       $sends_descriptions Count variation descriptions.
+	 * @param bool       $sends_options      Count local attribute options.
+	 * @return array{0: array<int, int>, 1: array<int, int>}|null Null when a read failed.
+	 */
+	private static function chunk_chars( \wpdb $wpdb, array $ids, bool $sends_descriptions, bool $sends_options ): ?array {
+		$ph    = implode( ',', array_fill( 0, count( $ids ), '%d' ) );
+		$chars = [];
+		$texts = [];
+
+		if ( $sends_descriptions ) {
+			// phpcs:disable WordPress.DB.PreparedSQL.InterpolatedNotPrepared, WordPress.DB.PreparedSQLPlaceholders.UnfinishedPrepare, WordPress.DB.PreparedSQLPlaceholders.ReplacementsWrongNumber -- One placeholder per id.
+			// The children get_children() lists (WooCommerce reads publish and private variations).
+			$rows = \PerfLocale\Database\Readback::select(
+				$wpdb,
+				$wpdb->prepare(
+					"SELECT p.post_parent AS product_id, m.meta_value AS text FROM %i p INNER JOIN %i m ON m.post_id = p.ID AND m.meta_key = '_variation_description'
+					 WHERE p.post_parent IN ({$ph}) AND p.post_type = 'product_variation' AND p.post_status IN ('publish', 'private')",
+					array_merge( [ $wpdb->posts, $wpdb->postmeta ], $ids )
+				)
+			);
+			// phpcs:enable
+
+			if ( null === $rows ) {
+				return null;
+			}
+
+			foreach ( $rows as $row ) {
+				$text = \PerfLocale\Util\Scalar::str( $row['text'] ?? '' );
+
+				if ( '' !== trim( $text ) ) {
+					$id           = \PerfLocale\Util\Scalar::int( $row['product_id'] ?? 0 );
+					$chars[ $id ] = ( $chars[ $id ] ?? 0 ) + \PerfLocale\Util\Utf8::length( $text );
+					$texts[ $id ] = ( $texts[ $id ] ?? 0 ) + 1;
+				}
+			}
+
+			unset( $rows );
+		}
+
+		if ( $sends_options ) {
+			// phpcs:disable WordPress.DB.PreparedSQL.InterpolatedNotPrepared, WordPress.DB.PreparedSQLPlaceholders.UnfinishedPrepare, WordPress.DB.PreparedSQLPlaceholders.ReplacementsWrongNumber -- One placeholder per id.
+			$rows = \PerfLocale\Database\Readback::select(
+				$wpdb,
+				$wpdb->prepare( "SELECT post_id AS product_id, meta_value FROM %i WHERE meta_key = '_product_attributes' AND post_id IN ({$ph})", array_merge( [ $wpdb->postmeta ], $ids ) )
+			);
+			// phpcs:enable
+
+			if ( null === $rows ) {
+				return null;
+			}
+
+			// Local attributes as WooCommerce reads them (WC_Product_Data_Store_CPT::read_attributes()); taxonomy ones are terms.
+			foreach ( $rows as $row ) {
+				$meta = maybe_unserialize( \PerfLocale\Util\Scalar::str( $row['meta_value'] ?? '' ) );
+				$id   = \PerfLocale\Util\Scalar::int( $row['product_id'] ?? 0 );
+
+				foreach ( is_array( $meta ) ? $meta : [] as $attribute ) {
+					$attribute = (array) $attribute;
+
+					if ( ! empty( $attribute['is_taxonomy'] ) || '' === sanitize_title( \PerfLocale\Util\Scalar::str( $attribute['name'] ?? '' ) ) ) {
+						continue;
+					}
+
+					foreach ( \PerfLocale\Util\Scalar::strings( wc_get_text_attributes( is_string( $attribute['value'] ?? null ) ? $attribute['value'] : '' ) ) as $option ) {
+						$chars[ $id ] = ( $chars[ $id ] ?? 0 ) + \PerfLocale\Util\Utf8::length( $option );
+						$texts[ $id ] = ( $texts[ $id ] ?? 0 ) + 1;
+					}
+				}
 			}
 		}
 
-		// Local attributes as WooCommerce reads them (WC_Product_Data_Store_CPT::read_attributes()); taxonomy ones are terms.
-		foreach ( $attributes ?? [] as $row ) {
-			$meta = maybe_unserialize( \PerfLocale\Util\Scalar::str( $row['meta_value'] ?? '' ) );
+		return [ $chars, $texts ];
+	}
 
-			foreach ( is_array( $meta ) ? $meta : [] as $attribute ) {
-				$attribute = (array) $attribute;
-
-				if ( ! empty( $attribute['is_taxonomy'] ) || '' === sanitize_title( \PerfLocale\Util\Scalar::str( $attribute['name'] ?? '' ) ) ) {
-					continue;
-				}
-
-				foreach ( \PerfLocale\Util\Scalar::strings( wc_get_text_attributes( $attribute['value'] ?? '' ) ) as $option ) {
-					$texts[ \PerfLocale\Util\Scalar::int( $row['product_id'] ?? 0 ) ][] = $option;
-				}
-			}
-		}
-
-		foreach ( $ids as $id ) {
-			// A failed read is unknown, never 0 (CODING-RULES A).
-			$add( $id, null === $descriptions || null === $attributes ? null : array_sum( array_map( [ \PerfLocale\Util\Utf8::class, 'length' ], $texts[ $id ] ?? [] ) ) );
+	/**
+	 * Throw a job's stop on (a slice deadline, or a cap refusal the job stops at), as MetaTranslator does.
+	 *
+	 * @param \PerfLocale\MachineTranslation\TranslationService $service MT service.
+	 * @param \Throwable                                       $e       Failure of a batch.
+	 * @return void
+	 * @throws \Throwable $e when it stops the job.
+	 */
+	private static function rethrow_stop( \PerfLocale\MachineTranslation\TranslationService $service, \Throwable $e ): void {
+		if ( ( $e instanceof \PerfLocale\MachineTranslation\DeadlineReachedException && $service->resumes_after() ) || ( $e instanceof \PerfLocale\MachineTranslation\NotSentException && $service->refusal_stops() ) ) {
+			throw $e;
 		}
 	}
 
@@ -793,10 +905,22 @@ final class PerfLocaleWooCommerceProducts {
 	 * @return array<int, string> Error reasons.
 	 */
 	private function write_variation_descriptions( \PerfLocale\MachineTranslation\TranslationService $service, array $descriptions, string $source_slug, string $target_slug, string $provider_id ): array {
-		$masked = [];
+		require_once dirname( __DIR__, 2 ) . '/src/Translation/KsesFailed.php';
 
+		$masked = [];
+		$errors = [];
+
+		// A description kses cannot clean (it failed) is that variation's error, unsent and kept.
 		foreach ( $descriptions as $vid => $text ) {
-			$masked[ $vid ] = \PerfLocale\Translation\PlaceholderMasker::mask( $text );
+			try {
+				$masked[ $vid ] = \PerfLocale\Translation\PlaceholderMasker::mask( $text );
+			} catch ( \PerfLocale\Translation\KsesFailed $e ) {
+				$errors[] = $e->getMessage();
+			}
+		}
+
+		if ( [] === $masked ) {
+			return $errors;
 		}
 
 		/* translators: %d: variation ID */
@@ -805,11 +929,12 @@ final class PerfLocaleWooCommerceProducts {
 		try {
 			$out = $service->translate_batch_texts( array_values( array_map( static fn( array $m ): string => (string) $m[0], $masked ) ), $source_slug, $target_slug, $provider_id, false, 'html', $labels );
 		} catch ( \Throwable $e ) {
-			return [ $e->getMessage() ];
+			self::rethrow_stop( $service, $e );
+
+			return array_merge( $errors, [ $e->getMessage() ] );
 		}
 
-		$errors = [];
-		$i      = 0;
+		$i = 0;
 
 		foreach ( $masked as $vid => $m ) {
 			$translated = (string) ( $out[ $i ] ?? '' );
@@ -820,10 +945,18 @@ final class PerfLocaleWooCommerceProducts {
 				continue;
 			}
 
-			// The MT allowlist with the placeholders back, the source's own held elements kept.
-			$restored = \PerfLocale\MachineTranslation\TranslationService::sanitize_mt_value_kept( \PerfLocale\Translation\PlaceholderMasker::restore( $translated, $m[1] ), $descriptions[ $vid ], $kept );
+			$kept = false;
 
-			if ( ! \PerfLocale\Translation\PlaceholderMasker::preserves_placeholders( $descriptions[ $vid ], $restored ) ) {
+			try {
+				// The MT allowlist with the placeholders back, the source's own held elements kept.
+				$restored = \PerfLocale\MachineTranslation\TranslationService::sanitize_mt_value_kept( \PerfLocale\Translation\PlaceholderMasker::restore( $translated, $m[1] ), $descriptions[ $vid ], $kept );
+				$lost     = ! \PerfLocale\Translation\PlaceholderMasker::preserves_placeholders( $descriptions[ $vid ], $restored );
+			} catch ( \PerfLocale\Translation\KsesFailed $e ) {
+				$errors[] = $e->getMessage();
+				continue;
+			}
+
+			if ( $lost ) {
 				$errors[] = 'placeholder lost';
 				continue;
 			}
@@ -847,7 +980,14 @@ final class PerfLocaleWooCommerceProducts {
 			}
 
 			// Kept source markup under WooCommerce's own rule for a variation description (wp_kses_post() for every user).
-			$variation->set_description( $kept ? wp_kses_post( $restored ) : $restored );
+			try {
+				$value = $kept ? \PerfLocale\Translation\KsesFailed::unless_cleaned( 'wp_kses_post', $restored ) : $restored;
+			} catch ( \PerfLocale\Translation\KsesFailed $e ) {
+				$errors[] = $e->getMessage();
+				continue;
+			}
+
+			$variation->set_description( $value );
 			$variation->save();
 			require_once __DIR__ . '/PerfLocaleWooCommerceVariationText.php';
 			\PerfLocaleWooCommerceVariationText::keep_backslashes( $variation );
@@ -913,6 +1053,8 @@ final class PerfLocaleWooCommerceProducts {
 		try {
 			$out = $service->translate_batch_texts( $flat, $source_slug, $target_slug, $provider_id, false, 'text', $labels );
 		} catch ( \Throwable $e ) {
+			self::rethrow_stop( $service, $e );
+
 			return [ $e->getMessage() ];
 		}
 
@@ -966,9 +1108,10 @@ final class PerfLocaleWooCommerceProducts {
 
 			$renames[ $key ] = $translated;
 
+			// A digits-only option is an int key here and in a stored map: the original is written as a string.
 			foreach ( $translated as $option => $t ) {
 				$original           = $source_map[ $key ][ $option ] ?? $option;
-				$maps[ $key ][ $t ] = is_string( $original ) ? $original : $option;
+				$maps[ $key ][ $t ] = is_string( $original ) || is_int( $original ) ? (string) $original : (string) $option;
 			}
 		}
 
@@ -1347,7 +1490,8 @@ final class PerfLocaleWooCommerceProducts {
 			return null;
 		}
 
-		$map = isset( $rows[0]['meta_value'] ) && is_string( $rows[0]['meta_value'] ) ? maybe_unserialize( $rows[0]['meta_value'] ) : [];
+		$rows = \PerfLocale\Database\MetaRows::only( $rows, \PerfLocale\WooCommerce\InventorySync::LOCAL_ATTR_SOURCE_META );
+		$map  = isset( $rows[0]['meta_value'] ) && is_string( $rows[0]['meta_value'] ) ? maybe_unserialize( $rows[0]['meta_value'] ) : [];
 
 		return is_array( $map ) ? $map : [];
 	}
@@ -1362,7 +1506,7 @@ final class PerfLocaleWooCommerceProducts {
 	 */
 	private static function save_map( int $product_id, array $map, array $stored ): bool {
 		$key  = \PerfLocale\WooCommerce\InventorySync::LOCAL_ATTR_SOURCE_META;
-		$done = [] === $stored ? add_post_meta( $product_id, $key, wp_slash( $map ), true ) : update_post_meta( $product_id, $key, wp_slash( $map ), $stored );
+		$done = [] === $stored ? \PerfLocale\Database\MetaRows::add( $product_id, $key, wp_slash( $map ) ) : update_post_meta( $product_id, $key, wp_slash( $map ), $stored );
 
 		if ( false !== $done ) {
 			return true;
@@ -1414,16 +1558,18 @@ final class PerfLocaleWooCommerceProducts {
 		$own      = $target_map[ $key ] ?? null;
 		$original = is_array( $own ) ? ( $own[ $value ] ?? null ) : null;
 
-		if ( ! is_string( $original ) ) {
+		// A digits-only original ("1000") is stored as an int.
+		if ( ! is_string( $original ) && ! is_int( $original ) ) {
 			return null;
 		}
 
-		$theirs = $source_map[ $key ] ?? null;
+		$original = (string) $original;
+		$theirs   = $source_map[ $key ] ?? null;
 
 		foreach ( $sent as $option ) {
 			$mapped = is_array( $theirs ) ? ( $theirs[ $option ] ?? $option ) : $option;
 
-			if ( $mapped === $original ) {
+			if ( ( is_string( $mapped ) || is_int( $mapped ) ) && (string) $mapped === $original ) {
 				return $option;
 			}
 		}
@@ -1480,11 +1626,16 @@ final class PerfLocaleWooCommerceProducts {
 	 *
 	 * So they keep matching the parent's translated options.
 	 *
-	 * @param array<string, string> $attributes  taxonomy => term slug.
-	 * @param string                $target_slug Target language slug.
-	 * @return array<string, string>
+	 * @param mixed  $attributes  WC_Product_Variation::get_attributes(): attribute key => term slug.
+	 * @param string $target_slug Target language slug.
+	 * @return array<array-key, mixed> The same, values other than a known term's slug as given.
+	 * @throws \UnexpectedValueException When a filter left no array: such a variation must not be copied as "any".
 	 */
-	private function translate_variation_attributes( array $attributes, string $target_slug ): array {
+	private function translate_variation_attributes( mixed $attributes, string $target_slug ): array {
+		if ( ! is_array( $attributes ) ) {
+			throw new \UnexpectedValueException( 'The attributes of a variation are not an array.' );
+		}
+
 		if ( $target_slug === '' ) {
 			return $attributes;
 		}
@@ -1493,11 +1644,17 @@ final class PerfLocaleWooCommerceProducts {
 
 		foreach ( $attributes as $taxonomy => $slug ) {
 			// "Any <attribute>" is stored as an empty value - keep it empty.
-			if ( ! is_string( $slug ) || $slug === '' || ! taxonomy_exists( (string) $taxonomy ) ) {
+			if ( ! is_string( $slug ) || $slug === '' ) {
 				continue;
 			}
 
-			$term = get_term_by( 'slug', $slug, (string) $taxonomy );
+			$name = \PerfLocale\WooCommerce\AttributeTaxonomy::name( (string) $taxonomy );
+
+			if ( $name === '' ) {
+				continue;
+			}
+
+			$term = get_term_by( 'slug', $slug, $name );
 
 			if ( ! $term instanceof \WP_Term ) {
 				continue;
@@ -1538,6 +1695,11 @@ final class PerfLocaleWooCommerceProducts {
 
 		$parent        = wp_get_post_parent_id( $product_id );
 		$holder_parent = wp_get_post_parent_id( $holder_id );
+
+		// Two variations of one product, never translations of each other (the parent's links hold the parent itself).
+		if ( $parent === $holder_parent ) {
+			return false;
+		}
 
 		if ( $parent > 0 && $holder_parent > 0 ) {
 			foreach ( $repo->get_translations( $parent, \PerfLocale\Enum\ObjectType::Post ) as $link ) {

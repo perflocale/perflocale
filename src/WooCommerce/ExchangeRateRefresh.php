@@ -131,8 +131,8 @@ final class ExchangeRateRefresh {
 		}
 
 		$last = ExchangeRateSync::get_last_sync();
-		$base = get_option( 'woocommerce_currency', 'USD' );
+		$base = MultiCurrency::base_code( get_option( 'woocommerce_currency', '' ) );
 
-		return (int) ( $last['timestamp'] ?? 0 ) >= $since && is_string( $base ) && ( $last['base'] ?? '' ) === $base;
+		return (int) ( $last['timestamp'] ?? 0 ) >= $since && '' !== $base && ( $last['base'] ?? '' ) === $base;
 	}
 }

@@ -374,7 +374,7 @@ final class ProtectedBlockSave {
 	 *
 	 * @return string
 	 */
-	private static function save_path(): string {
+	public static function save_path(): string {
 		if ( doing_action( 'wp_ajax_inline-save' ) ) {
 			return 'quick_edit';
 		}

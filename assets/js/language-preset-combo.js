@@ -69,6 +69,7 @@
 		} );
 
 		var activeIndex = -1;
+		var picked = '';
 		var visibleCount = payloads.length;
 
 		// Field references - resolved once. We don't re-query per click.
@@ -83,17 +84,35 @@
 			time:    document.getElementById( 'perflocale-time-format' ),
 		};
 
+		// The list opens on the side of the field with more room and is never higher than that room; below 120px the page scrolls.
+		function place() {
+			if ( list.hidden ) {
+				return;
+			}
+			var box    = input.getBoundingClientRect();
+			var view   = window.visualViewport;
+			var bar    = document.getElementById( 'wpadminbar' );
+			var top    = Math.max( view ? view.offsetTop : 0, bar ? bar.getBoundingClientRect().bottom : 0 );
+			var bottom = view ? view.offsetTop + view.height : window.innerHeight;
+			var below  = bottom - box.bottom - 12;
+			var above  = box.top - top - 12;
+			var up     = below < Math.min( 320, list.scrollHeight + 2 ) && above > below && above >= 120;
+
+			combo.classList.toggle( 'is-above', up );
+			list.style.setProperty( '--perflocale-combo-room', Math.floor( Math.min( 320, Math.max( 120, up ? above : below ) ) ) + 'px' );
+		}
+
 		function open() {
-			list.hidden = false;
-			combo.classList.add( 'is-open' );
+			// Without a match only the status line shows.
+			list.hidden = visibleCount === 0;
 			// aria-expanded belongs on the role="combobox" element (the input),
 			// not the wrapper - screen readers ignore it on the un-roled div.
-			input.setAttribute( 'aria-expanded', 'true' );
+			input.setAttribute( 'aria-expanded', list.hidden ? 'false' : 'true' );
+			place();
 		}
 
 		function close() {
 			list.hidden = true;
-			combo.classList.remove( 'is-open' );
 			input.setAttribute( 'aria-expanded', 'false' );
 			setActive( -1 );
 		}
@@ -226,10 +245,17 @@
 			if ( fields.slug ) {
 				fields.slug.dispatchEvent( new Event( 'input', { bubbles: true } ) );
 			}
+			if ( fields.flag ) {
+				fields.flag.dispatchEvent( new Event( 'input', { bubbles: true } ) );
+			}
 
 			// Mirror the visible label back into the combo input so the
 			// user sees what they picked.
-			input.value = p.rawName + ' - ' + p.rawNative;
+			input.value = picked = p.rawName + ' - ' + p.rawNative;
+			// The keyboard stays in the field; the next typing replaces the name and starts a new search.
+			input.focus();
+			input.select();
+			applyFilter( '' );
 			close();
 		}
 
@@ -247,10 +273,15 @@
 
 		// Wire events.
 		input.addEventListener( 'focus', open );
-		input.addEventListener( 'click', open );
-		input.addEventListener( 'input', function () {
+		input.addEventListener( 'click', function () {
+			if ( picked !== '' && input.value === picked ) {
+				input.select();
+			}
 			open();
+		} );
+		input.addEventListener( 'input', function () {
 			applyFilter( input.value );
+			open();
 		} );
 
 		input.addEventListener( 'keydown', function ( ev ) {
@@ -275,7 +306,6 @@
 					if ( ! list.hidden ) {
 						ev.preventDefault();
 						close();
-						input.blur();
 					}
 					break;
 			}
@@ -298,6 +328,23 @@
 				setActive( i );
 			}
 		} );
+
+		// Tab or a click into another field closes; the scroll box itself is no tab stop (tabindex -1).
+		combo.addEventListener( 'focusout', function ( ev ) {
+			if ( ev.relatedTarget && ! combo.contains( ev.relatedTarget ) ) {
+				close();
+			}
+		} );
+
+		window.addEventListener( 'scroll', place, { capture: true, passive: true } );
+		window.addEventListener( 'resize', place );
+		// The page above the field grows or shrinks without a scroll (Screen Options closing, a notice; the body itself keeps the window's height).
+		if ( window.ResizeObserver ) {
+			new window.ResizeObserver( place ).observe( combo.closest( '#wpbody-content' ) || document.body );
+		}
+		if ( window.visualViewport ) {
+			window.visualViewport.addEventListener( 'resize', place );
+		}
 
 		// Click outside closes.
 		document.addEventListener( 'click', function ( ev ) {
@@ -337,9 +384,57 @@
 		locale.addEventListener( 'input', fill );
 	}
 
+	// Whether a two-letter code is a country or region the browser knows: "en" and "uk" are not, "gb" is.
+	function isRegion( code ) {
+		try {
+			return code !== 'ZZ' && new Intl.Locale( 'und-' + code ).region === code &&
+				!! new Intl.DisplayNames( [ 'en' ], { type: 'region', fallback: 'none' } ).of( code );
+		} catch ( e ) {
+			return true;
+		}
+	}
+
+	// The flag in the Flag field, by the rules of Helper::get_flag_emoji(): the typed code, else the region of the locale.
+	function initFlagPreview() {
+		var flag    = document.getElementById( 'perflocale-flag' );
+		var locale  = document.getElementById( 'perflocale-locale' );
+		var preview = document.getElementById( 'perflocale-flag-preview' );
+		var note    = document.getElementById( 'perflocale-flag-note' );
+		var i18n    = ( window.perflocaleCombo || {} ).i18n || {};
+		if ( ! flag || ! preview ) {
+			return;
+		}
+		function show() {
+			var typed  = flag.value.trim();
+			var region = ( locale ? locale.value.trim() : '' ).split( '_' )[ 1 ] || '';
+			var code   = ( typed || region ).toUpperCase();
+			var emoji  = '';
+
+			if ( /^[A-Z]{2}$/.test( code ) && isRegion( code ) ) {
+				emoji = String.fromCodePoint( 0x1F1A5 + code.charCodeAt( 0 ), 0x1F1A5 + code.charCodeAt( 1 ) );
+			} else if ( /[^\x00-\x7F]/.test( typed ) ) {
+				// A flag pasted as such.
+				emoji = typed;
+			}
+
+			preview.textContent = emoji;
+			if ( note ) {
+				note.textContent = typed !== '' && emoji === '' ? i18n.unknownFlag || '' : '';
+			}
+		}
+		[ flag, locale ].forEach( function ( field ) {
+			if ( field ) {
+				field.addEventListener( 'input', show );
+				field.addEventListener( 'change', show );
+			}
+		} );
+		show();
+	}
+
 	function boot() {
 		init();
 		initSlugFromLocale();
+		initFlagPreview();
 	}
 
 	if ( document.readyState === 'loading' ) {

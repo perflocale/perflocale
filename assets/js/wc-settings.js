@@ -1,13 +1,10 @@
 /**
  * PerfLocale - WooCommerce settings subtab JS.
  *
- * Two interactive widgets on the WooCommerce subtab:
+ * One interactive widget on the WooCommerce subtab ("Sync Now" is a link
+ * to the confirm page, stopped while the form has unsaved changes):
  *
- *   1. "Sync Now" button - POST to admin-ajax.php
- *      (action=perflocale_sync_exchange_rates), update the per-language
- *      rate inputs from the response, render status message.
- *
- *   2. "Create Page Translations" button - POST to admin-ajax.php
+ *   "Create Page Translations" button - POST to admin-ajax.php
  *      (action=perflocale_create_wc_pages), drive a progress bar while
  *      it runs, render the per-page status table on completion.
  *
@@ -18,7 +15,7 @@
  * via data-perflocale-show-if attrs on the rendered <tr> rows.
  *
  * Localised data on `perflocaleWcData` is set by the PHP enqueue: the
- * two nonces + an i18n bag. If it's absent the script no-ops gracefully.
+ * nonce + an i18n bag. If it's absent the script no-ops gracefully.
  */
 ( function () {
 	'use strict';
@@ -30,7 +27,7 @@
 	var d = perflocaleWcData;
 
 	// Escape dynamic text before it ever reaches innerHTML. Server responses
-	// (e.g. a provider error message, or page-creation detail labels) are not
+	// (page-creation detail labels) are not
 	// guaranteed HTML-safe, so mirror the helper used in jobs.js.
 	var escapeHtml = function ( s ) {
 		return String( s ).replace( /[&<>"']/g, function ( c ) {
@@ -64,80 +61,6 @@
 			var cell   = input.closest( 'td' );
 			var manual = cell ? cell.querySelector( 'input[name$="[manual_rate]"]' ) : null;
 			input.readOnly = !! readonly && ! ( manual && manual.checked );
-		} );
-	}
-
-	// ── Sync Now button ───────────────────────────────────────────
-	function bindSyncNow() {
-		var btn = document.getElementById( 'perflocale-sync-now' );
-		if ( ! btn ) { return; }
-
-		btn.addEventListener( 'click', function () {
-			var spinner = document.getElementById( 'perflocale-sync-spinner' );
-			var result  = document.getElementById( 'perflocale-sync-result' );
-			btn.disabled = true;
-			if ( spinner ) spinner.classList.add( 'is-active' );
-			if ( result )  { result.textContent = ''; result.style.color = ''; }
-
-			var data = new FormData();
-			data.append( 'action', 'perflocale_sync_exchange_rates' );
-			data.append( '_nonce', d.syncRatesNonce );
-
-			fetch( ajaxurl, { method: 'POST', body: data, credentials: 'same-origin' } )
-				.then( function ( r ) { return r.json(); } )
-				.then( function ( resp ) {
-					if ( spinner ) spinner.classList.remove( 'is-active' );
-					btn.disabled = false;
-
-					if ( ! resp.success ) {
-						if ( result ) {
-							result.textContent = ( resp.data && resp.data.message ) || d.i18nSyncFailed;
-							result.style.color = '#d63638';
-						}
-						return;
-					}
-
-					if ( result ) {
-						result.textContent = resp.data.message || d.i18nRatesUpdated;
-						result.style.color = '#00a32a';
-					}
-
-					// Apply the returned rates back into each language's
-					// rate input. Match each input's `name` attribute to
-					// the corresponding currency_code input so we know
-					// which row goes with which language. A row pinned as
-					// manual keeps its rate, and only a finite number above
-					// zero is written.
-					if ( resp.data.rates && typeof resp.data.rates === 'object' ) {
-						document.querySelectorAll( '.perflocale-rate-input' ).forEach( function ( input ) {
-							var name  = input.getAttribute( 'name' ) || '';
-							var match = name.match( /wc_currencies\[([^\]]+)\]\[exchange_rate\]/ );
-							if ( ! match ) { return; }
-
-							var slug        = match[ 1 ];
-							var codeInput   = document.querySelector( 'input[name="wc_currencies[' + slug + '][currency_code]"]' );
-							var manualInput = document.querySelector( 'input[name="wc_currencies[' + slug + '][manual_rate]"]' );
-
-							if ( ! codeInput || ( manualInput && manualInput.checked ) ) { return; }
-
-							var code = codeInput.value.toUpperCase();
-							if ( ! Object.prototype.hasOwnProperty.call( resp.data.rates, code ) ) { return; }
-
-							var rate = resp.data.rates[ code ];
-							if ( typeof rate !== 'number' || ! isFinite( rate ) || rate <= 0 ) { return; }
-
-							input.value = String( rate );
-						} );
-					}
-				} )
-				.catch( function () {
-					if ( spinner ) spinner.classList.remove( 'is-active' );
-					btn.disabled = false;
-					if ( result ) {
-						result.textContent = d.i18nNetworkError;
-						result.style.color = '#d63638';
-					}
-				} );
 		} );
 	}
 
@@ -182,10 +105,14 @@
 			// the tool answers with a question first; resend only on OK.
 			send()
 				.then( function ( resp ) {
-					if ( resp && ! resp.success && resp.data && resp.data.code === 'perflocale_unimported_source'
-						&& window.confirm( resp.data.message + '\n\n' + ( resp.data.confirm || '' ) ) ) {
-						data.append( 'continue_unimported', '1' );
-						return send();
+					if ( resp && ! resp.success && resp.data && resp.data.code === 'perflocale_unimported_source' && typeof window.perflocaleConfirm === 'function' ) {
+						return window.perflocaleConfirm( resp.data.message + '\n\n' + ( resp.data.confirm || '' ) ).then( function ( yes ) {
+							if ( ! yes ) {
+								return resp;
+							}
+							data.append( 'continue_unimported', '1' );
+							return send();
+						} );
 					}
 					return resp;
 				} )
@@ -245,8 +172,57 @@
 			box.addEventListener( 'change', applyRateReadonly );
 		} );
 
+		bindRowEdits();
 		bindSyncNow();
 		bindCreatePages();
+	}
+
+	// Whether a field differs from what the page was printed with.
+	function isEdited( field ) {
+		if ( field.options ) {
+			var opts = Array.prototype.slice.call( field.options );
+			var none = 'select-one' === field.type && ! opts.some( function ( o ) { return o.defaultSelected; } );
+			return opts.some( function ( o, i ) { return o.selected !== ( none ? 0 === i : o.defaultSelected ); } );
+		}
+		if ( 'checkbox' === field.type || 'radio' === field.type ) { return field.checked !== field.defaultChecked; }
+		return undefined !== field.defaultValue && field.value !== field.defaultValue; // A button has no default.
+	}
+
+	// The link leaves the page and the sync reads saved settings only: unsaved edits would be lost and prices change.
+	function bindSyncNow() {
+		var link = document.getElementById( 'perflocale-sync-now' );
+		var form = link && link.closest( 'form' );
+		var note = document.getElementById( 'perflocale-sync-unsaved' );
+		if ( ! form || ! note ) { return; }
+
+		// auxclick: the middle button opens the link in a new tab.
+		[ 'click', 'auxclick' ].forEach( function ( type ) {
+			link.addEventListener( type, function ( e ) {
+				var edited = Array.prototype.some.call( form.elements, isEdited );
+				if ( edited ) { e.preventDefault(); }
+				note.textContent = edited ? d.i18nUnsaved : '';
+			} );
+		} );
+	}
+
+	// A rate typed into its own input is the owner's number, even when it reads like the shown one; a synced row whose
+	// code changes loses the old code's number (the save would refuse it).
+	function bindRowEdits() {
+		document.querySelectorAll( '.perflocale-rate-input' ).forEach( function ( input ) {
+			var row   = input.closest( 'tr' );
+			var typed = row ? row.querySelector( '.perflocale-rate-typed' ) : null;
+			var code  = row ? row.querySelector( 'input[name$="[currency_code]"]' ) : null;
+
+			input.addEventListener( 'input', function () {
+				if ( typed ) { typed.value = '1'; }
+			} );
+
+			if ( code && 'r' === input.getAttribute( 'data-mode' ) ) {
+				code.addEventListener( 'input', function () {
+					input.value = '';
+				} );
+			}
+		} );
 	}
 
 	if ( document.readyState === 'loading' ) {

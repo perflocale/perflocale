@@ -251,7 +251,7 @@ a.perflocale-panel-status:hover {
 .perflocale-panel-notice {
 	margin: 0 0 12px;
 	padding: 8px 12px;
-	border-right: 4px solid #3858e9;
+	border: 1px solid #3858e9;
 	background: #f0f6fc;
 	font-size: 12px;
 	line-height: 1.5;
@@ -286,7 +286,7 @@ a.perflocale-panel-status:hover {
 /* The shared menu or pattern notice in a translated template part's block settings. */
 .perflocale-shared-notice {
 	margin: 16px;
-	border-right-color: #dba617;
+	border-color: #dba617;
 	background: #fcf9e8;
 }
 
@@ -361,4 +361,19 @@ a.perflocale-panel-status:hover {
 
 .perflocale-panel-resync-estimate-lines li {
 	margin: 0 0 2px;
+}
+
+/* Phones: a row's links are tall enough to tap. */
+@media screen and (max-width: 782px) {
+	.perflocale-panel-edit,
+	.perflocale-panel-update,
+	.perflocale-panel-create,
+	.perflocale-panel-resync:not(.components-button) {
+		display: inline-flex;
+		align-items: center;
+		box-sizing: border-box;
+		min-height: 36px;
+		padding-inline: 14px;
+		border-radius: 999px;
+	}
 }

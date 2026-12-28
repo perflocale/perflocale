@@ -316,12 +316,14 @@ final class JobResume {
 			'failed'    => is_int( $resume['failed'] ?? null ) ? $resume['failed'] : null,
 		];
 
+		$context = has_action( 'perflocale/jobs/failed' ) || has_action( 'perflocale/jobs/ended_failed' ) ? JobHookContext::for( $job_id, null, $counts ) : [];
+
 		/** This action is documented in src/Background/WorkerRunner.php */
-		do_action( 'perflocale/jobs/failed', $job_id, $type, $failure, $generation, $counts );
+		do_action( 'perflocale/jobs/failed', $job_id, $type, $failure, $generation, $counts, $context );
 
 		// No automatic retry follows a job stopped by kills.
 		if ( has_action( 'perflocale/jobs/ended_failed' ) ) {
-			JobFailedHooks::ended( $job_id, $type, $failure, $generation, $counts );
+			JobFailedHooks::ended( $job_id, $type, $failure, $generation, $counts, $context );
 		}
 	}
 
@@ -445,7 +447,7 @@ final class JobResume {
 	 * @return bool
 	 */
 	private static function stored( JobRunnerInterface $runner, string $job_id, string $hook, array $args, int $at ): bool {
-		$event = [ $job_id, $args ];
+		$event = [ $job_id, JobRunnerFactory::queued_args( $args, $hook ) ];
 
 		if ( $runner instanceof WpCronRunner ) {
 			global $wpdb;

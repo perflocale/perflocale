@@ -119,8 +119,15 @@ final class PerfLocaleAioseo implements \PerfLocale\Addon\AddonInterface {
 		\PerfLocale\Translation\SyncMeta::track_seed_clears( $this->add_meta_keys( [], '' ) );
 
 		// AIOSEO renders from its `aioseo_posts` table, not the `_aioseo_*` meta PerfLocale
-		// translates: overlay that meta on the in-memory model, never write their table.
+		// translates: without a row, overlay that meta on the in-memory model.
 		add_filter( 'aioseo_get_post', [ $this, 'overlay_translated_meta' ] );
+
+		add_filter( 'perflocale/translation/excluded_meta_keys', self::rows( 'exclude_v3_meta' ), 10, 2 );
+
+		// Before 4.6.0 AIOSEO does not report every save of a person, so its row is not written there and no pass is queued.
+		if ( defined( 'AIOSEO_VERSION' ) && is_string( AIOSEO_VERSION ) && version_compare( AIOSEO_VERSION, '4.6.0', '>=' ) ) {
+			$this->store_in_rows();
+		}
 
 		// No hreflang suppression: `aioseo_disable` switches off all AIOSEO head output,
 		// and AIOSEO emits head hreflang only through a multilingual integration.
@@ -145,6 +152,10 @@ final class PerfLocaleAioseo implements \PerfLocale\Addon\AddonInterface {
 			// because get_terms_args runs on every term query.
 			if ( $this->is_sitemap_request() ) {
 				add_filter( 'get_terms_args', [ $this, 'include_all_languages_in_sitemap' ] );
+
+				// AIOSEO lists and counts posts and terms with its own statements.
+				add_filter( 'aioseo_sitemap_exclude_posts', [ $this, 'exclude_inactive_language_posts' ] );
+				add_filter( 'aioseo_sitemap_exclude_terms', [ $this, 'exclude_inactive_language_terms' ] );
 			}
 		}
 
@@ -152,6 +163,83 @@ final class PerfLocaleAioseo implements \PerfLocale\Addon\AddonInterface {
 		if ( $plugin->has( 'settings' ) && $plugin->get( 'settings' )->seo_schema_enrichment_enabled() ) {
 			add_filter( 'aioseo_schema_output', [ $this, 'filter_schema_graph' ] );
 		}
+	}
+
+	/**
+	 * Every write of the SEO meta reaches AIOSEO's own row: its next save of the post writes that row's text over the meta.
+	 *
+	 * @return void
+	 */
+	private function store_in_rows(): void {
+		add_action( 'perflocale/translation/created', self::rows( 'created' ), 10, 5 );
+		add_action( 'perflocale/mt/meta_translated', self::rows( 'translated' ), 10, 2 );
+		add_action( 'perflocale/sync/after_seed', self::rows( 'seeded' ), 10, 3 );
+		add_action( 'perflocale/sync/after_mirror', self::rows( 'mirrored' ), 10, 3 );
+		add_action( 'aioseo_insert_post', [ $this, 'note_person_save' ] );
+
+		// One-time fill of the rows of older translations: queued right after the plugin's update whoever runs it, from
+		// wp-admin or by the daily jobs GC, and run where the other job workers run.
+		if ( \PerfLocale\Bootstrap::$writes || ( defined( 'ALTERNATE_WP_CRON' ) && ALTERNATE_WP_CRON ) ) {
+			\PerfLocale\Background\WorkerRegistry::register( 'aioseo_text_backfill', [ self::class, 'backfill_job' ] );
+			add_action( 'perflocale_jobs_gc', [ $this, 'dispatch_backfill' ], 20 );
+			add_action( 'perflocale_jobs_gc', self::rows( 'retry_waiting' ), 21, 0 );
+		}
+
+		add_action( 'perflocale/updated', [ $this, 'dispatch_backfill' ], 20 );
+
+		if ( is_admin() && ! wp_doing_ajax() ) {
+			add_action( 'admin_init', [ $this, 'dispatch_backfill' ], 20 );
+		}
+	}
+
+	/**
+	 * The one-time fill job; its class loads only here.
+	 *
+	 * @return \PerfLocale\Background\AbstractJob
+	 */
+	public static function backfill_job(): \PerfLocale\Background\AbstractJob {
+		require_once __DIR__ . '/PerfLocaleAioseoBackfillJob.php';
+
+		return new \PerfLocaleAioseoBackfillJob();
+	}
+
+	/**
+	 * `perflocale/updated`, `admin_init` and the daily jobs GC: queue the one-time fill. A blog that is done stops at the autoloaded state.
+	 *
+	 * @return void
+	 */
+	public function dispatch_backfill(): void {
+		$state = get_option( 'perflocale_aioseo_text_backfill', '' );
+
+		if ( is_string( $state ) && ! str_starts_with( $state, 'done:' ) ) {
+			require_once __DIR__ . '/PerfLocaleAioseoBackfillJob.php';
+			\PerfLocaleAioseoBackfillJob::maybe_dispatch( $state, doing_action( 'perflocale/updated' ) || doing_action( 'perflocale_jobs_gc' ) );
+		}
+	}
+
+	/**
+	 * A callback that loads PerfLocaleAioseoRows when its hook fires.
+	 *
+	 * @param string $method Method.
+	 * @return \Closure
+	 */
+	private static function rows( string $method ): \Closure {
+		return static function ( ...$args ) use ( $method ) {
+			require_once __DIR__ . '/PerfLocaleAioseoRows.php';
+
+			return \PerfLocaleAioseoRows::$method( ...$args );
+		};
+	}
+
+	/**
+	 * `aioseo_insert_post`: AIOSEO saved a post's fields for a person.
+	 *
+	 * @param int $post_id Post ID.
+	 * @return void
+	 */
+	public function note_person_save( $post_id ): void {
+		require_once __DIR__ . '/PerfLocaleAioseoRows.php';
+		\PerfLocaleAioseoRows::person_saved( (int) $post_id );
 	}
 
 	/**
@@ -306,11 +394,29 @@ final class PerfLocaleAioseo implements \PerfLocale\Addon\AddonInterface {
 	 * @return array<string, mixed>
 	 */
 	public function include_all_languages_in_sitemap( array $args ): array {
-		if ( $this->is_sitemap_request() ) {
-			$args['perflocale_all_languages'] = true;
-		}
+		$sitemap = $this->is_sitemap_request() ? \PerfLocale\Plugin::get_instance()->get( 'seo_sitemap' ) : null;
 
-		return $args;
+		return $sitemap instanceof \PerfLocale\Seo\SitemapIntegration ? $sitemap->include_all_languages_taxonomies( $args ) : $args;
+	}
+
+	/**
+	 * Leave the posts of an inactive language out of AIOSEO's post sitemaps and their page counts.
+	 *
+	 * @param mixed $ids IDs of the posts AIOSEO leaves out.
+	 * @return mixed
+	 */
+	public function exclude_inactive_language_posts( $ids ) {
+		return $this->sitemap()->exclude_inactive_language( $ids, \PerfLocale\Enum\ObjectType::Post );
+	}
+
+	/**
+	 * Leave the terms of an inactive language out of AIOSEO's taxonomy sitemaps and their page counts.
+	 *
+	 * @param mixed $ids IDs of the terms AIOSEO leaves out.
+	 * @return mixed
+	 */
+	public function exclude_inactive_language_terms( $ids ) {
+		return $this->sitemap()->exclude_inactive_language( $ids, \PerfLocale\Enum\ObjectType::Term );
 	}
 
 	/**

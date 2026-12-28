@@ -47,13 +47,23 @@ final class StringsPage {
 	public const SAVE_NONCE = 'perflocale_string_translations_recorded';
 
 	/**
-	 * Inputs the save form posts besides the per-cell ones (eight), plus slack.
+	 * Inputs the save form posts besides the per-cell ones (twelve with every filter set), plus slack.
 	 *
 	 * PHP's own cut-off is not exact: see docs-ai/11-code-rationale.md, "StringsPage: save form input budget".
 	 *
 	 * @var int
 	 */
 	private const SAVE_FORM_RESERVED_INPUTS = 16;
+
+	/**
+	 * The search box's own filters.
+	 *
+	 * @var array<string, string>
+	 */
+	private const SEARCH_KEYS = [
+		's'           => '',
+		'search_mode' => '',
+	];
 
 	/**
 	 * Plural extra_forms per "string_id_language_id", preloaded by preload_translation_texts().
@@ -86,14 +96,15 @@ final class StringsPage {
 			&& $mt_non_default !== [];
 
 		// phpcs:disable WordPress.Security.NonceVerification.Recommended
-		$domain      = isset( $_GET['domain_filter'] ) ? sanitize_text_field( wp_unslash( $_GET['domain_filter'] ) ) : '';
-		// phpcs:ignore WordPress.Security.ValidatedSanitizedInput.InputNotSanitized -- A stored context is kept as given: matched exactly (prepared), escaped where shown.
-		$context     = isset( $_GET['context_filter'] ) && is_string( $_GET['context_filter'] ) ? (string) wp_unslash( $_GET['context_filter'] ) : '';
-		$search      = isset( $_GET['s'] ) ? sanitize_text_field( wp_unslash( $_GET['s'] ) ) : '';
-		$search_mode = isset( $_GET['search_mode'] ) ? sanitize_key( $_GET['search_mode'] ) : 'contains';
-		$status      = isset( $_GET['status_filter'] ) ? sanitize_key( $_GET['status_filter'] ) : '';
+		// phpcs:ignore WordPress.Security.ValidatedSanitizedInput.InputNotSanitized -- filter_args() sanitizes each filter.
+		$filters     = self::filter_args( wp_unslash( $_GET ) );
+		$domain      = $filters['domain_filter'] ?? '';
+		$context     = $filters['context_filter'] ?? '';
+		$search      = $filters['s'] ?? '';
+		$search_mode = $filters['search_mode'] ?? 'contains';
+		$status      = $filters['status_filter'] ?? '';
 		// Language filter by slug (`?perflocale_lang=de`), as on every other list page; resolved to an ID.
-		$lang_slug_filter = isset( $_GET['perflocale_lang'] ) ? sanitize_key( $_GET['perflocale_lang'] ) : '';
+		$lang_slug_filter = $filters['perflocale_lang'] ?? '';
 		$lang_filter      = 0;
 
 		if ( $lang_slug_filter !== '' ) {
@@ -133,16 +144,11 @@ final class StringsPage {
 		// Cells the save skipped: their domain is restricted for this user (no ext-filter needed).
 		$restricted_saved = max( 0, Scalar::query_int( 'restricted' ) ?? 0 );
 
-		$allowed_modes = [ 'contains', 'not_contains', 'exact', 'starts_with', 'not_starts_with', 'ends_with', 'not_ends_with' ];
-		if ( ! in_array( $search_mode, $allowed_modes, true ) ) {
-			$search_mode = 'contains';
-		}
 		// phpcs:enable WordPress.Security.NonceVerification.Recommended
 
 		// Page size capped to max_input_vars: PHP drops inputs past it and the save would report
 		// success without the tail. See docs-ai/11-code-rationale.md, "StringsPage: save form input budget".
 		$per_page = $this->cap_per_page_to_input_vars( $this->get_per_page(), $languages );
-		$offset   = ( $page_num - 1 ) * $per_page;
 
 		// The domains this user may not see (perflocale/strings/domain_capability): the list, the count, both dropdowns.
 		$restricted = \PerfLocale\Strings\Domains::restricted_for_current_user();
@@ -159,13 +165,15 @@ final class StringsPage {
 
 		$total_items = $string_repo->count( $filter_args );
 		$total_pages = max( 1, (int) ceil( $total_items / $per_page ) );
+		// As core's list tables: a save can empty the last page of a filtered list.
+		$page_num = min( $page_num, $total_pages );
 
 		$strings = $string_repo->find_all(
 			array_merge(
 				$filter_args,
 				[
 					'limit'  => $per_page,
-					'offset' => $offset,
+					'offset' => ( $page_num - 1 ) * $per_page,
 				]
 			)
 		);
@@ -182,28 +190,8 @@ final class StringsPage {
 		$map_notices     = $this->map_size_notices( $plugin->cache(), $plugin->lang_repo()->get_active() );
 		$base_url        = admin_url( 'admin.php?page=perflocale-strings' );
 
-		// Build sort URLs - preserve all active filters.
-		$sort_args = [ 'page' => 'perflocale-strings' ];
-
-		if ( $domain !== '' ) {
-			$sort_args['domain_filter'] = $domain;
-		}
-
-		if ( $search !== '' ) {
-			$sort_args['s'] = $search;
-
-			if ( $search_mode !== 'contains' ) {
-				$sort_args['search_mode'] = $search_mode;
-			}
-		}
-
-		if ( $status !== '' ) {
-			$sort_args['status_filter'] = $status;
-		}
-
-		if ( $lang_slug_filter !== '' ) {
-			$sort_args['perflocale_lang'] = $lang_slug_filter;
-		}
+		// Every link keeps the active filters; add_query_arg() does not encode values.
+		$sort_args = [ 'page' => 'perflocale-strings' ] + array_map( 'rawurlencode', $filters );
 
 		// PO export and import are page-level actions in the header; same language list as the MT toolbar.
 		$non_default_langs = $mt_non_default;
@@ -285,7 +273,7 @@ final class StringsPage {
 							</p>
 							<label style="display:block;margin-bottom:10px;">
 								<input type="checkbox" name="replace_mode" value="1">
-								<?php echo esc_html__( 'Replace existing translations for this language', 'perflocale' ); ?>
+								<?php echo esc_html__( 'Replace existing translations of the plugins and themes in this file', 'perflocale' ); ?>
 							</label>
 							<button type="submit" class="button button-primary"><?php echo esc_html__( 'Import', 'perflocale' ); ?></button>
 						</form>
@@ -458,7 +446,7 @@ final class StringsPage {
 						if ( $sanitized - $not_imported > 0 ) {
 							$bits[] = sprintf(
 								/* translators: %d: number of imported PO entries the HTML filter changed */
-								esc_html( _n( '%d imported entry was changed by the HTML filter for accounts without the unfiltered_html capability (disallowed markup such as scripts is removed; other markup may be reformatted).', '%d imported entries were changed by the HTML filter for accounts without the unfiltered_html capability (disallowed markup such as scripts is removed; other markup may be reformatted).', $sanitized - $not_imported, 'perflocale' ) ),
+								esc_html( _n( '%d imported entry was cleaned before it was saved (characters that cannot be stored safely are removed; for accounts without the unfiltered_html capability, disallowed markup such as scripts is removed too, and other markup may be reformatted).', '%d imported entries were cleaned before they were saved (characters that cannot be stored safely are removed; for accounts without the unfiltered_html capability, disallowed markup such as scripts is removed too, and other markup may be reformatted).', $sanitized - $not_imported, 'perflocale' ) ),
 								$sanitized - $not_imported
 							);
 						}
@@ -489,6 +477,11 @@ final class StringsPage {
 						?>
 						</p>
 					<?php endif; ?>
+					<?php foreach ( [ 'note', 'kept_forms' ] as $po_line ) : ?>
+						<?php if ( is_string( $po_import_result[ $po_line ] ?? null ) && '' !== $po_import_result[ $po_line ] ) : ?>
+							<p><?php echo esc_html( $po_import_result[ $po_line ] ); ?></p>
+						<?php endif; ?>
+					<?php endforeach; ?>
 					<?php if ( $err_messages !== [] ) : ?>
 						<ul class="ul-disc">
 							<?php foreach ( $err_messages as $err_message ) : ?>
@@ -533,6 +526,18 @@ final class StringsPage {
 				<div class="notice notice-error is-dismissible">
 					<p><?php echo esc_html__( 'The uploaded file could not be read. Please try again.', 'perflocale' ); ?></p>
 				</div>
+			<?php elseif ( $po_message === 'stage_fail' ) : ?>
+				<div class="notice notice-error is-dismissible">
+					<p><?php echo esc_html__( 'Could not stage uploaded file.', 'perflocale' ); ?></p>
+				</div>
+			<?php elseif ( $po_message === 'replace_gone' ) : ?>
+				<div class="notice notice-error is-dismissible">
+					<p><?php echo esc_html__( 'This import was already started or canceled, or it has expired. Choose the file and import it again.', 'perflocale' ); ?></p>
+				</div>
+			<?php elseif ( $po_message === 'replace_canceled' ) : ?>
+				<div class="notice notice-success is-dismissible">
+					<p><?php echo esc_html__( 'The import was canceled and its file deleted.', 'perflocale' ); ?></p>
+				</div>
 			<?php endif; ?>
 
 			<?php
@@ -551,15 +556,7 @@ final class StringsPage {
 				<div class="perflocale-str-toolbar__left">
 					<form method="get" class="perflocale-str-search">
 						<input type="hidden" name="page" value="perflocale-strings">
-						<?php if ( $domain !== '' ) : ?>
-							<input type="hidden" name="domain_filter" value="<?php echo esc_attr( $domain ); ?>">
-						<?php endif; ?>
-						<?php if ( $status !== '' ) : ?>
-							<input type="hidden" name="status_filter" value="<?php echo esc_attr( $status ); ?>">
-						<?php endif; ?>
-						<?php if ( $lang_slug_filter !== '' ) : ?>
-							<input type="hidden" name="perflocale_lang" value="<?php echo esc_attr( $lang_slug_filter ); ?>">
-						<?php endif; ?>
+						<?php self::filter_inputs( array_diff_key( $filters, self::SEARCH_KEYS ) ); ?>
 						<select name="search_mode" style="min-width:120px;" aria-label="<?php echo esc_attr__( 'Search mode', 'perflocale' ); ?>">
 							<option value="contains" <?php selected( $search_mode, 'contains' ); ?>><?php echo esc_html__( 'Contains', 'perflocale' ); ?></option>
 							<option value="not_contains" <?php selected( $search_mode, 'not_contains' ); ?>><?php echo esc_html__( 'Does not contain', 'perflocale' ); ?></option>
@@ -576,13 +573,7 @@ final class StringsPage {
 							<?php
 							echo esc_url(
 								add_query_arg(
-									array_diff_key(
-										$sort_args,
-										[
-											's'           => '',
-											'search_mode' => '',
-										]
-									),
+									array_diff_key( $sort_args, self::SEARCH_KEYS ),
 									admin_url( 'admin.php' )
 								)
 							);
@@ -610,12 +601,7 @@ final class StringsPage {
 				<div class="alignleft actions">
 					<form method="get" class="perflocale-str-filter" style="display:flex;align-items:center;margin:0;">
 						<input type="hidden" name="page" value="perflocale-strings">
-						<?php if ( $search !== '' ) : ?>
-							<input type="hidden" name="s" value="<?php echo esc_attr( $search ); ?>">
-						<?php endif; ?>
-						<?php if ( $search_mode !== 'contains' ) : ?>
-							<input type="hidden" name="search_mode" value="<?php echo esc_attr( $search_mode ); ?>">
-						<?php endif; ?>
+						<?php self::filter_inputs( array_intersect_key( $filters, self::SEARCH_KEYS ) ); ?>
 
 						<select name="domain_filter" aria-label="<?php echo esc_attr__( 'Filter by domain', 'perflocale' ); ?>">
 							<option value=""><?php echo esc_html__( 'All Domains', 'perflocale' ); ?></option>
@@ -656,11 +642,7 @@ final class StringsPage {
 							<?php
 							echo esc_url(
 								add_query_arg(
-									[
-										'page'        => 'perflocale-strings',
-										's'           => $search !== '' ? $search : false,
-										'search_mode' => $search_mode !== 'contains' ? $search_mode : false,
-									],
+									array_intersect_key( $sort_args, [ 'page' => '' ] + self::SEARCH_KEYS ),
 									admin_url( 'admin.php' )
 								)
 							);
@@ -675,7 +657,7 @@ final class StringsPage {
 				<?php
 				$has_active_filter = ( $domain !== '' || $context !== '' || $search !== '' || $status !== '' || $lang_slug_filter !== '' );
 				// "Translate all" confirms against the whole table; without filters that is $total_items.
-				$grand_total = $has_active_filter ? $string_repo->count() : $total_items;
+				$grand_total = $has_active_filter ? $string_repo->count( [ 'exclude_domains' => $restricted ] ) : $total_items;
 				?>
 
 				<?php if ( $mt_show_toolbar ) : ?>
@@ -702,8 +684,8 @@ final class StringsPage {
 					">
 					<div class="perflocale-str-mt-toolbar__inner">
 						<div class="perflocale-str-mt-toolbar__group perflocale-str-mt-toolbar__group--targets">
-							<span class="perflocale-str-mt-toolbar__label"><?php echo esc_html__( 'MT translate to:', 'perflocale' ); ?></span>
-							<div class="perflocale-str-mt-toolbar__chips" role="group" aria-label="<?php echo esc_attr__( 'Target languages for MT', 'perflocale' ); ?>">
+							<span class="perflocale-str-mt-toolbar__label"><?php echo esc_html__( 'Machine translate to:', 'perflocale' ); ?></span>
+							<div class="perflocale-str-mt-toolbar__chips" role="group" aria-label="<?php echo esc_attr__( 'Target languages for machine translation', 'perflocale' ); ?>">
 								<?php
 								foreach ( $mt_non_default as $lang ) :
 									$label = \PerfLocale\Admin\LanguageLabel::flagged( $lang );
@@ -764,8 +746,7 @@ final class StringsPage {
 				<form id="<?php echo esc_attr( $save_form_id ); ?>" method="post" action="<?php echo esc_url( $base_url ); ?>">
 					<?php wp_nonce_field( self::SAVE_NONCE ); ?>
 					<input type="hidden" name="perflocale_save_string_translations" value="1">
-					<input type="hidden" name="domain_filter" value="<?php echo esc_attr( $domain ); ?>">
-					<input type="hidden" name="search" value="<?php echo esc_attr( $search ); ?>">
+					<?php self::filter_inputs( $filters, 'search' ); ?>
 					<input type="hidden" name="paged" value="<?php echo esc_attr( (string) $page_num ); ?>">
 					<?php $this->render_shown_field( $strings, Typed::arr( $languages ), $text_map ); ?>
 
@@ -804,7 +785,7 @@ final class StringsPage {
 								<tr class="no-items">
 									<td class="perflocale-empty-row" colspan="<?php echo absint( 2 + count( $languages ) + ( $mt_show_toolbar ? 1 : 0 ) ); ?>">
 										<?php
-										echo $search !== '' || $domain !== '' || $status !== '' || $lang_filter > 0
+										echo $search !== '' || $domain !== '' || $context !== '' || $status !== '' || $lang_filter > 0
 											? esc_html__( 'No strings match your criteria.', 'perflocale' )
 											: esc_html__( 'No strings yet. Click "Scan for Strings".', 'perflocale' );
 										?>
@@ -818,6 +799,7 @@ final class StringsPage {
 								// Sprintf tokens; strings-validate.js reads them with the same Placeholders::TOKEN.
 								$placeholders     = \PerfLocale\Strings\Placeholders::extract( (string) $string->original );
 								$has_placeholders = ! empty( $placeholders );
+								$cell_original    = self::truncate( Scalar::str( Scalar::prop( $string, 'original' ) ), 100 );
 								?>
 								<tr>
 									<?php if ( $mt_show_toolbar ) : ?>
@@ -872,7 +854,7 @@ final class StringsPage {
 										</div>
 										<?php endif; ?>
 									</td>
-									<td class="perflocale-str-col-domain">
+									<td class="perflocale-str-col-domain" data-colname="<?php echo esc_attr__( 'Domain', 'perflocale' ); ?>">
 										<?php $string_domain = Scalar::str( Scalar::prop( $string, 'domain' ) ); ?>
 										<code class="perflocale-str-domain" title="<?php echo esc_attr( $string_domain ); ?>"><?php echo esc_html( \PerfLocale\Strings\Domains::label( $string_domain ) ); ?></code>
 									</td>
@@ -888,24 +870,27 @@ final class StringsPage {
 										$mo_hint      = $mo_hints[ $text_key ] ?? '';
 										$ph_text      = $mo_hint !== '' ? $mo_hint : __( 'Translation...', 'perflocale' );
 										$col_hidden   = in_array( $lang->slug, $hidden_langs, true );
+										$cell_name    = \PerfLocale\Admin\LanguageLabel::get( $lang ) . ': ' . $cell_original;
 										?>
-										<td class="perflocale-str-edit-table__td-lang" data-perflocale-lang-col="<?php echo esc_attr( $lang->slug ); ?>"<?php echo $col_hidden ? ' style="display:none;"' : ''; ?>>
+										<td class="perflocale-str-edit-table__td-lang" data-colname="<?php echo esc_attr( \PerfLocale\Admin\LanguageLabel::get( $lang ) ); ?>" data-perflocale-lang-col="<?php echo esc_attr( $lang->slug ); ?>"<?php echo $col_hidden ? ' style="display:none;"' : ''; ?>>
 											<div class="perflocale-str-input-wrap">
 												<?php if ( $needs_update ) : ?>
 													<span class="perflocale-str-needs-update" title="<?php echo esc_attr__( 'Source text changed - review this translation', 'perflocale' ); ?>">&#x26A0;</span>
 												<?php endif; ?>
-												<input type="text"
+												<textarea rows="1"
 													name="<?php echo esc_attr( $field_name ); ?>"
-													value="<?php echo esc_attr( $trans_text ); ?>"
 													dir="auto"
+													aria-label="<?php echo esc_attr( $cell_name ); ?>"
 													class="perflocale-str-input<?php echo $has_trans ? ' perflocale-str-input--filled' : ''; ?><?php echo $needs_update ? ' perflocale-str-input--needs-update' : ''; ?><?php echo ( ! $has_trans && $mo_hint !== '' ) ? ' perflocale-str-input--mo-hint' : ''; ?>"
-													placeholder="<?php echo esc_attr( $ph_text ); ?>">
+													placeholder="<?php echo esc_attr( $ph_text ); ?>"><?php echo "\n" . esc_attr( $trans_text ); ?></textarea>
 												<button type="button"
 													class="perflocale-str-expand-btn"
 													title="<?php echo esc_attr__( 'Expand editor', 'perflocale' ); ?>"
 													data-original="<?php echo esc_attr( $string->original ); ?>"
 													data-context="<?php echo esc_attr( $string->context ); ?>"
 													data-field="<?php echo esc_attr( $field_name ); ?>"
+													data-string-id="<?php echo esc_attr( (string) Scalar::int( Scalar::prop( $string, 'id' ) ) ); ?>"
+													data-language-id="<?php echo esc_attr( (string) Scalar::int( Scalar::prop( $lang, 'id' ) ) ); ?>"
 													data-placeholders="<?php echo esc_attr( $ph_json ); ?>"
 													data-lang="<?php echo esc_attr( \PerfLocale\Admin\LanguageLabel::get( $lang ) ); ?>"
 													data-mo-hint="<?php echo esc_attr( $mo_hint ); ?>">
@@ -922,13 +907,17 @@ final class StringsPage {
 												?>
 												<div class="perflocale-str-extra-forms">
 													<span class="perflocale-str-extra-forms__label"><?php echo esc_html__( 'Plural forms', 'perflocale' ); ?></span>
-													<?php for ( $form_i = 2; $form_i < $extra_count + 2; $form_i++ ) : ?>
-														<input type="text"
+													<?php
+													for ( $form_i = 2; $form_i < $extra_count + 2; $form_i++ ) :
+														/* translators: %d: plural form number */
+														$form_name = sprintf( __( 'Form %d', 'perflocale' ), $form_i + 1 );
+														?>
+														<textarea rows="1"
 															name="perflocale_str_extra[<?php echo absint( $string->id ); ?>][<?php echo absint( $lang->id ); ?>][]"
-															value="<?php echo esc_attr( $existing_extra[ $form_i - 2 ] ?? '' ); ?>"
 															dir="auto"
 															class="perflocale-str-input perflocale-str-input--plural-extra"
-															placeholder="<?php echo esc_attr( sprintf( /* translators: %d: plural form number */ __( 'Form %d', 'perflocale' ), $form_i + 1 ) ); ?>">
+															aria-label="<?php echo esc_attr( $cell_name . ', ' . $form_name ); ?>"
+															placeholder="<?php echo esc_attr( $form_name ); ?>"><?php echo "\n" . esc_attr( $existing_extra[ $form_i - 2 ] ?? '' ); ?></textarea>
 													<?php endfor; ?>
 												</div>
 											<?php endif; ?>
@@ -946,6 +935,7 @@ final class StringsPage {
 					<?php if ( ! empty( $strings ) ) : ?>
 						<div class="perflocale-str-save-row__save">
 							<?php submit_button( __( 'Save Translations', 'perflocale' ), 'primary', 'submit', false, [ 'form' => $save_form_id ] ); ?>
+							<span class="description"><?php echo esc_html__( 'Enter saves. Shift+Enter starts a new line.', 'perflocale' ); ?></span>
 						</div>
 					<?php endif; ?>
 					<?php $this->render_tablenav( $page_num, $total_pages, $total_items, $sort_args ); ?>
@@ -1000,15 +990,10 @@ final class StringsPage {
 			'perflocale-strings-validate',
 			'perflocaleStrI18n',
 			[
-				// The server's grammar and refusal wording: the modal blocks Apply for what a save would refuse.
+				// The chips' token; the modal asks the save's own check (placeholder-check) what it would refuse.
 				'token'           => \PerfLocale\Strings\Placeholders::TOKEN,
-				'maxSize'         => \PerfLocale\Strings\Placeholders::MAX_SIZE,
-				'reasons'         => [
-					'invalid' => \PerfLocale\Strings\Placeholders::message( 'invalid' ),
-					'extra'   => \PerfLocale\Strings\Placeholders::message( 'extra' ),
-					'width'   => \PerfLocale\Strings\Placeholders::message( 'width' ),
-					'star'    => \PerfLocale\Strings\Placeholders::message( 'star' ),
-				],
+				'checkUrl'        => rest_url( 'perflocale/v1/strings/placeholder-check' ),
+				'checkNonce'      => wp_create_nonce( 'wp_rest' ),
 				/* translators: %s: why the pages that show the string could not print the translation. */
 				'refused'         => __( 'This translation cannot be saved: %s.', 'perflocale' ),
 				'allPresent'      => __( 'All placeholders present.', 'perflocale' ),
@@ -1074,6 +1059,47 @@ final class StringsPage {
 			</form>
 		</details>
 		<?php
+	}
+
+	/**
+	 * The screen's active filters: the one list its links, its forms and the save's redirect carry.
+	 *
+	 * @since 1.0.8.3
+	 *
+	 * @param array<mixed> $raw Unslashed query or form input.
+	 * @return array<string, string> The set filters by query argument, not encoded.
+	 */
+	public static function filter_args( array $raw ): array {
+		$raw = array_filter( $raw, 'is_string' );
+		$out = [
+			'domain_filter'   => sanitize_text_field( $raw['domain_filter'] ?? '' ),
+			// A stored context is kept as given: matched exactly (prepared), escaped where shown.
+			'context_filter'  => $raw['context_filter'] ?? '',
+			's'               => sanitize_text_field( $raw['s'] ?? '' ),
+			'search_mode'     => sanitize_key( $raw['search_mode'] ?? '' ),
+			'status_filter'   => sanitize_key( $raw['status_filter'] ?? '' ),
+			'perflocale_lang' => sanitize_key( $raw['perflocale_lang'] ?? '' ),
+		];
+
+		// 'contains' is the default: not listed.
+		if ( ! in_array( $out['search_mode'], [ 'not_contains', 'exact', 'starts_with', 'not_starts_with', 'ends_with', 'not_ends_with' ], true ) ) {
+			$out['search_mode'] = '';
+		}
+
+		return array_filter( $out, static fn( string $value ): bool => '' !== $value );
+	}
+
+	/**
+	 * Print filters as a form's hidden inputs.
+	 *
+	 * @param array<string, string> $filters     From filter_args().
+	 * @param string                $search_name Input name of the search text.
+	 * @return void
+	 */
+	private static function filter_inputs( array $filters, string $search_name = 's' ): void {
+		foreach ( $filters as $name => $value ) {
+			printf( '<input type="hidden" name="%s" value="%s">', esc_attr( 's' === $name ? $search_name : $name ), esc_attr( $value ) );
+		}
 	}
 
 	/**
@@ -1154,9 +1180,19 @@ final class StringsPage {
 	}
 
 	/**
+	 * A grid field's text with "\n" line ends. In a blank text the breaks go, so breaks alone are an empty field; spaces stay.
+	 *
+	 * @param string $text Stored or posted text.
+	 * @return string
+	 */
+	public static function line_ends( string $text ): string {
+		return '' === trim( $text ) ? str_replace( [ "\r", "\n" ], '', $text ) : str_replace( [ "\r\n", "\r" ], "\n", $text );
+	}
+
+	/**
 	 * Fingerprint of a grid cell (form 1, then the plural forms shown) as the browser posts it back.
 	 *
-	 * Stored text goes through the input's esc_attr() and the browser's decoding; a text input drops line breaks.
+	 * Stored text goes through the field's esc_attr() and the browser's decoding; a browser posts every line end as CRLF.
 	 *
 	 * @param string        $text   Form 1.
 	 * @param array<string> $extras Forms 2..N.
@@ -1168,7 +1204,7 @@ final class StringsPage {
 
 		foreach ( array_merge( [ $text ], array_values( $extras ) ) as $form ) {
 			$form    = $stored ? html_entity_decode( esc_attr( (string) $form ), ENT_QUOTES | ENT_HTML5, 'UTF-8' ) : (string) $form;
-			$forms[] = str_replace( [ "\r", "\n" ], '', $form );
+			$forms[] = self::line_ends( $form );
 		}
 
 		// Blank trailing plural fields equal no stored forms.
@@ -1263,8 +1299,8 @@ final class StringsPage {
 		return sprintf(
 			/* translators: 1: number of translations not saved, 2: list of strings with their language, 3: why the first one was refused. */
 			_n(
-				'%1$d translation was not saved because the pages that show it could not print it: %2$s. The first one: %3$s. Correct it, then enter it again.',
-				'%1$d translations were not saved because the pages that show them could not print them: %2$s. The first one: %3$s. Correct them, then enter them again.',
+				'%1$d translation was not saved because the pages that show it could not print it: %2$s. The first one: %3$s. Correct it in its cell, then press Enter.',
+				'%1$d translations were not saved because the pages that show them could not print them: %2$s. The first one: %3$s. Correct them in their cells, then press Enter.',
 				$total,
 				'perflocale'
 			),
@@ -1628,8 +1664,8 @@ final class StringsPage {
 
 	/**
 	 * One notice per active non-default language whose cached string map is over StringTranslation::MAP_NOTICE_BYTES.
-	 * Reads the stored row sizes in one query, never a map; under an external object cache a map is read and measured
-	 * once (measured_map_bytes()).
+	 * Reads the stored row sizes in one query, never a map; under an external object cache the size the build stored
+	 * (stored_map_bytes()).
 	 *
 	 * @param CacheManager       $cache     Cache.
 	 * @param array<int, object> $languages Active languages.
@@ -1641,7 +1677,7 @@ final class StringsPage {
 
 		foreach ( $languages as $language ) {
 			if ( Scalar::int( Scalar::prop( $language, 'is_default' ) ) === 0 ) {
-				$keys[] = 'all_str2_translations_' . Scalar::int( Scalar::prop( $language, 'id' ) );
+				$keys[] = 'all_str3_translations_' . Scalar::int( Scalar::prop( $language, 'id' ) );
 			}
 		}
 
@@ -1653,8 +1689,8 @@ final class StringsPage {
 				continue;
 			}
 
-			$key   = 'all_str2_translations_' . Scalar::int( Scalar::prop( $language, 'id' ) );
-			$bytes = $stored[ $key ] ?? ( wp_using_ext_object_cache() ? self::measured_map_bytes( $cache, Scalar::int( Scalar::prop( $language, 'id' ) ) ) : 0 );
+			$key   = 'all_str3_translations_' . Scalar::int( Scalar::prop( $language, 'id' ) );
+			$bytes = $stored[ $key ] ?? ( wp_using_ext_object_cache() ? self::stored_map_bytes( $cache, Scalar::int( Scalar::prop( $language, 'id' ) ) ) : 0 );
 
 			if ( $bytes <= \PerfLocale\Strings\StringTranslation::MAP_NOTICE_BYTES ) {
 				continue;
@@ -1672,51 +1708,21 @@ final class StringsPage {
 	}
 
 	/**
-	 * A language map's size under an external object cache, measured once and kept beside the map for an hour, so a
-	 * page view fetches no map. Each map delete drops it (CacheDiagnostics::forget_map_sizes()).
+	 * A language map's size under an external object cache, as MapBuilder::store_size() stored it beside the map.
 	 *
 	 * @param CacheManager $cache       Cache.
 	 * @param int          $language_id Language id.
-	 * @return int 0 when no map is cached.
+	 * @return int 0 when none is stored: the screen never reads a map to measure it.
 	 */
-	private static function measured_map_bytes( CacheManager $cache, int $language_id ): int {
-		require_once __DIR__ . '/../../Cache/CacheDiagnostics.php';
-		$size_key = \PerfLocale\Cache\CacheDiagnostics::STRING_MAP_BYTES_PREFIX . $language_id;
-		$measured = $cache->get_cached( $size_key, 'perflocale_strings' );
+	private static function stored_map_bytes( CacheManager $cache, int $language_id ): int {
+		$stored = $cache->get_cached( \PerfLocale\Strings\StringTranslation::MAP_SIZE_KEY_PREFIX . $language_id, 'perflocale_strings' );
 
 		// Redis Object Cache returns a stored int as its digits.
-		if ( is_string( $measured ) && \PerfLocale\Helper::is_ascii_digits( $measured ) ) {
-			$measured = (int) $measured;
+		if ( is_string( $stored ) && \PerfLocale\Helper::is_ascii_digits( $stored ) ) {
+			$stored = (int) $stored;
 		}
 
-		if ( is_int( $measured ) && $measured > 0 ) {
-			return $measured;
-		}
-
-		$bytes = self::peeked_map_bytes( $cache->get_cached( 'all_str2_translations_' . $language_id, 'perflocale_strings' ) );
-
-		if ( $bytes > 0 ) {
-			$cache->set( $size_key, $bytes, HOUR_IN_SECONDS, 'perflocale_strings' );
-		}
-
-		return $bytes;
-	}
-
-	/**
-	 * The serialized size of a map read from the cache: the size it carries (StringTranslation::MAP_BYTES_KEY), else
-	 * the size of its serialized form.
-	 *
-	 * @param mixed $map A map read from the cache, or null.
-	 * @return int 0 when no map was read.
-	 */
-	private static function peeked_map_bytes( mixed $map ): int {
-		if ( ! is_array( $map ) ) {
-			return 0;
-		}
-
-		$recorded = \PerfLocale\Strings\StringTranslation::map_bytes( $map );
-
-		return $recorded > 0 ? $recorded : strlen( serialize( $map ) ); // phpcs:ignore WordPress.PHP.DiscouragedPHPFunctions.serialize_serialize -- The size the cache stores, measured for the notice, never stored.
+		return is_int( $stored ) && $stored > 0 ? $stored : 0;
 	}
 
 	/**

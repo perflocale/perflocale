@@ -17,7 +17,7 @@ if ( ! defined( 'ABSPATH' ) ) {
  * Handles plugin deactivation cleanup; data stays (uninstall.php deletes it).
  *
  * Everything cleaned is per blog, Action Scheduler's tables included (named from `$wpdb->prefix`), so a network
- * deactivation runs deactivate_for_blog() on every site, switched in.
+ * deactivation runs deactivate_for_blog() on every site, switched in, except where PerfLocale stays active on its own.
  */
 final class Deactivator {
 
@@ -44,8 +44,8 @@ final class Deactivator {
 	public static function deactivate( bool $network_deactivating = false ): void {
 		if ( $network_deactivating && is_multisite() ) {
 			self::deactivate_for_network();
-		} else {
-			// Single site, or one site of a network.
+		} elseif ( ! is_multisite() || ! self::stays_active( true ) ) {
+			// Single site, or one site of a network that does not run PerfLocale there.
 			self::deactivate_for_blog();
 		}
 
@@ -69,10 +69,12 @@ final class Deactivator {
 
 		$deadline       = self::sweep_deadline();
 		$network_id     = get_current_network_id();
+		$here           = get_current_blog_id();
 		$offset         = 0;
 		$listed         = 0;
 		$entered        = 0;
 		$swept          = 0;
+		$kept           = 0;
 		$out_of_time    = false;
 		$got_full_chunk = false;
 
@@ -106,6 +108,16 @@ final class Deactivator {
 				++$entered;
 				switch_to_blog( $site_id );
 				try {
+					if ( self::stays_active( false ) ) {
+						++$kept;
+
+						if ( $here === $site_id ) {
+							add_action( 'update_site_option_active_sitewide_plugins', [ self::class, 'on_network_entry_removed' ], 10, 2 );
+						}
+
+						continue;
+					}
+
 					// Its failed steps are logged inside; the blog still counts as swept (every step ran).
 					self::deactivate_for_blog();
 					++$swept;
@@ -134,10 +146,11 @@ final class Deactivator {
 			// phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log -- Diagnostic on the incomplete-cleanup path.
 			error_log(
 				sprintf(
-					'[PerfLocale] network deactivation could read only %d of %s sites and swept %d; the remaining sites keep their perflocale rewrite rules, scheduled events and Translator role. Re-activate and network-deactivate again to finish the sweep.',
+					'[PerfLocale] network deactivation could read only %d of %s sites and swept %d, with %d more left as they are (active on their own, or unread); the remaining sites keep their perflocale rewrite rules, scheduled events and Translator role. Re-activate and network-deactivate again to finish the sweep.',
 					$listed,
 					$total > 0 ? (string) $total : 'an unknown number of',
-					$swept
+					$swept,
+					$kept
 				)
 			);
 		}
@@ -146,11 +159,79 @@ final class Deactivator {
 			// phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log -- Diagnostic on the incomplete-cleanup path.
 			error_log(
 				sprintf(
-					'[PerfLocale] network deactivation swept %d of %d sites before running out of max_execution_time budget; the remaining sites keep their perflocale rewrite rules, scheduled events and Translator role. Re-activate and network-deactivate again from WP-CLI (where max_execution_time is 0) to finish the sweep.',
+					'[PerfLocale] network deactivation swept %d of %d sites, with %d more left as they are (active on their own, or unread), before running out of max_execution_time budget; the remaining sites keep their perflocale rewrite rules, scheduled events and Translator role. Re-activate and network-deactivate again from WP-CLI (where max_execution_time is 0) to finish the sweep.',
 					$swept,
-					$total
+					$total,
+					$kept
 				)
 			);
+		}
+	}
+
+	/**
+	 * Whether the current site keeps PerfLocale: core removes only the entry it was asked for (deactivate_plugins()).
+	 * An unread list counts as active, as cleaning a running site is what harms, and is logged.
+	 *
+	 * @param bool $network True: its network lists PerfLocale; false: its own active_plugins does.
+	 * @return bool
+	 */
+	private static function stays_active( bool $network ): bool {
+		// A lost database reply fails one query and wpdb reconnects for the next, so one more try can succeed.
+		$list = self::active_list( $network ) ?? self::active_list( $network );
+
+		if ( null === $list ) {
+			// phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log -- Diagnostic on the incomplete-cleanup path.
+			error_log( sprintf( '[PerfLocale] deactivation could not read the active plugins of site %d and left it as it is. If PerfLocale is not active there, activate and deactivate it on that site to clean it up.', get_current_blog_id() ) );
+			return true;
+		}
+
+		return in_array( self::plugin(), $network ? array_keys( $list ) : $list, true );
+	}
+
+	/**
+	 * PerfLocale's plugin basename, as core lists it.
+	 *
+	 * @return string
+	 */
+	private static function plugin(): string {
+		return plugin_basename( Util\Scalar::str( constant( 'PERFLOCALE_FILE' ) ) );
+	}
+
+	/**
+	 * The stored list of active plugins past every cache: the network's (basename => time) or the site's own.
+	 *
+	 * @param bool $network The network's.
+	 * @return array<mixed>|null Null when the read failed.
+	 */
+	private static function active_list( bool $network ): ?array {
+		if ( ! $network ) {
+			$own = Database\OptionRead::of( 'active_plugins' );
+
+			return $own->failed ? null : Admin\Typed::arr( maybe_unserialize( (string) $own->bytes ) );
+		}
+
+		global $wpdb;
+		/**
+		 * WordPress database access object.
+		 *
+		 * @var \wpdb $wpdb
+		 */
+		$rows = Database\Readback::select( $wpdb, $wpdb->prepare( 'SELECT meta_value FROM %i WHERE meta_key = %s AND site_id = %d LIMIT 1', $wpdb->sitemeta, 'active_sitewide_plugins', get_current_network_id() ) );
+
+		return null === $rows ? null : Admin\Typed::arr( maybe_unserialize( Util\Scalar::str( $rows[0]['meta_value'] ?? '' ) ) );
+	}
+
+	/**
+	 * `update_site_option_active_sitewide_plugins`, core's last write: deactivate_plugins() for both ($network_wide null)
+	 * has removed this site's own entry too by now, so the site the sweep kept is cleaned.
+	 *
+	 * @param mixed $option Option name.
+	 * @param mixed $after  Network list after.
+	 * @return void
+	 */
+	public static function on_network_entry_removed( mixed $option, mixed $after ): void {
+		if ( ! array_key_exists( self::plugin(), Admin\Typed::arr( $after ) ) && ! self::stays_active( false ) ) {
+			self::deactivate_for_blog();
 		}
 	}
 
@@ -196,7 +277,31 @@ final class Deactivator {
 	 * @return array<string, string> Steps that failed twice: step => cause.
 	 */
 	private static function deactivate_for_blog(): array {
-		$steps  = self::blog_steps();
+		$failed = self::run_steps( self::blog_steps() );
+
+		if ( [] !== $failed ) {
+			self::log_failed_steps( $failed );
+		}
+
+		return $failed;
+	}
+
+	/**
+	 * The option steps alone, for an uninstall that keeps the data: the site may never have been deactivated.
+	 *
+	 * @return array<string, string> Steps that failed twice: step => cause.
+	 */
+	public static function clear_request_options(): array {
+		return self::run_steps( self::option_steps() );
+	}
+
+	/**
+	 * Run every step, a failed one once more after the rest.
+	 *
+	 * @param array<string, callable(): void> $steps Steps.
+	 * @return array<string, string> Steps that failed twice: step => cause.
+	 */
+	private static function run_steps( array $steps ): array {
 		$failed = [];
 
 		foreach ( $steps as $name => $step ) {
@@ -218,32 +323,16 @@ final class Deactivator {
 			}
 		}
 
-		if ( [] !== $failed ) {
-			self::log_failed_steps( $failed );
-		}
-
 		return $failed;
 	}
 
 	/**
-	 * The per-blog cleanup steps, in order: step name => callable that throws on failure.
+	 * The steps on the rows PerfLocale leaves in requests: derived ones go, the URL bases stay out of autoload.
 	 *
 	 * @return array<string, callable(): void>
 	 */
-	private static function blog_steps(): array {
-		$steps = [
-			'background events' => [ self::class, 'unschedule_background_events' ],
-			// Unhooked first: the still-hooked filter would add every language rule back when the rules regenerate.
-			'rewrite filter'    => static function (): void {
-				$plugin = Plugin::get_instance();
-
-				if ( $plugin->has( 'rewrite_manager' ) ) {
-					remove_filter( 'rewrite_rules_array', [ $plugin->get( 'rewrite_manager' ), 'filter_rewrite_rules' ] );
-				}
-			},
-			// Before the rules go: deleting them would queue a compile that autoloads the URL bases rows again.
-			'url bases'         => [ \PerfLocale\Router\UrlBases\Lifecycle::class, 'stop' ],
-		];
+	private static function option_steps(): array {
+		$steps = [];
 
 		// Deleted, not flush_rewrite_rules(): switch_to_blog() keeps the first blog's $wp_rewrite, so a flush would write
 		// its rules into this blog, and they would stick. Each blog regenerates its own on its next front-end request.
@@ -290,6 +379,29 @@ final class Deactivator {
 			// False also means "already off" or "absent"; only a database error is a failure.
 			self::throw_on_db_error( ! in_array( false, $done, true ) );
 		};
+
+		return $steps;
+	}
+
+	/**
+	 * The per-blog cleanup steps, in order: step name => callable that throws on failure.
+	 *
+	 * @return array<string, callable(): void>
+	 */
+	private static function blog_steps(): array {
+		$steps = [
+			'background events' => [ self::class, 'unschedule_background_events' ],
+			// Unhooked first: the still-hooked filter would add every language rule back when the rules regenerate.
+			'rewrite filter'    => static function (): void {
+				$plugin = Plugin::get_instance();
+
+				if ( $plugin->has( 'rewrite_manager' ) ) {
+					remove_filter( 'rewrite_rules_array', [ $plugin->get( 'rewrite_manager' ), 'filter_rewrite_rules' ] );
+				}
+			},
+			// Before the rules go: deleting them would queue a compile that autoloads the URL bases rows again.
+			'url bases'         => [ \PerfLocale\Router\UrlBases\Lifecycle::class, 'stop' ],
+		] + self::option_steps();
 
 		// Every plugin cache of this blog, or stale links serve wrong-language content after reactivation.
 		$steps['caches'] = static function (): void {

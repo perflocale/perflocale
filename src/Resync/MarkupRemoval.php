@@ -32,6 +32,9 @@ final class MarkupRemoval {
 	/** How deep markup inside block attributes is followed. */
 	private const MAX_DEPTH = 4;
 
+	/** Named references a browser decodes in text without the semicolon (HTML spec legacy list), between bars. */
+	private const LEGACY = '|AElig|AMP|Aacute|Acirc|Agrave|Aring|Atilde|Auml|COPY|Ccedil|ETH|Eacute|Ecirc|Egrave|Euml|GT|Iacute|Icirc|Igrave|Iuml|LT|Ntilde|Oacute|Ocirc|Ograve|Oslash|Otilde|Ouml|QUOT|REG|THORN|Uacute|Ucirc|Ugrave|Uuml|Yacute|aacute|acirc|acute|aelig|agrave|amp|aring|atilde|auml|brvbar|ccedil|cedil|cent|copy|curren|deg|divide|eacute|ecirc|egrave|eth|euml|frac12|frac14|frac34|gt|iacute|icirc|iexcl|igrave|iquest|iuml|laquo|lt|macr|micro|middot|nbsp|not|ntilde|oacute|ocirc|ograve|ordf|ordm|oslash|otilde|ouml|para|plusmn|pound|quot|raquo|reg|sect|shy|sup1|sup2|sup3|szlig|thorn|times|uacute|ucirc|ugrave|uml|uuml|yacute|yen|yuml|';
+
 	/** The characters numeric references 128 to 159 stand for in a browser (windows-1252); the other codes stay. */
 	private const WINDOWS_1252 = [
 		0x80 => 0x20AC,
@@ -114,11 +117,23 @@ final class MarkupRemoval {
 			++$j;
 		}
 
-		if ( ! self::text_kept( $was['text'], $now['text'] ) ) {
+		// KSES stores `&copy` as `&copy;` (HTML API) or as `&amp;copy` (legacy parser): neither is a removal.
+		if ( ! self::text_kept( self::visible( self::decode( $was['text'] ) ), self::visible( self::decode( $now['text'] ) ) )
+			&& ! self::text_kept( self::visible( self::decode_text( $was['text'] )[0] ), self::visible( self::decode_text( $now['text'] )[0] ) ) ) {
 			return true;
 		}
 
 		return $depth < self::MAX_DEPTH && self::block_attributes_lost( $before, $after, $uri, $depth );
+	}
+
+	/**
+	 * A decoded text without whitespace and control characters.
+	 *
+	 * @param string $text The text.
+	 * @return string
+	 */
+	private static function visible( string $text ): string {
+		return (string) preg_replace( '/[\x00-\x20\x7F]+/', '', $text );
 	}
 
 	/**
@@ -251,24 +266,121 @@ final class MarkupRemoval {
 
 		return (string) preg_replace_callback(
 			'/&(?:#([0-9]+);?|#[xX]([0-9a-fA-F]+);?|([A-Za-z][A-Za-z0-9]*;))/',
-			static function ( array $m ): string {
-				if ( null !== $m[3] ) {
-					return html_entity_decode( $m[0], ENT_QUOTES | ENT_HTML5, 'UTF-8' );
-				}
-
-				$hex  = null !== $m[2] ? ltrim( $m[2], '0' ) : '';
-				// Over 6 digits is above U+10FFFF; hexdec() would overflow (a notice on PHP 8.6).
-				$code = null !== $m[2] ? ( strlen( $hex ) > 6 ? -1 : hexdec( $hex ) ) : (int) ltrim( $m[1] ?? '', '0' );
-
-				if ( ! is_int( $code ) || $code <= 0 || $code > 0x10FFFF || ( $code >= 0xD800 && $code <= 0xDFFF ) ) {
-					return "\u{FFFD}";
-				}
-
-				return \PerfLocale\Strings\StringScanner::codepoint_to_utf8( self::WINDOWS_1252[ $code ] ?? $code );
-			},
+			static fn( array $m ): string => self::reference( $m, false )[0],
 			$raw,
 			flags: PREG_UNMATCHED_AS_NULL
 		);
+	}
+
+	/**
+	 * Text content decoded as a browser does (decode(), plus legacy named references without the semicolon), with where
+	 * each reference was.
+	 *
+	 * @param string $raw The raw text.
+	 * @return array{0: string, 1: list<array{0: int, 1: int, 2: int, 3: int}>} The text; per reference its start and
+	 *         length in the text, then in $raw.
+	 */
+	public static function decode_text( string $raw ): array {
+		if ( ! str_contains( $raw, '&' ) || ! preg_match_all( '/&(?:#([0-9]+);?|#[xX]([0-9a-fA-F]+);?|([A-Za-z][A-Za-z0-9]*;?))/', $raw, $all, PREG_SET_ORDER | PREG_OFFSET_CAPTURE | PREG_UNMATCHED_AS_NULL ) ) {
+			return [ $raw, [] ];
+		}
+
+		$out  = '';
+		$refs = [];
+		$at   = 0;
+
+		foreach ( $all as $set ) {
+			$start           = $set[0][1];
+			[ $text, $used ] = self::reference( array_column( $set, 0 ), true );
+
+			if ( $text === substr( $raw, $start, $used ) ) {
+				continue;
+			}
+
+			$out   .= substr( $raw, $at, $start - $at );
+			$refs[] = [ strlen( $out ), strlen( $text ), $start, $used ];
+			$out   .= $text;
+			$at     = $start + $used;
+		}
+
+		return [ $out . substr( $raw, $at ), $refs ];
+	}
+
+	/**
+	 * The offset in the raw text of an offset in decode_text()'s text: a start inside a reference is its start, an end
+	 * inside one its end.
+	 *
+	 * @param list<array{0: int, 1: int, 2: int, 3: int}> $refs decode_text()'s references.
+	 * @param int                                         $pos  Offset in the decoded text.
+	 * @param bool                                        $end  Whether $pos ends a span.
+	 * @return int
+	 */
+	public static function raw_offset( array $refs, int $pos, bool $end ): int {
+		$lo = 0;
+		$hi = count( $refs ) - 1;
+		$k  = -1;
+
+		while ( $lo <= $hi ) {
+			$mid = max( 0, intdiv( $lo + $hi, 2 ) );
+
+			if ( $refs[ $mid ][0] <= $pos ) {
+				$k  = $mid;
+				$lo = $mid + 1;
+			} else {
+				$hi = $mid - 1;
+			}
+		}
+
+		if ( -1 === $k ) {
+			return $pos;
+		}
+
+		[ $at, $length, $raw_at, $raw_length ] = $refs[ $k ];
+
+		if ( $pos < $at + $length ) {
+			return $end && $pos > $at ? $raw_at + $raw_length : $raw_at;
+		}
+
+		return $raw_at + $raw_length + $pos - $at - $length;
+	}
+
+	/**
+	 * One reference as a browser decodes it: [ its text, bytes it uses ]; unknown ones stay as they are.
+	 *
+	 * @param array<int, string|null> $m    The match: decimal digits, hex digits or a name (with `;` unless $text).
+	 * @param bool                    $text In text content: a legacy name without `;` decodes too (longest one).
+	 * @return array{0: string, 1: int}
+	 */
+	private static function reference( array $m, bool $text ): array {
+		$used = strlen( (string) $m[0] );
+
+		if ( isset( $m[3] ) ) {
+			$named = str_ends_with( $m[3], ';' ) ? html_entity_decode( (string) $m[0], ENT_QUOTES | ENT_HTML5, 'UTF-8' ) : (string) $m[0];
+
+			if ( ! $text || $named !== $m[0] ) {
+				return [ $named, $used ];
+			}
+
+			$name = rtrim( $m[3], ';' );
+
+			for ( $k = min( 6, strlen( $name ) ); $k >= 2; $k-- ) {
+				if ( str_contains( self::LEGACY, '|' . substr( $name, 0, $k ) . '|' ) ) {
+					return [ html_entity_decode( '&' . substr( $name, 0, $k ) . ';', ENT_QUOTES | ENT_HTML5, 'UTF-8' ), $k + 1 ];
+				}
+			}
+
+			return [ (string) $m[0], $used ];
+		}
+
+		$hex = isset( $m[2] ) ? ltrim( $m[2], '0' ) : '';
+		// Over 6 digits is above U+10FFFF; hexdec() would overflow (a notice on PHP 8.6).
+		$code = isset( $m[2] ) ? ( strlen( $hex ) > 6 ? -1 : hexdec( $hex ) ) : (int) ltrim( $m[1] ?? '', '0' );
+
+		if ( ! is_int( $code ) || $code <= 0 || $code > 0x10FFFF || ( $code >= 0xD800 && $code <= 0xDFFF ) ) {
+			return [ "\u{FFFD}", $used ];
+		}
+
+		return [ \PerfLocale\Strings\StringScanner::codepoint_to_utf8( self::WINDOWS_1252[ $code ] ?? $code ), $used ];
 	}
 
 	/**
@@ -363,8 +475,7 @@ final class MarkupRemoval {
 
 	/**
 	 * A text as the HTML tokenizer reads it: the start tags (lowercase names, raw values, first of a repeated name) and the
-	 * visible text outside tags and comments (raw-text content and a `<` opening no tag included), references decoded,
-	 * whitespace and control characters dropped.
+	 * visible text outside tags and comments (raw-text content and a `<` opening no tag included), references as given.
 	 *
 	 * @param string $html The text.
 	 * @return array{tags: list<array{name: string, attrs: array<string, string>}>, text: string}
@@ -431,7 +542,7 @@ final class MarkupRemoval {
 
 		return [
 			'tags' => $tags,
-			'text' => (string) preg_replace( '/[\x00-\x20\x7F]+/', '', self::decode( $text ) ),
+			'text' => $text,
 		];
 	}
 

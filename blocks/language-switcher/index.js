@@ -40,6 +40,13 @@
 	var Disabled = wp.components.Disabled;
 
 	registerBlockType( 'perflocale/language-switcher', {
+		// Replaces block.json's supports in the editor only: `style` and `fontSize` are this block's own attributes, so core's
+		// color, spacing and typography controls cannot store a value. PHP keeps those supports to print what saved blocks hold.
+		supports: {
+			html: false,
+			align: [ 'left', 'center', 'right', 'wide', 'full' ],
+			className: true
+		},
 		edit: function ( props ) {
 			var attrs = props.attributes;
 			var set = props.setAttributes;

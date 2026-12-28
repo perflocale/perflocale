@@ -84,10 +84,15 @@ final class ImportNotice {
 	 */
 	public static function take(): ?array {
 		// phpcs:ignore WordPress.Security.NonceVerification.Recommended -- Display only: the record is the current user's own.
-		$token   = isset( $_GET[ self::ARG ] ) && is_string( $_GET[ self::ARG ] ) ? sanitize_key( wp_unslash( $_GET[ self::ARG ] ) ) : '';
+		$token = isset( $_GET[ self::ARG ] ) && is_string( $_GET[ self::ARG ] ) ? sanitize_key( wp_unslash( $_GET[ self::ARG ] ) ) : '';
+
+		if ( 1 !== preg_match( '/^[0-9a-f]{32}$/', $token ) ) {
+			return null;
+		}
+
 		$user_id = get_current_user_id();
 
-		if ( $user_id <= 0 || 1 !== preg_match( '/^[0-9a-f]{32}$/', $token ) ) {
+		if ( $user_id <= 0 ) {
 			return null;
 		}
 

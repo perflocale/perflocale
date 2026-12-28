@@ -1645,11 +1645,12 @@ final class StringRepository implements RepositoryInterface {
 		}
 
 		// The destination's original decides the carried bytes: a read that did not run as sent is not proof (rule 23).
-		$sql         = $this->wpdb->prepare( 'SELECT id, group_id, original FROM %i WHERE id IN (%d, %d)', $this->table(), $from_id, $to_id );
+		$sql         = $this->wpdb->prepare( 'SELECT id, group_id, domain, context, original FROM %i WHERE id IN (%d, %d)', $this->table(), $from_id, $to_id );
 		$groups      = Readback::select( $this->wpdb, is_string( $sql ) ? $sql : null );
 		$from_group  = 0;
 		$to_group    = 0;
 		$to_original = '';
+		$to_row      = [ '', '' ];
 
 		if ( null === $groups ) {
 			return -1;
@@ -1663,6 +1664,7 @@ final class StringRepository implements RepositoryInterface {
 			} elseif ( $id === $to_id ) {
 				$to_group    = Scalar::int( $group['group_id'] ?? 0 );
 				$to_original = Scalar::str( $group['original'] ?? '' );
+				$to_row      = [ Scalar::str( $group['domain'] ?? '' ), Scalar::str( $group['context'] ?? '' ) ];
 			}
 		}
 
@@ -1674,7 +1676,7 @@ final class StringRepository implements RepositoryInterface {
 			return 0;
 		}
 
-		$plan = $this->copy_plan( $from_id, $from_group, $to_original, $to_id );
+		$plan = $this->copy_plan( $from_id, $from_group, $to_original, $to_id, $to_row );
 
 		return is_int( $plan ) ? $plan : $this->copy_write( $plan, $from_id, $to_id, $to_group );
 	}
@@ -1687,9 +1689,10 @@ final class StringRepository implements RepositoryInterface {
 	 * @param int    $from_group  Its group.
 	 * @param string $to_original The destination's original.
 	 * @param int    $to_id       Destination string; 0 for a row not yet inserted.
+	 * @param array{0: string, 1: string} $to_row The destination's domain and context (its placeholder check).
 	 * @return int|array{sources: array<int, string>, cells: list<array{0: int, 1: string, 2: string|null, 3: string, 4: string|null}>} The plan, or as copy_translations().
 	 */
-	private function copy_plan( int $from_id, int $from_group, string $to_original, int $to_id ): int|array {
+	private function copy_plan( int $from_id, int $from_group, string $to_original, int $to_id, array $to_row ): int|array {
 		$links_table = Schema::table( 'translation_links' );
 		$trans_table = Schema::table( 'string_translations' );
 
@@ -1729,7 +1732,7 @@ final class StringRepository implements RepositoryInterface {
 			return -1;
 		}
 
-		$cells = \PerfLocale\Strings\CarriedCells::carry( $cells, $to_original );
+		$cells = \PerfLocale\Strings\CarriedCells::carry( $cells, $to_original, $to_row[0], $to_row[1], $to_id );
 
 		return null === $cells ? self::COPY_UNENCODABLE : [
 			'sources' => $sources,
@@ -2737,9 +2740,11 @@ final class StringRepository implements RepositoryInterface {
 	 * @param string|null                                            $nested_guard    The caller's open transaction marker; null: another owner's open one, else own.
 	 * @param bool                                                   $untranslated    As StringDeleteRequest.
 	 * @param bool                                                   $unlinked        As StringDeleteRequest.
+	 * @param array<int, string>|null                                $sources         As StringDeleteRequest.
+	 * @param array<int, string>|null                                $excluded        As StringDeleteRequest.
 	 * @return StringDeleteResult
 	 */
-	private function delete_strings( array $rows, ?int $unseen_days = null, ?string $seen_by = null, ?array $protection = null, array $manual_contexts = [], ?array $lock = null, array $checks = [], ?string $nested_guard = null, bool $untranslated = false, bool $unlinked = false ): StringDeleteResult {
+	private function delete_strings( array $rows, ?int $unseen_days = null, ?string $seen_by = null, ?array $protection = null, array $manual_contexts = [], ?array $lock = null, array $checks = [], ?string $nested_guard = null, bool $untranslated = false, bool $unlinked = false, ?array $sources = null, ?array $excluded = null ): StringDeleteResult {
 		$list = [];
 
 		foreach ( $rows as $row ) {
@@ -2753,7 +2758,7 @@ final class StringRepository implements RepositoryInterface {
 
 		$nested_guard ??= TranslationGroupWrites::in_transaction() ? '' : null;
 
-		return StringDeletion::delete( $this->wpdb, new StringDeleteRequest( $list, $unseen_days, $seen_by, $protection, $manual_contexts, $lock, $checks, $nested_guard, $untranslated, $unlinked ) );
+		return StringDeletion::delete( $this->wpdb, new StringDeleteRequest( $list, $unseen_days, $seen_by, $protection, $manual_contexts, $lock, $checks, $nested_guard, $untranslated, $unlinked, sources: $sources, excluded: $excluded ) );
 	}
 
 	/**
@@ -2845,7 +2850,7 @@ final class StringRepository implements RepositoryInterface {
 	 * @return int|array{sources: array<int, string>, cells: list<array{0: int, 1: string, 2: string|null, 3: string, 4: string|null}>} As copy_plan().
 	 */
 	private function copy_plan_for( int $from_id, string $original ): int|array {
-		$sql = $this->wpdb->prepare( 'SELECT group_id FROM %i WHERE id = %d', $this->table(), $from_id );
+		$sql = $this->wpdb->prepare( 'SELECT group_id, domain, context FROM %i WHERE id = %d', $this->table(), $from_id );
 		$row = Readback::select( $this->wpdb, is_string( $sql ) ? $sql : null );
 
 		if ( null === $row ) {
@@ -2854,7 +2859,8 @@ final class StringRepository implements RepositoryInterface {
 
 		$group = Scalar::int( $row[0]['group_id'] ?? 0 );
 
-		return $group > 0 ? $this->copy_plan( $from_id, $group, $original, 0 ) : 0;
+		// An edit keeps its row's domain and context.
+		return $group > 0 ? $this->copy_plan( $from_id, $group, $original, 0, [ Scalar::str( $row[0]['domain'] ?? '' ), Scalar::str( $row[0]['context'] ?? '' ) ] ) : 0;
 	}
 
 	/**
@@ -3315,10 +3321,15 @@ final class StringRepository implements RepositoryInterface {
 			];
 		}
 
-		// last_seen_at moves only with a full scan: without one inside the window every row looks stale, so no sweep.
-		$last_full_scan = (int) get_option( 'perflocale_strings_last_full_scan', 0 );
+		// last_seen_at moves only with a full scan: without one inside the window every row looks stale, so no sweep. Only
+		// rows of the sources that scan read, outside the folders it skipped, may go (rule 23); a marker without both lists
+		// (older versions) sweeps nothing.
+		$marker         = get_option( 'perflocale_strings_last_full_scan', 0 );
+		$last_full_scan = is_array( $marker ) ? Scalar::int( $marker['at'] ?? 0 ) : 0;
+		$sources        = is_array( $marker ) && is_array( $marker['sources'] ?? null ) ? array_values( array_filter( Scalar::strings( $marker['sources'] ), static fn( string $s ): bool => '' !== $s ) ) : [];
+		$excluded       = is_array( $marker ) && is_array( $marker['excluded'] ?? null ) ? array_values( array_filter( Scalar::strings( $marker['excluded'] ), static fn( string $s ): bool => '' !== trim( $s, '/' ) ) ) : null;
 
-		if ( $last_full_scan <= 0 || $last_full_scan < time() - ( $days * DAY_IN_SECONDS ) ) {
+		if ( $last_full_scan <= 0 || $last_full_scan < time() - ( $days * DAY_IN_SECONDS ) || [] === $sources || null === $excluded ) {
 			return [
 				'strings'      => 0,
 				'translations' => 0,
@@ -3344,8 +3355,8 @@ final class StringRepository implements RepositoryInterface {
 		$deleted = Lock::with(
 			Domains::GC_LOCK,
 			self::GC_LOCK_TTL,
-			function () use ( $days, $manual_contexts, &$unlisted ): array {
-				return $this->gc_locked( $days, $manual_contexts, $unlisted );
+			function () use ( $days, $manual_contexts, $sources, $excluded, &$unlisted ): array {
+				return $this->gc_locked( $days, $manual_contexts, $sources, $excluded, $unlisted );
 			}
 		);
 
@@ -3387,12 +3398,14 @@ final class StringRepository implements RepositoryInterface {
 	 * The part of gc_stale_strings() under GC_LOCK: the protected list, the stale rows, then StringDeletion (rows, list
 	 * bytes and lock row re-read in its transaction).
 	 *
-	 * @param int          $days            Retention window.
-	 * @param array<mixed> $manual_contexts Contexts never deleted.
-	 * @param bool         $unlisted        Set when the list is unreadable or lacks a reserved domain.
+	 * @param int                $days            Retention window.
+	 * @param array<mixed>       $manual_contexts Contexts never deleted.
+	 * @param array<int, string> $sources         Stored paths of the targets the last full scan read.
+	 * @param array<int, string> $excluded        Folders that scan skipped.
+	 * @param bool               $unlisted        Set when the list is unreadable or lacks a reserved domain.
 	 * @return array{strings: int, translations: int, groups: int}|array{refused: string, reason: string}
 	 */
-	private function gc_locked( int $days, array $manual_contexts, bool &$unlisted ): array {
+	private function gc_locked( int $days, array $manual_contexts, array $sources, array $excluded, bool &$unlisted ): array {
 		// Identifier sanitized to a bare token as well as bound with %i.
 		$strings_table = Schema::sanitize_table( $this->table() );
 
@@ -3408,7 +3421,8 @@ final class StringRepository implements RepositoryInterface {
 			return self::gc_refused( 'list_unreadable', __( 'The list of protected domains could not be read or lacks a reserved domain.', 'perflocale' ) );
 		}
 
-		// The stale rows, at most 5,000 per run; StringDeletion re-reads each with the same predicates before deleting it.
+		// The stale rows, at most 5,000 per run; StringDeletion re-reads each with the same predicates and checks its source
+		// byte for byte before deleting it (the SQL may compare case-blind).
 		$manual = array_values( array_filter( Scalar::strings( $manual_contexts ), static fn( string $c ): bool => '' !== $c ) );
 		$bind   = [ $days ];
 		$filter = '';
@@ -3422,6 +3436,11 @@ final class StringRepository implements RepositoryInterface {
 			$filter .= ' AND domain NOT IN (' . implode( ',', array_fill( 0, count( $protected_domains ), '%s' ) ) . ')';
 			$bind    = array_merge( $bind, $protected_domains );
 		}
+
+		[ $source_sql, $source_bind ] = StringDeletion::source_predicate( $sources, $excluded );
+
+		$filter .= $source_sql;
+		$bind    = array_merge( $bind, $source_bind );
 
 		$sql  = $this->wpdb->prepare(
 			"SELECT id, group_id, original_hash FROM %i WHERE last_seen_at < DATE_SUB( NOW(), INTERVAL %d DAY ){$filter} LIMIT 5000",
@@ -3471,7 +3490,9 @@ final class StringRepository implements RepositoryInterface {
 				'domains' => array_values( $protected_domains ),
 			],
 			manual_contexts: $manual,
-			lock: $lock
+			lock: $lock,
+			sources: $sources,
+			excluded: $excluded
 		);
 
 		return $result->deleted() ? $result->counts() : self::gc_refused( $result->refusal, '' !== $result->message ? $result->message : __( 'A proof re-read before the delete did not hold; nothing was deleted.', 'perflocale' ) );
@@ -3530,7 +3551,7 @@ final class StringRepository implements RepositoryInterface {
 		// phpcs:disable WordPress.DB.PreparedSQL.NotPrepared, WordPress.DB.PreparedSQL.InterpolatedNotPrepared, WordPress.DB.PreparedSQLPlaceholders, WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, PluginCheck.Security.DirectDB.UnescapedDBParameter
 
 		// The new row as stored: its original decides the carried bytes; exactly one row proves it exists.
-		$sql          = $this->wpdb->prepare( 'SELECT group_id, original FROM %i WHERE id = %d', $this->table(), $new_string_id );
+		$sql          = $this->wpdb->prepare( 'SELECT group_id, domain, context, original FROM %i WHERE id = %d', $this->table(), $new_string_id );
 		$new_row      = Readback::select( $this->wpdb, is_string( $sql ) ? $sql : null );
 		$new_original = null !== $new_row && 1 === count( $new_row ) ? Scalar::str( $new_row[0]['original'] ?? '' ) : null;
 
@@ -3589,7 +3610,7 @@ final class StringRepository implements RepositoryInterface {
 				$removes = $removes || [] === $old_cells;
 
 				// Plural forms the sanitiser leaves unencodable: nothing is linked or moved (they would carry as no forms).
-				$carried = \PerfLocale\Strings\CarriedCells::carry( $old_cells, $new_original );
+				$carried = \PerfLocale\Strings\CarriedCells::carry( $old_cells, $new_original, Scalar::str( $new_row[0]['domain'] ?? '' ), Scalar::str( $new_row[0]['context'] ?? '' ), $new_string_id );
 
 				if ( null === $carried ) {
 					$this->log_migration_abort( 'carrying the plural forms', $new_string_id, $all_old_ids );

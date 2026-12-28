@@ -76,6 +76,11 @@ final class InvalidatorHooks {
 			// The post a save_post run is for, until on_save_post() takes it:
 			// a group change inside that run leaves its hreflang to the save.
 			add_action( 'save_post', [ self::class, 'open_save' ], PHP_INT_MIN, 2 );
+
+			// The home objects, the URL and permalink bases and a page's path feed the cached alternates. The callback is cold.
+			foreach ( [ 'update_option_page_on_front', 'update_option_show_on_front', 'update_option_page_for_posts', 'update_option_home', 'update_option_permalink_structure', 'update_option_category_base', 'update_option_tag_base', 'update_option_woocommerce_permalinks', 'update_option_woocommerce_shop_page_id', 'update_option_woocommerce_brand_permalink', 'post_updated' ] as $hook ) {
+				add_action( $hook, [ CacheInvalidator::class, 'on_url_input_changed' ], 10, 3 );
+			}
 		}
 
 		// PerfLocale-specific hooks - always needed (fired programmatically).

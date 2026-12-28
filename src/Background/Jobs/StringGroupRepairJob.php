@@ -144,7 +144,7 @@ final class StringGroupRepairJob extends AbstractJob {
 	 * @return void
 	 */
 	private static function dispatch( string $claim ): void {
-		$queued = Dispatcher::enqueue( new self(), [] );
+		$queued = Dispatcher::enqueue( new self(), [], unattended: true );
 
 		// Not queued (a veto filter, a refused dispatch): no job id, and the next admin request tries again.
 		OneTimeDispatch::publish( self::OPTION, $claim, $queued['job_id'] ?? '' );

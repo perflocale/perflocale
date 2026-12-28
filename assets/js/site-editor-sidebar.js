@@ -79,7 +79,7 @@
 	var hookWarned = {};
 
 	// The entity of the last answered rows request and its rows.
-	var shown = { id: 0, rows: [] };
+	var shown = { id: 0, rows: [], intent: {} };
 
 	// With SCRIPT_DEBUG: one console warning per hook and page load.
 	function hookWarn( name, why ) {
@@ -197,6 +197,17 @@
 			'&return=referer';
 	}
 
+	/**
+	 * The ReSync nonce of a language (or 'all') for the entity, from its rows read (bound to post + language).
+	 *
+	 * @param {number} postId Numeric post id.
+	 * @param {string} lang   Language slug, or 'all'.
+	 * @return {string} Nonce, or ''.
+	 */
+	function resyncNonce( postId, lang ) {
+		return ( shown.id === postId && shown.intent.resync && shown.intent.resync[ lang ] ) || '';
+	}
+
 	// Set while a posted press's navigation is under way.
 	var posting = false;
 
@@ -252,16 +263,21 @@
 
 	/**
 	 * A resync link, disabled while the entity has unsaved changes;
-	 * disabled, it stays focusable. A plain click posts it with the nonce.
+	 * disabled, it stays focusable. A plain click posts it with the nonce;
+	 * none without the nonce the entity's rows read sent.
 	 *
 	 * @param {Object}  entity The open entity: { wpId, type }.
 	 * @param {string}  lang   Language slug, or 'all'.
 	 * @param {string}  label  Link text.
 	 * @param {boolean} dirty  Unsaved changes.
-	 * @return {Object} Element.
+	 * @return {?Object} Element.
 	 */
 	function resyncLink( entity, lang, label, dirty ) {
 		var postId = entity.wpId;
+
+		if ( ! resyncNonce( postId, lang ) ) {
+			return null;
+		}
 
 		return el(
 			'a',
@@ -278,7 +294,7 @@
 						ev.preventDefault();
 					} else if ( plainClick( ev ) ) {
 						ev.preventDefault();
-						postTo( resyncUrl( postId, lang ), resync.nonce, function () {
+						postTo( resyncUrl( postId, lang ), resyncNonce( postId, lang ), function () {
 							var target = 'all' === lang || shown.id !== postId ? null : findRow( shown.rows, function ( r ) { return r.slug === lang; } );
 
 							/**
@@ -481,7 +497,7 @@
 							return;
 						}
 
-						shown = { id: entity.wpId, rows: ( response && response.languages ) || [] };
+						shown = { id: entity.wpId, rows: ( response && response.languages ) || [], intent: ( response && response.intent ) || {} };
 						resyncResultHook( entity );
 						setLanguages( ( response && response.languages ) || [] );
 						setIsUnassigned( !! ( response && response.is_unassigned ) );
@@ -492,7 +508,7 @@
 							return;
 						}
 
-						shown = { id: entity.wpId, rows: [] };
+						shown = { id: entity.wpId, rows: [], intent: {} };
 						resyncResultHook( entity );
 						setLanguages( [] );
 						setIsUnassigned( false );
@@ -530,6 +546,8 @@
 			apiFetch( {
 				path: 'perflocale/v1/translations/post/' + sourceId,
 				method: 'POST',
+				// The intent nonce the panel's last read gave for this entity.
+				headers: { 'X-PerfLocale-Intent': ( shown.id === sourceId && shown.intent.create && shown.intent.create[ slug ] && shown.intent.create[ slug ][ '1' ] ) || '' },
 				// The server machine-translates the copy when "Translate on create" is on, as the post editor's Create.
 				data: { target_lang: slug, copy_content: true, translate_on_create: true },
 			} )
@@ -1046,6 +1064,7 @@
 						to: languageName( partLang ),
 						slug: partLang.slug,
 						target: target,
+						intent: ( responses[ 1 ].intent && responses[ 1 ].intent.create && responses[ 1 ].intent.create[ partLang.slug ] && responses[ 1 ].intent.create[ partLang.slug ][ '1' ] ) || '',
 					} );
 				} );
 
@@ -1072,6 +1091,7 @@
 			apiFetch( {
 				path: 'perflocale/v1/translations/post/' + ref,
 				method: 'POST',
+				headers: { 'X-PerfLocale-Intent': notice.intent || '' },
 				data: { target_lang: notice.slug, copy_content: true, translate_on_create: true },
 			} )
 				.then( function ( response ) {
@@ -1183,11 +1203,14 @@
 
 	var withSharedNotice = wp.compose.createHigherOrderComponent( function ( BlockEdit ) {
 		return function ( props ) {
+			// The key keeps the block's editor mounted when the notice appears beside it.
+			var edit = el( BlockEdit, Object.assign( { key: 'edit' }, props ) );
+
 			if ( ! BLOCKS[ props.name ] || ! props.isSelected ) {
-				return el( BlockEdit, props );
+				return edit;
 			}
 
-			return el( Fragment, null, el( SharedNotice, props ), el( BlockEdit, props ) );
+			return el( Fragment, null, el( SharedNotice, props ), edit );
 		};
 	}, 'withPerfLocaleSharedNotice' );
 

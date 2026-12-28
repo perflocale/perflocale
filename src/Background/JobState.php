@@ -30,18 +30,22 @@ if ( ! defined( 'ABSPATH' ) ) {
  */
 final class JobState {
 
+	/** Rows per page of the admission-args twin lookup. */
+	private const TWIN_PAGE = 100;
+
 	/**
 	 * Default cap on the active-jobs list of the Jobs page (`perflocale/jobs/active_index_max`, floor 10).
 	 */
 	public const MAX_ACTIVE = 50;
 
 	/**
-	 * Age after which the daily GC prunes complete and canceled rows.
+	 * Default age after which the daily GC prunes complete and canceled rows (`perflocale/jobs/history_ttl`).
 	 */
 	public const HISTORY_TTL = DAY_IN_SECONDS;
 
 	/**
-	 * Age after which the daily GC prunes failed rows: a failure stays on the Jobs page over a weekend.
+	 * Default age after which the daily GC prunes failed rows (`perflocale/jobs/failed_ttl`): a failure stays on the Jobs
+	 * page over a weekend.
 	 *
 	 * @since 1.0.8.1
 	 */
@@ -59,6 +63,7 @@ final class JobState {
 	 * @since 1.0.8.1
 	 */
 	public const SLICED_TYPES = [
+		'aioseo_text_backfill',
 		'auto_translate',
 		'bulk_string_translate',
 		'bulk_translate',
@@ -113,6 +118,22 @@ final class JobState {
 	 * Compare-and-set retries of a read-modify-write (append_log()).
 	 */
 	private const CAS_MAX_RETRIES = 5;
+
+	/**
+	 * Rows one GC delete removes at most.
+	 */
+	private const GC_BATCH = 1000;
+
+	/**
+	 * Most delete batches per retention in one GC run.
+	 */
+	private const GC_BATCHES = 50;
+
+	/**
+	 * How far back the GC looks for files of kept export and XLIFF rows; older files are the age sweep's
+	 * (Util\Uploads::gc_stale_upload_files(), 7 days).
+	 */
+	private const KEPT_FILES_WINDOW = 7 * DAY_IN_SECONDS;
 
 	/**
 	 * Statuses no later write downgrades.
@@ -184,15 +205,20 @@ final class JobState {
 	 *
 	 * @since 1.0.8.1
 	 *
-	 * @param string               $job_id     UUID v4.
-	 * @param string               $type       Type slug.
-	 * @param array<string, mixed> $args       Worker args (JSON-encoded).
-	 * @param int                  $created_by Dispatcher user ID.
-	 * @param string               $hook       Worker hook name.
-	 * @param string               $engine     'action_scheduler' | 'wp_cron'.
-	 * @return string 'created'; 'taken' (no row, or another job's: try a fresh uuid); 'unknown' (unread: stop, rule A).
+	 * @param string                           $job_id     UUID v4.
+	 * @param string                           $type       Type slug.
+	 * @param array<string, mixed>             $args       Worker args (JSON-encoded).
+	 * @param int                              $created_by Dispatcher user ID.
+	 * @param string                           $hook       Worker hook name.
+	 * @param string                           $engine     'action_scheduler' | 'wp_cron'.
+	 * @param array<string, mixed>             $result     First checkpoint (result column), [] for none.
+	 * @param array{0: string, 1: string}|null $fence      Option name and value (JobLock::type_fence()): the row is
+	 *                                                     created only while that option holds exactly that value.
+	 * @return string 'created'; 'taken' (another job's uuid: try a fresh one); 'lost' (fenced, no row: the lock moved on);
+	 *                'failed' (fenced, no row after a database error); 'unknown' (unread: stop, rule A). Unfenced, no
+	 *                row is 'taken'.
 	 */
-	public static function insert( string $job_id, string $type, array $args, int $created_by, string $hook, string $engine ): string {
+	public static function insert( string $job_id, string $type, array $args, int $created_by, string $hook, string $engine, array $result = [], ?array $fence = null ): string {
 		if ( ! self::is_safe_id( $job_id ) ) {
 			return 'taken';
 		}
@@ -207,29 +233,63 @@ final class JobState {
 		$now   = current_time( 'mysql', true );
 		$blog  = function_exists( 'get_current_blog_id' ) ? (int) get_current_blog_id() : 0;
 		$json  = wp_json_encode( $args ) ?: '[]';
+		$first = [] === $result ? '[]' : ( wp_json_encode( $result ) ?: '[]' );
 
-		$insert = $wpdb->prepare(
-			"INSERT IGNORE INTO %i
-			(uuid, type, hook, engine, status, progress, total, processed,
-			 attempts, created_by, blog_id, version, created_at, updated_at,
-			 args, result, error, log)
-		 VALUES (%s, %s, %s, %s, 'queued', 0, 0, 0,
-			 0, %d, %d, 0, %s, %s,
-			 %s, '[]', '', '[]')",
-			$table,
-			$job_id,
-			$type,
-			$hook,
-			$engine,
-			$created_by,
-			$blog,
-			$now,
-			$now,
-			$json
-		);
+		// Fenced: one statement that inserts only while the admission lock holds this call's value; a stale holder inserts
+		// nothing. option_name is unique, so 0 or 1 source row and correct data; MySQL still logs INSERT IGNORE ... SELECT
+		// as unsafe under binlog_format=STATEMENT. Under READ COMMITTED the SELECT is a snapshot: a takeover inside this
+		// one statement can admit a second job, inside the monthly cap (accepted: FIX-DESIGN-r3 D4, ADVISOR-r3 item 3).
+		// Each value named after its column, without AS, as in RowCas::insert(): SQLite names the sixth equal value at
+		// random and the AST driver fails on it (created_by 0).
+		if ( null === $fence ) {
+			$insert = $wpdb->prepare(
+				"INSERT IGNORE INTO %i
+				(uuid, type, hook, engine, status, progress, total, processed,
+				 attempts, created_by, blog_id, version, created_at, updated_at,
+				 args, result, error, log)
+				 VALUES (%s, %s, %s, %s, 'queued', 0, 0, 0, 0, %d, %d, 0, %s, %s, %s, %s, '', '[]')",
+				$table,
+				$job_id,
+				$type,
+				$hook,
+				$engine,
+				$created_by,
+				$blog,
+				$now,
+				$now,
+				$json,
+				$first
+			);
+		} else {
+			$insert = $wpdb->prepare(
+				"INSERT IGNORE INTO %i
+				(uuid, type, hook, engine, status, progress, total, processed,
+				 attempts, created_by, blog_id, version, created_at, updated_at,
+				 args, result, error, log)
+				 SELECT %s uuid, %s type, %s hook, %s engine, 'queued' status, 0 progress, 0 total, 0 processed,
+				 0 attempts, %d created_by, %d blog_id, 0 version, %s created_at, %s updated_at,
+				 %s args, %s result, '' error, '[]' log
+				 FROM %i WHERE option_name = %s AND option_value = %s",
+				$table,
+				$job_id,
+				$type,
+				$hook,
+				$engine,
+				$created_by,
+				$blog,
+				$now,
+				$now,
+				$json,
+				$first,
+				$wpdb->options,
+				$fence[0],
+				$fence[1]
+			);
+		}
 
 		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.NotPrepared -- $table is Schema::table('jobs'), class-controlled, bound via %i above.
 		$inserted = null !== $insert && '' !== $insert ? $wpdb->query( $insert ) : false;
+		$errored  = false === $inserted && '' !== $wpdb->last_error;
 
 		// One row from this very INSERT (a filter's rewrite to another statement is read back below).
 		if ( Readback::written( $wpdb, is_string( $insert ) ? $insert : null, $inserted, PHP_INT_MAX )['held'] ) {
@@ -250,6 +310,12 @@ final class JobState {
 
 		if ( 'no_row' !== $proof['reason'] && 'other_owner' !== $proof['reason'] ) {
 			return 'unknown';
+		}
+
+		// Fenced and proven absent: nothing was created; a database error is `failed`, anything else (a takeover, a
+		// cancelled write) `lost`. Both: retry later.
+		if ( null !== $fence && 'no_row' === $proof['reason'] ) {
+			return $errored ? 'failed' : 'lost';
 		}
 
 		// phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log -- Diagnostic for UUID collision; rare error path.
@@ -284,6 +350,34 @@ final class JobState {
 		);
 
 		return is_array( $row ) ? self::hydrate( $row ) : null;
+	}
+
+	/**
+	 * A job row read through Readback::select(): null when there is none, false when the read did not run as sent.
+	 *
+	 * @internal For the job deletes, their confirm page and delete_finished(), where a failed read must not read as gone.
+	 *
+	 * @param string $job_id UUID.
+	 * @return array<string, mixed>|false|null
+	 */
+	public static function read( string $job_id ): array|false|null {
+		if ( ! self::is_safe_id( $job_id ) ) {
+			return null;
+		}
+
+		global $wpdb;
+
+		if ( ! $wpdb instanceof \wpdb ) {
+			return false;
+		}
+
+		$rows = Readback::select( $wpdb, $wpdb->prepare( 'SELECT * FROM %i WHERE uuid = %s LIMIT 1', Schema::table( 'jobs' ), $job_id ) );
+
+		if ( null === $rows ) {
+			return false;
+		}
+
+		return [] === $rows ? null : self::hydrate( (array) $rows[0] );
 	}
 
 	/**
@@ -409,40 +503,159 @@ final class JobState {
 	 * @param string              $type       Job type slug.
 	 * @param array<mixed, mixed> $args       Worker args as passed to create().
 	 * @param int                 $created_by Only this user's job; -1 for anyone's.
-	 * @return string|null UUID of the in-flight twin, or null.
+	 * @param \Closure|null       $identity   AbstractJob::admission_args() when it leaves args out: the twin's equal
+	 *                                        those of $args; null for byte-identical args.
+	 * @phpstan-param (\Closure(array<mixed>): array<mixed>)|null $identity
+	 * @param string              $site       JobSite::stamp() of a paid type, whose stored args end with it ('': no stamp).
+	 * @return string|null|false UUID of the in-flight twin, null for none, false when the read failed or did not run as sent.
 	 */
-	public static function find_active_duplicate( string $type, array $args, int $created_by = -1 ): ?string {
+	public static function find_active_duplicate( string $type, array $args, int $created_by = -1, ?\Closure $identity = null, string $site = '' ): string|null|false {
 		global $wpdb;
 
-		$encoded = wp_json_encode( $args );
+		$encoded = wp_json_encode( null === $identity ? $args : $identity( $args ) );
 
 		if ( ! is_string( $encoded ) ) {
 			return null;
 		}
 
-		$table = Schema::table( 'jobs' );
+		if ( ! $wpdb instanceof \wpdb ) {
+			return false;
+		}
 
-		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, PluginCheck.Security.DirectDB.UnescapedDBParameter -- $table is Schema::table('jobs'), class-controlled, and bound via the %i identifier placeholder.
-		$uuid = $wpdb->get_var(
-			$wpdb->prepare(
+		if ( null !== $identity ) {
+			return self::find_identity_twin( $type, $encoded, $created_by, $identity );
+		}
+
+		$blog = function_exists( 'get_current_blog_id' ) ? (int) get_current_blog_id() : 0;
+
+		if ( '' === $site ) {
+			$sql = $wpdb->prepare(
 				"SELECT uuid FROM %i
-			 WHERE type = %s
-			   AND status IN ('queued', 'running')
-			   AND blog_id = %d
-			   AND args = %s
-			   AND ( %d < 0 OR created_by = %d )
-			 ORDER BY id ASC
-			 LIMIT 1",
-				$table,
+				 WHERE type = %s
+				   AND status IN ('queued', 'running')
+				   AND blog_id = %d
+				   AND args = %s
+				   AND ( %d < 0 OR created_by = %d )
+				 ORDER BY id ASC
+				 LIMIT 1",
+				Schema::table( 'jobs' ),
 				$type,
-				function_exists( 'get_current_blog_id' ) ? (int) get_current_blog_id() : 0,
+				$blog,
 				$encoded,
 				$created_by,
 				$created_by
-			)
-		);
+			);
+		} else {
+			// A job from before the stamp too. SUBSTR(), not LIKE: SQLite caps a pattern at 50,000 bytes.
+			$stamped = JobSite::twin_prefix( $encoded, $site );
+			$sql     = $wpdb->prepare(
+				"SELECT uuid, args FROM %i
+				 WHERE type = %s
+				   AND status IN ('queued', 'running')
+				   AND blog_id = %d
+				   AND ( args = %s OR SUBSTR( args, 1, %d ) = %s )
+				   AND ( %d < 0 OR created_by = %d )
+				 ORDER BY id ASC
+				 LIMIT 20",
+				Schema::table( 'jobs' ),
+				$type,
+				$blog,
+				$encoded,
+				strlen( $stamped ),
+				$stamped,
+				$created_by,
+				$created_by
+			);
+		}
 
-		return is_string( $uuid ) && $uuid !== '' ? $uuid : null;
+		// Only this statement's rows: get_var() gives a cancelled read's previous rows (another statement's value).
+		$rows = Readback::select( $wpdb, is_string( $sql ) ? $sql : null );
+
+		if ( null === $rows ) {
+			return false;
+		}
+
+		// A copy that keeps the stored address: the original's job is no twin of one started here.
+		if ( '' !== $site ) {
+			$rows = array_values( array_filter( $rows, static fn( array $row ): bool => ! isset( JobSite::without( self::decode_json_array( $row['args'] ?? null ), $site )[ JobSite::KEY ] ) ) );
+		}
+
+		if ( [] === $rows ) {
+			return null;
+		}
+
+		$uuid = $rows[0]['uuid'] ?? null;
+
+		return is_string( $uuid ) && self::is_safe_id( $uuid ) ? $uuid : false;
+	}
+
+	/**
+	 * find_active_duplicate() by admission args: every active row of the type, in id pages, each page a checked read.
+	 *
+	 * @param string                               $type       Job type slug.
+	 * @param string                               $encoded    JSON of the caller's admission args.
+	 * @param int                                  $created_by Only this user's job; -1 for anyone's.
+	 * @param \Closure(array<mixed>): array<mixed> $identity   AbstractJob::admission_args().
+	 * @return string|null|false As find_active_duplicate().
+	 */
+	private static function find_identity_twin( string $type, string $encoded, int $created_by, \Closure $identity ): string|null|false {
+		global $wpdb;
+
+		if ( ! $wpdb instanceof \wpdb ) {
+			return false;
+		}
+
+		$after = 0;
+
+		do {
+			$sql  = $wpdb->prepare(
+				"SELECT id, uuid, args FROM %i
+				 WHERE type = %s
+				   AND status IN ('queued', 'running')
+				   AND blog_id = %d
+				   AND ( %d < 0 OR created_by = %d )
+				   AND id > %d
+				 ORDER BY id ASC
+				 LIMIT %d",
+				Schema::table( 'jobs' ),
+				$type,
+				function_exists( 'get_current_blog_id' ) ? (int) get_current_blog_id() : 0,
+				$created_by,
+				$created_by,
+				$after,
+				self::TWIN_PAGE
+			);
+			$rows = Readback::select( $wpdb, is_string( $sql ) ? $sql : null );
+
+			if ( null === $rows ) {
+				return false;
+			}
+
+			foreach ( $rows as $row ) {
+				$id = is_numeric( $row['id'] ?? null ) ? (int) $row['id'] : 0;
+
+				// Ids only grow: one that does not would read the same page again.
+				if ( $id <= $after ) {
+					return false;
+				}
+
+				$after  = $id;
+				$stored = is_string( $row['args'] ?? null ) ? json_decode( $row['args'], true ) : null;
+
+				// An active row it cannot read may be this twin: unread, never "no twin" (a second paid dispatch).
+				if ( ! is_array( $stored ) ) {
+					return false;
+				}
+
+				if ( wp_json_encode( $identity( $stored ) ) === $encoded ) {
+					$uuid = $row['uuid'] ?? null;
+
+					return is_string( $uuid ) && self::is_safe_id( $uuid ) ? $uuid : false;
+				}
+			}
+		} while ( self::TWIN_PAGE === count( $rows ) );
+
+		return null;
 	}
 
 	/**
@@ -1020,14 +1233,15 @@ final class JobState {
 	}
 
 	/**
-	 * User-initiated cancel: the worker sees it in its progress callback and stops. Unscheduling is the runner's job
+	 * Cancel a job: the worker sees it in its progress callback and stops. Unscheduling is the runner's job
 	 * (JobRunnerInterface::cancel()).
 	 *
-	 * @param string $job_id UUID.
+	 * @param string   $job_id UUID.
+	 * @param int|null $actor  Who canceled it, for `perflocale/jobs/canceled`: null the current user, 0 the system.
 	 * @return bool True when this call moved the row to `canceled`. False
 	 *              when the write failed or the row was not queued/running.
 	 */
-	public static function cancel( string $job_id ): bool {
+	public static function cancel( string $job_id, ?int $actor = null ): bool {
 		if ( ! self::is_safe_id( $job_id ) ) {
 			return false;
 		}
@@ -1035,6 +1249,9 @@ final class JobState {
 		global $wpdb;
 		$table = Schema::table( 'jobs' );
 		$now   = current_time( 'mysql', true );
+
+		// A queued row fires `perflocale/jobs/canceled` here, no worker will; a claimed one's worker does.
+		$before = has_action( 'perflocale/jobs/canceled' ) ? self::owner( $job_id ) : null;
 
 		// Only queued or running rows can be canceled; a terminal row is a no-op.
 		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, PluginCheck.Security.DirectDB.UnescapedDBParameter -- $table is Schema::table('jobs'), class-controlled, and bound via the %i identifier placeholder.
@@ -1057,8 +1274,20 @@ final class JobState {
 			return false;
 		}
 
+		$actor ??= get_current_user_id();
+
+		if ( $actor > 0 ) {
+			self::append_log( $job_id, __( 'Canceled by a user.', 'perflocale' ), JobHookContext::CANCELED_BY . $actor );
+		}
+
 		$row = self::get( $job_id );
 		self::run_ended( $job_id, $row );
+
+		// A claim counts an attempt.
+		if ( null !== $before && 'queued' === $before['status'] && is_array( $row ) && $before['attempts'] === ( $row['attempts'] ?? null ) ) {
+			/** This action is documented in src/Background/WorkerRunner.php */
+			do_action( 'perflocale/jobs/canceled', $job_id, is_string( $row['type'] ?? null ) ? $row['type'] : '', JobHookContext::for( $job_id, $row ) );
+		}
 
 		// An import no worker took keeps a full export in the temp folder; no worker will delete it. A failed read asks.
 		if ( null === $row || 'data_import' === ( $row['type'] ?? null ) ) {
@@ -1107,7 +1336,14 @@ final class JobState {
 			)
 		);
 
-		return 1 === (int) $affected;
+		if ( 1 === (int) $affected ) {
+			return true;
+		}
+
+		// wpdb runs a statement again after a lost reply: the second run matches no queued row.
+		$row = self::get_fresh( $job_id );
+
+		return 'failed' === ( $row['status'] ?? null ) && self::truncate_error( $error ) === $row['error'];
 	}
 
 	/**
@@ -1157,18 +1393,48 @@ final class JobState {
 			return false;
 		}
 
-		$reset = static fn(): bool => self::reset_row( $job_id, $before, $allow_canceled, $generation, $owner, $version );
+		// Nobody's: an update's run, or one whose user was erased. A Retry needs a person, whose rights it then has.
+		if ( $allow_canceled && $owner <= 0 && 'content_resync' === ( $before['type'] ?? null ) && 0 === ( $before['created_by'] ?? null ) ) {
+			self::$retry_refused = __( 'This run has no user, so only a person can retry it, on the Jobs page.', 'perflocale' );
+
+			return false;
+		}
+
+		$args = null;
+
+		// A person's Retry of a paid job stamps it as this site's (JobSite); unread args stay as they are.
+		if ( $allow_canceled && is_string( $before['type'] ?? null ) && is_array( $before['args'] ?? null ) && empty( $before['args_unreadable'] ) && JobSite::can_pay( $before['type'], $before['args'] ) ) {
+			$site = JobSite::stamp();
+			$args = '' === $site ? false : wp_json_encode( array_merge( $before['args'], [ JobSite::KEY => $site ] ) );
+
+			if ( ! is_string( $args ) ) {
+				self::$retry_refused = __( 'This job was not started because of a database error. Try again, and check the database if this repeats.', 'perflocale' );
+
+				return false;
+			}
+		}
+
+		$reset = static fn(): bool => self::reset_row( $job_id, $before, $allow_canceled, $generation, $owner, $version, $args );
 
 		// A data import no worker holds goes back to queued under the import lock, only with its staged file there.
 		if ( 'data_import' === ( $before['type'] ?? null ) && 'running' !== ( $before['status'] ?? null ) ) {
 			return Jobs\DataImportJob::requeue( $before, $reset, self::$retry_refused );
 		}
 
+		// A person's Retry of an import whose file the clean-up took would only fail in the background.
+		if ( $allow_canceled && 'xliff_import' === ( $before['type'] ?? null ) && is_array( $before['args'] ?? null ) && empty( $before['args_unreadable'] ) ) {
+			self::$retry_refused = Jobs\XliffImportJob::retry_refusal( $before['args']['file'] ?? null );
+
+			if ( '' !== self::$retry_refused ) {
+				return false;
+			}
+		}
+
 		return $reset();
 	}
 
 	/**
-	 * Why the last reset_for_retry() of a data import was refused ('' otherwise), for the caller's message.
+	 * Why the last reset_for_retry() was refused ('' otherwise), for the caller's message.
 	 *
 	 * @return string
 	 */
@@ -1185,9 +1451,10 @@ final class JobState {
 	 * @param int                  $generation     See reset_for_retry().
 	 * @param int                  $owner          See reset_for_retry().
 	 * @param int                  $version        See reset_for_retry().
+	 * @param string|null          $args           New args JSON; null keeps them.
 	 * @return bool
 	 */
-	private static function reset_row( string $job_id, array $before, bool $allow_canceled, int $generation, int $owner, int $version ): bool {
+	private static function reset_row( string $job_id, array $before, bool $allow_canceled, int $generation, int $owner, int $version, ?string $args = null ): bool {
 		global $wpdb;
 		$table = Schema::table( 'jobs' );
 		$now   = current_time( 'mysql', true );
@@ -1204,6 +1471,7 @@ final class JobState {
 
 		// The new owner is written with the reset, so the worker never runs the job as the old dispatcher.
 		$owner_set = $owner > 0 ? ', created_by = ' . $owner : '';
+		$args_set  = null === $args ? '' : ', args = %s';
 
 		// A checkpoint of a job that resumes after a kill is kept, closed and with no kills counted.
 		$result = '[]';
@@ -1223,9 +1491,9 @@ final class JobState {
 
 		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.InterpolatedNotPrepared, PluginCheck.Security.DirectDB.UnescapedDBParameter -- $table is Schema::table('jobs'); $allowed_statuses is a hardcoded literal list, $owner_set an int column write, never user input.
 		$affected = $wpdb->query(
-			$wpdb->prepare(
+			$wpdb->prepare( // phpcs:ignore WordPress.DB.PreparedSQLPlaceholders.ReplacementsWrongNumber -- Spread arguments: one value per placeholder.
 				"UPDATE %i
-			 SET status = 'queued'{$owner_set},
+			 SET status = 'queued'{$owner_set}{$args_set},
 			     started_at = NULL,
 			     completed_at = NULL,
 			     progress = 0,
@@ -1237,13 +1505,8 @@ final class JobState {
 			     version = version + 1
 			 WHERE uuid = %s AND status IN ({$allowed_statuses}) AND ( %d < 0 OR attempts = %d ) AND ( %d < 0 OR version = %d )",
 				$table,
-				$result,
-				$now,
-				$job_id,
-				$generation,
-				$generation,
-				$version,
-				$version
+				...( null === $args ? [] : [ $args ] ),
+				...[ $result, $now, $job_id, $generation, $generation, $version, $version ]
 			)
 		);
 
@@ -1321,7 +1584,7 @@ final class JobState {
 				return;
 			}
 
-			$log_raw = is_string( $row['log'] ) ? $row['log'] : '[]';
+			$log_raw = is_string( $row['log'] ?? null ) ? $row['log'] : '[]';
 			$log     = json_decode( $log_raw, true );
 			if ( ! is_array( $log ) ) {
 				$log = [];
@@ -1642,7 +1905,7 @@ final class JobState {
 			unset( $row['stage_log'] );
 
 			// The omitted columns as empty placeholders, so every row has hydrate()'s keys.
-			$row['args']   = '';
+			$row['args']   = '[]';
 			$row['result'] = '';
 			$row['log']    = '';
 
@@ -1713,15 +1976,21 @@ final class JobState {
 	 * @param string        $job_id UUID.
 	 * @param callable|null $may    Asked about each row read before it goes; false keeps it.
 	 * @phpstan-param (callable(array<string, mixed>): bool)|null $may
-	 * @return bool False when the job is not finished or $may refused it; true when it was deleted or is gone.
+	 * @return bool|null False when the job is not finished or $may refused it; true when it was deleted or is gone;
+	 *                   null when a read or the last DELETE failed (busy: nothing known deleted).
 	 */
-	public static function delete_finished( string $job_id, ?callable $may = null ): bool {
+	public static function delete_finished( string $job_id, ?callable $may = null ): ?bool {
 		/** @var \wpdb $wpdb */
 		global $wpdb;
-		$table = Schema::table( 'jobs' );
+		$table        = Schema::table( 'jobs' );
+		$write_failed = false;
 
 		for ( $try = 0; $try < 3; $try++ ) {
-			$state = self::get( $job_id );
+			$state = self::read( $job_id );
+
+			if ( false === $state ) {
+				return null;
+			}
 
 			if ( null === $state ) {
 				return true;
@@ -1757,9 +2026,12 @@ final class JobState {
 				}
 				return true;
 			}
+
+			$write_failed = false === $deleted;
 		}
 
-		return false;
+		// A DELETE that failed is busy, not "not finished" (which tells the user to cancel first).
+		return $write_failed ? null : false;
 	}
 
 	/**
@@ -1916,7 +2188,7 @@ final class JobState {
 
 		// wpdb returns false on an error and when a `query` filter empties the statement (last_error untouched): the
 		// return value is the only reliable signal.
-		if ( false === $affected || ! self::scrub_retry_lines( $user_id ) ) {
+		if ( false === $affected || ! self::scrub_log( 'Retried by user ' . $user_id . ';', 'Retried by another user;' ) || ! self::scrub_log( '"' . JobHookContext::CANCELED_BY . $user_id . '"', '"' . JobHookContext::CANCELED_BY . '0"' ) ) {
 			return null;
 		}
 
@@ -1924,16 +2196,16 @@ final class JobState {
 	}
 
 	/**
-	 * Take the user id out of the Retry line 1.0.7.4 and 1.0.7.5 logged ("Retried by user N; ..."), on every job,
-	 * whoever owns it now; the line then reads as the current one. 100 rows per read, a row changed meanwhile read again.
+	 * Replace a text that names a user in the stored log of every job, whoever owns it now: the Retry line 1.0.7.4 and
+	 * 1.0.7.5 wrote, and the key of who canceled it. 100 rows per read, a row changed meanwhile read again.
 	 *
-	 * @param int $user_id User id.
+	 * @param string $line The text as stored; it ends after the id, so user 42 never matches user 421.
+	 * @param string $by   What takes its place.
 	 * @return bool False when a read or write failed, or rows are left after 20 reads.
 	 */
-	private static function scrub_retry_lines( int $user_id ): bool {
+	private static function scrub_log( string $line, string $by ): bool {
 		$wpdb  = \PerfLocale\Admin\Typed::wpdb();
 		$table = Schema::table( 'jobs' );
-		$line  = 'Retried by user ' . $user_id . ';';
 
 		for ( $read = 0; $read < 20; $read++ ) {
 			// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, PluginCheck.Security.DirectDB.UnescapedDBParameter -- $table is Schema::table('jobs'), bound via %i; erasure only.
@@ -1949,8 +2221,7 @@ final class JobState {
 
 			foreach ( $rows as $row ) {
 				$row = (array) $row;
-				// The id ends at the ';', so user 42 never matches user 421; the rest of the line is the current wording.
-				$log = str_replace( $line, 'Retried by another user;', \PerfLocale\Util\Scalar::str( $row['log'] ?? '' ) );
+				$log = str_replace( $line, $by, \PerfLocale\Util\Scalar::str( $row['log'] ?? '' ) );
 
 				$sql = $wpdb->prepare( 'UPDATE %i SET log = %s, version = version + 1 WHERE uuid = %s AND version = %d', $table, $log, \PerfLocale\Util\Scalar::str( $row['uuid'] ?? '' ), \PerfLocale\Util\Scalar::int( $row['version'] ?? 0 ) );
 
@@ -1965,9 +2236,10 @@ final class JobState {
 	}
 
 	/**
-	 * Daily GC: prune terminal rows older than HISTORY_TTL (failed ones: FAILED_TTL) and force-fail queued or running
-	 * rows idle past STUCK_TIMEOUT (range scans on `status_updated`). Finished `data_export` and `xliff_import` rows go
-	 * first, one by one with their files.
+	 * Daily GC: prune terminal rows older than JobHistory::history_ttl() (failed ones: failed_ttl(); 0 keeps them) in bounded batches
+	 * and force-fail queued or running rows idle past STUCK_TIMEOUT (range scans on `status_updated`). Finished
+	 * `data_export` and `xliff_import` rows go first, one by one with their files; a kept row's file still goes at the
+	 * default age.
 	 *
 	 * @return int Rows removed.
 	 */
@@ -1984,8 +2256,13 @@ final class JobState {
 		$now           = time();
 		$stuck_cutoff  = $now - (int) apply_filters( 'perflocale/jobs/stuck_timeout_seconds', self::STUCK_TIMEOUT );
 		$stuck_mysql   = gmdate( 'Y-m-d H:i:s', $stuck_cutoff );
-		$history_mysql = gmdate( 'Y-m-d H:i:s', $now - self::HISTORY_TTL );
-		$failed_mysql  = gmdate( 'Y-m-d H:i:s', $now - self::FAILED_TTL );
+		$ttls          = [
+			'history' => JobHistory::history_ttl(),
+			'failed'  => JobHistory::failed_ttl(),
+		];
+		$cutoffs       = array_map( static fn( int $ttl ): int => 0 === $ttl ? 0 : $now - $ttl, $ttls );
+		$history_mysql = gmdate( 'Y-m-d H:i:s', $cutoffs['history'] );
+		$failed_mysql  = gmdate( 'Y-m-d H:i:s', $cutoffs['failed'] );
 
 		// Stuck jobs: each is probed against the runner of its own stored engine, so a long backoff event is not stuck
 		// and the wrong runner never fails a job.
@@ -2041,26 +2318,75 @@ final class JobState {
 
 		// Rows that name a file first (exports, XLIFF imports): only a row this call deleted has its file removed; a row
 		// changed since the read stays, with its file.
-		$removed  = self::gc_file_jobs( [ 'complete', 'canceled' ], $history_mysql );
-		$removed += self::gc_file_jobs( [ 'failed' ], $failed_mysql );
+		$pruned = [
+			'complete' => 0,
+			'canceled' => 0,
+			'failed'   => 0,
+		];
 
-		// Terminal-row pruning: one range on the (status, updated_at) index per retention. File owners go only through
-		// gc_file_jobs() (a row whose read failed, or past its 500, waits for the next GC with its file).
-		foreach ( [ [ [ 'complete', 'canceled' ], $history_mysql ], [ [ 'failed' ], $failed_mysql ] ] as [ $statuses, $cutoff ] ) {
-			$in = self::terminal_in( $statuses );
+		// A retention of 0 keeps that status until deleted.
+		$kept = static fn( string $status ): bool => 0 === $cutoffs[ 'failed' === $status ? 'failed' : 'history' ];
 
-			// phpcs:disable WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, PluginCheck.Security.DirectDB.UnescapedDBParameter, WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- $table is Schema::table('jobs'), bound via %i; $in is terminal_in()'s fixed literals.
-			$removed += (int) $wpdb->query(
-				$wpdb->prepare(
-					"DELETE FROM %i
-				 WHERE status IN ({$in}) AND updated_at < %s AND type NOT IN (%s, %s)",
-					$table,
-					$cutoff,
-					'data_export',
-					'xliff_import'
-				)
-			);
-			// phpcs:enable
+		foreach ( array_keys( $pruned ) as $status ) {
+			if ( ! $kept( $status ) ) {
+				$pruned[ $status ] = self::gc_file_jobs( [ $status ], 'failed' === $status ? $failed_mysql : $history_mysql );
+			} else {
+				// 0 keeps the row, not its file (site data): as core's wp_privacy_delete_old_export_files().
+				self::gc_kept_files( $status, $now - ( 'failed' === $status ? self::FAILED_TTL : self::HISTORY_TTL ) );
+			}
+		}
+
+		// Terminal-row pruning in batches of ids from a range on the (status, updated_at) index, so a long history never
+		// makes one huge DELETE; past GC_BATCHES batches the rest waits for the next GC. File owners go only through
+		// gc_file_jobs() (a row whose read failed, or past its 500, waits for the next GC with its file). One status per
+		// pass, for `perflocale/jobs/pruned`'s counts.
+		foreach ( array_keys( $pruned ) as $status ) {
+			if ( $kept( $status ) ) {
+				continue;
+			}
+
+			$in     = self::terminal_in( [ $status ] );
+			$cutoff = 'failed' === $status ? $failed_mysql : $history_mysql;
+
+			for ( $batch = 0; $batch < self::GC_BATCHES; $batch++ ) {
+				$ids = self::gc_batch_ids( $table, $status, $cutoff );
+
+				if ( [] === $ids || self::last_read_failed() ) {
+					break;
+				}
+
+				// The same conditions again: a row changed since the read stays.
+				// phpcs:disable WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, PluginCheck.Security.DirectDB.UnescapedDBParameter, WordPress.DB.PreparedSQL.InterpolatedNotPrepared, WordPress.DB.PreparedSQLPlaceholders.ReplacementsWrongNumber -- $table is Schema::table('jobs'), bound via %i; $in is terminal_in()'s fixed literals; $ids_in one %d per id.
+				$ids_in             = implode( ',', array_fill( 0, count( $ids ), '%d' ) );
+				$pruned[ $status ] += (int) $wpdb->query(
+					$wpdb->prepare(
+						"DELETE FROM %i
+					 WHERE id IN ({$ids_in}) AND status IN ({$in}) AND updated_at < %s AND type NOT IN (%s, %s)",
+						$table,
+						...array_merge( $ids, [ $cutoff, 'data_export', 'xliff_import' ] )
+					)
+				);
+				// phpcs:enable
+
+				if ( count( $ids ) < self::GC_BATCH ) {
+					break;
+				}
+			}
+		}
+
+		$removed = array_sum( $pruned );
+
+		if ( $removed > 0 ) {
+			/**
+			 * Fires once per daily GC that deleted finished job rows.
+			 *
+			 * @hook perflocale/jobs/pruned
+			 * @since 1.0.8.3
+			 * @param array $counts  Rows deleted: `complete`, `canceled` and `failed` (int).
+			 * @param array $cutoffs Unix times rows were last updated before: `history` (complete and canceled), `failed`;
+			 *                       0 when that status is kept until deleted.
+			 */
+			do_action( 'perflocale/jobs/pruned', $pruned, $cutoffs );
 		}
 
 		// Stale lock sweep - keeps wp_options clean of dead JobLock rows.
@@ -2069,6 +2395,37 @@ final class JobState {
 		\PerfLocale\Background\BackgroundEvents::record_run( 'perflocale_jobs_gc', $started );
 
 		return $removed;
+	}
+
+	/**
+	 * One GC batch of ids of $status rows (not exports or XLIFF imports) last updated before $cutoff.
+	 *
+	 * @param string $table  Schema::table('jobs').
+	 * @param string $status A terminal status.
+	 * @param string $cutoff MySQL datetime.
+	 * @return int[]
+	 */
+	private static function gc_batch_ids( string $table, string $status, string $cutoff ): array {
+		global $wpdb;
+
+		if ( ! $wpdb instanceof \wpdb ) {
+			return [];
+		}
+
+		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- $table bound via %i.
+		$ids = $wpdb->get_col(
+			$wpdb->prepare(
+				'SELECT id FROM %i WHERE status IN (%s) AND updated_at < %s AND type NOT IN (%s, %s) LIMIT %d',
+				$table,
+				$status,
+				$cutoff,
+				'data_export',
+				'xliff_import',
+				self::GC_BATCH
+			)
+		);
+
+		return array_values( array_map( 'intval', array_filter( $ids, 'is_numeric' ) ) );
 	}
 
 	/**
@@ -2137,6 +2494,69 @@ final class JobState {
 		}
 
 		return $removed;
+	}
+
+	/**
+	 * Delete the files of kept (retention 0) export and XLIFF import rows of $status last updated before $cutoff,
+	 * keeping the rows: at most 500 per call, within KEPT_FILES_WINDOW. Each row is read again first: a row changed
+	 * since (a Retry) keeps its file.
+	 *
+	 * @param string $status A terminal status.
+	 * @param int    $cutoff Unix time.
+	 * @return void
+	 */
+	private static function gc_kept_files( string $status, int $cutoff ): void {
+		global $wpdb;
+
+		if ( ! $wpdb instanceof \wpdb ) {
+			return;
+		}
+
+		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- $table bound via %i.
+		$ids = $wpdb->get_col(
+			$wpdb->prepare(
+				'SELECT uuid FROM %i WHERE type IN (%s, %s) AND status = %s AND updated_at < %s AND updated_at >= %s LIMIT 500',
+				Schema::table( 'jobs' ),
+				'data_export',
+				'xliff_import',
+				$status,
+				gmdate( 'Y-m-d H:i:s', $cutoff ),
+				gmdate( 'Y-m-d H:i:s', $cutoff - self::KEPT_FILES_WINDOW )
+			)
+		);
+
+		// Under the job's control lock, as a Retry: one is never accepted between the read and the delete. Busy: the next day's.
+		foreach ( \PerfLocale\Util\Scalar::strings( $ids ) as $uuid ) {
+			self::control( $uuid, static fn(): bool => self::drop_kept_file( $uuid, $status, $cutoff ) );
+		}
+	}
+
+	/**
+	 * Delete a kept row's file while the row, read now, is still $status and older than $cutoff (control() held).
+	 *
+	 * @param string $uuid   Job uuid.
+	 * @param string $status Terminal status.
+	 * @param int    $cutoff Unix time.
+	 * @return bool Whether the file was the row's to delete.
+	 */
+	private static function drop_kept_file( string $uuid, string $status, int $cutoff ): bool {
+		$state   = self::get_fresh( $uuid );
+		$updated = is_array( $state ) ? \PerfLocale\Util\Scalar::int( $state['updated_at'] ?? 0 ) : 0;
+
+		// An unreadable time keeps the file.
+		if ( ! is_array( $state ) || $status !== ( $state['status'] ?? null ) || $updated <= 0 || $updated >= $cutoff ) {
+			return false;
+		}
+
+		$file = is_array( $state['args'] ?? null ) ? ( $state['args']['file'] ?? null ) : null;
+
+		if ( 'xliff_import' === ( $state['type'] ?? '' ) && is_string( $file ) ) {
+			Jobs\XliffImportJob::discard( $file );
+		} else {
+			self::delete_owned_artifact( $uuid, $state );
+		}
+
+		return true;
 	}
 
 	/**
@@ -2444,6 +2864,8 @@ final class JobState {
 			$ts = strtotime( (string) $v . ' UTC' );
 			return $ts === false ? 0 : (int) $ts;
 		};
+		$args = $row['args'] ?? null;
+		$args = is_string( $args ) ? json_decode( $args, true ) : $args;
 
 		return [
 			'id'           => (string) ( $row['uuid'] ?? '' ),
@@ -2462,11 +2884,11 @@ final class JobState {
 			'started_at'   => $datetime_to_ts( $row['started_at'] ?? null ),
 			'completed_at' => $datetime_to_ts( $row['completed_at'] ?? null ),
 			'updated_at'   => $datetime_to_ts( $row['updated_at'] ?? null ),
-			'args'         => self::decode_json_array( $row['args'] ?? '[]' ),
+			'args'         => is_array( $args ) ? $args : [],
 			'result'       => self::decode_json_array( $row['result'] ?? '[]' ),
 			'error'        => (string) ( $row['error'] ?? '' ),
 			'log'          => self::decode_json_array( $row['log'] ?? '[]' ),
-		];
+		] + ( is_array( $args ) ? [] : [ 'args_unreadable' => true ] );
 	}
 
 	/**

@@ -76,9 +76,19 @@ final class SlugManager {
 	 * @return void
 	 */
 	public function forget_slugs(): void {
-		unset( $this->slugs[ (int) get_current_blog_id() ] );
+		$this->forget_objects();
 		self::$gate_memo = null;
 		SlugTranslationRepository::reset_static_caches();
+	}
+
+	/**
+	 * Drop this blog's slug memo only: whether any slug exists stays answered (the sitemap, between groups).
+	 *
+	 * @since 1.0.8.3
+	 * @return void
+	 */
+	public function forget_objects(): void {
+		unset( $this->slugs[ get_current_blog_id() ] );
 	}
 
 	/**
@@ -203,10 +213,10 @@ final class SlugManager {
 			return $posts;
 		}
 
-		// No slug rows at all: seed null sentinels instead of running a query that returns nothing.
+		// No slug row of a post: seed null sentinels instead of running a query that returns nothing.
 		$blog_id = (int) get_current_blog_id();
 
-		if ( ! $this->get_repo()->has_any_slugs() ) {
+		if ( ! $this->has_any_slugs( 'post' ) ) {
 			$language_id  = $gate['language_id'];
 			$all_lang_ids = $gate['all_lang_ids'] === [] ? [ $language_id ] : $gate['all_lang_ids'];
 
@@ -315,7 +325,7 @@ final class SlugManager {
 			$found[ (int) $row->object_id . ':' . (int) $row->language_id ] = (string) $row->slug;
 		}
 
-		$blog_id = (int) get_current_blog_id();
+		$blog_id = get_current_blog_id();
 
 		// Seed the in-memory cache with null sentinels for confirmed-absent
 		// pairs so subsequent get_slug() calls don't re-query.
@@ -333,14 +343,13 @@ final class SlugManager {
 	}
 
 	/**
-	 * Whether ANY slug translation exists (table-wide, cached verdict).
+	 * Whether any slug translation can exist (cached verdict), for UrlConverter's primes and the sitemap.
 	 *
-	 * Shared with UrlConverter's term slug prime, so that prime needs no repository of its own.
-	 *
+	 * @param string $object_type 'post' to ask for posts only; any other type asks for any row.
 	 * @return bool
 	 */
-	public function has_any_slugs(): bool {
-		return $this->get_repo()->has_any_slugs();
+	public function has_any_slugs( string $object_type = '' ): bool {
+		return $this->get_repo()->has_any_slugs( $object_type );
 	}
 
 	/**

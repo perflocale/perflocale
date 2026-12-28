@@ -32,42 +32,65 @@ final class GenerationBump {
 	 */
 	public static function run( string $group, string $option, array &$memo, array &$past ): bool {
 		global $wpdb;
+		/** @var \wpdb $wpdb */
 
 		$blog     = is_multisite() ? get_current_blog_id() : 0;
 		$memo_key = $blog . ':' . $group;
 		$previous = $memo[ $memo_key ] ?? null;
 
-		// Atomic increment in the DB, never memo + 1: a long-lived worker's memo is stale, and memo + 1 would roll
-		// the generation back and resurrect stale entries. Autoload stays 'yes' (the ON DUPLICATE branch never
-		// touches it) so l2_generation() costs no query. A missing row starts at the clock in ms, not 1: after an
-		// uninstall an unflushable cache still holds the earlier install's low generations.
-		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
-		$bumped = $wpdb->query(
-			$wpdb->prepare(
-				"INSERT INTO {$wpdb->options} (option_name, option_value, autoload)
-				 VALUES (%s, %s, 'yes')
-				 ON DUPLICATE KEY UPDATE option_value = option_value + 1",
-				$option,
-				(string) (int) ( microtime( true ) * 1000 )
-			)
+		// A stored value other than the memo (0: no row) is another process's bump; a failed read counts as one (it only
+		// refreshes this process's copies at its next checkpoint).
+		$select = $wpdb->prepare( 'SELECT option_value FROM %i WHERE option_name = %s', $wpdb->options, $option );
+		// get_var( null ) would return the previous query's result: a failed prepare() is a failed read.
+		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.NotPrepared -- Prepared above.
+		$before = null === $previous || null === $select ? null : $wpdb->get_var( $select );
+		$moved  = null !== $previous && ( '' !== $wpdb->last_error || (string) $previous !== (string) ( $before ?? '0' ) );
+		$clock  = (int) ( microtime( true ) * 1000 );
+
+		// Atomic in the DB (a long-lived worker's memo is stale): the larger of stored + 1 and the clock in ms, so a row
+		// a DB restore set back jumps past every value used since (CASE: the SQLite drivers lack GREATEST()). A missing
+		// row starts at the clock; the ON DUPLICATE branch keeps autoload 'yes', so l2_generation() costs no query.
+		$insert = $wpdb->prepare(
+			"INSERT INTO %i (option_name, option_value, autoload)
+			 VALUES (%s, %s, 'yes')
+			 ON DUPLICATE KEY UPDATE option_value = CASE WHEN option_value + 1 > %d THEN option_value + 1 ELSE %d END",
+			$wpdb->options,
+			$option,
+			(string) $clock,
+			$clock,
+			$clock
 		);
+		// A failed prepare() is a failed write (nothing sent).
+		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.NotPrepared -- Prepared above.
+		$bumped = null === $insert ? false : $wpdb->query( $insert );
 
 		// Memoise the committed value, read past the stale options cache (the row was written by raw SQL).
-		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
-		$read      = $wpdb->get_var(
-			$wpdb->prepare( "SELECT option_value FROM {$wpdb->options} WHERE option_name = %s", $option )
-		);
+		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.NotPrepared -- Prepared above.
+		$read      = null === $select ? null : $wpdb->get_var( $select );
 		$committed = (int) $read;
 
 		wp_cache_delete( $option, 'options' );
-		wp_cache_delete( 'alloptions', 'options' );
+
+		// The proven value goes into the loaded alloptions list, as update_option() does. A persistent cache shares the
+		// list: storing a copy there could put an older generation back over a newer one, so it is deleted.
+		if ( false !== $bumped && $committed >= 1 && (string) $committed === $read && ! wp_using_ext_object_cache() ) {
+			$alloptions = wp_cache_get( 'alloptions', 'options' );
+
+			if ( is_array( $alloptions ) ) {
+				$alloptions[ $option ] = $read;
+				wp_cache_set( 'alloptions', $alloptions, 'options' );
+			}
+		} else {
+			wp_cache_delete( 'alloptions', 'options' );
+		}
+
 		// Unlist only a created row (1 affected; an update gives 2): an existing one is autoloaded, and get_option()
-		// reads the alloptions dropped above before notoptions.
+		// reads alloptions before notoptions.
 		if ( 1 === $bumped ) {
 			\PerfLocale\Database\NotOptions::unlist( [ $option ] );
 		}
 
-		if ( null !== $previous && $committed !== $previous + 1 ) {
+		if ( $moved || ( null !== $previous && $committed !== max( $previous + 1, $clock ) ) ) {
 			$past[ $blog ] = true;
 		}
 

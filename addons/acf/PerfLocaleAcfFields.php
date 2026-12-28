@@ -14,6 +14,7 @@ if ( ! defined( 'ABSPATH' ) ) {
 	exit;
 }
 
+use PerfLocale\Enum\ObjectType;
 use PerfLocale\Translation\Fields\FieldClass;
 use PerfLocale\Translation\Fields\FieldDescriptor;
 use PerfLocale\Translation\Fields\FieldMap;
@@ -59,6 +60,27 @@ final class PerfLocaleAcfFields {
 	 * @var array<int, string>
 	 */
 	private array $unresolved = [];
+
+	/**
+	 * The taxonomy field keys the copy running now takes along, for map_new_terms().
+	 *
+	 * @var array<int, string>
+	 */
+	private array $term_keys = [];
+
+	/**
+	 * The mirrored marks of the save being synced: mark row => its Flexible Content field (add_section_marks()).
+	 *
+	 * @var array<string, string>
+	 */
+	private array $marks = [];
+
+	/**
+	 * What a post held of a mirrored key just before its write: site => post id => key => layouts.
+	 *
+	 * @var array<int, array<int, array<string, array<int, mixed>>>>
+	 */
+	private array $sections = [];
 
 	/**
 	 * `perflocale/fields/map`: the ACF fields of one post as descriptors.
@@ -433,6 +455,186 @@ final class PerfLocaleAcfFields {
 	}
 
 	/**
+	 * `acf/update_value` while ACF writes the other side of a two-way field: an added post or term stays out when its
+	 * translation in the target's language exists, or, for a target without a language, is already listed.
+	 *
+	 * Listed values, removals and items without that translation are never touched; a failed read keeps every item.
+	 *
+	 * @param mixed $value   Ids ACF is about to store.
+	 * @param mixed $post_id ACF post ID of the target (123, "user_2", "term_5").
+	 * @param mixed $field   Target field.
+	 * @return mixed
+	 */
+	public function keep_own_language_links( mixed $value, mixed $post_id = 0, mixed $field = null ): mixed {
+		$type = self::linked_type( $field );
+
+		if ( null === $type || ! is_array( $value ) || ! is_array( $field ) ) {
+			return $value;
+		}
+
+		// ACF 6.2 and 6.3 have two-way fields without the newer function.
+		$stored = function_exists( 'acf_get_metadata_by_field' ) ? acf_get_metadata_by_field( $post_id, $field ) : acf_get_metadata( $post_id, $field['name'] ?? '' );
+		$listed = array_map( 'intval', array_filter( acf_get_array( $stored ), 'is_numeric' ) );
+		$added  = array_filter( $value, static fn( mixed $id ): bool => is_numeric( $id ) && ! in_array( (int) $id, $listed, true ) );
+
+		if ( [] === $added ) {
+			return $value;
+		}
+
+		$language = self::language_id_of( $post_id );
+
+		if ( null === $language ) {
+			return $value;
+		}
+
+		foreach ( $added as $i => $id ) {
+			foreach ( self::members( (int) $id, $type ) as $member_language => $member ) {
+				$takes_over = 0 === $language ? in_array( $member, $listed, true ) : $member_language === $language;
+
+				if ( $takes_over && $member !== (int) $id && self::exists( $member, $type ) ) {
+					unset( $value[ $i ] );
+					break;
+				}
+			}
+		}
+
+		return array_values( $value );
+	}
+
+	/**
+	 * `acf/load_value` in wp-admin: a one-value two-way field that holds an item and its translation loads the one in
+	 * its object's language (a user, or a field in Sync Fields: the default language), so the next save keeps the
+	 * original's link.
+	 *
+	 * @param mixed $value   Loaded value.
+	 * @param mixed $post_id ACF post ID.
+	 * @param mixed $field   Field settings.
+	 * @return mixed
+	 */
+	public function one_language_link( mixed $value, mixed $post_id = 0, mixed $field = null ): mixed {
+		$type = self::linked_type( $field );
+
+		// While ACF writes the other side it needs the stored list.
+		if ( null === $type || ! is_array( $value ) || count( $value ) < 2 || ! is_array( $field ) || ! empty( $field['multiple'] ) || acf_get_data( 'acf_doing_bidirectional_update' ) ) {
+			return $value;
+		}
+
+		$language = self::language_id_of( $post_id );
+
+		if ( null === $language ) {
+			return $value;
+		}
+
+		// A mirrored value is shared: a translation's own item would travel to the original.
+		if ( 0 === $language || self::is_mirrored( $post_id, $field['name'] ?? '' ) ) {
+			$language = self::default_language_id();
+		}
+
+		$ids = array_map( 'intval', array_filter( $value, 'is_numeric' ) );
+
+		return array_values(
+			array_filter(
+				$value,
+				static function ( mixed $id ) use ( $ids, $type, $language ): bool {
+					$own = is_numeric( $id ) ? ( self::members( (int) $id, $type )[ $language ] ?? 0 ) : 0;
+
+					return $own <= 0 || (int) $id === $own || ! in_array( $own, $ids, true ) || ! self::exists( $own, $type );
+				}
+			)
+		);
+	}
+
+	/**
+	 * Whether a post's field mirrors between its translations.
+	 *
+	 * @param mixed $post_id ACF post ID.
+	 * @param mixed $name    Meta key.
+	 * @return bool
+	 */
+	private static function is_mirrored( mixed $post_id, mixed $name ): bool {
+		$decoded = acf_decode_post_id( $post_id );
+		$type    = is_array( $decoded ) && 'post' === ( $decoded['type'] ?? '' ) && is_numeric( $decoded['id'] ?? null ) ? get_post_type( (int) $decoded['id'] ) : false;
+
+		return is_string( $type ) && is_string( $name ) && isset( self::mirrored_keys( $type )[ $name ] );
+	}
+
+	/**
+	 * What a two-way field lists: posts or terms; null for users and any other type.
+	 *
+	 * @param mixed $field Field settings.
+	 * @return ObjectType|null
+	 */
+	private static function linked_type( mixed $field ): ?ObjectType {
+		return match ( is_array( $field ) ? ( $field['type'] ?? '' ) : '' ) {
+			'relationship', 'post_object' => ObjectType::Post,
+			'taxonomy'                    => ObjectType::Term,
+			default                       => null,
+		};
+	}
+
+	/**
+	 * An object's language id: 0 when it has none (a user, an unlinked post or term), null when the read failed.
+	 *
+	 * @param mixed $post_id ACF post ID.
+	 * @return int|null
+	 */
+	private static function language_id_of( mixed $post_id ): ?int {
+		$decoded = acf_decode_post_id( $post_id );
+		$type    = is_array( $decoded ) ? ObjectType::tryFrom( (string) ( $decoded['type'] ?? '' ) ) : null;
+		$id      = is_array( $decoded ) && is_numeric( $decoded['id'] ?? null ) ? (int) $decoded['id'] : 0;
+
+		if ( $id <= 0 || ( ObjectType::Post !== $type && ObjectType::Term !== $type ) ) {
+			return 0;
+		}
+
+		$language = array_search( $id, self::members( $id, $type ), true );
+
+		if ( is_int( $language ) ) {
+			return $language;
+		}
+
+		// The cached read answers a failure as "no link"; this one tells them apart.
+		return false === \PerfLocale\Plugin::get_instance()->get( 'group_repo' )->find_translation_link_uncached( $id, $type, 0 ) ? null : 0;
+	}
+
+	/**
+	 * The default language's id, 0 when none is set.
+	 *
+	 * @return int
+	 */
+	private static function default_language_id(): int {
+		return (int) ( \PerfLocale\Plugin::get_instance()->get( 'lang_repo' )->get_default()->id ?? 0 );
+	}
+
+	/**
+	 * The members of an object's translation group; [] without a group or when the read failed.
+	 *
+	 * @param int        $id   Post or term ID.
+	 * @param ObjectType $type Its type.
+	 * @return array<int, int> Language id => object id.
+	 */
+	private static function members( int $id, ObjectType $type ): array {
+		$members = [];
+
+		foreach ( \PerfLocale\Plugin::get_instance()->get( 'group_repo' )->get_translations( $id, $type ) as $link ) {
+			$members[ (int) ( $link->language_id ?? 0 ) ] = (int) ( $link->object_id ?? 0 );
+		}
+
+		return $members;
+	}
+
+	/**
+	 * Whether a linked post or term is still there and not in the trash (a link row can outlive it).
+	 *
+	 * @param int        $id   Post or term ID.
+	 * @param ObjectType $type Its type.
+	 * @return bool
+	 */
+	private static function exists( int $id, ObjectType $type ): bool {
+		return $id > 0 && ( ObjectType::Term === $type ? get_term( $id ) instanceof \WP_Term : 'trash' !== ( get_post( $id )->post_status ?? 'trash' ) );
+	}
+
+	/**
 	 * Keep ACF values out of a new translation unless their field resolves to a type other than a secret one.
 	 *
 	 * Fail closed: a deleted or unloaded group may have held a password. Each value row `{name}` has a `_{name}` row
@@ -452,6 +654,7 @@ final class PerfLocaleAcfFields {
 		$types            = [];
 		$secret           = null;
 		$this->unresolved = [];
+		$this->term_keys  = [];
 
 		foreach ( array_keys( $meta ) as $key ) {
 			$key       = (string) $key;
@@ -470,7 +673,13 @@ final class PerfLocaleAcfFields {
 				$excluded[]         = $key;
 				$excluded[]         = '_' . $key;
 				$this->unresolved[] = $key;
+			} elseif ( 'taxonomy' === $types[ $reference ] ) {
+				$this->term_keys[] = $key;
 			}
+		}
+
+		if ( [] !== $this->term_keys ) {
+			add_action( 'perflocale/translation/created', [ $this, 'map_new_terms' ], 10, 3 );
 		}
 
 		if ( [] !== $this->unresolved ) {
@@ -741,6 +950,73 @@ final class PerfLocaleAcfFields {
 	}
 
 	/**
+	 * `perflocale/translation/created`: a new translation's taxonomy fields name its own language's terms, as the post's
+	 * terms do; a term without a translation stays.
+	 *
+	 * A mirrored field keeps the original's ids: one value is shared, and a mapped one would travel back to the original.
+	 *
+	 * @param mixed $new_id New translation's ID.
+	 * @param mixed $type   Object type.
+	 * @param mixed $slug   Its language.
+	 * @return void
+	 */
+	public function map_new_terms( mixed $new_id = 0, mixed $type = '', mixed $slug = '' ): void {
+		// The copy creates the post's term translations first: those fire this hook too.
+		if ( 'post' !== $type ) {
+			return;
+		}
+
+		remove_action( 'perflocale/translation/created', [ $this, 'map_new_terms' ], 10 );
+
+		$new_id          = is_numeric( $new_id ) ? (int) $new_id : 0;
+		$post_type       = $new_id > 0 ? get_post_type( $new_id ) : false;
+		$keys            = $this->term_keys;
+		$this->term_keys = [];
+
+		if ( ! is_string( $post_type ) || ! is_string( $slug ) || '' === $slug ) {
+			return;
+		}
+
+		foreach ( array_diff( $keys, array_map( 'strval', array_keys( self::mirrored_keys( $post_type ) ) ) ) as $key ) {
+			$value = get_post_meta( $new_id, $key, true );
+			$ids   = is_array( $value ) ? $value : [ $value ];
+
+			foreach ( $ids as $i => $id ) {
+				foreach ( is_numeric( $id ) && (int) $id > 0 ? \PerfLocale\Plugin::get_instance()->get( 'group_repo' )->get_translations( (int) $id, ObjectType::Term ) : [] as $link ) {
+					if ( ( $link->language_slug ?? '' ) === $slug && self::exists( (int) $link->object_id, ObjectType::Term ) ) {
+						$ids[ $i ] = is_string( $id ) ? (string) $link->object_id : (int) $link->object_id;
+						break;
+					}
+				}
+			}
+
+			$mapped = is_array( $value ) ? $ids : $ids[0];
+
+			if ( $mapped !== $value ) {
+				update_post_meta( $new_id, $key, wp_slash( $mapped ) );
+			}
+		}
+	}
+
+	/**
+	 * `acf/fields/taxonomy/wp_list_categories`: the checkbox or radio list also offers the terms the field already
+	 * stores, whatever their language; left out, the form would send the field empty.
+	 *
+	 * @param mixed $args  wp_list_categories() arguments.
+	 * @param mixed $field Field being shown, with its value.
+	 * @return mixed
+	 */
+	public function list_stored_terms( mixed $args, mixed $field = null ): mixed {
+		if ( ! is_array( $args ) || ! is_array( $field ) ) {
+			return $args;
+		}
+
+		require_once dirname( __DIR__, 2 ) . '/src/Translation/StoredTerms.php';
+
+		return \PerfLocale\Translation\StoredTerms::keep( $args, (array) ( $field['value'] ?? [] ) );
+	}
+
+	/**
 	 * Whether a post's type is one the settings translate.
 	 *
 	 * @param int $post_id Post id.
@@ -807,6 +1083,7 @@ final class PerfLocaleAcfFields {
 		$secrets   = [];
 		$input     = $out;
 		$chosen    = null;
+		$flexible  = [];
 
 		if ( is_string( $post_type ) && function_exists( 'acf_get_field_groups' ) && function_exists( 'acf_get_fields' ) ) {
 			$map = FieldMap::for_post( $source_id, $post_type );
@@ -817,6 +1094,14 @@ final class PerfLocaleAcfFields {
 				}
 
 				$templates[ $d->template ] = true;
+
+				if ( 'flexible_content' === $d->type && isset( $input[ $d->key ] ) ) {
+					$chosen ??= self::site_sync_choice( $post_type );
+
+					if ( self::site_chose_key( $d->key, $chosen ) ) {
+						$flexible[] = $d->key;
+					}
+				}
 
 				if ( FieldClass::PASSWORD === $d->class ) {
 					$chosen ??= self::site_sync_choice( $post_type );
@@ -838,7 +1123,220 @@ final class PerfLocaleAcfFields {
 			$out[ $key ] = true;
 		}
 
-		return array_keys( array_diff_key( $out, $secrets ) );
+		return array_merge( $this->add_section_marks( $flexible, $source_id ), array_keys( array_diff_key( $out, $secrets ) ) );
+	}
+
+	/**
+	 * The mark rows ("this section is disabled") that mirror with these Flexible Content fields: only the
+	 * default-language post's, and only when a translation shows a row it hides.
+	 *
+	 * @param array<int, string> $containers Mirrored Flexible Content keys.
+	 * @param int                $source_id  Saved post.
+	 * @return array<int, string>
+	 */
+	private function add_section_marks( array $containers, int $source_id ): array {
+		$this->marks = [];
+
+		if ( [] === $containers ) {
+			return [];
+		}
+
+		$members  = self::members( $source_id, ObjectType::Post );
+		$original = self::language_id_of( $source_id ) === self::default_language_id();
+
+		foreach ( $containers as $key ) {
+			$mark  = self::mark_key( $key );
+			$hides = $original ? self::disabled_rows( get_post_meta( $source_id, $mark, true ) ) : [];
+
+			foreach ( $members as $member ) {
+				if ( [] !== array_diff( $hides, self::disabled_rows( get_post_meta( $member, $mark, true ) ) ) ) {
+					$this->marks[ $mark ] = $key;
+				}
+			}
+		}
+
+		if ( [] !== $this->marks && ! has_filter( 'perflocale/sync/mirror_meta_keys', [ $this, 'mirror_section_marks' ] ) ) {
+			add_filter( 'perflocale/sync/mirror_meta_keys', [ $this, 'mirror_section_marks' ] );
+		}
+
+		return array_keys( $this->marks );
+	}
+
+	/**
+	 * `perflocale/sync/mirror_meta_keys`, added by add_section_marks().
+	 *
+	 * @param mixed $keys Mirror keys.
+	 * @return mixed
+	 */
+	public function mirror_section_marks( mixed $keys ): mixed {
+		return is_array( $keys ) ? array_merge( $keys, array_keys( $this->marks ) ) : $keys;
+	}
+
+	/**
+	 * `perflocale/sync/mirror_meta_rows`: a mark is written with the rows its post leaves out already and that post's own
+	 * section names. For any other key the layouts it held are noted, for carry_disabled_sections().
+	 *
+	 * @param mixed        $rows      Rows to write.
+	 * @param string       $key       Meta key.
+	 * @param int          $target_id Post that receives them.
+	 * @param int          $source_id Post they come from.
+	 * @param array<mixed> $held      Rows the target holds, as stored.
+	 * @return mixed
+	 */
+	public function merge_section_marks( mixed $rows, string $key, int $target_id, int $source_id, array $held ): mixed {
+		$own  = maybe_unserialize( \PerfLocale\Util\Scalar::str( reset( $held ) ) );
+		$name = self::marked_field( $key );
+
+		if ( '' === $name ) {
+			$this->sections[ get_current_blog_id() ][ $target_id ][ $key ] = is_array( $own ) ? array_values( $own ) : [];
+
+			return $rows;
+		}
+
+		$field = get_post_meta( $source_id, '_' . $name, true );
+		$type  = is_string( $field ) && '' !== $field ? self::reference_type( $field ) : '';
+		$marks = array_filter( [ $own, is_array( $rows ) ? reset( $rows ) : null ], static fn( mixed $row ): bool => is_array( $row ) && ( array_key_exists( 'disabled', $row ) || array_key_exists( 'renamed', $row ) ) );
+
+		// Another plugin's row of that name; a field that does not resolve may be a Flexible Content field.
+		if ( [] === $marks || ! in_array( $type, [ '', 'flexible_content' ], true ) ) {
+			return $rows;
+		}
+
+		return [
+			[
+				'disabled' => self::disabled_rows( [ 'disabled' => array_merge( ...array_map( self::disabled_rows( ... ), array_values( $marks ) ) ) ] ),
+				'renamed'  => is_array( $own ) && is_array( $own['renamed'] ?? null ) ? $own['renamed'] : [],
+			],
+		];
+	}
+
+	/**
+	 * `perflocale/sync/after_seed` and `after_mirror`: the sections a Flexible Content field hides travel with it, added
+	 * to the rows the target hides already.
+	 *
+	 * From a translation only for rows the target did not have, or when sections moved. When the source's row cannot be
+	 * read every section counts as disabled.
+	 *
+	 * @param mixed $source_id Post the values come from.
+	 * @param mixed $target_id Post that received them.
+	 * @param mixed $keys      Meta keys written.
+	 * @return void
+	 */
+	public function carry_disabled_sections( mixed $source_id, mixed $target_id, mixed $keys ): void {
+		$source_id = is_numeric( $source_id ) ? (int) $source_id : 0;
+		$target_id = is_numeric( $target_id ) ? (int) $target_id : 0;
+		$written   = array_filter( (array) $keys, 'is_string' );
+		$original  = null;
+		$before    = $this->sections[ get_current_blog_id() ][ $target_id ] ?? [];
+		unset( $this->sections[ get_current_blog_id() ][ $target_id ] );
+
+		foreach ( array_unique( array_map( static fn( string $key ): string => '' === self::marked_field( $key ) ? $key : self::marked_field( $key ), $written ) ) as $key ) {
+			$layouts = get_post_meta( $target_id, $key, true );
+			$field   = get_post_meta( $source_id, '_' . $key, true );
+
+			if ( ! is_array( $layouts ) || [] === $layouts || ( is_string( $field ) && '' !== $field && 'flexible_content' !== self::reference_type( $field ) ) ) {
+				continue;
+			}
+
+			$mark       = self::mark_key( $key );
+			$original ??= self::language_id_of( $source_id ) === self::default_language_id();
+
+			// Mirrored with the field, and read back.
+			if ( $original && in_array( $mark, $written, true ) ) {
+				continue;
+			}
+
+			$layouts = array_values( $layouts );
+			$hides   = self::stored_mark( $source_id, $mark )['disabled'] ?? array_keys( $layouts );
+
+			if ( ! $original ) {
+				$old   = $before[ $key ] ?? [];
+				$had   = array_slice( $layouts, 0, count( $old ) ) === $old ? count( $old ) : 0;
+				$hides = array_filter( $hides, static fn( int $i ): bool => $i >= $had );
+			}
+
+			$own = self::stored_mark( $target_id, $mark );
+
+			if ( null === $own ) {
+				// The rows it hides are not known: a translation hides every row, the original's mark is left alone.
+				if ( ! $original ) {
+					continue;
+				}
+
+				$hides = array_keys( $layouts );
+				$own   = [
+					'disabled' => [],
+					'renamed'  => [],
+				];
+			}
+
+			$all = self::disabled_rows( [ 'disabled' => array_merge( $own['disabled'], $hides ) ] );
+
+			if ( $all !== $own['disabled'] ) {
+				update_post_meta( $target_id, $mark, wp_slash( [ 'disabled' => $all ] + $own ) );
+			}
+		}
+	}
+
+	/**
+	 * A mark row as the table holds it now; null when it cannot be read.
+	 *
+	 * @param int    $post_id Post.
+	 * @param string $mark    Mark row name.
+	 * @return array{disabled: array<int, int>, renamed: array<mixed>}|null
+	 */
+	private static function stored_mark( int $post_id, string $mark ): ?array {
+		require_once dirname( __DIR__, 2 ) . '/src/Translation/MirrorRows.php';
+
+		$rows = \PerfLocale\Translation\MirrorRows::rows( $post_id, $mark );
+
+		if ( null === $rows ) {
+			return null;
+		}
+
+		$row = maybe_unserialize( (string) reset( $rows ) );
+
+		return [
+			'disabled' => self::disabled_rows( $row ),
+			'renamed'  => is_array( $row ) && is_array( $row['renamed'] ?? null ) ? $row['renamed'] : [],
+		];
+	}
+
+	/**
+	 * The name of the row in which ACF keeps a Flexible Content field's disabled sections.
+	 *
+	 * @param string $key Container meta key.
+	 * @return string
+	 */
+	private static function mark_key( string $key ): string {
+		require_once dirname( __DIR__, 2 ) . '/src/Translation/MirrorRows.php';
+
+		return \PerfLocale\Translation\MirrorRows::layout_key( $key );
+	}
+
+	/**
+	 * The Flexible Content field a mark row belongs to, '' for any other key.
+	 *
+	 * @param string $key Meta key.
+	 * @return string
+	 */
+	private static function marked_field( string $key ): string {
+		[ $before, $after ] = explode( "\n", self::mark_key( "\n" ) );
+
+		return strlen( $key ) > strlen( $before . $after ) && str_starts_with( $key, $before ) && str_ends_with( $key, $after ) ? substr( $key, strlen( $before ), -strlen( $after ) ) : '';
+	}
+
+	/**
+	 * The disabled row indices of a mark row, as ACF compares them: integers.
+	 *
+	 * @param mixed $mark Stored value.
+	 * @return array<int, int>
+	 */
+	private static function disabled_rows( mixed $mark ): array {
+		$rows = array_unique( array_map( 'intval', array_filter( (array) ( is_array( $mark ) ? ( $mark['disabled'] ?? [] ) : [] ), 'is_numeric' ) ) );
+		sort( $rows );
+
+		return $rows;
 	}
 
 	/**
@@ -857,6 +1355,19 @@ final class PerfLocaleAcfFields {
 			'mirror' => array_fill_keys( array_filter( $mirror, 'is_string' ), true ),
 			'addon'  => array_fill_keys( $settings->get_translatable_meta_keys( $post_type ), true ),
 		];
+	}
+
+	/**
+	 * The keys that mirror for a post type: the site's Sync Fields and those a filter adds.
+	 *
+	 * @param string $post_type Post type.
+	 * @return array<string, true>
+	 */
+	private static function mirrored_keys( string $post_type ): array {
+		/** This filter is documented in src/Translation/ContentSync.php */
+		$synced = (array) apply_filters( 'perflocale/sync_fields', (array) \PerfLocale\Plugin::get_instance()->get( 'settings' )->get( 'sync_fields', [] ), $post_type );
+
+		return self::site_sync_choice( $post_type )['mirror'] + array_fill_keys( array_filter( $synced, 'is_string' ), true );
 	}
 
 	/**

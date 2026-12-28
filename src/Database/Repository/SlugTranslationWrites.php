@@ -13,6 +13,8 @@ use PerfLocale\Admin\ImportLock;
 use PerfLocale\Admin\Typed;
 use PerfLocale\Cache\CacheManager;
 use PerfLocale\Database\ConnectionGuard;
+use PerfLocale\Database\OptionRead;
+use PerfLocale\Database\OptionWriter;
 use PerfLocale\Database\Readback;
 use PerfLocale\Database\Schema;
 use PerfLocale\Database\Txn;
@@ -53,6 +55,20 @@ final class SlugTranslationWrites {
 	private const HISTORY_SWEEP_BATCH = 250;
 
 	/**
+	 * The has-any flag and its two values that say whether a post has a slug row (see count_post_rows()).
+	 */
+	private const FLAG  = 'perflocale_has_any_slugs';
+	private const POSTS = 'post';
+	private const TERMS = 'term';
+
+	/**
+	 * Blogs this process marked for a post slug (mark_post_rows()).
+	 *
+	 * @var array<int, true>
+	 */
+	private static array $marked = [];
+
+	/**
 	 * A busy lock was met in this request: later creation writes try once.
 	 *
 	 * @var bool
@@ -88,6 +104,21 @@ final class SlugTranslationWrites {
 		if ( $slug === '' ) {
 			self::report_write_failure(
 				'empty_slug',
+				[
+					'object_type'    => $object_type,
+					'object_subtype' => $object_subtype,
+					'object_id'      => $object_id,
+					'language_id'    => $language_id,
+					'slug'           => $slug,
+				]
+			);
+
+			return false;
+		}
+
+		if ( 'post' === sanitize_key( $object_type ) && ! self::mark_post_rows() ) {
+			self::report_write_failure(
+				'db_error',
 				[
 					'object_type'    => $object_type,
 					'object_subtype' => $object_subtype,
@@ -198,20 +229,174 @@ final class SlugTranslationWrites {
 		// phpcs:enable WordPress.DB.PreparedSQL.NotPrepared, WordPress.DB.PreparedSQLPlaceholders, PluginCheck.Security.DirectDB.UnescapedDBParameter
 
 		if ( $result !== false ) {
-			// A slug row exists now: pin true everywhere.
+			// A slug row exists now: pin true everywhere (settle_flag() clears the memo).
+			self::settle_flag( $wpdb, $object_type );
 			$memo = true;
 			$cache->set_static( 'has_any_slugs', 1, 'perflocale_trans' );
 
 			if ( $cache->l2_enabled() ) {
 				wp_cache_set( 'has_any_slugs', 1, 'perflocale_trans', 0 );
 			}
-
-			if ( get_option( 'perflocale_has_any_slugs', '' ) !== '1' ) {
-				update_option( 'perflocale_has_any_slugs', '1', true );
-			}
 		}
 
 		return $result !== false;
+	}
+
+	/**
+	 * Store in the has-any flag whether a post has a slug row: one SELECT of two index seeks, then a compare-and-set from
+	 * the bytes read before it, so a post slug written meanwhile wins.
+	 *
+	 * The flag's values: '' look at the table; '1' rows, types not known (also what versions before 1.0.8.3 write);
+	 * 'term' rows, none of a post, proven by this count; 'post' a post slug was written or found.
+	 *
+	 * Never inside an open transaction, whose snapshot can be older than a post slug: its caller or the next request counts.
+	 *
+	 * @param \wpdb $wpdb Database.
+	 * @return bool True when there is no post row; false when there is one or that is not known.
+	 */
+	public static function count_post_rows( \wpdb $wpdb ): bool {
+		if ( ConnectionGuard::in_transaction()
+			|| ( class_exists( ImportLock::class, false ) && ImportLock::in_slug_write() )
+			|| ( class_exists( TranslationGroupWrites::class, false ) && TranslationGroupWrites::outer_transaction() ) ) {
+			return false;
+		}
+
+		$row = OptionRead::of( self::FLAG );
+
+		if ( $row->failed ) {
+			return false;
+		}
+
+		if ( self::POSTS === $row->bytes ) {
+			self::drop_stale_copy( self::POSTS );
+
+			return false;
+		}
+
+		$posts = self::posts_have_rows( $wpdb );
+
+		// Unread, or no row at all ('' stays): nothing to store.
+		if ( null === $posts ) {
+			return false;
+		}
+
+		$value = $posts ? self::POSTS : self::TERMS;
+
+		if ( $value === $row->bytes ) {
+			self::drop_stale_copy( $value );
+
+			return ! $posts;
+		}
+
+		if ( true !== OptionWriter::compare_and_set( self::FLAG, $value, $row->bytes ?? false, $row->bytes, true, true ) ) {
+			return false;
+		}
+
+		if ( $posts ) {
+			return false;
+		}
+
+		// Once more after the store: a post slug and a flush can have passed between the count and it. Unread = not known ('1').
+		$posts = self::posts_have_rows( $wpdb );
+
+		if ( false === $posts ) {
+			return true;
+		}
+
+		OptionWriter::compare_and_set( self::FLAG, $posts ? self::POSTS : '1', self::TERMS, self::TERMS, true, true );
+
+		return false;
+	}
+
+	/**
+	 * Whether a post has a slug row.
+	 *
+	 * @param \wpdb $wpdb Database.
+	 * @return bool|null Null when the read failed or the table is empty.
+	 */
+	private static function posts_have_rows( \wpdb $wpdb ): ?bool {
+		$table = self::table();
+		$found = Readback::select( $wpdb, $wpdb->prepare( "SELECT EXISTS ( SELECT 1 FROM %i ) AS has_rows, EXISTS ( SELECT 1 FROM %i WHERE object_type = 'post' ) AS has_posts", $table, $table ) );
+
+		return is_numeric( $found[0]['has_posts'] ?? null ) && 0 !== \PerfLocale\Util\Scalar::int( $found[0]['has_rows'] ?? 0 ) ? 0 !== (int) $found[0]['has_posts'] : null;
+	}
+
+	/**
+	 * The flag's row holds $value: drop a cached copy that says otherwise (a list stored late, or kept over a restore).
+	 *
+	 * @param string $value The row's bytes.
+	 * @return void
+	 */
+	private static function drop_stale_copy( string $value ): void {
+		if ( get_option( self::FLAG, '' ) !== $value ) {
+			OptionWriter::forget( self::FLAG );
+		}
+	}
+
+	/**
+	 * Store that posts have slug rows, before the first one can be seen, and see that it is still stored after it (a count
+	 * or a flush can come between).
+	 *
+	 * @param bool $again After the write: look at the stored row, not at its cached copy.
+	 * @return bool False when it could not be stored: the caller writes no row, which 'term' could hide.
+	 */
+	public static function mark_post_rows( bool $again = false ): bool {
+		SlugTranslationRepository::reset_static_caches();
+		self::$marked[ get_current_blog_id() ] = true;
+
+		$cached = self::POSTS === get_option( self::FLAG, '' );
+
+		if ( $cached && ! $again ) {
+			return true;
+		}
+
+		for ( $try = 1; $try <= 3; $try++ ) {
+			// A locking read after a write: in the caller's transaction a plain one repeats the old bytes.
+			$row = OptionRead::of( self::FLAG, $again || $try > 1 );
+
+			if ( $row->failed ) {
+				return false;
+			}
+
+			if ( self::POSTS === $row->bytes ) {
+				self::drop_stale_copy( self::POSTS );
+
+				return true;
+			}
+
+			if ( true === OptionWriter::compare_and_set( self::FLAG, self::POSTS, $row->bytes ?? false, $row->bytes, true, true ) ) {
+				return true;
+			}
+		}
+
+		return false;
+	}
+
+	/**
+	 * After an import's closing flush, which dropped the flag: a post slug this process wrote is in it again, over what a request
+	 * stored that counted before the import, or on a replica behind it.
+	 *
+	 * @return void
+	 */
+	public static function mark_after_flush(): void {
+		if ( isset( self::$marked[ get_current_blog_id() ] ) ) {
+			self::mark_post_rows( true );
+		}
+	}
+
+	/**
+	 * After a row was written: the flag names what it adds.
+	 *
+	 * @param \wpdb  $wpdb        Database.
+	 * @param string $object_type Its object type.
+	 * @return void
+	 */
+	private static function settle_flag( \wpdb $wpdb, string $object_type ): void {
+		if ( 'post' === sanitize_key( $object_type ) ) {
+			self::mark_post_rows( true );
+		} elseif ( ! in_array( get_option( self::FLAG, '' ), [ self::POSTS, self::TERMS ], true ) ) {
+			self::count_post_rows( $wpdb );
+		}
 	}
 
 	/**
@@ -1307,6 +1492,9 @@ final class SlugTranslationWrites {
 			return;
 		}
 
+		// Inside a URL-slug transaction (a term moving language): again after it ends.
+		ImportLock::after_slug_write( static fn () => self::refresh_term_caches( $term_ids, $language_id ) );
+
 		$plugin = Plugin::get_instance();
 		$cache  = $plugin->cache();
 
@@ -1320,10 +1508,7 @@ final class SlugTranslationWrites {
 
 		$cache->invalidate_group( 'perflocale_hreflang' );
 
-		if ( get_option( 'perflocale_has_any_slugs', '' ) !== '1' ) {
-			update_option( 'perflocale_has_any_slugs', '1', true );
-		}
-
+		self::settle_flag( Typed::wpdb(), 'term' );
 		SlugTranslationRepository::reset_static_caches();
 		$plugin->slug_manager()->forget_slugs();
 	}
@@ -1469,11 +1654,19 @@ final class SlugTranslationWrites {
 	 * @return int|false New id.
 	 */
 	public static function insert( \wpdb $wpdb, array $data ): int|false {
+		$type = sanitize_key( $data['object_type'] ?? '' );
+
+		if ( 'post' === $type && ! self::mark_post_rows() ) {
+			self::report_write_failure( 'db_error', [ 'object_type' => $type ] + $data );
+
+			return false;
+		}
+
 		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery
 		$result = $wpdb->insert(
 			self::table(),
 			[
-				'object_type'    => sanitize_key( $data['object_type'] ?? '' ),
+				'object_type'    => $type,
 				// Raw subtype, as set_slug(): readers match it.
 				'object_subtype' => (string) ( $data['object_subtype'] ?? '' ),
 				'object_id'      => absint( $data['object_id'] ?? 0 ),
@@ -1483,7 +1676,14 @@ final class SlugTranslationWrites {
 			[ '%s', '%s', '%d', '%d', '%s' ]
 		);
 
-		return $result !== false ? (int) $wpdb->insert_id : false;
+		if ( false === $result ) {
+			return false;
+		}
+
+		$id = (int) $wpdb->insert_id;
+		self::settle_flag( $wpdb, $type );
+
+		return $id;
 	}
 
 	/**

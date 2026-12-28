@@ -12,6 +12,7 @@ namespace PerfLocale\MachineTranslation\Provider;
 use PerfLocale\MachineTranslation\AbstractProvider;
 use PerfLocale\MachineTranslation\CallDeadline;
 use PerfLocale\MachineTranslation\DeadlineReachedException;
+use PerfLocale\MachineTranslation\NotSavedException;
 use PerfLocale\MachineTranslation\NotSentException;
 use PerfLocale\MachineTranslation\ContextAwareProviderInterface;
 
@@ -63,6 +64,35 @@ final class WpAiClientProvider extends AbstractProvider implements ContextAwareP
 	private static float $last_timeout = 0.0;
 
 	/**
+	 * Whether the failed call's own answer said the account has no credit (set in call_client(), read by fail()).
+	 *
+	 * @var bool
+	 */
+	private static bool $no_credit = false;
+
+	/**
+	 * Whether the last invoke() reached the client: a call cut by the time left then says nothing good about the provider.
+	 *
+	 * @var bool
+	 */
+	private static bool $called = false;
+
+	/**
+	 * The failed call's category when its status does not tell it: 'auth' for Google's 400 on a key that is not valid,
+	 * 'unknown' for a prompt this site prevented (503); else ''. The shown category; read by fail().
+	 *
+	 * @var string
+	 */
+	private static string $category = '';
+
+	/**
+	 * Core's error code of the failed call ('' from a custom resolver). Read by is_no_model_error().
+	 *
+	 * @var string
+	 */
+	private static string $error_code = '';
+
+	/**
 	 * Routes (route_key()) whose model refused the temperature in this request.
 	 *
 	 * Later calls on the route send none instead of paying for a rejected request first.
@@ -70,6 +100,20 @@ final class WpAiClientProvider extends AbstractProvider implements ContextAwareP
 	 * @var array<string, true>
 	 */
 	private static array $temperature_rejected = [];
+
+	/**
+	 * Lowest answer limit each route (route_key()) was refused with and answered without in this request; 0: any limit.
+	 *
+	 * @var array<string, int>
+	 */
+	private static array $limit_rejected = [];
+
+	/**
+	 * A counted prompt core sent nowhere, with its counter row (month): its retry is not counted again.
+	 *
+	 * @var array{0?: string, 1?: string}
+	 */
+	private array $unsent = [];
 
 	/**
 	 * {@inheritDoc}
@@ -145,6 +189,19 @@ final class WpAiClientProvider extends AbstractProvider implements ContextAwareP
 			$ready = false;
 		}
 
+		self::store_ready( $fingerprint, $ready );
+
+		return $ready;
+	}
+
+	/**
+	 * Keep a readiness answer: 10 minutes when ready, else 1.
+	 *
+	 * @param string $fingerprint connectors_fingerprint() it was given for.
+	 * @param bool   $ready       The answer.
+	 * @return void
+	 */
+	private static function store_ready( string $fingerprint, bool $ready ): void {
 		set_transient(
 			self::READY_TRANSIENT,
 			[
@@ -153,8 +210,33 @@ final class WpAiClientProvider extends AbstractProvider implements ContextAwareP
 			],
 			$ready ? 10 * MINUTE_IN_SECONDS : MINUTE_IN_SECONDS
 		);
+	}
 
-		return $ready;
+	/**
+	 * Whether a pause for want of a provider is over: one is connected now (asked at most once a minute while the connectors
+	 * are the same). Closes the breaker then.
+	 *
+	 * @param string $breaker_key Breaker key, open.
+	 * @return bool
+	 */
+	private function connected_since( string $breaker_key ): bool {
+		if ( ! self::paused_unconnected( $breaker_key ) || ! $this->is_ready_for_text() ) {
+			return false;
+		}
+
+		\PerfLocale\Concurrency\Breaker::reset( $breaker_key );
+
+		return true;
+	}
+
+	/**
+	 * Whether a breaker is open because no provider was connected.
+	 *
+	 * @param string $breaker_key Breaker key.
+	 * @return bool
+	 */
+	private static function paused_unconnected( string $breaker_key ): bool {
+		return 'no_provider' === ( \PerfLocale\Concurrency\Breaker::status( $breaker_key )['reason'] ?? '' );
 	}
 
 	/**
@@ -165,21 +247,42 @@ final class WpAiClientProvider extends AbstractProvider implements ContextAwareP
 	 * @return int
 	 */
 	public function default_piece_chars(): int {
-		return 'openai' === $this->text_provider() ? 2500 : 1000;
+		return 'openai' === self::text_provider( self::client_args( false ) ) ? 2500 : 1000;
+	}
+
+	/**
+	 * One breaker per connector, so a refused key of one never pauses another; the plain key when the connector is unknown.
+	 *
+	 * @since 1.0.8.3
+	 * @return string
+	 */
+	public function breaker_key(): string {
+		return self::key_of( self::client_args( false ) );
+	}
+
+	/**
+	 * The breaker key of a call with these client args.
+	 *
+	 * @param array<string, mixed> $args Client args.
+	 * @return string
+	 */
+	private static function key_of( array $args ): string {
+		$connector = self::text_provider( $args );
+
+		return 'mt_wp_ai_client' . ( '' === $connector ? '' : '_' . $connector );
 	}
 
 	/**
 	 * The AI provider core routes a call to: the `provider` arg, else the first model preference whose provider is
 	 * registered with a key (env var, constant or Connectors setting); '' when unknown (a custom resolver).
 	 *
+	 * @param array<string, mixed> $args Client args.
 	 * @return string
 	 */
-	private function text_provider(): string {
+	private static function text_provider( array $args ): string {
 		if ( null !== self::custom_resolver() ) {
 			return '';
 		}
-
-		$args = self::client_args( false );
 
 		if ( is_string( $args['provider'] ?? null ) && '' !== trim( $args['provider'] ) ) {
 			return strtolower( trim( $args['provider'] ) );
@@ -188,7 +291,7 @@ final class WpAiClientProvider extends AbstractProvider implements ContextAwareP
 		$keyed = [];
 
 		foreach ( self::connector_keys() as $id => $keys ) {
-			if ( [] !== array_filter( $keys, static fn( $key ): bool => is_string( $key ) && '' !== trim( $key ) ) ) {
+			if ( self::has_key( $keys ) ) {
 				$keyed[ strtolower( (string) $id ) ] = true;
 			}
 		}
@@ -271,6 +374,66 @@ final class WpAiClientProvider extends AbstractProvider implements ContextAwareP
 	}
 
 	/**
+	 * Whether a connector has an API key in one of the places core reads.
+	 *
+	 * @param array<int, mixed> $keys Its connector_keys() entry.
+	 * @return bool
+	 */
+	private static function has_key( array $keys ): bool {
+		return [] !== array_filter( $keys, static fn( $key ): bool => is_string( $key ) && '' !== trim( $key ) );
+	}
+
+	/**
+	 * Whether core's "no model" means that no provider is connected: the one the call names, or every one, is not. With a
+	 * connected one core could not list its models (it hides that failure): an outage. A custom resolver's words prove neither.
+	 *
+	 * @param array<string, mixed> $args The call's client args.
+	 * @return bool
+	 */
+	private static function unconnected( array $args ): bool {
+		if ( null !== self::custom_resolver() ) {
+			return false;
+		}
+
+		$all   = self::connector_keys();
+		$named = is_string( $args['provider'] ?? null ) ? $args['provider'] : '';
+
+		foreach ( '' === $named ? $all : array_intersect_key( $all, [ $named => true ] ) as $id => $keys ) {
+			if ( self::has_key( $keys ) || self::connected_without_key( (string) $id ) ) {
+				return false;
+			}
+		}
+
+		return true;
+	}
+
+	/**
+	 * Whether a registered provider needs no authentication (a local model server), or has credentials that code set in core's
+	 * registry.
+	 *
+	 * @param string $id Provider id.
+	 * @return bool
+	 */
+	private static function connected_without_key( string $id ): bool {
+		try {
+			$registry_factory = [ '\WordPress\AiClient\AiClient', 'defaultRegistry' ];
+			$registry         = is_callable( $registry_factory ) ? $registry_factory() : null;
+			$credentials      = self::ask( $registry, 'getProviderRequestAuthentication', $id );
+
+			if ( null !== $credentials ) {
+				return '' !== self::ask( $credentials, 'getApiKey' );
+			}
+
+			$class = self::ask( $registry, 'getProviderClassName', $id );
+			$meta  = is_string( $class ) && is_callable( [ $class, 'metadata' ] ) ? call_user_func( [ $class, 'metadata' ] ) : null;
+
+			return is_object( $meta ) && is_callable( [ $meta, 'getAuthenticationMethod' ] ) && null === $meta->getAuthenticationMethod();
+		} catch ( \Throwable $e ) {
+			return false;
+		}
+	}
+
+	/**
 	 * {@inheritDoc}
 	 *
 	 * @param string $text        Text to translate.
@@ -326,9 +489,41 @@ final class WpAiClientProvider extends AbstractProvider implements ContextAwareP
 	}
 
 	/**
+	 * Characters one client call sends: the prompt plus any system instruction; what every count of this provider uses.
+	 *
+	 * @since 1.0.8.3
+	 *
+	 * @param string               $prompt Prompt, after `perflocale/mt/wp_ai_client_prompt`.
+	 * @param array<string, mixed> $args   Client args, after `perflocale/mt/wp_ai_client_args`.
+	 * @return int
+	 */
+	public static function sent_chars( string $prompt, array $args ): int {
+		$system = $args['system_instruction'] ?? '';
+
+		return \PerfLocale\Util\Utf8::length( $prompt ) + ( is_string( $system ) ? \PerfLocale\Util\Utf8::length( $system ) : 0 );
+	}
+
+	/**
+	 * Characters each call sends besides its text and context: the prompt of an empty text, as sent_chars() counts it.
+	 *
+	 * @since 1.0.8.3
+	 *
+	 * @param string $source_lang Source language slug.
+	 * @param string $target_lang Target language slug.
+	 * @param string $format      'html' or 'text'.
+	 * @param bool   $context     With a context.
+	 * @return int
+	 */
+	public function call_overhead( string $source_lang, string $target_lang, string $format = 'html', bool $context = false ): int {
+		$prompt = $this->build_prompt( '', $source_lang, $target_lang, $format, $context ? ' ' : '', $context ? self::boundary() : '' );
+
+		return max( 0, self::sent_chars( $prompt, self::client_args( false ) ) - ( $context ? 1 : 0 ) );
+	}
+
+	/**
 	 * Translate one text, with its context when there is one. A reply holding the context's boundary token repeats the
 	 * context: it comes back '' for the caller's quality check to reject. A `text_before_send` or `result` filter that
-	 * answers with no string fails the text.
+	 * answers with no string fails the text. Without a `max_tokens` of the site's own, answer_limit() bounds the answer.
 	 *
 	 * @param string $text        Text to translate.
 	 * @param string $source_lang Source language slug.
@@ -339,23 +534,26 @@ final class WpAiClientProvider extends AbstractProvider implements ContextAwareP
 	 * @return string
 	 *
 	 * @throws \RuntimeException When the AI Client API is unavailable or the underlying client call fails.
+	 * @throws NotSavedException When the answer was cut.
 	 */
 	private function translate_one( string $text, string $source_lang, string $target_lang, bool $fast_fail, string $format, string $context ): string {
 		$text = $this->before_send( $text, $this->get_id(), $target_lang );
-
-		if ( ! is_string( $text ) ) {
-			throw new \RuntimeException( esc_html__( 'A filter on the text before it is sent returned no text; nothing was sent.', 'perflocale' ) );
-		}
 
 		if ( '' !== $context ) {
 			$context = \PerfLocale\Util\Scalar::str( $this->before_send( $context, $this->get_id(), $target_lang ) );
 		}
 
-		// A local, so no hook (a nested translation on this instance too) can change what each client call admits.
-		$chars = \PerfLocale\Util\Utf8::length( $text ) + \PerfLocale\Util\Utf8::length( $context );
-		$this->guard_send( $chars );
+		$args     = self::client_args( $fast_fail );
+		$boundary = '' === $context ? '' : self::boundary();
+		$prompt   = $this->build_prompt( $text, $source_lang, $target_lang, $format, $context, $boundary );
 
-		$client = self::custom_resolver() ?? self::core_client();
+		// A local, so no hook (a nested translation on this instance too) can change what each client call admits.
+		$chars = self::sent_chars( $prompt, $args );
+		// The request cap limits the size of a request's own texts, as for every provider.
+		$this->guard_send( \PerfLocale\Util\Utf8::length( $text ) + \PerfLocale\Util\Utf8::length( $context ) );
+
+		$custom = self::custom_resolver();
+		$client = $custom ?? self::core_client();
 
 		if ( $client === null ) {
 			throw new \RuntimeException(
@@ -363,60 +561,100 @@ final class WpAiClientProvider extends AbstractProvider implements ContextAwareP
 			);
 		}
 
-		$args = self::client_args( $fast_fail );
-
 		// Breaker gate: this provider calls a PHP callback, not make_request() (the HTTP providers' gate), and an
-		// outage would otherwise burn the API quota one call at a time. Same key as the Site Health card.
-		$breaker_key = 'mt_' . $this->get_id();
+		// outage would otherwise burn the API quota one call at a time.
+		$breaker_key = self::key_of( $args );
 
-		if ( \PerfLocale\Concurrency\Breaker::is_open( $breaker_key ) ) {
-			$status = \PerfLocale\Concurrency\Breaker::status( $breaker_key );
-			throw new \PerfLocale\Concurrency\BreakerOpenException(
-				esc_html( $breaker_key ),
-				esc_html(
-					sprintf(
-						/* translators: 1: Provider name, 2: seconds until probe */
-						__( 'Translation provider %1$s is temporarily unreachable (circuit breaker open; retry in %2$ds).', 'perflocale' ),
-						$this->get_name(),
-						(int) ( $status['cooldown_remaining'] ?? 0 )
-					)
-				)
-			);
+		if ( \PerfLocale\Concurrency\Breaker::is_open( $breaker_key ) && ! $this->connected_since( $breaker_key ) ) {
+			if ( self::paused_unconnected( $breaker_key ) ) {
+				throw new \PerfLocale\Concurrency\BreakerOpenException( $breaker_key, esc_html( self::no_provider_text() ), null, self::NO_PROVIDER ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- A sanitized slug and an int.
+			}
+
+			throw self::breaker_open( $breaker_key, self::out_of_credit( $breaker_key ) ? self::paused_name( $args ) : $this->get_name() ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Escaped there.
 		}
 
-		$boundary = '' === $context ? '' : self::boundary();
-		$prompt   = $this->build_prompt( $text, $source_lang, $target_lang, $format, $context, $boundary );
-		$route    = self::route_key( $args );
+		$route     = self::route_key( $args );
+		$own_limit = ! is_int( $args['max_tokens'] ?? null );
+
+		if ( $own_limit ) {
+			$args['max_tokens'] = self::answer_limit( \PerfLocale\Util\Utf8::length( $text ) );
+
+			if ( $args['max_tokens'] >= ( self::$limit_rejected[ $route ] ?? PHP_INT_MAX ) ) {
+				unset( $args['max_tokens'] );
+			}
+		}
 
 		// This route's model refused the temperature in this request: send none straight away.
 		if ( isset( self::$temperature_rejected[ $route ] ) ) {
 			unset( $args['temperature'] );
 		}
 
-		try {
-			$result = $this->paced_call( $client, $prompt, $args, $breaker_key, $fast_fail, $chars );
-		} catch ( DeadlineReachedException | NotSentException $e ) {
-			throw $e;
-		} catch ( \Throwable $e ) {
-			self::rethrow_withheld( $e );
+		$no_limit    = null;
+		$temperature = null;
 
-			// A model refusing the temperature (HTTP 400, not billed), or core finding no model with it, is no provider
-			// fault: retry once without it; only the retry's outcome counts on the breaker.
-			if ( ! isset( $args['temperature'] ) || ! ( self::is_temperature_rejection( $e ) || self::is_no_model_error( $e ) ) ) {
-				$this->fail( $e, $breaker_key, self::$last_timeout );
-			}
-
-			self::$temperature_rejected[ $route ] = true;
-			unset( $args['temperature'] );
-
+		while ( true ) {
 			try {
 				$result = $this->paced_call( $client, $prompt, $args, $breaker_key, $fast_fail, $chars );
-			} catch ( DeadlineReachedException | NotSentException $retry_error ) {
-				throw $retry_error;
-			} catch ( \Throwable $retry_error ) {
-				self::rethrow_withheld( $retry_error );
-				$this->fail( $retry_error, $breaker_key, self::$last_timeout );
+				break;
+			} catch ( DeadlineReachedException | NotSentException $e ) {
+				// Refused before the client was called: a probe's lease is free again. A call cut by the time left keeps it (as
+				// in request()).
+				if ( ! self::$called ) {
+					\PerfLocale\Concurrency\Breaker::record_paced( $breaker_key );
+				}
+
+				throw $e;
+			} catch ( \Throwable $e ) {
+				self::rethrow_withheld( $e, $breaker_key );
+
+				// A model refusing an option (HTTP 400, not billed), or core finding no model with it, is no provider fault:
+				// retried once without it; only the last outcome counts on the breaker. The temperature goes first, so a model
+				// that lacks only that keeps the limit.
+				$no_model = self::is_no_model_error( $e );
+
+				// Core finds no model before any request: the retry of this prompt uses the characters just counted.
+				if ( $no_model && null === $custom ) {
+					$this->unsent = [ \PerfLocale\MachineTranslation\MtBudget::of( $this->settings, $this->get_id() )->row(), $prompt ];
+				}
+
+				if ( isset( $args['temperature'] ) && ( $no_model || self::is_temperature_rejection( $e ) ) ) {
+					$temperature = $no_model ? $args['temperature'] : null;
+
+					self::$temperature_rejected[ $route ] = true;
+					unset( $args['temperature'] );
+				} elseif ( $own_limit && isset( $args['max_tokens'] ) && ( $no_model || self::is_limit_rejection( $e ) ) ) {
+					$no_limit = $no_model ? 0 : \PerfLocale\Util\Scalar::int( $args['max_tokens'] );
+					unset( $args['max_tokens'] );
+
+					// The limit may have been the only option no model takes: the temperature is tried again.
+					if ( $no_model && null !== $temperature ) {
+						$args['temperature'] = $temperature;
+						unset( self::$temperature_rejected[ $route ] );
+					}
+				} else {
+					$this->fail( $e, $breaker_key, self::$last_timeout, $args );
+				}
 			}
+		}
+
+		// Only once a call without the limit worked: a text refused for its own length must not lift it for the others.
+		if ( null !== $no_limit ) {
+			self::$limit_rejected[ $route ] = $no_limit;
+		}
+
+		$cut = self::cut_reason( $result );
+
+		if ( '' !== $cut ) {
+			// The text's own refusal, not the provider's fault: no breaker record. Typed, so no job takes it for a deadline
+			// stop and buys the text again.
+			\PerfLocale\Concurrency\Breaker::record_paced( $breaker_key );
+			$this->track_usage_chars( $chars );
+
+			throw new NotSavedException(
+				'length' === $cut
+					? esc_html__( 'The machine translation was not saved because the answer of the AI provider reached the length limit before it was complete.', 'perflocale' )
+					: esc_html__( 'The AI provider refused this request.', 'perflocale' )
+			);
 		}
 
 		// A success only after extraction: an unreadable answer must count on the breaker, or a model that stopped
@@ -430,14 +668,10 @@ final class WpAiClientProvider extends AbstractProvider implements ContextAwareP
 
 		\PerfLocale\Concurrency\Breaker::record_success( $breaker_key );
 
-		if ( '' === $context ) {
-			$this->track_usage( $text );
-		} else {
-			$this->track_usage_chars( \PerfLocale\Util\Utf8::length( $text ) + \PerfLocale\Util\Utf8::length( $context ) );
+		$this->track_usage_chars( $chars );
 
-			if ( str_contains( $translated, $boundary ) ) {
-				return '';
-			}
+		if ( '' !== $context && str_contains( $translated, $boundary ) ) {
+			return '';
 		}
 
 		$result = apply_filters( 'perflocale/machine_translation/result', $translated, $text, $this->get_id() );
@@ -447,6 +681,39 @@ final class WpAiClientProvider extends AbstractProvider implements ContextAwareP
 		}
 
 		return $result;
+	}
+
+	/**
+	 * Tokens an answer may use when the site sets no `max_tokens`. The floor leaves room for a model's hidden reasoning,
+	 * which counts against the limit on some models; the ceiling grows with a long text that is sent whole.
+	 *
+	 * @param int $chars Characters of the text.
+	 * @return int
+	 */
+	private static function answer_limit( int $chars ): int {
+		return min( max( 16384, 2 * $chars ), max( 8192, 4 * $chars + 4096 ) );
+	}
+
+	/**
+	 * Why an answer is cut, by its finish reason (core_client()'s array, or a resolver's chat-completion or Anthropic
+	 * shape): 'length', 'content_filter' or '' (complete, or no reason given).
+	 *
+	 * @param mixed $result What the client returned.
+	 * @return string
+	 */
+	private static function cut_reason( mixed $result ): string {
+		if ( ! is_array( $result ) ) {
+			return '';
+		}
+
+		$choice = is_array( $result['choices'] ?? null ) ? ( $result['choices'][0] ?? null ) : null;
+		$choice = is_array( $choice ) ? ( $choice['finish_reason'] ?? null ) : null;
+
+		return match ( $result['finish_reason'] ?? $choice ?? $result['stop_reason'] ?? '' ) {
+			'length', 'max_tokens' => 'length',
+			'content_filter' => 'content_filter',
+			default => '',
+		};
 	}
 
 	/**
@@ -461,12 +728,15 @@ final class WpAiClientProvider extends AbstractProvider implements ContextAwareP
 	/**
 	 * A send the send gate withheld (WITHHELD) passes on as it is: no provider fault, no breaker record.
 	 *
-	 * @param \Throwable $e What the call threw.
+	 * @param \Throwable $e           What the call threw.
+	 * @param string     $breaker_key Breaker key: a probe's lease is given back.
 	 * @return void
 	 * @throws \RuntimeException $e when withheld.
 	 */
-	private static function rethrow_withheld( \Throwable $e ): void {
+	private static function rethrow_withheld( \Throwable $e, string $breaker_key ): void {
 		if ( $e instanceof \RuntimeException && \PerfLocale\MachineTranslation\TranslationService::WITHHELD === $e->getCode() ) {
+			\PerfLocale\Concurrency\Breaker::record_paced( $breaker_key );
+
 			throw $e;
 		}
 	}
@@ -474,19 +744,40 @@ final class WpAiClientProvider extends AbstractProvider implements ContextAwareP
 	/**
 	 * Record a failed call on the breaker and throw the surfaced error.
 	 *
-	 * @param \Throwable $e           What the client threw.
-	 * @param string     $breaker_key Breaker key for this provider.
-	 * @param float      $timeout     The call's timeout in seconds, named when it timed out.
+	 * @param \Throwable           $e           What the client threw.
+	 * @param string               $breaker_key Breaker key for this provider.
+	 * @param float                $timeout     The call's timeout in seconds, named when it timed out.
+	 * @param array<string, mixed> $args        The failed call's client args.
 	 * @return never
 	 *
-	 * @throws \RuntimeException Always; its code is the HTTP status when known (504: timed out, 401: refused key).
+	 * @throws \PerfLocale\Concurrency\BreakerOpenException When the account has no credit (code 402) or no provider is connected (NO_PROVIDER).
+	 * @throws \RuntimeException Otherwise; its code is the HTTP status when known (504: timed out, 401: refused key).
 	 */
-	private function fail( \Throwable $e, string $breaker_key, float $timeout = 0.0 ): never {
-		// Recorded before the throw, so the next caller meets the open breaker; an auth error opens it on the first
-		// hit, as no retry fixes a bad key.
-		$reason             = self::classify_error( $e );
-		$threshold_override = $reason === 'auth' ? 1 : 0;
-		\PerfLocale\Concurrency\Breaker::record_failure( $breaker_key, $reason, $threshold_override );
+	private function fail( \Throwable $e, string $breaker_key, float $timeout = 0.0, array $args = [] ): never {
+		if ( self::$no_credit ) {
+			$this->log_error( 'no credit', 'quota' );
+			\PerfLocale\Concurrency\Breaker::record_failure( $breaker_key, 'quota', 1 );
+
+			throw self::no_credit_error( $breaker_key, self::account_name( $args ) ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Escaped there.
+		}
+
+		// Recorded before the throw, so the next caller meets the open breaker; a refused key opens it on the first hit.
+		// Only the provider's health counts, as in request(): a refused text is that text's own failure.
+		$reason      = '' !== self::$category ? self::$category : self::classify_error( $e );
+		$no_model    = self::is_no_model_error( $e );
+		$unconnected = $no_model && self::unconnected( $args );
+
+		if ( $unconnected ) {
+			// The site's fault, not this text's: no later text can be sent. Stored as not ready too, so an older "ready" does
+			// not lift the pause.
+			\PerfLocale\Concurrency\Breaker::record_failure( $breaker_key, 'no_provider', 1 );
+			self::store_ready( self::connectors_fingerprint( is_string( $args['provider'] ?? null ) ? trim( $args['provider'] ) : '' ), false );
+		} elseif ( $no_model || 'prompt_prevented' === self::$error_code ) {
+			// Also a prompt a filter prevents: one such text is its own failure, a whole site of them pauses.
+			\PerfLocale\Concurrency\Breaker::record_failure( $breaker_key, 'transient' );
+		} elseif ( in_array( $reason, [ 'auth', 'rate_limit', 'transient' ], true ) ) {
+			\PerfLocale\Concurrency\Breaker::record_failure( $breaker_key, $reason, 'auth' === $reason ? 1 : 0 );
+		}
 
 		// An auth failure (a revoked key or approval) makes a cached "ready"
 		// answer wrong: drop it so the next readiness check asks core again.
@@ -494,10 +785,13 @@ final class WpAiClientProvider extends AbstractProvider implements ContextAwareP
 			delete_transient( self::READY_TRANSIENT );
 		}
 
+		// Not recorded above: the text's own failure. A probe's lease is free again; a recorded one has none left.
+		\PerfLocale\Concurrency\Breaker::record_paced( $breaker_key );
+
 		// No model: say what to do. Upstream text goes nowhere (it can echo the prompt or keys): its category, status and a
 		// fixed hint do. classify_error() read the raw text. Own messages only when thrown in this file.
-		if ( self::is_no_model_error( $e ) ) {
-			$safe_message = __( 'No AI provider is connected. Connect one under Settings → Connectors.', 'perflocale' );
+		if ( $no_model ) {
+			$safe_message = self::no_provider_text();
 		} elseif ( self::OWN_MESSAGE === $e->getCode() && __FILE__ === $e->getFile() ) {
 			$safe_message = $e->getMessage();
 		} elseif ( $timeout > 0 && self::timed_out( $e ) ) {
@@ -510,16 +804,21 @@ final class WpAiClientProvider extends AbstractProvider implements ContextAwareP
 		}
 
 		$status = self::status_of( $e, $reason, $timeout );
+		$text   = esc_html(
+			sprintf(
+				/* translators: 1: classified category (auth/rate-limit/transient/invalid_request/unknown), 2: underlying error message */
+				__( 'AI Client translation failed [%1$s]: %2$s', 'perflocale' ),
+				$reason,
+				$safe_message
+			)
+		);
+
+		if ( $unconnected ) {
+			throw new \PerfLocale\Concurrency\BreakerOpenException( $breaker_key, $text, null, self::NO_PROVIDER ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Escaped above; a sanitized slug and an int.
+		}
 
 		throw new \RuntimeException(
-			esc_html(
-				sprintf(
-					/* translators: 1: classified category (auth/rate-limit/transient/invalid_request/unknown), 2: underlying error message */
-					__( 'AI Client translation failed [%1$s]: %2$s', 'perflocale' ),
-					$reason,
-					$safe_message
-				)
-			),
+			$text, // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Escaped above.
 			$status, // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- An int.
 			429 === $status ? self::own_wait( 1, $breaker_key ) : null // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- The previous exception is not output.
 		);
@@ -538,8 +837,8 @@ final class WpAiClientProvider extends AbstractProvider implements ContextAwareP
 
 		return match ( true ) {
 			$timeout > 0 && self::timed_out( $e ) => 504,
+			'auth' === $reason && 403 !== $code => 401,
 			is_int( $code ) && $code >= 400 && $code < 600 && 503 !== $code => $code,
-			'auth' === $reason => 401,
 			is_int( $code ) && 503 === $code => 503,
 			default => 0,
 		};
@@ -564,7 +863,7 @@ final class WpAiClientProvider extends AbstractProvider implements ContextAwareP
 	 * @param array<string, mixed> $args        Client args.
 	 * @param string               $breaker_key Breaker key.
 	 * @param bool                 $fast_fail   No retry.
-	 * @param int                  $chars       Characters each client call sends (text and context).
+	 * @param int                  $chars       Characters each client call sends (sent_chars()).
 	 * @return mixed
 	 * @throws DeadlineReachedException Paced, or when the call does not fit.
 	 * @throws \Throwable What the client threw otherwise.
@@ -619,9 +918,24 @@ final class WpAiClientProvider extends AbstractProvider implements ContextAwareP
 	 * @return mixed
 	 */
 	private function invoke( callable $client, string $prompt, array $args, ?int &$paced, int $chars ): mixed {
+		self::$called = false;
+
 		\PerfLocale\MachineTranslation\SendGate::ask( $this->get_id() );
 
-		return self::call_client( $client, $prompt, $args, $paced, fn() => $this->admit( $chars ) );
+		return self::call_client(
+			$client,
+			$prompt,
+			$args,
+			$paced,
+			function () use ( $prompt, $chars ): void {
+				$credit       = $this->unsent;
+				$this->unsent = [];
+
+				if ( [] === $credit || [ \PerfLocale\MachineTranslation\MtBudget::of( $this->settings, $this->get_id() )->row(), $prompt ] !== $credit ) {
+					$this->admit( $chars );
+				}
+			}
+		);
 	}
 
 	/**
@@ -645,6 +959,52 @@ final class WpAiClientProvider extends AbstractProvider implements ContextAwareP
 	}
 
 	/**
+	 * {@inheritDoc}
+	 */
+	public function account_label(): string {
+		return self::paused_name( self::client_args( false ) );
+	}
+
+	/**
+	 * Name for a no-credit text while sends are paused: the connector the pause belongs to; neutral for the plain key, whose
+	 * connector may have changed since.
+	 *
+	 * @param array<string, mixed> $args The call's client args.
+	 * @return string
+	 */
+	private static function paused_name( array $args ): string {
+		$connector = self::text_provider( $args );
+
+		return '' === $connector ? __( 'AI provider', 'perflocale' ) : self::account_name( [ 'provider' => $connector ] );
+	}
+
+	/**
+	 * Name of the AI provider a call goes to, from core's registry: the call's `provider` arg, else the only one with a
+	 * key, else "AI provider" (never the URL host, which can name an account).
+	 *
+	 * @param array<string, mixed> $args The call's client args.
+	 * @return string
+	 */
+	private static function account_name( array $args ): string {
+		$name = '';
+
+		try {
+			$ids              = is_string( $args['provider'] ?? null ) && '' !== trim( $args['provider'] )
+				? [ trim( $args['provider'] ) ]
+				: array_keys( array_filter( self::connector_keys(), self::has_key( ... ) ) );
+			$registry_factory = [ '\WordPress\AiClient\AiClient', 'defaultRegistry' ];
+			$registry         = 1 === count( $ids ) && is_callable( $registry_factory ) ? $registry_factory() : null;
+			$class            = is_object( $registry ) && is_callable( [ $registry, 'getProviderClassName' ] ) ? $registry->getProviderClassName( \PerfLocale\Util\Scalar::str( $ids[0] ) ) : '';
+			$meta             = is_string( $class ) && is_callable( [ $class, 'metadata' ] ) ? call_user_func( [ $class, 'metadata' ] ) : null;
+			$name             = is_object( $meta ) && is_callable( [ $meta, 'getName' ] ) ? $meta->getName() : '';
+		} catch ( \Throwable $e ) {
+			unset( $e ); // An id the registry does not know.
+		}
+
+		return is_string( $name ) && '' !== $name ? $name : __( 'AI provider', 'perflocale' );
+	}
+
+	/**
 	 * Call the client with its timeout cut to the room ({@see CallDeadline}); a call that failed after using up a short
 	 * window stops the slice, and one cut by an interactive request's clamp hands the post off, instead of counting as a
 	 * provider failure. $paced is set to the usable Retry-After seconds of the last 429 or 503 core received in the call.
@@ -662,8 +1022,12 @@ final class WpAiClientProvider extends AbstractProvider implements ContextAwareP
 		$requested = is_numeric( $args['timeout'] ?? null ) && (float) $args['timeout'] > 0 ? (float) $args['timeout'] : 60.0;
 		$timeout   = CallDeadline::timeout( $requested );
 		$paced     = null;
+		$seen      = [];
 
 		self::$last_timeout = $timeout;
+		self::$no_credit    = false;
+		self::$category     = '';
+		self::$error_code   = '';
 
 		if ( $timeout < $requested ) {
 			$args['timeout'] = $timeout;
@@ -671,9 +1035,18 @@ final class WpAiClientProvider extends AbstractProvider implements ContextAwareP
 
 		$admit();
 
-		// Core's client hides the response headers in its exception: the last 429 or 503 response of this call is read here.
-		$listen = static function ( $response ) use ( &$paced ): void {
-			if ( ! is_array( $response ) || ! in_array( (int) wp_remote_retrieve_response_code( $response ), [ 429, 503 ], true ) ) {
+		// Core's client hides the response in its exception: read here, the wait of the last 429 or 503 and, per status,
+		// whether its last answer said no credit or a bad key (the thrown status picks it: other requests may run in the call).
+		$listen = static function ( $response ) use ( &$paced, &$seen ): void {
+			if ( ! is_array( $response ) ) {
+				return;
+			}
+
+			$code          = (int) wp_remote_retrieve_response_code( $response );
+			$body          = wp_remote_retrieve_body( $response );
+			$seen[ $code ] = self::no_credit( $code, $body ) || ( 400 === $code && str_contains( $body, '"API_KEY_INVALID"' ) );
+
+			if ( ! in_array( $code, [ 429, 503 ], true ) ) {
 				return;
 			}
 
@@ -684,8 +1057,20 @@ final class WpAiClientProvider extends AbstractProvider implements ContextAwareP
 		add_action( 'http_api_debug', $listen, 10, 1 );
 
 		try {
+			self::$called = true;
+
 			return $client( $prompt, $args );
 		} catch ( \Throwable $e ) {
+			$code            = (int) $e->getCode();
+			self::$category  = 400 === $code && ! empty( $seen[400] ) ? 'auth' : self::$category;
+			self::$no_credit = 402 === $code || ( 429 === $code && ! empty( $seen[429] ) );
+
+			// A definite answer that stops every send is never a slice's timeout or a wait: fail() records it.
+			if ( self::$no_credit || 'auth' === self::$category || 401 === $code || 403 === $code ) {
+				$paced = null;
+				throw $e;
+			}
+
 			$left = CallDeadline::left();
 
 			if ( null !== $left && $left < CallDeadline::MIN_CALL_SECONDS && $timeout < CallDeadline::SLOW_CALL_SECONDS ) {
@@ -722,9 +1107,31 @@ final class WpAiClientProvider extends AbstractProvider implements ContextAwareP
 	 * @return bool
 	 */
 	public static function is_temperature_rejection( \Throwable $e ): bool {
+		return self::is_option_rejection( $e, '/temperature/' );
+	}
+
+	/**
+	 * Whether a failed call was the model refusing the answer limit: the parameter, its size, or the room it leaves in the
+	 * context window.
+	 *
+	 * @param \Throwable $e What the client threw.
+	 * @return bool
+	 */
+	private static function is_limit_rejection( \Throwable $e ): bool {
+		return self::is_option_rejection( $e, '/max[a-z_ ]{0,20}tokens|maximum context length/' );
+	}
+
+	/**
+	 * Whether a failed call was refused (as is_temperature_rejection() reads it) with a message that names an option.
+	 *
+	 * @param \Throwable $e     What the client threw.
+	 * @param string     $names Pattern of the option's names, matched on the lowercase message.
+	 * @return bool
+	 */
+	private static function is_option_rejection( \Throwable $e, string $names ): bool {
 		$msg = strtolower( html_entity_decode( $e->getMessage(), ENT_QUOTES | ENT_HTML5, 'UTF-8' ) );
 
-		if ( ! str_contains( $msg, 'temperature' ) ) {
+		if ( 1 !== preg_match( $names, $msg ) ) {
 			return false;
 		}
 
@@ -748,13 +1155,16 @@ final class WpAiClientProvider extends AbstractProvider implements ContextAwareP
 	}
 
 	/**
-	 * Whether core found no model able to answer (none connected, or none supports what the prompt asks for).
+	 * Whether core found no model able to answer (none connected, none supports what the prompt asks for, or the provider the
+	 * call names is not registered): its own message (ModelResolver::resolve(); PromptBuilder before 7.2) with its own code, which other refusals before a request
+	 * share. A text the provider refused has another code, and core's "Bad Request (400) - " before the provider's words.
 	 *
 	 * @param \Throwable $e What the client threw.
 	 * @return bool
 	 */
 	public static function is_no_model_error( \Throwable $e ): bool {
-		return str_contains( strtolower( $e->getMessage() ), 'no models found' );
+		return in_array( self::$error_code, [ '', 'prompt_invalid_argument' ], true ) && in_array( $e->getCode(), [ 0, 400 ], true )
+			&& 1 === preg_match( '/^(?:no models found|provider not registered: )/i', $e->getMessage() );
 	}
 
 	/**
@@ -820,7 +1230,9 @@ final class WpAiClientProvider extends AbstractProvider implements ContextAwareP
 		 * Filter the prompt sent to the WordPress AI Client.
 		 *
 		 * Keep the default rules: placeholder ([[PFL_PH_N]]) and printf tokens, and in html format every HTML comment
-		 * (block and "Do not translate" markers), must come back verbatim, or the answer is not saved.
+		 * (block and "Do not translate" markers), must come back verbatim, or the answer is not saved. The prompt returned,
+		 * plus any system instruction, is what the character limits count.
+		 * $text can be empty (the size check before the first send).
 		 *
 		 * @hook perflocale/mt/wp_ai_client_prompt
 		 *
@@ -862,7 +1274,8 @@ final class WpAiClientProvider extends AbstractProvider implements ContextAwareP
 		 * Filter the argument array passed to the WordPress AI Client call.
 		 *
 		 * Keys `model`, `provider`, `temperature` (0.2; null sends none, which a model without temperature support needs),
-		 * `max_tokens`, `system_instruction`, `timeout`: docs-ai/11-code-rationale.md, "WpAiClientProvider: client args".
+		 * `max_tokens` (an int is sent as it is; without one the limit follows the text's length; an answer that reaches the
+		 * limit is not saved), `system_instruction`, `timeout`: docs-ai/11-code-rationale.md, "WpAiClientProvider: client args".
 		 * It never changes which monthly limit a send counts against.
 		 *
 		 * @hook perflocale/mt/wp_ai_client_args
@@ -1051,7 +1464,8 @@ final class WpAiClientProvider extends AbstractProvider implements ContextAwareP
 		 * Filter the callable that invokes the WordPress AI Client.
 		 *
 		 * Return a callable `(string $prompt, array $args)` that returns the model output (string, array or object),
-		 * for tests or custom routing. It never changes which monthly limit a send counts against.
+		 * for tests or custom routing. It never changes which monthly limit a send counts against. Return the raw response:
+		 * a cut answer is refused by its finish reason, which plain text does not carry.
 		 *
 		 * @hook perflocale/mt/wp_ai_client_resolver
 		 *
@@ -1075,9 +1489,10 @@ final class WpAiClientProvider extends AbstractProvider implements ContextAwareP
 	 * Core's wp_ai_client_prompt() as the client callable, or null without it.
 	 *
 	 * It maps `temperature`, `max_tokens`, `provider`, `system_instruction`, `model` and `timeout` onto the builder's
-	 * using* methods; other keys, `capability` included, are ignored.
+	 * using* methods; other keys, `capability` included, are ignored. It returns the text, or `[ 'finish_reason' => ... ]`
+	 * without it for a cut answer (cut_reason()).
 	 *
-	 * @return null|callable(string, array<string, mixed>): string
+	 * @return null|callable(string, array<string, mixed>): mixed
 	 */
 	private static function core_client(): ?callable {
 		// wp_supports_ai() lets the host disable AI per request: respect it before building a prompt. Called by name
@@ -1089,7 +1504,7 @@ final class WpAiClientProvider extends AbstractProvider implements ContextAwareP
 			function_exists( $prompt_fn )
 			&& ( ! function_exists( $supports_fn ) || $supports_fn() )
 		) {
-			return static function ( string $prompt, array $args ): string {
+			return static function ( string $prompt, array $args ): string|array {
 				$builder = self::new_builder( $prompt );
 
 				// Any non-object is malformed: fail rather than call methods on it.
@@ -1148,19 +1563,39 @@ final class WpAiClientProvider extends AbstractProvider implements ContextAwareP
 				}
 
 				// The snake_case name: core's builder applies wp_supports_ai() and `wp_ai_client_prevent_prompt` only in
-				// __call(), which camelCase generateText() skips. A blocked or provider-less prompt returns a WP_Error or
+				// __call(), which the camelCase method skips. A blocked or provider-less prompt returns a WP_Error or
 				// the builder instead of throwing: turned into a RuntimeException below, so the breaker sees the cause.
-				$result = method_exists( $builder, '__call' )
-					? $builder->generate_text()
-					: $builder->generateText();
+				// The result, not generate_text(): the plain text does not say that the answer was cut.
+				$result = self::ask( $builder, method_exists( $builder, '__call' ) ? 'generate_text_result' : 'generateTextResult' );
 
-				if ( is_string( $result ) ) {
-					return $result;
+				if ( is_object( $result ) && method_exists( $result, 'getCandidates' ) && method_exists( $result, 'toText' ) ) {
+					$answers = $result->getCandidates();
+					$finish  = self::ask( is_array( $answers ) ? ( $answers[0] ?? null ) : null, 'getFinishReason' );
+					$length  = true === self::ask( $finish, 'isLength' );
+
+					// Read first: a cut answer may hold no text at all.
+					if ( $length || true === self::ask( $finish, 'isContentFilter' ) ) {
+						return [ 'finish_reason' => $length ? 'length' : 'content_filter' ];
+					}
+
+					try {
+						return \PerfLocale\Util\Scalar::str( $result->toText() );
+					} catch ( \RuntimeException $e ) {
+						// An answer without text, with the status core's generate_text() gives it.
+						throw new \RuntimeException( esc_html( $e->getMessage() ), 500 );
+					}
 				}
 
-				// The WP_Error's HTTP status (core's exception_to_wp_error()) becomes the code is_temperature_rejection() reads.
+				// The SDK reports a reached limit as this error too (core's throwable_to_wp_error()).
+				if ( $result instanceof \WP_Error && 'prompt_token_limit_reached' === $result->get_error_code() ) {
+					return [ 'finish_reason' => 'length' ];
+				}
+
+				// The WP_Error's status (core maps each exception to one) becomes the code.
 				if ( $result instanceof \WP_Error ) {
-					$data = $result->get_error_data();
+					$data             = $result->get_error_data();
+					self::$error_code = (string) $result->get_error_code();
+					self::$category   = 'prompt_prevented' === self::$error_code ? 'unknown' : '';
 
 					throw new \RuntimeException(
 						esc_html( $result->get_error_message() ?: 'wp_ai_client error' ),
@@ -1179,6 +1614,20 @@ final class WpAiClientProvider extends AbstractProvider implements ContextAwareP
 	}
 
 	/**
+	 * What a method of an AI Client object answers; null without it. is_callable(): core routes some through __call().
+	 *
+	 * @param mixed  $target  Object.
+	 * @param string $method  Method name.
+	 * @param mixed  ...$args Its arguments.
+	 * @return mixed
+	 */
+	private static function ask( mixed $target, string $method, mixed ...$args ): mixed {
+		$call = [ $target, $method ];
+
+		return is_object( $target ) && is_callable( $call ) ? $call( ...$args ) : null;
+	}
+
+	/**
 	 * A new core prompt builder; called by name, as the AI Client exists on WP 7.0+ only and every caller checks first.
 	 *
 	 * @param string $prompt Prompt text.
@@ -1193,13 +1642,26 @@ final class WpAiClientProvider extends AbstractProvider implements ContextAwareP
 	/**
 	 * Classify an AI-client error for the job log and Site Health (auth also covers a connector not approved for use).
 	 *
-	 * A message heuristic: ambiguous text stays 'unknown' rather than being misclassified.
+	 * Core gives every failure an HTTP status, which decides: the text can quote the prompt. Only a custom resolver's error
+	 * without one is read by its message; ambiguous text stays 'unknown'.
 	 *
 	 * @param \Throwable $e Original exception from the AI client.
 	 * @return string Category tag (one of: auth, rate_limit, transient, invalid_request, unknown).
 	 */
 	public static function classify_error( \Throwable $e ): string {
-		$msg = strtolower( $e->getMessage() );
+		$msg  = strtolower( $e->getMessage() );
+		$code = (int) $e->getCode();
+
+		if ( $code >= 400 && $code < 600 ) {
+			return match ( true ) {
+				401 === $code || 403 === $code => 'auth',
+				429 === $code => 'rate_limit',
+				// Core's network error: the request never left when the connector is not approved for this plugin.
+				503 === $code && str_contains( $msg, 'not been approved' ) => 'auth',
+				408 === $code || $code >= 500 => 'transient',
+				default => 'invalid_request',
+			};
+		}
 
 		// Auth failures - checked first because some providers return 401 with
 		// a "rate limit"-shaped message; the auth case is more urgent.

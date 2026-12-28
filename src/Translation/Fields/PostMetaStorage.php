@@ -209,7 +209,7 @@ final class PostMetaStorage implements FieldStorage {
 	 * @return string
 	 */
 	private function add( int $post_id, string $key, mixed $value ): string {
-		$meta_id = add_post_meta( $post_id, $key, Helper::deep_slash( $value ), true );
+		$meta_id = \PerfLocale\Database\MetaRows::add( $post_id, $key, Helper::deep_slash( $value ) );
 
 		if ( false === $meta_id ) {
 			return $this->after_miss( $post_id, $key, $value );
@@ -294,7 +294,7 @@ final class PostMetaStorage implements FieldStorage {
 		$wpdb = self::db();
 
 		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- The compare-and-set reads the table, never a cache.
-		$found = $wpdb->get_results( $wpdb->prepare( "SELECT meta_id, meta_value, MD5(COALESCE(meta_value, '')) AS digest FROM %i WHERE post_id = %d AND meta_key = %s ORDER BY meta_id", $wpdb->postmeta, $post_id, $key ), ARRAY_A );
+		$found = $wpdb->get_results( $wpdb->prepare( "SELECT meta_id, meta_key, meta_value, MD5(COALESCE(meta_value, '')) AS digest FROM %i WHERE post_id = %d AND meta_key = %s ORDER BY meta_id", $wpdb->postmeta, $post_id, $key ), ARRAY_A );
 
 		if ( ! is_array( $found ) || '' !== $wpdb->last_error ) {
 			return null;
@@ -302,7 +302,7 @@ final class PostMetaStorage implements FieldStorage {
 
 		$out = [];
 
-		foreach ( $found as $row ) {
+		foreach ( \PerfLocale\Database\MetaRows::only( $found, $key ) as $row ) {
 			$out[] = [
 				'id'     => Scalar::int( $row['meta_id'] ?? 0 ),
 				'value'  => isset( $row['meta_value'] ) ? Scalar::str( $row['meta_value'] ) : null,

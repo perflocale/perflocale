@@ -73,11 +73,12 @@ final class CopyFailureWatch {
 		foreach ( is_array( $errors ) ? $errors : [] as $err ) {
 			$step  = is_array( $err ) && is_string( $err['step'] ?? null ) ? $err['step'] : '';
 			$keys  = is_array( $err ) && 'post_meta' === $step && is_array( $err['rows'] ?? null ) ? array_keys( $err['rows'] ) : [];
-			$named = is_array( $err ) && is_array( $err['keys'] ?? null ) ? implode( ', ', array_filter( $err['keys'], 'is_string' ) ) : '';
+			$list  = is_array( $err ) && is_array( $err['keys'] ?? null ) ? array_values( array_filter( $err['keys'], 'is_string' ) ) : [];
+			$named = implode( ', ', $list );
 
 			$labels[ $step ] = match ( $step ) {
 				/* translators: %s: comma-separated meta keys. */
-				'post_meta'         => [] !== $keys ? sprintf( __( 'custom fields (%s)', 'perflocale' ), implode( ', ', $keys ) ) : __( 'post meta + custom fields', 'perflocale' ),
+				'post_meta', 'unchecked_keys' => [] !== $keys || '' !== $named ? sprintf( __( 'custom fields (%s)', 'perflocale' ), [] !== $keys ? implode( ', ', $keys ) : $named ) : __( 'post meta + custom fields', 'perflocale' ),
 				'featured_image'    => __( 'featured image', 'perflocale' ),
 				'taxonomy_terms'    => __( 'categories and tags', 'perflocale' ),
 				'unresolved_fields' => __( 'custom fields whose definition was not loaded', 'perflocale' ),
@@ -91,6 +92,10 @@ final class CopyFailureWatch {
 				'unreadable_rows'   => sprintf( __( 'custom fields that hold data of a plugin that is not active (%s)', 'perflocale' ), $named ),
 				/* translators: %s: comma-separated meta keys. */
 				'switched'          => sprintf( __( 'custom fields that are not copied from another site of the network (%s)', 'perflocale' ), $named ),
+				/* translators: %s: list of field names. */
+				'limited_relations' => sprintf( __( 'two-way Pods relationships whose items can belong to a limited number of posts (%s)', 'perflocale' ), wp_sprintf( '%l', $list ) ),
+				/* translators: %s: list of field names. */
+				'unread_relations'  => sprintf( __( 'Pods relationships that could not be copied (%s)', 'perflocale' ), wp_sprintf( '%l', $list ) ),
 				default             => $step,
 			};
 		}
@@ -114,6 +119,16 @@ final class CopyFailureWatch {
 		];
 
 		return implode( ', ', array_intersect_key( $names, array_flip( array_filter( (array) $keys, 'is_string' ) ) ) );
+	}
+
+	/**
+	 * Whether the entries name Pods relationships that would leave the original when chosen here.
+	 *
+	 * @param mixed $errors `_perflocale_meta_copy_errors` entries.
+	 * @return bool
+	 */
+	public static function moves_items( mixed $errors ): bool {
+		return in_array( 'limited_relations', array_column( is_array( $errors ) ? array_filter( $errors, 'is_array' ) : [], 'step' ), true );
 	}
 
 	/**

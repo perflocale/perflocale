@@ -258,6 +258,27 @@ final class Lock {
 	}
 
 	/**
+	 * acquire(), tried again every 0.1 s until $left seconds are used up.
+	 *
+	 * @phpstan-impure
+	 * @param float $left Seconds the caller may still wait; reduced by the time this took.
+	 */
+	public static function acquire_within( string $name, int $ttl, float &$left ): bool {
+		while ( $left > 0 ) {
+			$from = hrtime( true );
+			usleep( 100000 );
+			$held  = self::acquire( $name, $ttl );
+			$left -= ( hrtime( true ) - $from ) / 1e9;
+
+			if ( $held ) {
+				return true;
+			}
+		}
+
+		return false;
+	}
+
+	/**
 	 * Release a lock this request acquired; a no-op for any other lock.
 	 *
 	 * @phpstan-impure

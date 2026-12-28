@@ -27,13 +27,6 @@
 	margin-top: 4px;
 }
 
-.perflocale-jobs-progress > span {
-	display: block;
-	height: 100%;
-	background: #2271b1;
-	transition: width 0.2s ease;
-}
-
 /* The running stage under the bar, e.g. "Posts: 120 of 500". */
 .perflocale-jobs-stage {
 	margin-top: 4px;
@@ -70,25 +63,10 @@
 	overflow-wrap: anywhere;
 }
 
-/* Expandable detail row (lazily fetched via /jobs/{id}). */
-.perflocale-jobs-detail-row > td {
-	background: #f6f7f7;
-	padding: 14px 18px;
-	border-top: 1px dashed #c3c4c7;
-	font-size: 13px;
-	line-height: 1.5;
-}
-
-.perflocale-jobs-detail-loading,
+/* Details of a job (lazily fetched via /jobs/{id}). */
 .perflocale-jobs-detail-error {
 	margin: 0;
-	color: #50575e;
-	font-style: italic;
-}
-
-.perflocale-jobs-detail-error {
 	color: #8a1f1f;
-	font-style: normal;
 }
 
 dl.perflocale-jobs-detail {
@@ -122,6 +100,12 @@ dl.perflocale-jobs-detail pre {
 	font-family: Menlo, Consolas, monospace;
 	font-size: 12px;
 	line-height: 1.45;
+}
+
+/* Arguments and results are code: left to right on a right-to-left screen too. */
+dl.perflocale-jobs-detail pre.is-code {
+	direction: ltr;
+	text-align: left;
 }
 
 ul.perflocale-jobs-log {

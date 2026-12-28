@@ -12,6 +12,7 @@ namespace PerfLocale\Resync;
 use PerfLocale\Admin\ResyncEntry;
 use PerfLocale\Admin\ResyncLinks;
 use PerfLocale\Background\Dispatcher;
+use PerfLocale\Background\JobState;
 use PerfLocale\Background\Jobs\ContentResyncJob;
 use PerfLocale\Util\ResyncSwitch;
 use PerfLocale\Util\Scalar;
@@ -26,7 +27,9 @@ if ( ! defined( 'ABSPATH' ) ) {
  *
  * A request is per post: `post_id` (any post of the group) and `language` (`all` or a slug); or as the Update
  * translations screen: `post_types`, `languages` (slugs), `outdated`, `missing`, `record_in_sync` and `fill`
- * (`machine`, `empty` or ''). Optional `max_chars`: refuse an estimate that is not complete or sends more characters.
+ * (`machine`, `empty` or ''). Optional `max_chars`: the most characters the run may send; an estimate that is larger,
+ * approximate, or stopped by a limit or an error is refused. An "at least" one, also one whose time ran out, starts:
+ * the run ends at `max_chars`, maybe part-done.
  *
  * @api  Stable addon-facing API surface - semver-bound; safe for 3rd-party addons to depend on.
  * @since 1.0.8.1
@@ -64,7 +67,8 @@ final class Runs {
 	 * @api
 	 * @since 1.0.8.1
 	 * @param array<string, mixed> $request The request (see the class).
-	 * @return string|\WP_Error The job id; an identical run already queued for the user is joined and its id returned.
+	 * @return string|\WP_Error The job id; an identical run already queued for the user is joined and its id returned, with
+	 *                          `max_chars` only one held to that many characters or fewer.
 	 */
 	public static function start( array $request ): string|\WP_Error {
 		$prepared = self::prepare( $request );
@@ -82,7 +86,7 @@ final class Runs {
 
 		$args              = $prepared['args'];
 		$args['dry_run']   = false;
-		$args['mt_budget'] = isset( $request['max_chars'] ) ? max( 0, Scalar::int( $request['max_chars'] ) ) : null;
+		$args['mt_budget'] = isset( $request['max_chars'] ) ? max( 0, Scalar::int( $request['max_chars'] ) ) : Estimator::ceiling( $prepared['estimate'] );
 		$args              = ContentResyncJob::normalize_args( $args );
 		$job               = new ContentResyncJob();
 
@@ -93,7 +97,28 @@ final class Runs {
 			return new \WP_Error( 'perflocale_resync_not_started', is_string( $proceed ) && '' !== $proceed ? $proceed : __( 'Job dispatch vetoed by filter.', 'perflocale' ) );
 		}
 
-		return self::job_id( Dispatcher::enqueue( $job, $args ) );
+		$queued = Dispatcher::enqueue( $job, $args );
+
+		// A joined run keeps its own ceiling: one that may send more is not named as this request's.
+		if ( isset( $request['max_chars'] ) && ! empty( $queued['duplicate'] ) && ! self::held_to( $queued['job_id'], (int) $args['mt_budget'] ) ) {
+			unset( $queued['job_id'] );
+		}
+
+		return self::job_id( $queued );
+	}
+
+	/**
+	 * Whether a queued run may send at most $max characters; false when its row cannot be read.
+	 *
+	 * @param string $job_id Job id.
+	 * @param int    $max    Characters.
+	 * @return bool
+	 */
+	private static function held_to( string $job_id, int $max ): bool {
+		$state = JobState::read( $job_id );
+		$args  = is_array( $state ) && is_array( $state['args'] ?? null ) ? $state['args'] : [];
+
+		return isset( $args['mt_budget'] ) && Scalar::int( $args['mt_budget'] ) <= $max;
 	}
 
 	/**
@@ -192,14 +217,17 @@ final class Runs {
 	}
 
 	/**
-	 * Why an estimate does not fit `max_chars`: not complete, stopped early, or more characters; '' when it fits.
+	 * Why an estimate does not fit `max_chars`: approximate, stopped by a limit or an error, or more characters; '' when it fits.
 	 *
 	 * @param array<string, mixed> $e   The estimate.
 	 * @param int                  $max The most characters allowed.
 	 * @return string
 	 */
 	private static function budget_refusal( array $e, int $max ): string {
-		if ( true !== ( $e['complete'] ?? false ) || '' !== Scalar::str( $e['stopped'] ?? '' ) || Scalar::int( $e['chars'] ?? 0 ) > $max ) {
+		// An "at least" size will do: the run is held to $max itself.
+		$known = true === ( $e['complete'] ?? false ) || Estimator::BOUND_AT_LEAST === ( $e['bound'] ?? '' );
+
+		if ( ! $known || '' !== Scalar::str( $e['stopped'] ?? '' ) || Scalar::int( $e['chars'] ?? 0 ) > $max ) {
 			return sprintf(
 				/* translators: 1: estimated characters, 2: the most characters the caller allows. */
 				__( 'This run needs about %1$s characters, more than the %2$s allowed, or its estimate is not complete.', 'perflocale' ),

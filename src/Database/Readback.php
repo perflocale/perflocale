@@ -141,7 +141,7 @@ final class Readback {
 	 * @return Proof
 	 */
 	public static function written( \wpdb $db, ?string $sql, int|bool|null $rows, int $expires ): array {
-		$ran = null !== $sql && '' !== $sql && 1 === $rows && '' === $db->last_error && self::ran( $db, $sql, $db->last_query );
+		$ran = self::wrote( $db, $sql, $rows );
 		$now = time();
 
 		if ( ! $ran ) {
@@ -149,6 +149,18 @@ final class Readback {
 		}
 
 		return $expires > $now ? self::proof( true, 'held', null, $now ) : self::proof( false, 'expired', null, $now );
+	}
+
+	/**
+	 * Whether this very write changed one row: one row, no error, and wpdb ran exactly $sql (a filter's rewrite fails).
+	 *
+	 * @param \wpdb         $db   Database.
+	 * @param string|null   $sql  The write as prepared.
+	 * @param int|bool|null $rows What wpdb::query() returned.
+	 * @return bool
+	 */
+	public static function wrote( \wpdb $db, ?string $sql, int|bool|null $rows ): bool {
+		return null !== $sql && '' !== $sql && 1 === $rows && '' === $db->last_error && self::ran( $db, $sql, $db->last_query );
 	}
 
 	/**

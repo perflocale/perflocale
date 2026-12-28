@@ -88,7 +88,7 @@ final class LeftoverPluginCheck {
 	}
 
 	/**
-	 * Core's deactivate link for WooCommerce Multilingual, or '' when not allowed here.
+	 * The Plugins screen showing WooCommerce Multilingual, to deactivate it there, or '' when not allowed here.
 	 *
 	 * No link for a network-wide activation: only the network admin can deactivate it.
 	 *
@@ -105,15 +105,13 @@ final class LeftoverPluginCheck {
 			return '';
 		}
 
-		return wp_nonce_url(
-			add_query_arg(
-				[
-					'action' => 'deactivate',
-					'plugin' => rawurlencode( $file ),
-				],
-				admin_url( 'plugins.php' )
-			),
-			'deactivate-plugin_' . $file
+		// The Plugins screen filtered to it, not core's acting link: deactivating stays a press on that screen.
+		return add_query_arg(
+			[
+				'plugin_status' => 'active',
+				's'             => rawurlencode( $name ),
+			],
+			admin_url( 'plugins.php' )
 		);
 	}
 }

@@ -6,8 +6,9 @@
  *      'queued' or 'running' state (include[]) and updates them in place.
  *      Stops as soon as no row is in-flight; pauses in a hidden tab.
  *
- *   2. Wires per-row [data-perflocale-jobs-action] buttons (cancel /
- *      retry / delete) to the REST API. One delegated click handler at
+ *   2. Wires per-row [data-perflocale-jobs-action] buttons (details,
+ *      cancel) to the REST API; Retry and Delete are links to their
+ *      confirm page. One delegated click handler at
  *      document level, so newly-rendered rows pick up the same wiring
  *      without re-binding.
  *
@@ -118,10 +119,27 @@
 		return Math.floor(s / 3600) + 'h ' + ago;
 	};
 
+	// Reload for jobs the page lists and the server no longer has, once per job in this tab: no storage, no reload.
+	var reloadForGone = function (ids) {
+		var key = 'perflocale-jobs-gone';
+		try {
+			var known = (window.sessionStorage.getItem(key) || '').split(',');
+			var fresh = ids.filter(function (id) { return known.indexOf(id) === -1; });
+			if (!fresh.length) {
+				return false;
+			}
+			window.sessionStorage.setItem(key, known.concat(fresh).join(','));
+		} catch (e) {
+			return false;
+		}
+		location.reload();
+		return true;
+	};
+
 	// 1. Auto-refresh poller - only fires when at least one row is in-flight.
 	// Updates the status / progress / updated cells in place rather than
 	// replacing the entire tbody. That keeps the per-row action buttons,
-	// detail-toggle state, and the expanded detail row (a sibling <tr>)
+	// detail-toggle state, and the expanded detail row (a <tr> below it)
 	// from being wiped on each poll tick.
 	//
 	// When a row transitions to a terminal state we do one full reload so
@@ -135,8 +153,9 @@
 			return;
 		}
 
-		var tbody = document.querySelector('.perflocale-jobs-table tbody');
-		if (!tbody) {
+		// Each job is a <tbody> of its own.
+		var table = document.querySelector('.perflocale-jobs-table');
+		if (!table) {
 			return;
 		}
 
@@ -144,14 +163,21 @@
 		var paused = false;
 
 		// The in-flight rows on the page: the server reads and checks only these.
-		var pollTarget = function () {
+		var polledIds = function () {
 			var ids = [];
-			tbody.querySelectorAll('[data-perflocale-job-row]').forEach(function (row) {
+			table.querySelectorAll('[data-perflocale-job-row]').forEach(function (row) {
 				if (row.querySelector('.perflocale-jobs-status.running, .perflocale-jobs-status.queued')) {
-					ids.push('include[]=' + encodeURIComponent(row.getAttribute('data-perflocale-job-row')));
+					ids.push(row.getAttribute('data-perflocale-job-row'));
 				}
 			});
-			return pollUrl + (pollUrl.indexOf('?') === -1 ? '?' : '&') + ids.join('&');
+			return ids;
+		};
+
+		// `_locale=user` with the Accept header: core answers in the user's language, as wp-admin does; `locale` is this page's.
+		var pollTarget = function (ids) {
+			return pollUrl + (pollUrl.indexOf('?') === -1 ? '?' : '&') + '_locale=user&locale=' + encodeURIComponent(perflocaleJobs.locale || '') + ids.map(function (id) {
+				return '&include[]=' + encodeURIComponent(id);
+			}).join('');
 		};
 
 		// As core's Heartbeat: no request while the tab is hidden, one at once when it is shown again.
@@ -173,7 +199,8 @@
 		});
 
 		var poll = function () {
-			fetch(pollTarget(), { headers: { 'X-WP-Nonce': nonce } })
+			var ids = polledIds();
+			fetch(pollTarget(ids), { headers: { 'X-WP-Nonce': nonce, Accept: 'application/json' } })
 				.then(function (r) {
 					// A non-2xx (expired REST nonce 403, transient 502/503
 					// exactly while jobs hammer the server) must take the
@@ -187,6 +214,12 @@
 					if (!data || !Array.isArray(data.jobs)) {
 						throw new Error('poll malformed payload');
 					}
+					var gone = ids.filter(function (id) {
+						return !data.jobs.some(function (j) { return String(j.id) === id; });
+					});
+					if (gone.length && reloadForGone(gone)) {
+						return;
+					}
 					var stillRunning = false;
 					var anyTerminalNow = false;
 
@@ -195,7 +228,7 @@
 						if (status === 'queued' || status === 'running') {
 							stillRunning = true;
 						}
-						var row = tbody.querySelector(
+						var row = table.querySelector(
 							'[data-perflocale-job-row="' + String(j.id || '').replace(/"/g, '') + '"]'
 						);
 						if (!row) {
@@ -248,21 +281,25 @@
 							}
 						}
 
-						// Progress cell - replace just the "%" text node + bar width.
+						// Progress cell - replace just the "%" text node + bar value.
 						var progressCell = row.querySelector('[data-perflocale-cell="progress"]');
 						if (progressCell) {
+							progressCell.hidden = status !== 'running';
 							var pct = Math.min(100, Math.max(0, j.progress | 0));
 							progressCell.firstChild.nodeValue = '\n\t\t\t\t\t' + pct + '%\n\t\t\t\t\t';
 							var track = progressCell.querySelector('.perflocale-jobs-progress');
 							if (track) {
-								// Keep the progressbar's accessible value in
-								// sync with the visual width - screen readers
-								// announce aria-valuenow, not CSS.
-								track.setAttribute('aria-valuenow', String(pct));
+								track.value = pct;
 							}
-							var bar = progressCell.querySelector('.perflocale-jobs-progress span');
-							if (bar) {
-								bar.style.width = pct + '%';
+
+							var itemsCell = row.querySelector('[data-perflocale-cell="items"]');
+							var counted = (parseInt(j.total, 10) || 0) > 1;
+							if (itemsCell) {
+								// A stage line counts the same items; a job of one item has none worth showing.
+								itemsCell.hidden = !counted || !!j.stage;
+							}
+							if (itemsCell && counted) {
+								itemsCell.textContent = format(t('items', '%1$s of %2$s items'), [formatNumber(parseInt(j.processed, 10) || 0), formatNumber(parseInt(j.total, 10))]);
 							}
 
 							// The stage line, when the poll reports one: its
@@ -285,6 +322,24 @@
 						var updatedCell = row.querySelector('[data-perflocale-cell="updated"]');
 						if (updatedCell) {
 							updatedCell.textContent = humanDelta(j.updated_at);
+							// The server's full-date title is for the time it rendered; a newer time drops it.
+							if (String(parseInt(j.updated_at, 10) || 0) !== updatedCell.getAttribute('data-perflocale-updated-at')) {
+								updatedCell.removeAttribute('title');
+							}
+						}
+
+						var runtimeCell = row.querySelector('[data-perflocale-cell="runtime"]');
+						if (runtimeCell && j.run_time) {
+							runtimeCell.textContent = j.run_time;
+						}
+
+						// A job that started, or went back to the queue, while the page was open.
+						var startedCell = row.querySelector('[data-perflocale-cell="started"]');
+						if (startedCell && status === 'queued') {
+							startedCell.textContent = t('notStarted', 'Not started yet');
+							startedCell.removeAttribute('title');
+						} else if (startedCell && j.started) {
+							startedCell.textContent = j.started;
 						}
 					});
 
@@ -309,8 +364,7 @@
 					}
 					// Budget exhausted: say so instead of leaving stale
 					// "running" badges that silently stopped updating.
-					var table = document.querySelector('.perflocale-jobs-table');
-					if (table && !document.querySelector('.perflocale-jobs-poll-notice')) {
+					if (!document.querySelector('.perflocale-jobs-poll-notice')) {
 						var notice = document.createElement('div');
 						notice.className = 'notice notice-warning perflocale-jobs-poll-notice';
 						notice.setAttribute('role', 'status');
@@ -338,7 +392,7 @@
 				return;
 			}
 			var inner = asPre
-				? '<pre>' + escapeHtml(value) + '</pre>'
+				? '<pre' + (asPre === 'code' ? ' class="is-code"' : '') + '>' + escapeHtml(value) + '</pre>'
 				: '<span>' + escapeHtml(value) + '</span>';
 			rows.push(
 				'<dt>' + escapeHtml(label) + '</dt>' +
@@ -364,12 +418,21 @@
 		}
 
 		dt(t('attempts', 'Attempts'), data.attempts || 0);
+		var total = parseInt(data.total, 10) || 0;
+		var progress = [];
+		if (data.progress > 0) {
+			progress.push(Math.min(100, data.progress | 0) + '%');
+		}
+		if (total > 1) {
+			progress.push(format(t('items', '%1$s of %2$s items'), [formatNumber(data.processed), formatNumber(total)]));
+		}
+		dt(t('progress', 'Job progress'), progress.join(' · '));
 		if (data.error) {
 			dt(t('error', 'Error'), data.error, true);
 		}
 		if (data.args && typeof data.args === 'object') {
 			try {
-				dt(t('args', 'Args'), JSON.stringify(data.args, null, 2), true);
+				dt(t('args', 'Args'), JSON.stringify(data.args, null, 2), 'code');
 			} catch (e) {
 				dt(t('args', 'Args'), '(unserializable)');
 			}
@@ -378,7 +441,7 @@
 		}
 		if (data.result && typeof data.result === 'object' && Object.keys(data.result).length) {
 			try {
-				dt(t('result', 'Result'), JSON.stringify(data.result, null, 2), true);
+				dt(t('result', 'Result'), JSON.stringify(data.result, null, 2), 'code');
 			} catch (e) { /* no-op */ }
 		}
 		if (Array.isArray(data.log) && data.log.length) {
@@ -408,7 +471,7 @@
 			}, function () { return status; });
 	};
 
-	// 2. Delegated click handler for cancel / retry / delete / details buttons.
+	// 2. Delegated click handler for the cancel and details buttons.
 	var wireButtons = function () {
 		document.addEventListener('click', function (e) {
 			if (!e.target.closest) {
@@ -466,13 +529,13 @@
 				return;
 			}
 
-			var path = action === 'cancel'
-				? '/cancel'
-				: (action === 'retry' ? '/retry' : '');
-			var method = action === 'delete' ? 'DELETE' : 'POST';
+			// Retry and Delete are links to their confirm page; only Cancel posts from here.
+			if (action !== 'cancel') {
+				return;
+			}
 
 			btn.disabled = true;
-			fetch(base + path, { method: method, headers: { 'X-WP-Nonce': rowNonce } })
+			fetch(base + '/cancel', { method: 'POST', headers: { 'X-WP-Nonce': rowNonce, 'X-PerfLocale-Intent': btn.dataset.intent || '' } })
 				.then(function (r) {
 					if (r.ok) {
 						location.reload();

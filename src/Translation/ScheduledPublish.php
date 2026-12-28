@@ -87,7 +87,7 @@ final class ScheduledPublish {
 		$mac = null === $user ? null : self::mac( (int) $post->ID, $user, $hash );
 
 		if ( null !== $mac ) {
-			update_post_meta( (int) $post->ID, self::META, $user . ':' . $mac );
+			\PerfLocale\Database\MetaRows::put( (int) $post->ID, self::META, $user . ':' . $mac );
 		}
 	}
 
@@ -103,23 +103,23 @@ final class ScheduledPublish {
 	}
 
 	/**
-	 * The post's one record, null for none, false when unreadable or when the rows differ.
+	 * The post's one record, null for none, false when unreadable, when the rows differ, or when none is of exactly this key.
 	 *
 	 * @param int $post_id Post.
 	 * @return string|false|null
 	 */
 	public static function row( int $post_id ): string|false|null {
-		$wpdb = \PerfLocale\Admin\Typed::wpdb();
 		// This statement's own rows: a failed or cancelled read is unreadable, never "no record".
-		$read = \PerfLocale\Database\Readback::select( $wpdb, $wpdb->prepare( 'SELECT meta_value FROM %i WHERE post_id = %d AND meta_key = %s', $wpdb->postmeta, $post_id, self::META ) );
+		$read = \PerfLocale\Database\MetaRows::read( $post_id, self::META );
 
 		if ( null === $read ) {
 			return false;
 		}
 
-		$rows = array_values( array_unique( array_map( static fn( array $r ): string => is_string( $r['meta_value'] ?? null ) ? $r['meta_value'] : '', $read ) ) );
+		$rows = array_values( array_unique( array_column( $read['rows'], 'value' ) ) );
 
-		return [] === $rows ? null : ( 1 === count( $rows ) && '' !== $rows[0] ? $rows[0] : false );
+		// Rows, but none of exactly this key: unreadable, not "scheduled before 1.0.8.1".
+		return [] === $rows ? ( $read['other'] ? false : null ) : ( 1 === count( $rows ) && '' !== $rows[0] ? $rows[0] : false );
 	}
 
 	/**
@@ -212,7 +212,8 @@ final class ScheduledPublish {
 
 		if ( has_action( 'perflocale/sync/scheduled_publish_refused' ) ) {
 			/**
-			 * Fires when the Sync Fields of a scheduled post WordPress publishes without a person are not synced.
+			 * Fires when Sync Fields meta written while WordPress publishes a scheduled post without a person is not synced.
+			 * A publish during which nothing is written copies nothing and does not fire it (since 1.0.8.3).
 			 *
 			 * The siblings a sync would change are marked stale, as for a save that may not write them.
 			 *

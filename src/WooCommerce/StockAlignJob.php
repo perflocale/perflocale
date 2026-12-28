@@ -30,7 +30,7 @@ final class StockAlignJob extends AbstractJob {
 	public const TYPE = 'wc_stock_align';
 
 	/**
-	 * Most members `expected` may name.
+	 * Most members `expected` may name; StockCheckJob lists no more.
 	 */
 	public const MAX_EXPECTED_MEMBERS = 1000;
 

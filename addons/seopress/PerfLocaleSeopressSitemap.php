@@ -17,18 +17,46 @@ if ( ! defined( 'ABSPATH' ) ) {
 final class PerfLocaleSeopressSitemap {
 
 	/**
+	 * Sitemap URL -> object type and ID, filled by capture_sitemap_entry(), read by add_sitemap_alternates().
+	 *
+	 * @var array<string, array{type: \PerfLocale\Enum\ObjectType, id: int}>
+	 */
+	private array $sitemap_object_map = [];
+
+	/**
+	 * SEOPress's term query arguments for the sitemap page: 6.0 lists empty terms, later versions do not.
+	 *
+	 * @var array<string, mixed>
+	 */
+	private array $term_args = [];
+
+	/**
+	 * SEOPress's term or post query of the page, until its first entry.
+	 *
+	 * @var \WP_Term_Query|\WP_Query|null
+	 */
+	private \WP_Term_Query|\WP_Query|null $page_query = null;
+
+	/**
+	 * Taxonomies or post types, number and offset of that query.
+	 *
+	 * @var array<int, mixed>
+	 */
+	private array $page_args = [];
+
+	/**
+	 * The page's terms, loaded in groups.
+	 *
+	 * @var \PerfLocale\Seo\SitemapPage|null
+	 */
+	private ?\PerfLocale\Seo\SitemapPage $page = null;
+
+	/**
 	 * Translation group repository, resolved on first use.
 	 *
 	 * @var \PerfLocale\Database\Repository\TranslationGroupRepository|null
 	 */
 	private ?\PerfLocale\Database\Repository\TranslationGroupRepository $repo = null;
-
-	/**
-	 * Language repository, resolved on first use.
-	 *
-	 * @var \PerfLocale\Database\Repository\LanguageRepository|null
-	 */
-	private ?\PerfLocale\Database\Repository\LanguageRepository $lang_repo = null;
 
 	/**
 	 * PerfLocale's hreflang service, read through the add-on.
@@ -56,6 +84,162 @@ final class PerfLocaleSeopressSitemap {
 	}
 
 	/**
+	 * Mark a post query to leave out posts of an inactive language; the rule is a posts_where callback, which SEOPress's
+	 * get_posts() skips unless filters are on. Without a rule the query stays as it is.
+	 *
+	 * @param array<string, mixed> $args Post query arguments.
+	 * @return array<string, mixed>
+	 */
+	public function exclude_inactive_language_posts( array $args ): array {
+		global $wpdb;
+
+		if ( ! $wpdb instanceof \wpdb ) {
+			return $args;
+		}
+
+		$request = new \PerfLocale\Seo\SitemapRequest( \PerfLocale\Plugin::get_instance()->settings() );
+
+		if ( '' === $request->listing_condition( \PerfLocale\Enum\ObjectType::Post, [ $wpdb->posts, 'ID' ], [ $wpdb->posts, 'post_type' ], $args['post_type'] ?? '' ) ) {
+			return $args;
+		}
+
+		// The shared service: another instance would add the callback, and the condition, once more.
+		$sitemap = \PerfLocale\Plugin::get_instance()->get( 'seo_sitemap' );
+
+		return $sitemap instanceof \PerfLocale\Seo\SitemapIntegration ? array_merge( $sitemap->include_all_languages( $args ), [ 'suppress_filters' => false ] ) : $args;
+	}
+
+	/**
+	 * Keep the arguments SEOPress lists the page's terms with: the same rule goes for the alternates.
+	 *
+	 * @param array<string, mixed> $args Term query arguments.
+	 * @return void
+	 */
+	public function note_term_query( array $args ): void {
+		$taxonomy        = $args['taxonomy'] ?? '';
+		$this->term_args = \PerfLocale\Seo\IndexableSibling::term_args( $args, \PerfLocale\Util\Scalar::str( is_array( $taxonomy ) ? reset( $taxonomy ) : $taxonomy ) );
+
+		// SEOPress runs the page's query next, and has no hook with its terms.
+		$this->page?->release();
+		$this->page       = null;
+		$this->page_query = null;
+		$this->page_args  = [ (array) $taxonomy, \PerfLocale\Util\Scalar::int( $args['number'] ?? 0 ), \PerfLocale\Util\Scalar::int( $args['offset'] ?? 0 ) ];
+		add_action( 'pre_get_terms', [ $this, 'note_page_query' ] );
+	}
+
+	/**
+	 * Keep the page's term query: the first one with the arguments note_term_query() saw.
+	 *
+	 * @param mixed $query The term query.
+	 * @return void
+	 */
+	public function note_page_query( mixed $query ): void {
+		$args = $query instanceof \WP_Term_Query ? $query->query_vars : [];
+
+		if ( [ (array) ( $args['taxonomy'] ?? [] ), \PerfLocale\Util\Scalar::int( $args['number'] ?? 0 ), \PerfLocale\Util\Scalar::int( $args['offset'] ?? 0 ) ] === $this->page_args && $query instanceof \WP_Term_Query ) {
+			remove_action( 'pre_get_terms', [ $this, 'note_page_query' ] );
+			$this->page_query = $query;
+		}
+	}
+
+	/**
+	 * Wait for the page's post query, which SEOPress runs next: it has no hook with its IDs.
+	 *
+	 * @param array<string, mixed> $args Post query arguments.
+	 * @return void
+	 */
+	public function expect_page_posts( array $args ): void {
+		$this->page?->release();
+		$this->page       = null;
+		$this->page_query = null;
+		$this->page_args  = [ (array) ( $args['post_type'] ?? [] ), \PerfLocale\Util\Scalar::int( $args['posts_per_page'] ?? 0 ), \PerfLocale\Util\Scalar::int( $args['offset'] ?? 0 ) ];
+		add_action( 'pre_get_posts', [ $this, 'note_page_posts' ] );
+	}
+
+	/**
+	 * Keep the page's post query: the first one with the arguments expect_page_posts() saw.
+	 *
+	 * @param mixed $query The post query.
+	 * @return void
+	 */
+	public function note_page_posts( mixed $query ): void {
+		$args = $query instanceof \WP_Query ? $query->query_vars : [];
+
+		if ( [ (array) ( $args['post_type'] ?? [] ), \PerfLocale\Util\Scalar::int( $args['posts_per_page'] ?? 0 ), \PerfLocale\Util\Scalar::int( $args['offset'] ?? 0 ) ] === $this->page_args && $query instanceof \WP_Query ) {
+			remove_action( 'pre_get_posts', [ $this, 'note_page_posts' ] );
+			$this->page_query = $query;
+		}
+	}
+
+	/**
+	 * Start the page with its query's result, at its first entry.
+	 *
+	 * @param \WP_Term_Query|\WP_Query $query The query, run.
+	 * @return \PerfLocale\Seo\SitemapPage
+	 */
+	private function page_of( \WP_Term_Query|\WP_Query $query ): \PerfLocale\Seo\SitemapPage {
+		$languages = \PerfLocale\Seo\SitemapPage::languages();
+
+		if ( $query instanceof \WP_Term_Query ) {
+			return new \PerfLocale\Seo\SitemapPage( $this->repo(), \PerfLocale\Enum\ObjectType::Term, \PerfLocale\Seo\SitemapPage::term_ids( \PerfLocale\Util\Scalar::prop( $query, 'terms' ) ), $languages );
+		}
+
+		$ids = \PerfLocale\Util\Scalar::prop( $query, 'posts' );
+
+		return new \PerfLocale\Seo\SitemapPage( $this->repo(), \PerfLocale\Enum\ObjectType::Post, array_filter( is_array( $ids ) ? $ids : [], 'is_int' ), $languages, '_seopress_robots_index' );
+	}
+
+	/**
+	 * Whether SEOPress's taxonomy sitemap leaves a term out: its term query, then its entry filter (noindex, another
+	 * canonical, a site's own rule), which gives an entry without an address.
+	 *
+	 * @param \WP_Term $term Term.
+	 * @return bool
+	 */
+	private function leaves_out_term( \WP_Term $term ): bool {
+		if ( \PerfLocale\Seo\IndexableSibling::left_out_by_id( $term, $this->term_args ) || \PerfLocale\Seo\IndexableSibling::hidden_as_empty( $term, $this->term_args ) ) {
+			return true;
+		}
+
+		$link  = get_term_link( $term );
+		$entry = [
+			'loc'    => is_wp_error( $link ) ? '' : esc_url( $link ),
+			'mod'    => '',
+			'images' => [],
+		];
+		$entry = apply_filters( 'seopress_sitemaps_term_single_url', $entry, $term ); // phpcs:ignore WordPress.NamingConventions.PrefixAllGlobals.NonPrefixedHooknameFound -- SEOPress's own filter.
+
+		return ! is_array( $entry ) || empty( $entry['loc'] );
+	}
+
+	/**
+	 * Map an entry's loc to the post or term behind it.
+	 *
+	 * @param mixed $url    Sitemap entry data; null or false for an entry another callback dropped.
+	 * @param mixed $object The post or term.
+	 * @return mixed Entry data, unchanged.
+	 */
+	public function capture_sitemap_entry( mixed $url, mixed $object ): mixed {
+		if ( ! is_array( $url ) || ! isset( $url['loc'] ) || ! is_string( $url['loc'] ) ) {
+			return $url;
+		}
+
+		if ( $object instanceof \WP_Term ) {
+			$this->sitemap_object_map[ $url['loc'] ] = [
+				'type' => \PerfLocale\Enum\ObjectType::Term,
+				'id'   => (int) $object->term_id,
+			];
+		} elseif ( $object instanceof \WP_Post ) {
+			$this->sitemap_object_map[ $url['loc'] ] = [
+				'type' => \PerfLocale\Enum\ObjectType::Post,
+				'id'   => (int) $object->ID,
+			];
+		}
+
+		return $url;
+	}
+
+	/**
 	 * Add xhtml:link alternates to a SEOPress sitemap entry's rendered XML.
 	 *
 	 * @param string              $output Sitemap URL entry XML.
@@ -67,33 +251,56 @@ final class PerfLocaleSeopressSitemap {
 			return $output;
 		}
 
-		// Fast path: try to resolve the URL as a post permalink.
-		$post_id = url_to_postid( $url['loc'] );
+		$info = $this->sitemap_object_map[ \PerfLocale\Util\Scalar::str( $url['loc'] ) ] ?? null;
 
-		if ( $post_id > 0 ) {
-			$alternates = $this->get_alternates_xml( $post_id, \PerfLocale\Enum\ObjectType::Post );
+		if ( null === $info ) {
+			$page_id = $this->page_behind( (string) $url['loc'] );
 
-			if ( $alternates !== '' ) {
-				return str_replace( '</url>', $alternates . '</url>', $output );
+			// None for another archive link or an author.
+			if ( $page_id <= 0 ) {
+				return $output;
 			}
 
-			return $this->pin_untranslated_loc( $output, $url, $post_id, \PerfLocale\Enum\ObjectType::Post );
+			$info = [
+				'type' => \PerfLocale\Enum\ObjectType::Post,
+				'id'   => $page_id,
+			];
 		}
 
-		// Then a term URL: the filter does not say whether an entry is a post or a term.
-		$term_id = $this->resolve_term_from_url( (string) $url['loc'] );
+		$alternates = $this->get_alternates_xml( $info['id'], $info['type'] );
 
-		if ( $term_id > 0 ) {
-			$alternates = $this->get_alternates_xml( $term_id, \PerfLocale\Enum\ObjectType::Term );
-
-			if ( $alternates !== '' ) {
-				return str_replace( '</url>', $alternates . '</url>', $output );
-			}
-
-			return $this->pin_untranslated_loc( $output, $url, $term_id, \PerfLocale\Enum\ObjectType::Term );
+		if ( $alternates !== '' ) {
+			return str_replace( '</url>', $alternates . '</url>', $output );
 		}
 
-		return $output;
+		return $this->pin_untranslated_loc( $output, $url, $info['id'], $info['type'] );
+	}
+
+	/**
+	 * The static front page behind the home URL, or the Posts page behind its ?page_id= URL: SEOPress lists them in the
+	 * post sitemap as archive links, without the page.
+	 *
+	 * @param string $loc Entry loc, HTML-encoded.
+	 * @return int Page ID, 0 for any other loc.
+	 */
+	private function page_behind( string $loc ): int {
+		if ( 'page' !== get_option( 'show_on_front' ) ) {
+			return 0;
+		}
+
+		$url = wp_specialchars_decode( $loc, ENT_QUOTES );
+
+		if ( untrailingslashit( $url ) === untrailingslashit( home_url() ) ) {
+			return (int) get_option( 'page_on_front' );
+		}
+
+		if ( 1 !== preg_match( '/[?&]page_id=(\d+)/', $url, $match ) ) {
+			return 0;
+		}
+
+		$posts_page = (int) get_option( 'page_for_posts' );
+
+		return (int) $match[1] === $posts_page ? $posts_page : 0;
 	}
 
 	/**
@@ -133,92 +340,6 @@ final class PerfLocaleSeopressSitemap {
 	}
 
 	/**
-	 * Resolve a URL to a term ID by walking active translatable taxonomies.
-	 *
-	 * @param string $url Full URL from the sitemap entry.
-	 * @return int Term ID or 0 when no match.
-	 */
-	private function resolve_term_from_url( string $url ): int {
-		static $cache = [];
-
-		if ( isset( $cache[ $url ] ) ) {
-			return $cache[ $url ];
-		}
-
-		$plugin = \PerfLocale\Plugin::get_instance();
-
-		if ( ! $plugin->has( 'settings' ) ) {
-			$cache[ $url ] = 0;
-			return 0;
-		}
-
-		$taxonomies = $plugin->get( 'settings' )->get_translatable_taxonomies();
-
-		if ( empty( $taxonomies ) ) {
-			$cache[ $url ] = 0;
-			return 0;
-		}
-
-		// Take the last non-empty path segment as the slug candidate.
-		$path = wp_parse_url( $url, PHP_URL_PATH ) ?: '';
-		$path = trim( $path, '/' );
-
-		if ( $path === '' ) {
-			$cache[ $url ] = 0;
-			return 0;
-		}
-
-		$segments = explode( '/', $path );
-		$slug     = sanitize_title( (string) end( $segments ) );
-
-		if ( $slug === '' ) {
-			$cache[ $url ] = 0;
-			return 0;
-		}
-
-		foreach ( $taxonomies as $taxonomy ) {
-			$term = get_term_by( 'slug', $slug, (string) $taxonomy );
-
-			if ( ! $term instanceof \WP_Term ) {
-				continue;
-			}
-
-			// The term's own link path must equal the entry path: archive entries share this
-			// filter, and their last segment can match a term slug.
-			$term_link = get_term_link( $term );
-			$term_path = is_string( $term_link )
-				? trim( (string) wp_parse_url( $term_link, PHP_URL_PATH ), '/' )
-				: '';
-
-			if ( $term_path !== '' && $term_path === $path ) {
-				$cache[ $url ] = (int) $term->term_id;
-				return (int) $term->term_id;
-			}
-		}
-
-		// A translated term's entry carries its display slug: one query for every taxonomy and language, then the
-		// same link check (a display slug can repeat across languages).
-		global $wpdb;
-
-		$taxonomies = array_values( array_map( 'strval', $taxonomies ) );
-
-		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.InterpolatedNotPrepared, WordPress.DB.PreparedSQLPlaceholders.UnfinishedPrepare -- Placeholders built from the list.
-		$ids = $wpdb->get_col( $wpdb->prepare( "SELECT object_id FROM %i WHERE object_type = 'term' AND slug = %s AND object_subtype IN (" . implode( ',', array_fill( 0, count( $taxonomies ), '%s' ) ) . ')', array_merge( [ \PerfLocale\Database\Schema::table( 'slug_translations' ), $slug ], $taxonomies ) ) );
-
-		foreach ( is_array( $ids ) ? $ids : [] as $id ) {
-			$term_link = get_term_link( (int) $id );
-
-			if ( is_string( $term_link ) && trim( (string) wp_parse_url( $term_link, PHP_URL_PATH ), '/' ) === $path ) {
-				$cache[ $url ] = (int) $id;
-				return (int) $id;
-			}
-		}
-
-		$cache[ $url ] = 0;
-		return 0;
-	}
-
-	/**
 	 * Build xhtml:link alternate XML for a post or term.
 	 *
 	 * @param int                         $object_id Post or term ID.
@@ -227,7 +348,18 @@ final class PerfLocaleSeopressSitemap {
 	 */
 	private function get_alternates_xml( int $object_id, \PerfLocale\Enum\ObjectType $object_type = \PerfLocale\Enum\ObjectType::Post ): string {
 		$plugin = \PerfLocale\Plugin::get_instance();
-		$links  = $this->repo()->get_translations( $object_id, $object_type );
+
+		// The page's query has run, whether it was seen or not.
+		remove_action( 'pre_get_terms', [ $this, 'note_page_query' ] );
+		remove_action( 'pre_get_posts', [ $this, 'note_page_posts' ] );
+
+		if ( null !== $this->page_query ) {
+			$this->page       = $this->page_of( $this->page_query );
+			$this->page_query = null;
+		}
+
+		$this->page?->reach( $object_type, $object_id );
+		$links = $this->repo()->get_translations( $object_id, $object_type );
 
 		if ( count( $links ) < 2 ) {
 			return '';
@@ -259,13 +391,13 @@ final class PerfLocaleSeopressSitemap {
 				: null;
 		}
 
-		// Active languages only: find_by_slug() also resolves deactivated languages.
-		$slug_map = $this->lang_repo()->get_slug_map();
+		$slug_map = ( new \PerfLocale\Seo\SitemapRequest( $plugin->settings() ) )->served_languages();
 
 		// Protected and noindex siblings stay out, as in SEOPress's own sitemap.
+		$rule = static fn( int $id ): bool => 'yes' === get_post_meta( $id, '_seopress_robots_index', true );
 		$skip = $object_type === \PerfLocale\Enum\ObjectType::Post
-			? \PerfLocale\Seo\IndexableSibling::sitemap_skips( $links, static fn( int $id ): bool => 'yes' === get_post_meta( $id, '_seopress_robots_index', true ) )
-			: [];
+			? ( $this->page ?? new \PerfLocale\Seo\SitemapPage( $this->repo(), \PerfLocale\Enum\ObjectType::Post, [], 1, '_seopress_robots_index' ) )->skips( $links, $rule )
+			: \PerfLocale\Seo\IndexableSibling::term_skips( $links, $this->leaves_out_term( ... ), true );
 
 		$xml   = '';
 		$count = 0;
@@ -331,17 +463,5 @@ final class PerfLocaleSeopressSitemap {
 		}
 
 		return $this->repo;
-	}
-
-	/**
-	 * Lazily resolve the language repository.
-	 */
-	private function lang_repo(): \PerfLocale\Database\Repository\LanguageRepository {
-		if ( $this->lang_repo === null ) {
-			$cache           = \PerfLocale\Plugin::get_instance()->get( 'cache' );
-			$this->lang_repo = new \PerfLocale\Database\Repository\LanguageRepository( $cache );
-		}
-
-		return $this->lang_repo;
 	}
 }

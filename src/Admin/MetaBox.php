@@ -29,6 +29,16 @@ final class MetaBox {
 	public const SYNC_SKIPPED_ARG = 'perflocale_sync_skipped';
 
 	/**
+	 * Redirect query argument: the Sync Fields a save kept on its post alone, comma-separated under the reason.
+	 */
+	public const SYNC_KEPT_ARG = 'perflocale_sync_kept';
+
+	/**
+	 * Redirect query argument: what a product save did not copy (InventoryFieldSync::save_notices()).
+	 */
+	public const WC_NOTICE_ARG = 'perflocale_wc_notice';
+
+	/**
 	 * The admin-post.php action (and nonce prefix) that drops a translation's copy warning.
 	 */
 	public const DISMISS_COPY_ERRORS = 'perflocale_dismiss_copy_errors';
@@ -68,6 +78,7 @@ final class MetaBox {
 		add_action( 'admin_notices', [ $this, 'maybe_show_meta_copy_errors' ] );
 		add_action( 'admin_notices', [ $this, 'maybe_show_language_save_error' ] );
 		add_action( 'admin_notices', [ $this, 'maybe_show_sync_skipped' ] );
+		add_action( 'admin_notices', [ $this, 'maybe_show_sync_kept' ] );
 		add_filter( 'redirect_post_location', [ $this, 'add_sync_skipped_arg' ], 10, 2 );
 		add_filter( 'wp_redirect', [ $this, 'add_bulk_sync_skipped_arg' ], 10, 1 );
 		add_filter( 'removable_query_args', [ $this, 'remove_sync_skipped_arg' ] );
@@ -300,7 +311,11 @@ final class MetaBox {
 			return;
 		}
 
-		if ( ! current_user_can( 'edit_post', $post_id ) ) {
+		if ( ! \PerfLocale\Util\ObjectPermission::edit_narrowed( $post_id ) ) {
+			// The slug may have been decided for the form's language while the save was still allowed.
+			require_once __DIR__ . '/../Translation/PostSlugCheck.php';
+			PostSlugCheck::recheck( $post_id, null );
+
 			return;
 		}
 
@@ -463,7 +478,39 @@ final class MetaBox {
 
 		$count = \PerfLocale\Translation\ContentSync::skipped_siblings( (int) $post_id );
 
-		return $count > 0 ? add_query_arg( self::SYNC_SKIPPED_ARG, $count, $location ) : $location;
+		$location = $count > 0 ? add_query_arg( self::SYNC_SKIPPED_ARG, $count, $location ) : $location;
+		$kept     = self::kept_arg( \PerfLocale\Translation\ContentSync::kept_fields( (int) $post_id ) );
+
+		return self::add_wc_notice_arg( [] === $kept ? $location : add_query_arg( self::SYNC_KEPT_ARG, $kept, $location ), (int) $post_id );
+	}
+
+	/**
+	 * Add what the WooCommerce field sync did not copy, when it ran in this request.
+	 *
+	 * @param string $location Redirect URL.
+	 * @param int    $post_id  Saved product, or 0 for any (Bulk Edit).
+	 * @return string
+	 */
+	private static function add_wc_notice_arg( string $location, int $post_id ): string {
+		$bits = class_exists( \PerfLocale\WooCommerce\InventoryFieldSync::class, false ) ? \PerfLocale\WooCommerce\InventoryFieldSync::save_notices( $post_id ) : 0;
+
+		return $bits > 0 ? add_query_arg( self::WC_NOTICE_ARG, $bits, $location ) : $location;
+	}
+
+	/**
+	 * The save notice's argument: reason => encoded names. One more than the notice shows (kept_sentences()), as an address has a limit.
+	 *
+	 * @param array<string, string> $kept ContentSync::kept_fields().
+	 * @return array<string, string>
+	 */
+	private static function kept_arg( array $kept ): array {
+		$out = [];
+
+		foreach ( array_unique( $kept ) as $why ) {
+			$out[ $why ] = implode( ',', array_map( static fn( int|string $field ): string => rawurlencode( (string) $field ), array_slice( array_keys( $kept, $why, true ), 0, 6 ) ) );
+		}
+
+		return $out;
 	}
 
 	/**
@@ -481,9 +528,13 @@ final class MetaBox {
 			return $location;
 		}
 
-		$location = remove_query_arg( self::SYNC_SKIPPED_ARG, $location );
+		$location = remove_query_arg( [ self::SYNC_SKIPPED_ARG, self::WC_NOTICE_ARG ], $location );
 
-		return $count > 0 && did_action( 'bulk_edit_posts' ) > 0 ? add_query_arg( self::SYNC_SKIPPED_ARG, $count, $location ) : $location;
+		if ( did_action( 'bulk_edit_posts' ) <= 0 ) {
+			return $location;
+		}
+
+		return self::add_wc_notice_arg( $count > 0 ? add_query_arg( self::SYNC_SKIPPED_ARG, $count, $location ) : $location, 0 );
 	}
 
 	/**
@@ -495,21 +546,39 @@ final class MetaBox {
 	public function remove_sync_skipped_arg( mixed $args = [] ): mixed {
 		if ( is_array( $args ) ) {
 			$args[] = self::SYNC_SKIPPED_ARG;
+			$args[] = self::WC_NOTICE_ARG;
+			$args[] = self::SYNC_KEPT_ARG;
 		}
 
 		return $args;
 	}
 
 	/**
-	 * Warning that a save or Bulk Edit did not copy Sync Fields to translations the user may not edit.
+	 * Warnings that a save or Bulk Edit did not copy Sync Fields to translations the user may not edit, or prices.
 	 *
-	 * Display only: the count comes from that save's redirect.
+	 * Display only: both come from that save's redirect.
 	 *
 	 * @return void
 	 */
 	public function maybe_show_sync_skipped(): void {
 		if ( ! in_array( $GLOBALS['pagenow'] ?? '', [ 'post.php', 'edit.php' ], true ) ) {
 			return;
+		}
+
+		$bits = isset( $_GET[ self::WC_NOTICE_ARG ] ) && is_string( $_GET[ self::WC_NOTICE_ARG ] ) ? absint( wp_unslash( $_GET[ self::WC_NOTICE_ARG ] ) ) : 0; // phpcs:ignore WordPress.Security.NonceVerification.Recommended -- Display only: picks a fixed text.
+
+		if ( 0 !== ( $bits & 1 ) ) {
+			printf(
+				'<div class="notice notice-warning is-dismissible"><p>%s</p></div>',
+				esc_html__( 'Some prices were not copied, because this product already has a different price in another language. Change the regular price too if every language should have the same price.', 'perflocale' )
+			);
+		}
+
+		if ( 0 !== ( $bits & 2 ) ) {
+			printf(
+				'<div class="notice notice-warning is-dismissible"><p>%s</p></div>',
+				esc_html__( 'A change in this language was not copied to another language. Compare the languages and save the change again.', 'perflocale' )
+			);
 		}
 
 		$count = isset( $_GET[ self::SYNC_SKIPPED_ARG ] ) && is_string( $_GET[ self::SYNC_SKIPPED_ARG ] ) ? absint( wp_unslash( $_GET[ self::SYNC_SKIPPED_ARG ] ) ) : 0; // phpcs:ignore WordPress.Security.NonceVerification.Recommended -- Display only: a number shown back to the user who saved.
@@ -531,6 +600,95 @@ final class MetaBox {
 	}
 
 	/**
+	 * Warning that a save did not copy Sync Fields (ContentSync::kept_fields()). The address only picks among the fields the
+	 * post's own mark names now, a marked post's Sync Fields, and the site's languages.
+	 */
+	public function maybe_show_sync_kept(): void {
+		// phpcs:disable WordPress.Security.NonceVerification.Recommended, WordPress.Security.ValidatedSanitizedInput.InputNotSanitized -- Display only, compared with the post's own mark.
+		$post_id = isset( $_GET['post'] ) && is_string( $_GET['post'] ) ? absint( $_GET['post'] ) : 0;
+		$args    = isset( $_GET[ self::SYNC_KEPT_ARG ] ) && is_array( $_GET[ self::SYNC_KEPT_ARG ] ) ? wp_unslash( $_GET[ self::SYNC_KEPT_ARG ] ) : [];
+		// phpcs:enable
+
+		if ( 'post.php' !== ( $GLOBALS['pagenow'] ?? '' ) || $post_id <= 0 || [] === $args ) {
+			return;
+		}
+
+		$mark  = get_post_meta( $post_id, \PerfLocale\Translation\SyncMeta::SYNC_STALE_META, true );
+		$noted = is_array( $mark ) && is_array( $mark['pending'] ?? null ) ? array_filter( $mark['pending'], 'is_string' ) : [];
+		$kept  = [];
+
+		/** @var object{slug: string, name: string} $language */
+		foreach ( \PerfLocale\Plugin::get_instance()->lang_repo()->get_active() as $language ) {
+			$noted[] = 'lang:' . $language->slug;
+		}
+
+		// These reasons leave no note in the mark: any Sync Field counts, one a site's own filter adds too.
+		$synced = is_array( $mark ) ? (array) \PerfLocale\Plugin::get_instance()->settings()->get( 'sync_fields', [] ) : [];
+
+		if ( [] !== $synced ) {
+			/** This filter is documented in src/Translation/ContentSync.php */
+			$synced = array_filter( (array) apply_filters( 'perflocale/sync_fields', $synced, (string) get_post_type( $post_id ) ), 'is_string' );
+		}
+
+		foreach ( $args as $why => $fields ) {
+			$names = in_array( $why, [ 'held', 'lack' ], true ) ? array_merge( $noted, $synced ) : $noted;
+			$kept += array_fill_keys( array_intersect( is_string( $fields ) ? explode( ',', $fields ) : [], $names ), (string) $why );
+		}
+
+		foreach ( self::kept_sentences( $kept ) as $sentence ) {
+			printf( '<div class="notice notice-warning is-dismissible"><p>%s</p></div>', esc_html( $sentence ) );
+		}
+	}
+
+	/**
+	 * One sentence per reason for what a save did not copy; the edit screen and the block editor show them.
+	 *
+	 * @param array<string, string> $kept ContentSync::kept_fields().
+	 * @return list<string>
+	 */
+	public static function kept_sentences( array $kept ): array {
+		$labels = [
+			'featured_image' => __( 'Featured Image', 'perflocale' ),
+			'menu_order'     => __( 'Menu Order', 'perflocale' ),
+			'post_author'    => __( 'Author', 'perflocale' ),
+			'comment_status' => __( 'Comment Status', 'perflocale' ),
+			'ping_status'    => __( 'Ping Status', 'perflocale' ),
+		];
+		$texts  = [
+			/* translators: %s: field names, comma-separated. */
+			'busy'    => __( '%s was not copied to the original, because the original was being saved. Change it on the original.', 'perflocale' ),
+			/* translators: %s: field names, comma-separated. */
+			'cut'     => __( '%s: WordPress removed code that your account may not save, so the other languages keep their own text.', 'perflocale' ),
+			/* translators: %s: field names, comma-separated. */
+			'other'   => __( '%s was kept on this translation only, because the original has another value. Change it on the original.', 'perflocale' ),
+			/* translators: %s: field names, comma-separated. */
+			'held'    => __( '%s was removed here only. The other languages hold a different value and keep it. To remove it everywhere, remove it on the original.', 'perflocale' ), // OWNER-STRING.
+			/* translators: %s: field names, comma-separated. */
+			'lack'    => __( '%s: the original has no value to give, so this translation keeps its own. Remove it here if it should go.', 'perflocale' ), // OWNER-STRING.
+			/* translators: %s: language names, comma-separated. */
+			'differs' => __( '%s kept its own value of a field you changed or removed here, because it differs. Change it there if it should go.', 'perflocale' ), // OWNER-STRING.
+			/* translators: %s: language names, comma-separated. */
+			'locked'  => __( '%s did not get your changes, because another save was running. Save this post again.', 'perflocale' ),
+		];
+		$out    = [];
+
+		/** @var object{slug: string} $language */
+		foreach ( [] !== array_intersect( [ 'locked', 'differs' ], $kept ) ? \PerfLocale\Plugin::get_instance()->lang_repo()->get_active() : [] as $language ) {
+			$labels[ 'lang:' . $language->slug ] = LanguageLabel::get( $language );
+		}
+
+		foreach ( $texts as $why => $text ) {
+			$names = array_map( static fn( $field ): string => $labels[ $field ] ?? (string) $field, array_keys( $kept, $why, true ) );
+
+			if ( [] !== $names ) {
+				$out[] = sprintf( $text, implode( ', ', array_slice( $names, 0, 5 ) ) . ( count( $names ) > 5 ? ', …' : '' ) );
+			}
+		}
+
+		return $out;
+	}
+
+	/**
 	 * Warn which steps of create_translation() failed to copy (`_perflocale_meta_copy_errors`).
 	 *
 	 * Read-only: a save that fills the items in (Bootstrap's save_post hook) or the Dismiss button clears it.
@@ -549,17 +707,17 @@ final class MetaBox {
 		}
 
 		// Defence in depth: post.php already refused a user who may not edit this post.
-		if ( ! current_user_can( 'edit_post', $post_id ) ) {
+		if ( ! \PerfLocale\Util\ObjectPermission::edit_narrowed( $post_id ) ) {
 			return;
 		}
 
-		$errors = get_post_meta( $post_id, '_perflocale_meta_copy_errors', true );
-		if ( ! is_array( $errors ) || empty( $errors ) ) {
+		$errors = self::shown_copy_errors( $post_id );
+		if ( [] === $errors ) {
 			return;
 		}
 
 		// No state change on this GET: the notice stays until a save fills the items in, or its Dismiss button.
-		$text = self::copy_errors_text( $errors );
+		$text = self::copy_errors_text( $errors, $post_id );
 
 		// Escaped late. The button posts its hidden form through form="", so the form stays out of the paragraph.
 		$form_id = 'perflocale-dismiss-copy-errors-' . $post_id;
@@ -584,18 +742,18 @@ final class MetaBox {
 	 * @return array{text: string, label: string, url: string, action: string, post: int, nonce: string}|null
 	 */
 	public static function copy_errors_editor( int $post_id ): ?array {
-		if ( $post_id <= 0 || ! current_user_can( 'edit_post', $post_id ) ) {
+		if ( $post_id <= 0 || ! \PerfLocale\Util\ObjectPermission::edit_narrowed( $post_id ) ) {
 			return null;
 		}
 
-		$errors = get_post_meta( $post_id, '_perflocale_meta_copy_errors', true );
-		if ( ! is_array( $errors ) || empty( $errors ) ) {
+		$errors = self::shown_copy_errors( $post_id );
+		if ( [] === $errors ) {
 			return null;
 		}
 
 		// The classic button's fields: its Dismiss posts to the same handler.
 		return [
-			'text'   => self::copy_errors_text( $errors ),
+			'text'   => self::copy_errors_text( $errors, $post_id ),
 			'label'  => __( 'Dismiss this warning', 'perflocale' ),
 			'url'    => admin_url( 'admin-post.php' ),
 			'action' => self::DISMISS_COPY_ERRORS,
@@ -605,13 +763,54 @@ final class MetaBox {
 	}
 
 	/**
+	 * The copy warning's entries to show. A rewrite made of a post copies that post's entries with its meta: while it holds
+	 * Duplicate Post's mark, "the mark was taken off" is not true of it.
+	 *
+	 * @param int $post_id The post.
+	 * @return array<mixed>
+	 */
+	private static function shown_copy_errors( int $post_id ): array {
+		$errors = get_post_meta( $post_id, '_perflocale_meta_copy_errors', true );
+		$errors = is_array( $errors ) ? $errors : [];
+
+		return '1' === get_post_meta( $post_id, '_dp_is_rewrite_republish_copy', true ) ? array_filter( $errors, static fn( mixed $err ): bool => ! self::is_rewrite_note( $err ) ) : $errors;
+	}
+
+	/**
+	 * Whether an entry says that ForeignStateKeys::settle_rewrite() took a rewrite mark off; it is no failed copy.
+	 *
+	 * @param mixed $err One `_perflocale_meta_copy_errors` entry.
+	 * @return bool
+	 */
+	private static function is_rewrite_note( mixed $err ): bool {
+		return is_array( $err ) && 'rewrite_mark' === ( $err['step'] ?? '' );
+	}
+
+	/**
 	 * The copy warning's text: the items that did not copy, and what to change for a refused value.
 	 *
-	 * @param array<mixed> $errors The `_perflocale_meta_copy_errors` entries.
+	 * @param array<mixed> $errors  The `_perflocale_meta_copy_errors` entries.
+	 * @param int          $post_id The post.
 	 * @return string Plain text.
 	 */
-	private static function copy_errors_text( array $errors ): string {
-		$text = sprintf(
+	private static function copy_errors_text( array $errors, int $post_id ): string {
+		$copy   = array_filter( $errors, static fn( mixed $err ): bool => ! self::is_rewrite_note( $err ) );
+		$before = '';
+
+		if ( count( $copy ) < count( $errors ) ) {
+			$before = 'draft' === get_post_status( $post_id )
+				? __( 'This post was marked as a Duplicate Post rewrite, but its original does not list it or no longer exists. It is now a normal draft.', 'perflocale' )
+				: __( 'This post was marked as a Duplicate Post rewrite, but its original does not list it or no longer exists. It is now a normal post.', 'perflocale' );
+
+			if ( [] === $copy ) {
+				return $before;
+			}
+
+			$before .= ' ';
+		}
+
+		$errors = $copy;
+		$text   = $before . sprintf(
 			/* translators: %s is a comma-separated list of items (e.g. "custom fields (_price, gallery), featured image"). */
 			__( 'PerfLocale created this translation, but the following items did not copy from the source post: %s. Please fill them in manually.', 'perflocale' ),
 			\PerfLocale\Translation\CopyFailureWatch::items( $errors )
@@ -620,6 +819,10 @@ final class MetaBox {
 		// A refused value fails the same way on every copy, and a hidden key cannot be filled in here: the button is the way out.
 		if ( \PerfLocale\Translation\CopyFailureWatch::refused( $errors ) ) {
 			$text .= ' ' . __( 'The database refused those custom fields (a value too large, or characters it cannot store). Fill them in with values it accepts, or dismiss this warning if this translation does not need them.', 'perflocale' );
+		}
+
+		if ( \PerfLocale\Translation\CopyFailureWatch::moves_items( $errors ) ) {
+			$text .= ' ' . __( 'Exception: do not choose the original\'s items in the two-way Pods relationships. Pods would remove them from the original.', 'perflocale' );
 		}
 
 		return $text;
@@ -631,27 +834,24 @@ final class MetaBox {
 	 * @return void
 	 */
 	public static function dismiss_copy_errors(): void {
-		// POST only, nonce from the body only: a nonce in an address must never act.
-		$method = isset( $_SERVER['REQUEST_METHOD'] ) && is_string( $_SERVER['REQUEST_METHOD'] ) ? strtoupper( sanitize_text_field( wp_unslash( $_SERVER['REQUEST_METHOD'] ) ) ) : '';
-		if ( 'POST' !== $method ) {
-			if ( ! headers_sent() ) {
-				header( 'Allow: POST' );
-			}
-			wp_die( esc_html__( 'This runs only when you press the button.', 'perflocale' ), '', [ 'response' => 405 ] );
-		}
+		// The target first (it names the nonce action), then the capability, then POST only with the body nonce.
+		// phpcs:disable WordPress.Security.NonceVerification.Missing, WordPress.Security.NonceVerification.Recommended -- Verified below, per post.
+		$post_id = isset( $_REQUEST['post'] ) && is_scalar( $_REQUEST['post'] ) ? absint( wp_unslash( $_REQUEST['post'] ) ) : 0;
+		$nonce   = isset( $_POST['_wpnonce'] ) && is_string( $_POST['_wpnonce'] ) && ! isset( $_GET['_wpnonce'] ) ? sanitize_text_field( wp_unslash( $_POST['_wpnonce'] ) ) : '';
+		// phpcs:enable WordPress.Security.NonceVerification.Missing, WordPress.Security.NonceVerification.Recommended
 
-		// The id names the nonce action, so it is read before the check.
-		// phpcs:disable WordPress.Security.NonceVerification.Missing -- Verified below, per post.
-		$post_id = isset( $_POST['post'] ) && is_scalar( $_POST['post'] ) ? absint( wp_unslash( $_POST['post'] ) ) : 0;
-		$nonce   = isset( $_POST['_wpnonce'] ) && is_string( $_POST['_wpnonce'] ) ? sanitize_text_field( wp_unslash( $_POST['_wpnonce'] ) ) : '';
-		// phpcs:enable WordPress.Security.NonceVerification.Missing
-
-		if ( $post_id <= 0 || ! wp_verify_nonce( $nonce, self::DISMISS_COPY_ERRORS . '_' . $post_id ) ) {
-			wp_nonce_ays( self::DISMISS_COPY_ERRORS );
-		}
-
-		if ( ! current_user_can( 'edit_post', $post_id ) ) {
+		if ( $post_id <= 0 || ! \PerfLocale\Util\ObjectPermission::edit_narrowed( $post_id ) ) {
 			wp_die( esc_html__( 'You do not have permission to do this.', 'perflocale' ), '', [ 'response' => 403 ] );
+		}
+
+		// Nothing acts on a GET: back to the editor, which shows the warning and its button.
+		if ( ! PostGate::is_post() ) {
+			wp_safe_redirect( get_edit_post_link( $post_id, 'raw' ) ?? admin_url( 'edit.php' ), 303 );
+			exit;
+		}
+
+		if ( ! wp_verify_nonce( $nonce, self::DISMISS_COPY_ERRORS . '_' . $post_id ) ) {
+			wp_die( esc_html__( 'Security check failed.', 'perflocale' ), '', [ 'response' => 403, 'back_link' => true ] );
 		}
 
 		delete_post_meta( $post_id, '_perflocale_meta_copy_errors' );

@@ -32,8 +32,8 @@ if ( ! defined( 'ABSPATH' ) ) {
  *
  * @phpstan-type Request array{index: int|string, text: string, format: string, context?: string}
  * @phpstan-type StoredEntry array{h: string, o: string|null}
- * @phpstan-type Kept array{key: string, chunks: int}
- * @phpstan-type Reuse array{texts: array<int|string, string>, rejected: list<int|string>, pending: list<Request>, kept: Kept, next: int, expires: int}
+ * @phpstan-type Kept array{key: string, chunks: int, hold?: bool}
+ * @phpstan-type Reuse array{texts: array<int|string, string>, rejected: list<int|string>, pending: list<Request>, kept: Kept, next: int, expires: int, unread: bool, version?: string}
  */
 final class UnitTranslator {
 
@@ -74,14 +74,23 @@ final class UnitTranslator {
 		'requests' => 0,
 	];
 
+	/** Whether translate() threw with paid answers its checkpoint could not keep ({@see self::not_kept()}). */
+	private bool $unkept = false;
+
 	/** Bytes one kept entry counts besides its output (hash, index, framing). */
 	public const KEEP_ENTRY_BYTES = 128;
 
 	/** Prefix of the per-key index option rows (`<expiry>|<chunks>|<key>`, not autoloaded); SiteCleanup reads them. */
 	public const KEEP_INDEX = 'perflocale_resync_kept_';
 
-	/** Outcomes after which a pair runs again on the same inputs, so its kept outputs stay; any other removes them. */
-	public const KEEP_OUTCOMES = [ 'deferred', 'failed', 'busy', 'unavailable', 'limit', 'needs_estimate' ];
+	/** Outcome reason of a kept set read only in part (an evicted chunk): nothing is sent until it reads whole or expires. */
+	public const KEPT_UNREAD = 'kept_unread';
+
+	/**
+	 * Outcomes after which a pair runs again on the same inputs, so its kept outputs stay; settle() also keeps them after
+	 * any hold. `switch_unread` is ContentResyncJob::UNREAD (a run's charge read failed after paid requests).
+	 */
+	public const KEEP_OUTCOMES = [ 'deferred', 'failed', 'busy', 'unavailable', 'limit', 'needs_estimate', 'switch_unread', 'skipped_permission' ];
 
 	/**
 	 * Units per request for a provider (filterable).
@@ -134,9 +143,18 @@ final class UnitTranslator {
 	 * @phpstan-param Request $request
 	 */
 	public static function mask_request( array $request ): array {
-		return is_string( $request['index'] ) && str_starts_with( $request['index'], self::FIELD_PREFIX )
-			? self::mask_field( $request['text'] )
-			: self::mask( $request['text'], $request['format'] );
+		return self::is_field( $request ) ? self::mask_field( $request['text'] ) : self::mask( $request['text'], $request['format'] );
+	}
+
+	/**
+	 * Whether a request is a custom field's (masked with mask_field()); mask_request() and request_hash() share it.
+	 *
+	 * @param array<string, mixed> $request The request.
+	 * @phpstan-param Request $request
+	 * @return bool
+	 */
+	private static function is_field( array $request ): bool {
+		return is_string( $request['index'] ) && str_starts_with( $request['index'], self::FIELD_PREFIX );
 	}
 
 	/**
@@ -191,6 +209,15 @@ final class UnitTranslator {
 	}
 
 	/**
+	 * The run's stop text for a kept set read only in part.
+	 *
+	 * @return string
+	 */
+	public static function kept_unread_text(): string {
+		return __( 'Machine translations kept from an earlier try of this run could not all be read, so nothing more was sent. Run it again later: kept translations expire within a day.', 'perflocale' );
+	}
+
+	/**
 	 * The characters the requests send (masked texts as held(), plus contexts when billed).
 	 *
 	 * @param array<int, array<string, mixed>> $requests       Requests.
@@ -208,6 +235,28 @@ final class UnitTranslator {
 			if ( $context_billed ) {
 				$total += \PerfLocale\Util\Utf8::length( $request['context'] ?? '' );
 			}
+		}
+
+		return $total;
+	}
+
+	/**
+	 * The characters the requests count when $provider sends them ({@see TranslationService::send_size()}).
+	 *
+	 * @param \PerfLocale\MachineTranslation\ProviderInterface $provider       Provider.
+	 * @param array<int, array<string, mixed>>                     $requests       Requests.
+	 * @param string                                               $source         Source language slug.
+	 * @param string                                               $target         Target language slug.
+	 * @param bool                                                 $context_billed Whether the context is sent and counts.
+	 * @phpstan-param list<Request> $requests
+	 * @return int
+	 */
+	public static function send_chars( \PerfLocale\MachineTranslation\ProviderInterface $provider, array $requests, string $source, string $target, bool $context_billed = false ): int {
+		$elements = self::elements( $provider );
+		$total    = 0;
+
+		foreach ( $requests as $request ) {
+			$total += TranslationService::send_size( $provider, [ self::held( self::mask_request( $request )[0], $request['format'], $elements ) ], $source, $target, $request['format'], $context_billed ? [ $request['context'] ?? '' ] : [] );
 		}
 
 		return $total;
@@ -257,7 +306,31 @@ final class UnitTranslator {
 	}
 
 	/**
-	 * The stored form of finished requests: per index the request hash and output (null: rejected).
+	 * $batches cut where the provider starts a new request, so each call is one paid request and is kept on its own.
+	 *
+	 * @param TranslationService                              $service     The service.
+	 * @param string                                          $provider_id Provider id.
+	 * @param list<array{0: string, 1: list<int>, 2: string}> $batches     batches().
+	 * @param array<int, array{0: string, 1: mixed}>          $masked      mask_request() by position.
+	 * @return list<array{0: string, 1: list<int>, 2: string}>
+	 */
+	private static function per_request( TranslationService $service, string $provider_id, array $batches, array $masked ): array {
+		$out = [];
+
+		foreach ( $batches as [ $format, $positions, $context ] ) {
+			$from = 0;
+
+			foreach ( $service->request_sizes( array_map( static fn( int $p ): string => $masked[ $p ][0], $positions ), $format, $provider_id ) as $size ) {
+				$out[] = [ $format, array_slice( $positions, $from, $size ), $context ];
+				$from += $size;
+			}
+		}
+
+		return $out;
+	}
+
+	/**
+	 * The stored form of finished requests: by request hash, the hash and output (null: rejected). Keys are never read.
 	 *
 	 * @param array<int, array<string, mixed>> $requests The requests that were sent.
 	 * @param array<int|string, string>        $texts    Accepted outputs by index.
@@ -272,13 +345,16 @@ final class UnitTranslator {
 			$index = $request['index'];
 
 			if ( isset( $texts[ $index ] ) ) {
-				$out[ (string) $index ] = [
-					'h' => self::request_hash( $request ),
+				$hash         = self::request_hash( $request );
+				$out[ $hash ] = [
+					'h' => $hash,
 					'o' => $texts[ $index ],
 				];
 			} elseif ( in_array( $index, $rejected, true ) ) {
-				$out[ (string) $index ] = [
-					'h' => self::request_hash( $request ),
+				$hash = self::request_hash( $request );
+				// A rejected copy never replaces an accepted answer to the same request.
+				$out[ $hash ] ??= [
+					'h' => $hash,
 					'o' => null,
 				];
 			}
@@ -288,7 +364,8 @@ final class UnitTranslator {
 	}
 
 	/**
-	 * Split requests into those a stored output answers and those still to send.
+	 * Split requests into those a stored output answers and those still to send. An entry answers the request whose
+	 * hash it holds, wherever that request now is; later entries win.
 	 *
 	 * @param array<int, array<string, mixed>> $requests The requests.
 	 * @param array<mixed>                     $stored   Stored entries ({@see store_entries()}).
@@ -299,16 +376,19 @@ final class UnitTranslator {
 		$texts    = [];
 		$rejected = [];
 		$pending  = [];
+		$by_hash  = self::by_hash( $stored );
 
 		foreach ( $requests as $request ) {
-			$entry = $stored[ (string) $request['index'] ] ?? null;
+			// 1.0.8.2 hashed a field as a unit; by_hash() marks such an entry.
+			$old   = self::is_field( $request ) ? self::FIELD_PREFIX . StateHash::stored( $request['format'], $request['text'], $request['context'] ?? '' ) : '';
+			$entry = $by_hash[ self::request_hash( $request ) ] ?? $by_hash[ $old ] ?? null;
 
-			if ( ! is_array( $entry ) || ! is_string( $entry['h'] ?? null ) || ! hash_equals( $entry['h'], self::request_hash( $request ) ) ) {
+			if ( null === $entry ) {
 				$pending[] = $request;
 				continue;
 			}
 
-			if ( is_string( $entry['o'] ?? null ) ) {
+			if ( null !== $entry['o'] ) {
 				$texts[ $request['index'] ] = $entry['o'];
 			} else {
 				$rejected[] = $request['index'];
@@ -323,19 +403,44 @@ final class UnitTranslator {
 	}
 
 	/**
-	 * The hash a stored output is matched by: format, text and context.
+	 * The hash a stored output is matched by: format, text, context and, for a field, its masking kind (a unit's hash
+	 * keeps the released form, so its kept sets still match).
 	 *
 	 * @param array<string, mixed> $request A request.
 	 * @phpstan-param Request $request
 	 * @return string
 	 */
 	private static function request_hash( array $request ): string {
-		return StateHash::stored( $request['format'], $request['text'], $request['context'] ?? '' );
+		$context = $request['context'] ?? '';
+
+		return self::is_field( $request ) ? StateHash::stored( 'field', $request['format'], $request['text'], $context ) : StateHash::stored( $request['format'], $request['text'], $context );
+	}
+
+	/**
+	 * Entries by their own hash, later ones winning; one without a string hash is skipped, one without a text is a refusal.
+	 * A released field entry (keyed `field:`) keeps that mark, so it never answers a unit.
+	 *
+	 * @param array<mixed> $entries Entries ({@see store_entries()}; a released set keys them by index).
+	 * @return array<string, array{h: string, o: string|null}>
+	 */
+	private static function by_hash( array $entries ): array {
+		$out = [];
+
+		foreach ( $entries as $index => $entry ) {
+			if ( is_array( $entry ) && is_string( $entry['h'] ?? null ) ) {
+				$out[ ( str_starts_with( (string) $index, self::FIELD_PREFIX ) ? self::FIELD_PREFIX : '' ) . $entry['h'] ] = [
+					'h' => $entry['h'],
+					'o' => is_string( $entry['o'] ?? null ) ? $entry['o'] : null,
+				];
+			}
+		}
+
+		return $out;
 	}
 
 	/**
 	 * The version of a pair's kept outputs: everything besides each request that shapes a reply (provider,
-	 * languages, reply-changing settings, masking rules, the caller's pair state). Another version answers nothing.
+	 * languages, reply-changing settings, masking rules, the caller's state). Another version answers nothing.
 	 *
 	 * @param TranslationService $service     The service.
 	 * @param Settings           $settings    The settings.
@@ -363,22 +468,31 @@ final class UnitTranslator {
 	}
 
 	/**
-	 * What the outputs kept under a key answer, from a whole, current set only; any other set found there is
-	 * removed now. The read goes on past one missing chunk; chunks after two missing in a row expire with their set.
+	 * What the outputs kept under a key answer, from a whole, current set only. Chunks proven stale are removed now,
+	 * except on a read-only call (the estimate); a failed read, or a current chunk with a gap, makes the set `unread` (nothing
+	 * removed, the caller sends nothing). The read goes on past one missing chunk; chunks after two missing in a row expire.
 	 *
-	 * @param string                           $key      The key.
-	 * @param string                           $version  {@see version()}.
-	 * @param array<int, array<string, mixed>> $requests The requests.
+	 * @param string                           $key       The key.
+	 * @param string                           $version   {@see version()}.
+	 * @param array<int, array<string, mixed>> $requests  The requests.
+	 * @param bool                             $read_only Whether nothing is removed.
+	 * @param string                           $released  The version 1.0.8.2 gave this pair; its set is used and finished under it.
 	 * @phpstan-param list<Request> $requests
 	 * @return array<string, mixed>
 	 * @phpstan-return Reuse
 	 */
-	public static function kept( string $key, string $version, array $requests ): array {
+	public static function kept( string $key, string $version, array $requests, bool $read_only = false, string $released = '' ): array {
 		$stored = [];
+		$unread = false;
 
 		// Until two in a row are missing, so a chunk after a single missing one is found too.
 		for ( $chunk = 0, $missing = 0; $missing < 2; $chunk++ ) {
-			$value = get_transient( self::chunk_key( $key, $chunk ) );
+			$value = self::chunk( self::chunk_key( $key, $chunk ) );
+
+			if ( null === $value ) {
+				$unread = true;
+				break;
+			}
 
 			if ( false === $value ) {
 				++$missing;
@@ -389,10 +503,18 @@ final class UnitTranslator {
 			$stored[ $chunk ] = $value;
 		}
 
-		$set = self::whole_set( $stored, $version );
+		if ( '' !== $released && in_array( $released, array_column( $stored, 'v' ), true ) ) {
+			$version = $released;
+		}
+
+		$set = $unread ? null : self::whole_set( $stored, $version );
 
 		if ( null === $set ) {
-			foreach ( array_keys( $stored ) as $found ) {
+			// Paid output is deleted only when proven stale; a current chunk beside a gap may be a read that missed.
+			$stale  = array_filter( $stored, static fn ( $value ): bool => self::stale( $value, $version ) );
+			$unread = $unread || count( $stale ) < count( $stored );
+
+			foreach ( $read_only || $unread ? [] : array_keys( $stale ) as $found ) {
 				delete_transient( self::chunk_key( $key, $found ) );
 			}
 
@@ -403,6 +525,7 @@ final class UnitTranslator {
 				],
 				'next'    => 0,
 				'expires' => 0,
+				'unread'  => $unread,
 			];
 		}
 
@@ -413,7 +536,47 @@ final class UnitTranslator {
 			],
 			'next'    => count( $stored ),
 			'expires' => $set['expires'],
+			'unread'  => false,
+			'version' => $version,
 		];
+	}
+
+	/**
+	 * A stored chunk: false for none, null when that could not be read. Core answers a failed option read as "none" (and
+	 * caches it for the request), so "none" counts only once the row itself is absent; an object cache's miss is a miss.
+	 *
+	 * @internal Filler::owns_mark().
+	 * @param string $name The chunk's transient.
+	 * @return mixed
+	 */
+	public static function chunk( string $name ): mixed {
+		$value = get_transient( $name );
+
+		return false !== $value || wp_using_ext_object_cache() ? $value : self::stored( $name );
+	}
+
+	/**
+	 * A chunk as stored now, past this process's own copy: false for none, null when it could not be read.
+	 *
+	 * @param string $name The chunk's transient.
+	 * @return mixed
+	 */
+	public static function stored( string $name ): mixed {
+		// Read there: a machine translated save asks without loading this class.
+		require_once dirname( __DIR__ ) . '/MachineTranslation/PiecesHandOff.php';
+
+		return \PerfLocale\MachineTranslation\PiecesHandOff::stored( $name );
+	}
+
+	/**
+	 * Whether a chunk can never answer $version: not a chunk, another version, or expired.
+	 *
+	 * @param mixed  $value   The chunk.
+	 * @param string $version {@see version()}.
+	 * @return bool
+	 */
+	private static function stale( mixed $value, string $version ): bool {
+		return ! is_array( $value ) || $version !== ( $value['v'] ?? null ) || ! is_int( $value['x'] ?? null ) || $value['x'] <= time();
 	}
 
 	/**
@@ -438,7 +601,7 @@ final class UnitTranslator {
 				return null;
 			}
 
-			$entries = array_replace( $entries, $value['e'] );
+			$entries = array_replace( $entries, self::by_hash( $value['e'] ) );
 		}
 
 		return [
@@ -483,20 +646,23 @@ final class UnitTranslator {
 	 * @param string                                          $version {@see version()}.
 	 * @param array<string, array{h: string, o: string|null}> $entries Entries ({@see store_entries()}).
 	 * @param int                                             $expires The set's expiry (a Unix time).
-	 * @return bool Whether they were written.
+	 * @return bool Whether they are stored.
 	 */
 	public static function keep( string $key, int $chunk, string $version, array $entries, int $expires ): bool {
 		$seconds = $expires - time() + ( 0 === $chunk ? 1 : 0 );
+		$name    = self::chunk_key( $key, $chunk );
+		$set     = [
+			'v' => $version,
+			'x' => $expires,
+			'e' => $entries,
+		];
 
-		return $seconds >= 1 && self::bytes( $entries ) <= self::KEEP_BYTES && set_transient(
-			self::chunk_key( $key, $chunk ),
-			[
-				'v' => $version,
-				'x' => $expires,
-				'e' => $entries,
-			],
-			$seconds
-		);
+		if ( $seconds < 1 || self::bytes( $entries ) > self::KEEP_BYTES ) {
+			return false;
+		}
+
+		// In the options table core answers false for an unchanged value too; an object cache's false is a failure.
+		return set_transient( $name, $set, $seconds ) || ( ! wp_using_ext_object_cache() && get_transient( $name ) === $set );
 	}
 
 	/**
@@ -509,11 +675,12 @@ final class UnitTranslator {
 	 * @param array<string, mixed>             $reuse    {@see kept()} for the requests.
 	 * @param array<string, mixed>             $kept     What is kept under the key ({@see kept()}).
 	 * @phpstan-param list<Request> $requests
-	 * @phpstan-param array{kept: Kept, next: int, expires: int} $reuse
+	 * @phpstan-param array{kept: Kept, next: int, expires: int, version?: string} $reuse
 	 * @phpstan-param Kept $kept
 	 * @return \Closure(array<int|string, string>, list<int|string>): bool
 	 */
 	public static function checkpoint( string $key, string $version, array $requests, array $reuse, array &$kept ): \Closure {
+		$version = $reuse['version'] ?? $version; // One set, one version.
 		$chunk   = $reuse['next'];
 		$expires = $reuse['expires'];
 		$current = [];
@@ -527,14 +694,18 @@ final class UnitTranslator {
 			 * @var array<int|string, string> $texts
 			 * @var list<int|string>          $rejected
 			 */
-			$new = array_diff_key( self::store_entries( $requests, $texts, $rejected ), $done );
+			// Not yet kept, or an accepted answer to a request kept only as rejected so far: a rejection never wins.
+			$new = array_filter(
+				self::store_entries( $requests, $texts, $rejected ),
+				static fn ( array $entry ): bool => ! isset( $done[ $entry['h'] ] ) || ( null === $done[ $entry['h'] ]['o'] && null !== $entry['o'] )
+			);
 
 			if ( [] === $new ) {
 				return true;
 			}
 
 			$next = [] !== $current && self::bytes( $current ) + self::bytes( $new ) > self::KEEP_CHUNK_BYTES ? $chunk + 1 : $chunk;
-			$keep = $next === $chunk ? $current + $new : $new;
+			$keep = $next === $chunk ? array_replace( $current, $new ) : $new;
 			$at   = $expires > 0 ? $expires : time() + self::KEEP_SECONDS;
 
 			// Index first, so no chunk exists that the index does not name.
@@ -553,7 +724,7 @@ final class UnitTranslator {
 			$expires = $at;
 			$chunk   = $next;
 			$current = $keep;
-			$done   += $new;
+			$done    = array_replace( $done, $new );
 			$kept    = [
 				'key'    => $key,
 				'chunks' => max( $kept['chunks'], $chunk + 1 ),
@@ -564,8 +735,9 @@ final class UnitTranslator {
 	}
 
 	/**
-	 * Remove a key's kept outputs and index row once the outcome no longer needs them (not KEEP_OUTCOMES). A run stale
-	 * because only the state row moved keeps them: text, source and options are unchanged, so the next run reuses them.
+	 * Remove a key's kept outputs and index row once the outcome no longer needs them (not KEEP_OUTCOMES). A hold, a stale
+	 * run or a no-op that kept the old base (`hold`) keeps them: the next run reuses the answers to unchanged requests,
+	 * rejected answers included. A fill whose translation was saved meanwhile (stale `changed`) removes them.
 	 *
 	 * @param array<string, mixed> $kept   What is kept ({@see kept()}, {@see checkpoint()}).
 	 * @param string               $status The pair's outcome.
@@ -574,17 +746,49 @@ final class UnitTranslator {
 	 * @return void
 	 */
 	public static function settle( array $kept, string $status, string $reason = '' ): void {
-		if ( '' === $kept['key'] || in_array( $status, self::KEEP_OUTCOMES, true ) || ( 'stale' === $status && 'state' === $reason ) ) {
+		if ( '' === $kept['key'] ) {
 			return;
 		}
 
-		$chunks = max( $kept['chunks'], self::listed( $kept['key'] )[1] );
+		// Each answer serves only its own request, so after an edit the next run buys only what changed; they expire.
+		$keep = 'held' === $status || in_array( $status, self::KEEP_OUTCOMES, true ) || ( 'stale' === $status && 'changed' !== $reason ) || ( ! empty( $kept['hold'] ) && 'no_op' === $reason );
 
-		for ( $chunk = 0; $chunk < $chunks; $chunk++ ) {
+		foreach ( $keep ? self::leftover( $kept ) : range( 0, max( 1, $kept['chunks'], self::listed( $kept['key'] )[1] ) - 1 ) as $chunk ) {
 			delete_transient( self::chunk_key( $kept['key'], $chunk ) );
 		}
 
-		delete_option( self::index_name( $kept['key'] ) );
+		if ( ! $keep ) {
+			delete_option( self::index_name( $kept['key'] ) );
+		}
+	}
+
+	/**
+	 * The later chunks of a kept set whose first chunk another run removed (or replaced by its own set) meanwhile: they
+	 * answer nothing and would leave the pair unread until they expire. None when the first chunk could not be read.
+	 *
+	 * @param array<string, mixed> $kept What is kept ({@see kept()}, {@see checkpoint()}).
+	 * @phpstan-param Kept $kept
+	 * @return list<int>
+	 */
+	private static function leftover( array $kept ): array {
+		$first = $kept['chunks'] < 2 ? null : self::stored( $kept['key'] );
+		$out   = [];
+
+		if ( null === $first ) {
+			return $out;
+		}
+
+		$expires = is_array( $first ) ? ( $first['x'] ?? null ) : null;
+
+		for ( $chunk = 1; $chunk < $kept['chunks']; $chunk++ ) {
+			$value = get_transient( self::chunk_key( $kept['key'], $chunk ) );
+
+			if ( is_array( $value ) && $expires !== ( $value['x'] ?? null ) ) {
+				$out[] = $chunk;
+			}
+		}
+
+		return $out;
 	}
 
 	/**
@@ -607,6 +811,21 @@ final class UnitTranslator {
 		$parts = explode( '|', Scalar::str( get_option( self::index_name( $key ), '' ) ), 3 );
 
 		return 3 === count( $parts ) && $key === $parts[2] ? [ max( 0, (int) $parts[0] ), max( 0, (int) $parts[1] ) ] : [ 0, 0 ];
+	}
+
+	/**
+	 * Every key with an index row, as key => true; one query, so an estimate asks only for the pairs that have a kept set.
+	 *
+	 * @since 1.0.8.3
+	 * @internal CostEstimator.
+	 * @return array<string, true>|null Null when the read failed.
+	 */
+	public static function listed_keys(): ?array {
+		global $wpdb;
+
+		$rows = $wpdb instanceof \wpdb ? \PerfLocale\Database\Readback::select( $wpdb, $wpdb->prepare( 'SELECT option_value FROM %i WHERE option_name LIKE %s', $wpdb->options, $wpdb->esc_like( self::KEEP_INDEX ) . '%' ) ) : null;
+
+		return null === $rows ? null : array_fill_keys( array_map( static fn( array $row ): string => explode( '|', Scalar::str( $row['option_value'] ?? '' ), 3 )[2] ?? '', $rows ), true );
 	}
 
 	/**
@@ -694,6 +913,29 @@ final class UnitTranslator {
 	}
 
 	/**
+	 * The `not_kept` failure of a pair whose translate() threw what a job retries (a provider or pacing wait, an unread
+	 * run total) after paid answers that could not be kept: every retry would pay them again. Null: the caller's own outcome.
+	 *
+	 * @since 1.0.8.3
+	 * @param \Throwable $e              What translate() threw.
+	 * @param int        $translation_id Translation (0 for a fill).
+	 * @return Outcome|null
+	 */
+	public function not_kept( \Throwable $e, int $translation_id ): ?Outcome {
+		if ( ! $this->unkept ) {
+			return null;
+		}
+
+		$unread = RunBudget::refused( $e ) && \PerfLocale\MachineTranslation\NotSentException::RUN_UNREAD === $e->getCode();
+
+		if ( ! $unread && null === Outcome::provider_wait( $e, $translation_id ) ) {
+			return null;
+		}
+
+		return new Outcome( 'failed', 'not_kept', $translation_id );
+	}
+
+	/**
 	 * Translate the requests; a rejected one, and every request of a call whose shortcode markers came back damaged, is
 	 * named in `rejected` (its unit keeps the source text). The checkpoint runs every KEEP_EVERY_UNITS /
 	 * KEEP_EVERY_SECONDS, before a stop and after the last request; `unkept` says the outputs were not all kept.
@@ -704,13 +946,20 @@ final class UnitTranslator {
 	 * @param string                           $target_lang Target language slug.
 	 * @param \Closure|null                    $clock       The job's clock, asked before each request (false stops); null for none.
 	 * @param \Closure|null                    $checkpoint  Called with the outputs so far before the next request, null for none.
+	 * @param RunBudget|null                   $budget      Opened for the call; every open limit is asked whether each request still fits (the transport charges it); a no stops as the clock does.
 	 * @phpstan-param list<Request> $requests
 	 * @phpstan-param (\Closure(int): bool)|null $clock
 	 * @phpstan-param (\Closure(array<int|string, string>, list<int|string>): bool)|null $checkpoint
-	 * @return array{texts: array<int|string, string>, rejected: list<int|string>, requests: int, chars: int, stopped: bool, unkept: bool}
+	 * @return array{texts: array<int|string, string>, rejected: list<int|string>, requests: int, chars: int, stopped: bool, unkept: bool, budget: string}
+	 *         `budget`: 'over' (the ceiling refused) or 'unread' (the charge is unknown) when it stopped the requests, else ''.
 	 * @throws \Exception On a provider failure, a \RuntimeException (nothing of the pair is written; what a checkpoint kept stays).
 	 */
-	public function translate( TranslationService $service, array $requests, string $source_lang, string $target_lang, ?\Closure $clock = null, ?\Closure $checkpoint = null ): array {
+	public function translate( TranslationService $service, array $requests, string $source_lang, string $target_lang, ?\Closure $clock = null, ?\Closure $checkpoint = null, ?RunBudget $budget = null ): array {
+		// A budget handed in is held at the transport too, whoever calls (Astra H1).
+		if ( null !== $budget && ! \PerfLocale\MachineTranslation\AbstractProvider::charge_open( $budget ) ) {
+			return \PerfLocale\MachineTranslation\AbstractProvider::with_send_charge( $budget, fn (): array => $this->translate( $service, $requests, $source_lang, $target_lang, $clock, $checkpoint, $budget ) );
+		}
+
 		$provider = $service->get_provider();
 		$size     = self::batch_size( $provider->get_id() );
 		$masked   = [];
@@ -735,8 +984,9 @@ final class UnitTranslator {
 		$chars   = 0;
 		$stopped = false;
 		$unkept  = false;
+		$refused = '';
 
-		$batches  = self::batches( $requests, $size );
+		$batches  = self::per_request( $service, $provider->get_id(), self::batches( $requests, $size ), $masked );
 		$last     = count( $batches ) - 1;
 		$unsaved  = 0;
 		$saved_at = microtime( true );
@@ -750,24 +1000,35 @@ final class UnitTranslator {
 			}
 
 			$batch = [];
+			$cost  = 0;
 
 			foreach ( $positions as $position ) {
 				$batch[] = $masked[ $position ][0];
-				$chars  += \PerfLocale\Util\Utf8::length( self::held( $masked[ $position ][0], $format, $elements ) ) + ( $billed ? \PerfLocale\Util\Utf8::length( $context ) : 0 );
+				$cost   += self::send_chars( $provider, [ $requests[ $position ] ], $source_lang, $target_lang, $billed );
 			}
 
-			$calls = MtAdmission::calls();
+			$took = \PerfLocale\MachineTranslation\AbstractProvider::charges_admit( $cost );
+
+			if ( true !== $took ) {
+				$unkept  = null !== $checkpoint && $unsaved > 0 && ! $checkpoint( $texts, $rejected );
+				$refused = false === $took ? 'over' : 'unread';
+				$stopped = true;
+				break;
+			}
+
+			$chars += $cost;
+			$calls  = MtAdmission::calls();
 
 			try {
 				$outputs = '' === $context
 					? $service->translate_batch_texts( $batch, $source_lang, $target_lang, $provider->get_id(), true, $format )
 					: $service->translate_batch_texts_with_context( $batch, array_fill( 0, count( $batch ), $context ), $source_lang, $target_lang, $provider->get_id(), true, $format );
-			} catch ( NotSavedException $e ) {
+			} catch ( NotSavedException | \PerfLocale\Translation\KsesFailed $e ) {
 				$outputs = null;
 			} catch ( \Throwable $e ) {
 				// Only an Exception checkpoints; an Error still records the spend below.
 				if ( $e instanceof \Exception && null !== $checkpoint && $unsaved > 0 ) {
-					$checkpoint( $texts, $rejected );
+					$this->unkept = ! $checkpoint( $texts, $rejected );
 				}
 
 				// A failed call the provider received is spent; a refusal before it is not.
@@ -781,7 +1042,7 @@ final class UnitTranslator {
 				throw $e;
 			}
 
-			++$count;
+			$count     += null !== $outputs || MtAdmission::calls() > $calls ? 1 : 0;
 			$this->sent = [
 				'chars'    => $chars,
 				'requests' => $count,
@@ -797,9 +1058,17 @@ final class UnitTranslator {
 
 				$answer   = Scalar::str( $outputs[ $i ] ?? '' );
 				$restored = self::unmask( $answer, $masked[ $position ][1] );
-				// The MT allowlist with the placeholders back, the source's own held elements kept (SaveProbe applies the user's rules).
-				$output = TranslationService::sanitize_mt_value_kept( $restored, $request['text'] );
-				$why    = MtQuality::reject_reason( $request['text'], $restored, $format, $answer, count( $masked[ $position ][1] ) );
+
+				// The MT allowlist with the placeholders back, the source's own held elements kept (SaveProbe applies the
+				// user's rules). An answer kses cannot clean is rejected: the batch's other paid outputs are kept.
+				try {
+					$output = TranslationService::sanitize_mt_value_kept( $restored, $request['text'] );
+				} catch ( \PerfLocale\Translation\KsesFailed ) {
+					$rejected[] = $request['index'];
+					continue;
+				}
+
+				$why = MtQuality::reject_reason( $request['text'], $restored, $format, $answer, count( $masked[ $position ][1] ) );
 
 				if ( '' === $why && $output !== $restored ) {
 					$why = MtQuality::reject_reason( $request['text'], $output, $format, $restored );
@@ -832,6 +1101,7 @@ final class UnitTranslator {
 			'chars'    => $chars,
 			'stopped'  => $stopped,
 			'unkept'   => $unkept,
+			'budget'   => $refused,
 		];
 	}
 }

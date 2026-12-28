@@ -25,7 +25,7 @@ if ( ! defined( 'ABSPATH' ) ) {
  * @phpstan-import-type Result from FieldMerge
  * @phpstan-type Request array{index: int, text: string, format: string, role: string, kind: string, block: string, status: string, previous: string|null}
  * @phpstan-type FieldRequest array{key: string, text: string, status: string, previous: string|null}
- * @phpstan-type Part array{role: string, block: string, status: string, source: string, current: string, proposed: string, person?: true, machine?: true}
+ * @phpstan-type Part array{role: string, block: string, status: string, source: string, current: string, proposed: string, person?: true, machine?: true, origin?: string}
  */
 final class Prepared {
 
@@ -261,6 +261,11 @@ final class Prepared {
 				'current'  => $current,
 				'proposed' => $proposed,
 			];
+
+			// The source block's path key: the review screen finds the output block through the block map's origin.
+			if ( $match->unit->node instanceof BlockNode ) {
+				$part['origin'] = Segmentation::path_key( $match->unit->node );
+			}
 
 			if ( isset( $person[ $index ] ) ) {
 				$part['person'] = true;

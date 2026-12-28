@@ -30,15 +30,18 @@ final class JobFailedHooks {
 	 * @param \Throwable|string            $error   The failure, or its stored message.
 	 * @param int                          $attempt The run's attempt (-1: unknown).
 	 * @param array<string, int|null>|null $counts  Counts in memory; null reads the row.
+	 * @param array<string, mixed>|null    $context JobHookContext::for(); null builds it.
 	 * @return void
 	 */
-	public static function attempt( string $job_id, string $type, \Throwable|string $error, int $attempt = -1, ?array $counts = null ): void {
+	public static function attempt( string $job_id, string $type, \Throwable|string $error, int $attempt = -1, ?array $counts = null, ?array $context = null ): void {
 		if ( ! has_action( 'perflocale/jobs/failed' ) ) {
 			return;
 		}
 
+		[ $counts, $context ] = self::resolve( $job_id, $counts, $context );
+
 		/** This action is documented in src/Background/WorkerRunner.php */
-		do_action( 'perflocale/jobs/failed', $job_id, $type, self::error( $error ), $attempt, self::counts( $job_id, $counts ) );
+		do_action( 'perflocale/jobs/failed', $job_id, $type, self::error( $error ), $attempt, $counts, $context );
 	}
 
 	/**
@@ -49,12 +52,15 @@ final class JobFailedHooks {
 	 * @param \Throwable|string            $error   The failure, or its stored message.
 	 * @param int                          $attempt The last attempt (-1: unknown).
 	 * @param array<string, int|null>|null $counts  Counts in memory; null reads the row.
+	 * @param array<string, mixed>|null    $context JobHookContext::for(); null builds it.
 	 * @return void
 	 */
-	public static function ended( string $job_id, string $type, \Throwable|string $error, int $attempt = -1, ?array $counts = null ): void {
+	public static function ended( string $job_id, string $type, \Throwable|string $error, int $attempt = -1, ?array $counts = null, ?array $context = null ): void {
 		if ( ! has_action( 'perflocale/jobs/ended_failed' ) ) {
 			return;
 		}
+
+		[ $counts, $context ] = self::resolve( $job_id, $counts, $context );
 
 		/**
 		 * Fires once when a background job ends failed and no automatic retry follows (a Retry from the Jobs page starts
@@ -66,9 +72,10 @@ final class JobFailedHooks {
 		 * @param string     $job_id  Identifier of the failed job.
 		 * @param string     $type    Job type slug.
 		 * @param \Throwable $error   The failure: its message, and its code when the cause set one.
-		 * @param array      $context `attempt` (int, -1 unknown), `processed` and `failed` (int, or null when unknown).
+		 * @param array      $context `attempt` (int, -1 unknown), `processed` and `failed` (int, or null when unknown); since
+		 *                            1.0.8.3 also the keys of `perflocale/jobs/failed`'s $context.
 		 */
-		do_action( 'perflocale/jobs/ended_failed', $job_id, $type, self::error( $error ), [ 'attempt' => $attempt ] + self::counts( $job_id, $counts ) );
+		do_action( 'perflocale/jobs/ended_failed', $job_id, $type, self::error( $error ), [ 'attempt' => $attempt ] + $counts + $context );
 	}
 
 	/**
@@ -80,13 +87,17 @@ final class JobFailedHooks {
 	 * @return void
 	 */
 	public static function both( string $job_id, \Throwable|string $error ): void {
-		$row    = JobState::get( $job_id );
-		$type   = is_string( $row['type'] ?? null ) ? $row['type'] : '';
-		$counts = [ 'processed' => is_int( $row['processed'] ?? null ) ? $row['processed'] : null ];
-		$error  = self::error( $error );
+		$row     = JobState::get( $job_id );
+		$type    = is_string( $row['type'] ?? null ) ? $row['type'] : '';
+		$counts  = [
+			'processed' => is_int( $row['processed'] ?? null ) ? $row['processed'] : null,
+			'failed'    => null,
+		];
+		$error   = self::error( $error );
+		$context = JobHookContext::for( $job_id, $row ?? [], $counts );
 
-		self::attempt( $job_id, $type, $error, -1, $counts );
-		self::ended( $job_id, $type, $error, -1, $counts );
+		self::attempt( $job_id, $type, $error, -1, $counts, $context );
+		self::ended( $job_id, $type, $error, -1, $counts, $context );
 	}
 
 	/**
@@ -100,21 +111,26 @@ final class JobFailedHooks {
 	}
 
 	/**
-	 * The counts: those given, else the row's `processed` (failed items are not stored apart).
+	 * The counts (those given, else the row's `processed`; failed items are not stored apart) and the context, from one
+	 * row read at most.
 	 *
-	 * @param string                       $job_id Job identifier.
-	 * @param array<string, int|null>|null $counts Counts in memory.
-	 * @return array{processed: int|null, failed: int|null}
+	 * @param string                       $job_id  Job identifier.
+	 * @param array<string, int|null>|null $counts  Counts in memory.
+	 * @param array<string, mixed>|null    $context The context, when built.
+	 * @return array{0: array{processed: int|null, failed: int|null}, 1: array<string, mixed>}
 	 */
-	private static function counts( string $job_id, ?array $counts ): array {
+	private static function resolve( string $job_id, ?array $counts, ?array $context ): array {
+		$row = null === $counts || null === $context ? ( JobState::get( $job_id ) ?? [] ) : [];
+
 		if ( null === $counts ) {
-			$row    = JobState::get( $job_id );
 			$counts = [ 'processed' => is_int( $row['processed'] ?? null ) ? $row['processed'] : null ];
 		}
 
-		return [
+		$counts = [
 			'processed' => $counts['processed'] ?? null,
 			'failed'    => $counts['failed'] ?? null,
 		];
+
+		return [ $counts, $context ?? JobHookContext::for( $job_id, $row, $counts ) ];
 	}
 }

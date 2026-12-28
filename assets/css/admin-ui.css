@@ -1,0 +1,1055 @@
+/**
+ * PerfLocale admin UI: the shared pieces of the redesigned pages (cards, pills, Needs attention rows, actions, progress).
+ * Loaded on the PerfLocale Dashboard, Jobs and Languages screens and with the WordPress Dashboard widget. Logical properties only, so the -rtl twin matches.
+ */
+
+.perflocale-ui {
+	font-size: 13px;
+	line-height: 1.5;
+	color: #1d2327;
+}
+
+.perflocale-ui-head h1 {
+	margin: 0;
+	padding: 9px 0 4px;
+	font-size: 23px;
+	font-weight: 400;
+	line-height: 1.3;
+}
+
+.perflocale-ui-summary {
+	margin: 0 0 8px;
+	color: #50575e;
+}
+
+.perflocale-ui .nav-tab-wrapper {
+	margin-bottom: 16px;
+}
+
+/* Main column and right-hand rail. */
+.perflocale-ui-cols {
+	display: flex;
+	flex-wrap: wrap;
+	gap: 20px;
+	align-items: flex-start;
+}
+
+.perflocale-ui-main {
+	flex: 999 1 600px;
+	min-width: 0;
+	display: flex;
+	flex-direction: column;
+	gap: 16px;
+}
+
+.perflocale-ui-aside {
+	flex: 1 1 260px;
+	max-width: 340px;
+	display: flex;
+	flex-direction: column;
+	gap: 16px;
+}
+
+/* The language form's Save: under the fields beside the status card, or after that card in one column. */
+.perflocale-ui-aside > .perflocale-ui-formsave {
+	display: none;
+}
+
+@media (max-width: 1080px) {
+	.perflocale-ui-langform .perflocale-ui-main,
+	.perflocale-ui-langform .perflocale-ui-aside {
+		flex-basis: 100%;
+		max-width: none;
+	}
+
+	.perflocale-ui-main > .perflocale-ui-formsave {
+		display: none;
+	}
+
+	.perflocale-ui-aside > .perflocale-ui-formsave {
+		display: inline-flex;
+	}
+}
+
+/* Card: core's postbox (border, shadow, header row) with an 8px radius. It never clips: a list or tip inside may open over its edge. */
+.perflocale-ui-card {
+	background: #fff;
+	border: 1px solid #c3c4c7;
+	border-radius: 8px;
+	box-shadow: 0 1px 1px rgba(0, 0, 0, .04);
+}
+
+/* The first and last part follow the card's corners (its radius less its border). */
+.perflocale-ui-card > :first-child {
+	border-start-start-radius: 7px;
+	border-start-end-radius: 7px;
+}
+
+.perflocale-ui-card > :last-child {
+	border-end-start-radius: 7px;
+	border-end-end-radius: 7px;
+}
+
+.perflocale-ui-card__title {
+	margin: 0;
+	padding: 8px 12px;
+	font-size: 14px;
+	line-height: 1.4;
+	border-block-end: 1px solid #c3c4c7;
+}
+
+.perflocale-ui-card__body {
+	padding: 12px;
+}
+
+.perflocale-ui-card__body > :first-child {
+	margin-block-start: 0;
+}
+
+.perflocale-ui-card__body > :last-child {
+	margin-block-end: 0;
+}
+
+.perflocale-ui-card__foot {
+	padding: 10px 12px;
+	border-block-start: 1px solid #dcdcde;
+	background: #f6f7f7;
+	color: #50575e;
+}
+
+.perflocale-ui-row {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: center;
+	gap: 8px 12px;
+	padding: 10px 12px;
+	border-block-end: 1px solid #dcdcde;
+}
+
+.perflocale-ui-row:last-child {
+	border-block-end: 0;
+}
+
+.perflocale-ui-row__text {
+	flex: 1 1 260px;
+	min-width: 0;
+}
+
+.perflocale-ui-row__meta {
+	color: #50575e;
+	font-size: 12px;
+}
+
+.perflocale-ui-muted {
+	color: #50575e;
+}
+
+/* Pills: text on tint, 4.5:1 or better; as wide as the text, also in a stretching flex column. */
+.perflocale-ui-pill {
+	display: inline-block;
+	inline-size: fit-content;
+	border-radius: 10px;
+	padding: 1px 8px;
+	font-size: 12px;
+	line-height: 1.6;
+	white-space: nowrap;
+	font-weight: 500;
+}
+
+.perflocale-ui-pill--review {
+	background: #dcf1fd;
+	color: #0a4b78;
+}
+
+.perflocale-ui-pill--outdated {
+	background: #f5e6ab;
+	color: #614d05;
+}
+
+.perflocale-ui-pill--stopped {
+	background: #fcdede;
+	color: #7a1515;
+}
+
+.perflocale-ui-pill--missing {
+	background: #f0f0f1;
+	color: #3c434a;
+}
+
+.perflocale-ui-pill--done {
+	background: #d1f0d6;
+	color: #00450c;
+}
+
+/* Actions: stacked buttons, and buttons in a row. */
+.perflocale-ui-actions {
+	display: flex;
+	flex-direction: column;
+	align-items: stretch;
+	gap: 8px;
+}
+
+.perflocale-ui-actions form {
+	margin: 0;
+}
+
+.perflocale-ui-inline-actions {
+	display: inline-flex;
+	flex-wrap: wrap;
+	align-items: center;
+	gap: 6px 10px;
+}
+
+.perflocale-ui-inline-actions form {
+	display: inline;
+	margin: 0;
+}
+
+/* No underline where the place says it is a link: rows, tables, lists, names, actions. A link in a sentence keeps core's. */
+.perflocale-ui-row > a,
+.perflocale-ui-table a,
+.perflocale-ui-links a,
+.perflocale-ui-langgrid__name a,
+.perflocale-ui-langgrid__action a,
+.perflocale-ui-widget__lang-head a {
+	text-decoration: none;
+}
+
+/* Language names: bold in the link colour, underlined on hover or focus only. */
+.perflocale-ui a.perflocale-ui-langname:hover,
+.perflocale-ui a.perflocale-ui-langname:focus {
+	text-decoration: underline;
+}
+
+.perflocale-ui-flag {
+	margin-inline-end: 6px;
+	font-weight: 400;
+}
+
+/* Links and the help icon only: core .button, fields and the dismiss X keep core's own focus style. */
+.perflocale-ui a:not(.button):focus-visible,
+.perflocale-ui-help__toggle:focus-visible {
+	outline: 2px solid var(--wp-admin-theme-color, #2271b1);
+	outline-offset: 1px;
+	box-shadow: none;
+}
+
+/* Progress bar. */
+.perflocale-ui-progress {
+	display: flex;
+	flex-direction: column;
+	gap: 6px;
+	min-width: 0;
+}
+
+/* Secondary facts under the bar: visible but quiet. */
+.perflocale-ui-progress__detail {
+	color: #50575e;
+	font-size: 12px;
+}
+
+/* Native <progress>: the track, then the value (WebKit/Blink and Firefox). */
+.perflocale-ui-progress__bar,
+.perflocale-ui-jobs-table progress.perflocale-jobs-progress {
+	display: block;
+	inline-size: 100%;
+	block-size: 8px;
+	border: 0;
+	border-radius: 4px;
+	background: #dcdcde;
+	color: var(--wp-admin-theme-color, #2271b1);
+	overflow: hidden;
+	appearance: none;
+}
+
+.perflocale-ui-progress__bar::-webkit-progress-bar,
+.perflocale-ui-jobs-table progress.perflocale-jobs-progress::-webkit-progress-bar {
+	background: #dcdcde;
+}
+
+.perflocale-ui-progress__bar::-webkit-progress-value,
+.perflocale-ui-jobs-table progress.perflocale-jobs-progress::-webkit-progress-value {
+	background: var(--wp-admin-theme-color, #2271b1);
+}
+
+.perflocale-ui-progress__bar::-moz-progress-bar,
+.perflocale-ui-jobs-table progress.perflocale-jobs-progress::-moz-progress-bar {
+	background: var(--wp-admin-theme-color, #2271b1);
+}
+
+/* Notices inside the screen: one thin edge all around in core's notice colour, never a bar on one side. */
+.perflocale-ui .notice.inline {
+	border: 1px solid #c3c4c7;
+	border-radius: 8px;
+	box-shadow: none;
+}
+
+.perflocale-ui .notice-info.inline {
+	border-color: #72aee6;
+}
+
+.perflocale-ui .notice-warning.inline {
+	border-color: #dba617;
+}
+
+.perflocale-ui .notice-error.inline {
+	border-color: #d63638;
+}
+
+.perflocale-ui-notice {
+	margin: 0 0 12px;
+}
+
+/* Table inside a card: core's widefat striped; the card draws the outer border. */
+.perflocale-ui-table-wrap {
+	overflow-x: auto;
+}
+
+.perflocale-ui-card .widefat {
+	border: 0;
+	box-shadow: none;
+}
+
+.perflocale-ui-table th,
+.perflocale-ui-table td {
+	text-align: start;
+	vertical-align: top;
+}
+
+.perflocale-ui code.perflocale-ui-hook {
+	font-size: 11px;
+	padding: 1px 4px;
+	background: #f0f0f1;
+}
+
+/* Page links under a paged card list (core tablenav markup). */
+.perflocale-ui-card .perflocale-ui-tablenav {
+	display: flow-root;
+	height: auto;
+	margin: 0;
+	padding: 8px 12px;
+	border-block-start: 1px solid #dcdcde;
+}
+
+@media (max-width: 782px) {
+	/* Over the phone rule for .perflocale-jobs .tablenav in admin-core.css, which has no side padding. */
+	.perflocale-jobs .perflocale-ui-card .perflocale-ui-tablenav.tablenav.bottom {
+		padding: 8px 12px;
+	}
+
+	/* Core places the count at the screen's edge here, over the card's. */
+	.perflocale-ui-card .perflocale-ui-tablenav .displaying-num {
+		position: static;
+	}
+
+	.perflocale-ui-aside {
+		max-width: none;
+	}
+
+	/* The table is one block per type (.perflocale-stack); its links are tall enough to tap. */
+	.perflocale-ui-types-table a {
+		display: inline-block;
+		padding-block: 4px;
+	}
+}
+
+/* By content type counts: core's success, warning and grey text colours (4.5:1 or better on white and the stripe); the words carry the status. */
+.perflocale-ui .perflocale-ui-count--done {
+	color: #007017;
+}
+
+.perflocale-ui .perflocale-ui-count--outdated {
+	color: #996800;
+}
+
+.perflocale-ui .perflocale-ui-count--zero {
+	color: #646970;
+}
+
+.perflocale-ui a.perflocale-ui-count:hover,
+.perflocale-ui a.perflocale-ui-count:focus {
+	text-decoration: underline;
+}
+
+/* Dashboard: language rows. */
+.perflocale-ui-langgrid {
+	display: grid;
+	grid-template-columns: minmax(140px, 200px) minmax(0, 1fr) minmax(120px, 190px);
+}
+
+.perflocale-ui-langgrid > div {
+	display: flex;
+	flex-direction: column;
+	justify-content: center;
+	gap: 2px;
+	padding: 12px;
+	border-block-end: 1px solid #dcdcde;
+	min-width: 0;
+}
+
+/* The last row: the foot's top border is the only line above the foot. */
+.perflocale-ui-langgrid > div:nth-last-child(-n+3) {
+	border-block-end: 0;
+}
+
+.perflocale-ui-links {
+	display: flex;
+	flex-direction: column;
+	gap: 6px;
+}
+
+.perflocale-ui-links a {
+	display: inline-flex;
+	align-items: center;
+	gap: 6px;
+	inline-size: fit-content;
+}
+
+.perflocale-ui-links .dashicons {
+	color: #50575e;
+}
+
+.perflocale-ui-links .perflocale-ui-links__star {
+	color: #dba617;
+}
+
+.perflocale-ui-links .perflocale-ui-links__external {
+	width: 16px;
+	height: 16px;
+	font-size: 16px;
+}
+
+/* Help tips (Site card): shown on hover and keyboard focus. */
+
+.perflocale-ui-actions form {
+	position: relative;
+	display: flex;
+	align-items: center;
+	gap: 4px;
+}
+
+.perflocale-ui-help__toggle {
+	display: inline-flex;
+	padding: 2px;
+	border: 0;
+	border-radius: 2px;
+	background: none;
+	color: #50575e;
+	cursor: help;
+}
+
+.perflocale-ui-help__toggle:hover {
+	color: var(--wp-admin-theme-color, #2271b1);
+}
+
+/* Above the control by default; admin-ui-help.js sets is-below and the sideways shift from the room it measures. */
+.perflocale-ui-help__tip {
+	position: absolute;
+	inset-block-end: 100%;
+	inset-inline: 0;
+	z-index: 10;
+	display: none;
+	margin-block-end: 4px;
+	padding: 8px 12px;
+	border: 1px solid #c3c4c7;
+	border-radius: 4px;
+	background: #fff;
+	color: #1d2327;
+	box-shadow: 0 3px 6px rgba(0, 0, 0, .08);
+	transform: translateX(var(--perflocale-ui-tip-shift, 0));
+}
+
+.perflocale-ui-help.is-below .perflocale-ui-help__tip {
+	inset-block: 100% auto;
+	margin-block: 4px 0;
+}
+
+.perflocale-ui-help:hover .perflocale-ui-help__tip,
+.perflocale-ui-help:focus-within .perflocale-ui-help__tip,
+.perflocale-ui-actions form:has(.button:focus-visible) .perflocale-ui-help__tip {
+	display: block;
+}
+
+.perflocale-ui-help.is-hidden .perflocale-ui-help__tip,
+.perflocale-ui-actions form .perflocale-ui-help.is-hidden .perflocale-ui-help__tip {
+	display: none;
+}
+
+@media (max-width: 782px) {
+	.perflocale-ui-langgrid {
+		grid-template-columns: minmax(0, 1fr);
+	}
+
+	.perflocale-ui-langgrid > div {
+		border-block-end: 0;
+		padding-block: 6px;
+	}
+
+	.perflocale-ui-langgrid > div:nth-child(3n) {
+		border-block-end: 1px solid #dcdcde;
+		padding-block-end: 12px;
+	}
+
+	.perflocale-ui-langgrid > div:last-child {
+		border-block-end: 0;
+	}
+}
+
+/* Jobs: core's list tables, one table body per job (its row, its notes, its details). */
+.perflocale-ui-jobs-table > tbody:nth-of-type(odd) {
+	background: #f6f7f7;
+}
+
+.perflocale-ui-jobs-table > tbody + tbody > tr:first-child > td {
+	border-block-start: 1px solid #dcdcde;
+}
+
+.perflocale-ui-jobs-table {
+	table-layout: fixed;
+}
+
+.perflocale-ui-jobs-table th,
+.perflocale-ui-jobs-table td {
+	box-sizing: border-box;
+	overflow-wrap: anywhere;
+}
+
+.perflocale-ui-jobs-table .column-name {
+	inline-size: 19%;
+}
+
+.perflocale-ui-jobs-table .column-status {
+	inline-size: 14%;
+}
+
+.perflocale-ui-jobs-table .column-hook {
+	inline-size: 17%;
+}
+
+.perflocale-ui-jobs-table .column-runtime {
+	inline-size: 13%;
+}
+
+/* A time breaks between its words only; core lets everything in .widefat break anywhere. */
+.perflocale-ui-jobs-table td.column-runtime,
+.perflocale-ui-jobs-table td.column-runtime * {
+	overflow-wrap: normal;
+}
+
+.perflocale-ui-jobs-table .column-actions {
+	inline-size: 23%;
+}
+
+/* jobs.js opens the row; core's phone rule for rows would show it. */
+.perflocale-ui-jobs-table tr[hidden] {
+	display: none;
+}
+
+.perflocale-ui-jobs-table .perflocale-ui-jobs-notes td {
+	padding-block-start: 0;
+}
+
+.perflocale-ui-job__detail {
+	margin-block-start: 8px;
+	padding: 8px 10px;
+	background: #f6f7f7;
+	border: 1px solid #dcdcde;
+	overflow-x: auto;
+}
+
+/* A job's notes: the width of its row. */
+.perflocale-ui-job__notes {
+	flex-basis: 100%;
+	margin-block-end: 8px;
+}
+
+.perflocale-ui-job__notes > div {
+	max-width: none;
+	font-size: 12px;
+}
+
+/* Stopped jobs: core's error red on the whole edge. */
+.perflocale-ui-card--alert {
+	border-color: #d63638;
+}
+
+.perflocale-ui-jobs-table .perflocale-ui-job__detail {
+	margin-block-start: 0;
+	background: #fff;
+}
+
+/* Phones: core folds the columns behind the row's toggle; the status stays beside the name's row. */
+@media (max-width: 782px) {
+	.perflocale-ui-jobs-table tr:not([hidden]),
+	.perflocale-ui-jobs-table .column-primary,
+	.perflocale-ui-jobs-table td[colspan] {
+		display: block;
+	}
+
+	.perflocale-ui-jobs-table .column-name,
+	.perflocale-ui-jobs-table .column-status,
+	.perflocale-ui-jobs-table .column-hook,
+	.perflocale-ui-jobs-table .column-runtime,
+	.perflocale-ui-jobs-table .column-actions {
+		inline-size: auto;
+	}
+
+	.perflocale-ui-jobs-table td.column-status {
+		display: block !important;
+	}
+
+	.perflocale-ui-jobs-table > tbody + tbody > tr:first-child > td:not(.column-primary) {
+		border-block-start: 0;
+	}
+}
+
+.perflocale-ui-jobs-table .perflocale-jobs-progress {
+	margin-block: 6px;
+}
+
+/* A stopped job's details panel takes the row's full width when opened. */
+.perflocale-ui-row > .perflocale-ui-job__detail {
+	flex-basis: 100%;
+}
+
+/* WordPress Dashboard widget. */
+.perflocale-ui-widget .perflocale-ui-summary {
+	margin: 0 0 8px;
+}
+
+.perflocale-ui-widget > .perflocale-ui-progress {
+	margin-block-end: 4px;
+}
+
+.perflocale-ui-widget__card {
+	margin-block-start: 14px;
+}
+
+/* The widget id outranks core's dashboard widget heading rules. */
+#perflocale_dashboard_overview .perflocale-ui-card__title {
+	margin: 0;
+	padding: 8px 10px;
+	font-size: 13px;
+	font-weight: 600;
+	line-height: 1.4;
+}
+
+.perflocale-ui-widget__langs {
+	margin: 0;
+	padding: 0;
+	list-style: none;
+}
+
+.perflocale-ui-widget .perflocale-ui-row {
+	padding: 8px 10px;
+}
+
+.perflocale-ui-widget .perflocale-ui-row__text {
+	flex-basis: 180px;
+}
+
+.perflocale-ui-widget__lang {
+	margin: 0;
+	padding: 8px 10px;
+	border-block-end: 1px solid #dcdcde;
+}
+
+.perflocale-ui-widget__lang:last-child {
+	border-block-end: 0;
+}
+
+.perflocale-ui-widget__lang-head {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: center;
+	justify-content: space-between;
+	gap: 4px 8px;
+	margin-block-end: 6px;
+}
+
+.perflocale-ui-widget__lang-head > a {
+	font-weight: 600;
+	text-decoration: none;
+}
+
+.perflocale-ui-widget__pills {
+	display: inline-flex;
+	flex-wrap: wrap;
+	gap: 4px;
+}
+
+.perflocale-ui-widget__actions {
+	display: flex;
+	flex-wrap: wrap;
+	gap: 8px;
+	margin: 14px 0 0;
+}
+
+/* Languages: the table rows keep the reorder script's markup (admin-core.css styles its handles, buttons and drop marks). */
+.perflocale-ui .perflocale-ui-langtable .perflocale-lang-item {
+	display: table-row;
+	padding: 0;
+	border: 0;
+}
+
+.perflocale-ui-langtable td {
+	vertical-align: middle;
+}
+
+.perflocale-ui-langtable .perflocale-ui-order {
+	inline-size: 40px;
+}
+
+.perflocale-ui .perflocale-ui-langtable .perflocale-lang-item__handle {
+	opacity: .6;
+}
+
+.perflocale-ui-lang {
+	display: flex;
+	align-items: flex-start;
+	gap: 8px;
+}
+
+.perflocale-ui-lang__flag {
+	font-size: 18px;
+	line-height: 1.2;
+}
+
+.perflocale-ui-lang__native {
+	color: #50575e;
+}
+
+.perflocale-ui a.perflocale-ui-langname {
+	font-weight: 600;
+}
+
+.perflocale-ui-pills {
+	display: inline-flex;
+	vertical-align: middle;
+	flex-wrap: wrap;
+	gap: 4px;
+}
+
+.perflocale-ui-langactions .perflocale-ui-inline-actions {
+	gap: 4px 6px;
+}
+
+.perflocale-ui .perflocale-ui-addr {
+	font-size: 12px;
+	padding: 1px 4px;
+	background: #f0f0f1;
+	overflow-wrap: anywhere;
+}
+
+/* Delete: red text and outline, core's error red; the words say what the button does. */
+.perflocale-ui .button.perflocale-ui-danger {
+	color: #b32d2e;
+	border-color: #b32d2e;
+}
+
+.perflocale-ui .button.perflocale-ui-danger:hover,
+.perflocale-ui .button.perflocale-ui-danger:focus {
+	color: #8a2424;
+	border-color: #8a2424;
+	background: #fcf0f1;
+}
+
+.perflocale-ui .button-primary.perflocale-ui-delete {
+	background: #b32d2e;
+	border-color: #b32d2e;
+	color: #fff;
+}
+
+.perflocale-ui .button-primary.perflocale-ui-delete:hover,
+.perflocale-ui .button-primary.perflocale-ui-delete:focus {
+	background: #8a2424;
+	border-color: #8a2424;
+}
+
+.perflocale-ui-confirm {
+	max-inline-size: 760px;
+}
+
+/* A long label wraps inside the card, as on the confirm page. */
+@media (max-width: 782px) {
+	.perflocale-ui-card__body .button,
+	.perflocale-ui-card__foot .button {
+		height: auto;
+		padding-block: 9px;
+		line-height: 1.4;
+		white-space: normal;
+	}
+}
+
+.perflocale-ui-confirm .perflocale-ui-card__title .perflocale-ui-pill {
+	margin-inline-start: 6px;
+	vertical-align: middle;
+}
+
+.perflocale-ui-counts {
+	margin: 12px 0;
+}
+
+.perflocale-ui-counts .perflocale-ui-num {
+	text-align: end;
+	white-space: nowrap;
+}
+
+/* Edit form: labels above the fields, two columns on wide screens. */
+.perflocale-ui-fields {
+	display: grid;
+	grid-template-columns: repeat(2, minmax(0, 1fr));
+	gap: 12px 16px;
+}
+
+.perflocale-ui-field label {
+	display: block;
+	margin-block-end: 4px;
+	font-weight: 600;
+}
+
+.perflocale-ui-field input[type="text"],
+.perflocale-ui-field select {
+	inline-size: 100%;
+	max-inline-size: none;
+}
+
+.perflocale-ui-field .description {
+	margin: 4px 0 0;
+}
+
+/* The flag stands inside its field; without one the field looks like the others. */
+.perflocale-ui-field__with {
+	position: relative;
+	display: block;
+}
+
+.perflocale-ui-field__flag {
+	position: absolute;
+	inset-block: 0;
+	inset-inline-start: 10px;
+	display: flex;
+	align-items: center;
+	font-size: 18px;
+	line-height: 1;
+	pointer-events: none;
+}
+
+.perflocale-ui-field__flag:not(:empty) + input[type="text"] {
+	padding-inline-start: 40px;
+}
+
+.perflocale-ui-field__note:empty {
+	margin: 0;
+}
+
+.perflocale-ui-check {
+	display: flex;
+	align-items: flex-start;
+	gap: 6px;
+}
+
+.perflocale-ui-check input {
+	margin-block-start: 2px;
+}
+
+.perflocale-ui-sep {
+	margin: 12px 0;
+	border: 0;
+	border-block-start: 1px solid #dcdcde;
+}
+
+.perflocale-ui-rename {
+	background: #f0f6fc;
+}
+
+.perflocale-ui-rename[hidden] {
+	display: none;
+}
+
+/* Cards outside a column (quick select, confirmations); in a column the column's gap spaces them, as on the Dashboard. */
+.perflocale-ui-languages > .perflocale-ui-card {
+	margin-block-end: 16px;
+}
+
+/* Set-default confirmation: current and new default side by side. */
+.perflocale-ui-facts {
+	display: grid;
+	grid-template-columns: max-content minmax(0, 1fr);
+	gap: 4px 16px;
+	margin: 12px 0 0;
+}
+
+.perflocale-ui-facts dt {
+	color: #50575e;
+}
+
+.perflocale-ui-facts dd {
+	margin: 0;
+	font-weight: 600;
+}
+
+/* Languages foot: the two help texts on one line when they fit, the second at the end. */
+.perflocale-ui-langfoot {
+	display: flex;
+	flex-wrap: wrap;
+	justify-content: space-between;
+	gap: 2px 16px;
+	padding-block: 8px;
+}
+
+.perflocale-ui-langfoot p {
+	margin: 0;
+}
+
+.perflocale-ui-langfoot .perflocale-lang-list__status {
+	flex-basis: 100%;
+	min-height: 0;
+	margin: 0;
+}
+
+@media (max-width: 782px) {
+	.perflocale-ui-fields {
+		grid-template-columns: minmax(0, 1fr);
+	}
+
+	.perflocale-ui-langfoot {
+		flex-direction: column;
+	}
+}
+
+/* Up to 1080px (tablets, phones) each language is a card: name and status, then its facts in a grid, then actions.
+   The table stays for the reorder script; the up and down buttons replace the drag handle (touch cannot drag) and its hint. */
+@media (max-width: 1080px) {
+	.perflocale-ui-langtable thead {
+		display: none;
+	}
+
+	.perflocale-ui-langtable table,
+	.perflocale-ui-langtable tbody {
+		display: block;
+	}
+
+	.perflocale-ui .perflocale-ui-langtable .perflocale-lang-item {
+		display: grid;
+		grid-template-columns: repeat(4, minmax(0, 1fr)) auto;
+		grid-template-areas:
+			"lang lang status status order"
+			"slug locale addr dir dir"
+			"acts acts acts acts acts";
+		gap: 12px 16px;
+		align-items: start;
+		padding: 12px;
+		border-block-end: 1px solid #dcdcde;
+		background: #fff;
+	}
+
+	.perflocale-ui .perflocale-ui-langtable .perflocale-lang-item:last-child {
+		border-block-end: 0;
+	}
+
+	.perflocale-ui-langtable .perflocale-lang-item > td {
+		display: block;
+		padding: 0;
+		min-width: 0;
+	}
+
+	.perflocale-ui-langtable .perflocale-ui-langcell {
+		grid-area: lang;
+	}
+
+	.perflocale-ui-langtable .perflocale-ui-langstatus {
+		grid-area: status;
+		justify-self: end;
+	}
+
+	.perflocale-ui-langtable .perflocale-lang-item > td.perflocale-ui-order {
+		grid-area: order;
+		inline-size: auto;
+	}
+
+	.perflocale-ui-langtable .perflocale-ui-langslug {
+		grid-area: slug;
+	}
+
+	.perflocale-ui-langtable .perflocale-ui-langlocale {
+		grid-area: locale;
+	}
+
+	.perflocale-ui-langtable .perflocale-ui-langaddr {
+		grid-area: addr;
+	}
+
+	.perflocale-ui-langtable .perflocale-ui-langdir {
+		grid-area: dir;
+	}
+
+	.perflocale-ui-langtable .perflocale-ui-langactions {
+		grid-area: acts;
+	}
+
+	.perflocale-ui-langtable .perflocale-lang-item__handle {
+		display: none;
+	}
+
+	.perflocale-ui-langfoot .perflocale-ui-langhint {
+		display: none;
+	}
+
+	.perflocale-ui .perflocale-ui-langtable .perflocale-lang-item__move {
+		display: flex;
+		flex-direction: row;
+		gap: 6px;
+	}
+
+	.perflocale-ui-langtable td[data-label]::before {
+		content: attr(data-label);
+		display: block;
+		margin-block-end: 2px;
+		color: #50575e;
+		font-size: 12px;
+	}
+
+	.perflocale-ui-langtable td.perflocale-ui-langstatus::before {
+		content: none;
+	}
+
+	.perflocale-ui-langtable .perflocale-ui-langactions .perflocale-ui-inline-actions {
+		display: flex;
+		gap: 8px;
+	}
+}
+
+/* Phones: name and status stacked beside the order buttons, facts in two columns, actions in a 2 x 2 grid. */
+@media (max-width: 600px) {
+	.perflocale-ui .perflocale-ui-langtable .perflocale-lang-item {
+		grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) auto;
+		grid-template-areas:
+			"lang lang order"
+			"status status order"
+			"slug locale locale"
+			"addr addr addr"
+			"dir dir dir"
+			"acts acts acts";
+		gap: 10px 12px;
+	}
+
+	.perflocale-ui-langtable .perflocale-ui-langstatus {
+		justify-self: start;
+	}
+
+	.perflocale-ui-langtable .perflocale-ui-langactions .perflocale-ui-inline-actions {
+		display: grid;
+		grid-template-columns: repeat(2, minmax(0, 1fr));
+		text-align: center;
+	}
+
+	.perflocale-ui-langtable .perflocale-ui-langactions .perflocale-ui-inline-actions > :only-child {
+		grid-column: 1 / -1;
+	}
+
+	.perflocale-ui-langtable .perflocale-ui-langactions form {
+		display: flex;
+		flex-direction: column;
+	}
+}

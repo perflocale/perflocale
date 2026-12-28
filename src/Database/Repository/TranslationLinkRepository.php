@@ -87,6 +87,31 @@ final class TranslationLinkRepository implements RepositoryInterface {
 	}
 
 	/**
+	 * SQL for "this link is in the Dashboard's number for a status", with the sums of add_count(): the number and the
+	 * list behind its link use one rule.
+	 *
+	 * @param string         $status     'published' (outdated ones too), 'published_outdated', 'needs_update', 'draft',
+	 *                                   'pending', or 'empty' = the link leaves the language missing.
+	 * @param literal-string $link_alias Alias of translation_links.
+	 * @param literal-string $post_alias Alias of the joined posts table.
+	 * @return literal-string Condition; never true for another status.
+	 */
+	public static function counted_sql( string $status, string $link_alias, string $post_alias ): string {
+		$effective = self::effective_status_sql( $link_alias, $post_alias );
+		$outdated  = "( {$effective} = 'needs_update' AND {$post_alias}.post_status = 'publish' )";
+
+		return match ( $status ) {
+			'published'          => "( {$effective} = 'published' OR {$outdated} )",
+			'published_outdated' => $outdated,
+			'needs_update'       => "{$effective} = 'needs_update'",
+			'draft'              => "{$effective} = 'draft'",
+			'pending'            => "{$effective} = 'pending'",
+			'empty'              => "{$effective} NOT IN ( 'published', 'needs_update', 'draft', 'pending' )",
+			default              => '1 = 0',
+		};
+	}
+
+	/**
 	 * Add an effective-status group to the counts. 'published' counts every live translation, as core counts posts by
 	 * post_status; 'needs_update' every Outdated one; 'published_outdated' the live ones among them (in both).
 	 *
@@ -166,12 +191,16 @@ final class TranslationLinkRepository implements RepositoryInterface {
 	/**
 	 * Status counts per (language, post type, status) in one query for the Dashboard, as count_by_status().
 	 *
-	 * @param int[]    $language_ids Languages to count for.
-	 * @param string[] $post_types   Post types to count for.
+	 * @param int[]    $language_ids       Languages to count for.
+	 * @param string[] $post_types         Post types to count for.
+	 * @param int      $source_language_id When > 0, only links whose group has a published post in this language (the
+	 *                                     count_source_published() denominator), so progress never exceeds it.
+	 * @param array{user?: int, hide?: array<string, array<int, string>>} $rules DashboardPage::private_rules(): private
+	 *                                     translations of others this user may not read are left out.
 	 * @return array<int, array<string, array<string, int>>>
 	 *     [language_id][post_type][status] => count
 	 */
-	public function count_status_matrix( array $language_ids, array $post_types ): array {
+	public function count_status_matrix( array $language_ids, array $post_types, int $source_language_id = 0, array $rules = [] ): array {
 		$matrix = [];
 
 		// Nothing to count: no query (IN () is a SQL error).
@@ -206,6 +235,18 @@ final class TranslationLinkRepository implements RepositoryInterface {
 		// The stored status is not kept current, so links count by their effective status: a live post is published, a
 		// trashed or auto-draft one is 'empty' (still needs a translation), a stored needs_update is kept.
 		$status_expr = self::effective_status_sql( 'l', 'p' );
+		// group_lang (group_id, language_id) answers the source lookup.
+		$source_sql = $source_language_id > 0
+			? "AND EXISTS ( SELECT 1 FROM %i s INNER JOIN {$posts_table} sp ON s.object_id = sp.ID WHERE s.group_id = l.group_id AND s.language_id = %d AND sp.post_status = 'publish' )"
+			: '';
+
+		$hidden_sql  = '';
+		$hidden_args = [];
+
+		foreach ( $rules['hide'] ?? [] as $type => $statuses ) {
+			$hidden_sql .= ' AND NOT ( p.post_type = %s AND p.post_author <> %d AND p.post_status IN (' . implode( ',', array_fill( 0, count( $statuses ), '%s' ) ) . ') )';
+			$hidden_args = array_merge( $hidden_args, [ $type, $rules['user'] ?? 0 ], $statuses );
+		}
 
 		$sql = "SELECT l.language_id AS lid, p.post_type AS pt,
 				{$status_expr} AS effective_status,
@@ -216,9 +257,10 @@ final class TranslationLinkRepository implements RepositoryInterface {
 			WHERE g.type = 'post'
 				AND l.language_id IN ({$lang_ph})
 				AND p.post_type IN ({$pt_ph})
+				{$source_sql}{$hidden_sql}
 			GROUP BY l.language_id, p.post_type, effective_status";
 
-		$args = array_merge( $lang_ids, $pt_safe );
+		$args = array_merge( $lang_ids, $pt_safe, $source_language_id > 0 ? [ $this->table(), $source_language_id ] : [], $hidden_args );
 
 		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
 		$rows = $this->wpdb->get_results( $this->wpdb->prepare( $sql, array_merge( [ $this->table(), $groups_table ], $args ) ) );

@@ -37,8 +37,9 @@ final class WpmlImporter {
 
 	/**
 	 * The import's stages, in the order it runs them.
+	 * Protected: ImportHeartbeat, a trait, reads it.
 	 */
-	private const PROGRESS_STAGES = [ 'posts', 'terms', 'term_check', 'strings', 'orders' ];
+	protected const PROGRESS_STAGES = [ 'posts', 'terms', 'term_check', 'strings', 'orders' ];
 
 	/**
 	 * @var \wpdb
@@ -1913,6 +1914,7 @@ final class WpmlImporter {
 		$items     = [];
 		$originals = [];
 
+		/** @var \stdClass&object{value: string|null, translated_value: string|null} $row */
 		foreach ( $rows as $row ) {
 			$lang_id = $this->language_map[ $row->language ] ?? null;
 
@@ -1924,8 +1926,8 @@ final class WpmlImporter {
 			$domain   = sanitize_text_field( $row->domain_name ?? 'default' );
 			$context  = sanitize_text_field( $row->string_context ?? '' );
 			$original = (string) $row->value;
-			$value    = (string) $row->translated_value;
-			$clean    = $this->sanitize_strings ? \PerfLocale\Strings\UntrustedTranslation::clean( $value, $original ) : $value;
+			$value    = str_replace( "\0", '', (string) $row->translated_value );
+			$clean    = $this->sanitize_strings ? \PerfLocale\Strings\UntrustedTranslation::clean( $value, $original, (int) $lang_id ) : $value;
 
 			if ( $clean === '' ) {
 				$this->reject_string_translation( $original );
@@ -1946,7 +1948,7 @@ final class WpmlImporter {
 				'original'  => $original,
 				'lang'      => (int) $lang_id,
 				'value'     => $clean,
-				'sanitized' => $clean !== $value,
+				'sanitized' => $clean !== (string) $row->translated_value,
 				'hash'      => StringRepository::compute_hash( $domain, $context, $original ),
 			];
 		}
@@ -2136,7 +2138,7 @@ final class WpmlImporter {
 				// Last, on the value as stored (L-8970): one the theme's sprintf() would throw on is left out, unlinked.
 				require_once __DIR__ . '/../Strings/Placeholders.php';
 
-				if ( '' !== \PerfLocale\Strings\Placeholders::refusal( \PerfLocale\Util\Scalar::str( $string->original ?? null ), (string) $item['value'], (int) $lang_id ) ) {
+				if ( '' !== \PerfLocale\Strings\Placeholders::row_refusal( \PerfLocale\Util\Scalar::str( $string->domain ?? null ), \PerfLocale\Util\Scalar::str( $string->context ?? null ), \PerfLocale\Util\Scalar::str( $string->original ?? null ), [ (string) $item['value'] ], (int) $lang_id, $string_id ) ) {
 					++$this->strings_unprintable;
 					continue;
 				}
@@ -2518,7 +2520,7 @@ final class WpmlImporter {
 						$report['examples'][] = $post_id . '/' . $row->taxonomy . '/' . (int) $row->term_id;
 					}
 
-					if ( is_object_in_term( $post_id, (string) $row->taxonomy, (int) $row->term_id ) ) {
+					if ( is_object_in_term( $post_id, \PerfLocale\Util\Scalar::str( $row->taxonomy ), (int) $row->term_id ) ) {
 						++$report['left'];
 					} else {
 						++$report['fixed'];
@@ -2613,6 +2615,11 @@ final class WpmlImporter {
 
 		if ( $copy['error'] !== '' ) {
 			self::log_db_error( 'reading order languages', $copy['error'] );
+			$result['errors'][] = sprintf(
+				/* translators: %s: source plugin name */
+				__( 'The %s order languages could not be read because of a database error, so orders did not get their language. Re-run the import.', 'perflocale' ),
+				'WPML'
+			);
 			return 0;
 		}
 

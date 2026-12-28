@@ -244,7 +244,8 @@ final class PerfLocaleCommand {
 		$labels = [
 			'name'        => (string) ( $preset['name'] ?? $locale ),
 			'native_name' => (string) ( $preset['native_name'] ?? $locale ),
-			'flag'        => (string) ( $preset['flag'] ?? $slug ),
+			// The bundled flag, else none: Helper::get_flag_emoji() shows the locale's region ("sv" is not El Salvador).
+			'flag'        => (string) ( $preset['flag'] ?? '' ),
 		];
 		$long   = \PerfLocale\Database\Repository\LanguageWrites::too_long( $labels );
 
@@ -277,7 +278,7 @@ final class PerfLocaleCommand {
 		);
 
 		if ( $id === false ) {
-			\WP_CLI::error( 'Failed to add language.' );
+			\WP_CLI::error( 'add_unknown' === \PerfLocale\Database\Repository\LanguageWrites::refused() ? \PerfLocale\Database\Repository\LanguageWrites::refusal( 'add_unknown', $slug ) : 'Failed to add language.' );
 		}
 
 		if ( isset( $assoc_args['default'] ) ) {
@@ -387,7 +388,7 @@ final class PerfLocaleCommand {
 	 * : Target language slug.
 	 *
 	 * [--provider=<provider>]
-	 * : Translation provider (deepl, google, microsoft, libretranslate).
+	 * : Translation provider (deepl, google, microsoft, libretranslate). With --async only the one selected in the settings.
 	 *
 	 * [--post-type=<type>]
 	 * : Post type for bulk translation. Default: post.
@@ -401,11 +402,15 @@ final class PerfLocaleCommand {
 	 *
 	 * [--skip-existing]
 	 * : Skip posts that already have a translation in the target language. Without it, an existing translation is
-	 *   translated again from its source and overwritten in place (same post ID).
+	 *   translated again from its source and overwritten in place (same post ID), unless it has edits made after its
+	 *   last machine translation (or no record of one): then it is kept and named.
+	 *
+	 * [--include-edited]
+	 * : Also replace existing translations that have edits made after their last machine translation. Not with --async.
 	 *
 	 * [--dry-run]
-	 * : Estimate characters/cost for the selection, counting the translations the run would create and those it would
-	 *   translate again; nothing is translated.
+	 * : Estimate characters/cost for the selection, counting the translations the run would create, those it would
+	 *   translate again and those it would keep for their edits; nothing is translated.
 	 *
 	 * [--async]
 	 * : Only with --all: dispatch the chunked background chain instead of
@@ -415,14 +420,19 @@ final class PerfLocaleCommand {
 	 * : Also machine-translate registered meta fields (SEO titles etc.).
 	 *
 	 * [--meta-only]
-	 * : Existing translations only: machine-translate the registered meta fields that still hold the source's value
-	 *   byte for byte (for example SEO focus keywords copied before they were translated). Titles, content, excerpts
-	 *   and any changed or empty field are left as they are; posts without a translation are skipped.
+	 * : Existing translations only: machine-translate the registered meta fields that still hold the source's value, or
+	 *   that PerfLocale filled and whose source changed since. A field a person edited or emptied is left, and so are
+	 *   titles, content and excerpts; posts without a translation are skipped. With --dry-run it lists the fields.
+	 *
+	 * [--refresh-meta=<keys>]
+	 * : Like --meta-only, and also translate these meta fields (comma-separated keys) when they differ from the source
+	 *   and PerfLocale has no record of filling them (fields filled before version 1.0.8.3). Run it with --dry-run first.
 	 *
 	 * ## EXAMPLES
 	 *
 	 * wp perflocale translate 42 --to=fr
 	 * wp perflocale translate --all --to=de --meta-only
+	 * wp perflocale translate --all --to=de --refresh-meta=rank_math_title,rank_math_description --dry-run
 	 * wp perflocale translate --all --to=de --post-type=post --skip-existing
 	 * wp perflocale translate --post-ids=1,2,3 --to=fr
 	 *
@@ -434,12 +444,18 @@ final class PerfLocaleCommand {
 		$target_lang = $assoc_args['to'] ?? '';
 		$provider    = $assoc_args['provider'] ?? '';
 
-		// --meta-only takes none of the flags that create, skip, estimate or dispatch.
-		$meta_only = isset( $assoc_args['meta-only'] );
+		// --meta-only (and --refresh-meta, which implies it) takes none of the flags that create, skip or dispatch.
+		$refresh   = isset( $assoc_args['refresh-meta'] ) ? self::meta_key_list( (string) $assoc_args['refresh-meta'] ) : [];
+		$meta_only = isset( $assoc_args['meta-only'] ) || isset( $assoc_args['refresh-meta'] );
+		$meta_flag = isset( $assoc_args['refresh-meta'] ) ? '--refresh-meta' : '--meta-only';
 		$refusal   = '' === $target_lang ? 'Target language is required: --to=<lang>' : '';
 
-		foreach ( $meta_only && '' === $refusal ? [ 'include-meta', 'skip-existing', 'dry-run', 'async' ] : [] as $flag ) {
-			$refusal = '' === $refusal && isset( $assoc_args[ $flag ] ) ? "--meta-only cannot be combined with --{$flag}." : $refusal;
+		if ( '' === $refusal && isset( $assoc_args['refresh-meta'] ) && [] === $refresh ) {
+			$refusal = '--refresh-meta needs one or more meta keys, for example --refresh-meta=rank_math_title,rank_math_description.';
+		}
+
+		foreach ( $meta_only && '' === $refusal ? [ 'include-meta', 'skip-existing', 'async', 'include-edited' ] : [] as $flag ) {
+			$refusal = '' === $refusal && isset( $assoc_args[ $flag ] ) ? "{$meta_flag} cannot be combined with --{$flag}." : $refusal;
 		}
 
 		if ( '' !== $refusal ) {
@@ -458,10 +474,20 @@ final class PerfLocaleCommand {
 			\WP_CLI::error( '--async works only with --all. Run the command without --async to translate these posts now.' );
 		}
 
+		// The background chain skips every existing translation, so it has nothing to replace.
+		if ( isset( $assoc_args['async'], $assoc_args['include-edited'] ) ) {
+			\WP_CLI::error( '--include-edited cannot be combined with --async: a background run never replaces an existing translation. Run it without --async.' );
+		}
+
+		// The background chain sends through the provider of the settings; asked before the estimate, which prices the named one.
+		if ( isset( $assoc_args['async'] ) && ! in_array( sanitize_key( $provider ), [ '', $this->plugin->settings()->get_mt_provider() ], true ) ) {
+			\WP_CLI::error( '--provider cannot be combined with --async: a background run uses the provider selected in the settings. Run it without --async.' );
+		}
+
 		$include_meta = isset( $assoc_args['include-meta'] );
 
-		// --dry-run: an estimate only, nothing dispatched or spent.
-		if ( isset( $assoc_args['dry-run'] ) ) {
+		// --dry-run: an estimate only, nothing dispatched or spent (a meta dry run lists its fields in the loop below).
+		if ( isset( $assoc_args['dry-run'] ) && ! $meta_only ) {
 			$this->translate_dry_run( $args, $assoc_args, $target_lang, $settings );
 			return;
 		}
@@ -496,7 +522,7 @@ final class PerfLocaleCommand {
 
 		// One post (--meta-only takes the bulk path below).
 		if ( ! empty( $args[0] ) && ! $meta_only ) {
-			$this->translate_single( absint( $args[0] ), $target_lang, $provider, $settings, $cache, $include_meta, isset( $assoc_args['skip-existing'] ) );
+			$this->translate_single( absint( $args[0] ), $target_lang, $provider, $settings, $cache, $include_meta, isset( $assoc_args['skip-existing'] ), isset( $assoc_args['include-edited'] ) );
 			return;
 		}
 
@@ -535,12 +561,18 @@ final class PerfLocaleCommand {
 
 		// The trigger: posts named on the command line, or every post of the type.
 		$skip_existing = isset( $assoc_args['skip-existing'] );
+		$edited        = isset( $assoc_args['include-edited'] );
 		$trigger       = self::translate_trigger( $args, $assoc_args );
 		$manager       = new PostTranslationManager( $cache, $settings );
 		$service       = new TranslationService( $settings, $cache );
 		$meta          = $meta_only ? new \PerfLocale\MachineTranslation\MetaTranslator( \PerfLocale\Plugin::get_instance()->settings(), $service ) : null;
 		$meta_target   = 0;
 		$meta_source   = '';
+		$meta_dry      = $meta_only && isset( $assoc_args['dry-run'] );
+		$planned       = 0;
+		$planned_chars = 0;
+		$no_record     = 0;
+		$kept_edits    = 0;
 		$progress      = \WP_CLI\Utils\make_progress_bar( "Translating to {$target_lang}", $total );
 		$translated    = 0;
 		$warned        = 0;
@@ -591,6 +623,7 @@ final class PerfLocaleCommand {
 		// --all reads its list page by page: a page that cannot be read stops the run (no guessed sources).
 		$unread    = false;
 		$last_seen = 0;
+		$no_credit = '';
 
 		foreach ( self::pages_until_unread( $pages, $unread ) as $page ) {
 			$repo->prime_translations( \PerfLocale\Enum\ObjectType::Post, $page );
@@ -667,16 +700,44 @@ final class PerfLocaleCommand {
 					continue;
 				}
 
+				// A meta dry run lists what the run would send; nothing is sent or written.
+				if ( $meta_dry && null !== $meta ) {
+					$plan = $meta->plan_post_meta( $pid, $meta_target, $target_lang, true, $refresh );
+
+					if ( null === $plan ) {
+						\WP_CLI::warning( "Post {$pid}: the fields of its translation could not be read, so nothing was listed." );
+						++$failed;
+					} else {
+						foreach ( $plan['send'] as $key => $chars ) {
+							\WP_CLI::log( sprintf( 'Translation %d of post %d (%s): %s, %d characters', $meta_target, $pid, $target_lang, (string) $key, $chars ) );
+							$planned_chars += $chars;
+						}
+
+						$planned    += count( $plan['send'] );
+						$no_record  += count( $plan['no_record'] );
+						$kept_edits += count( $plan['edited'] );
+						$translated += [] === $plan['send'] ? 0 : 1;
+						$skipped    += [] === $plan['send'] ? 1 : 0;
+					}
+
+					$progress->tick();
+					continue;
+				}
+
 				try {
 					$inserted = false;
 					$close    = \PerfLocale\MachineTranslation\SendGate::open( \PerfLocale\MachineTranslation\SendOrigin::post( $pid, $trigger ) );
 
 					try {
-						$fields = null === $meta ? null : $meta->translate_post_meta( $pid, $meta_target, $meta_source, $target_lang, $provider, true );
-						$result = null === $fields ? $service->translate_post( $pid, $target_lang, $provider, false, TranslationService::include_meta( $include_meta, 'cli', $pid, $target_lang ), $inserted ) : [ 'warnings' => $fields['errors'] ];
+						$fields = null === $meta ? null : $meta->translate_post_meta( $pid, $meta_target, $meta_source, $target_lang, $provider, true, $refresh );
+						$result = null === $fields ? $service->translate_post( $pid, $target_lang, $provider, false, TranslationService::include_meta( $include_meta, 'cli', $pid, $target_lang ), $inserted, include_edited: $edited ) : [ 'warnings' => $fields['errors'] ];
 					} finally {
 						$close();
 					}
+
+					$counts      = $fields ?? ( is_array( $result['meta'] ?? null ) ? $result['meta'] : [] );
+					$no_record  += \PerfLocale\Util\Scalar::int( $counts['no_record'] ?? 0 );
+					$kept_edits += \PerfLocale\Util\Scalar::int( $counts['edited'] ?? 0 );
 
 					// --meta-only: a translation with nothing left to translate counts as skipped.
 					if ( null !== $fields && 0 === $fields['translated'] + $fields['failed'] ) {
@@ -698,13 +759,30 @@ final class PerfLocaleCommand {
 
 					$warned += empty( $result['warnings'] ) ? 0 : 1;
 				} catch ( \Throwable $e ) {
-					\WP_CLI::warning( "Post {$pid}: " . wp_specialchars_decode( $e->getMessage(), ENT_QUOTES ) );
+					$kept = $e instanceof \PerfLocale\MachineTranslation\NotSavedException && TranslationService::KEPT_EDITED === $e->getCode();
 
-					// Withheld by the send rule (protected or unreadable since its check): skipped, not failed.
-					if ( TranslationService::WITHHELD === $e->getCode() ) {
+					\WP_CLI::warning( $kept ? self::edited_line( $pid, $target_lang, $manager ) : "Post {$pid}: " . wp_specialchars_decode( $e->getMessage(), ENT_QUOTES ) );
+
+					// Withheld by the send rule (protected or unreadable since its check) or kept for its edits: skipped, not failed.
+					if ( TranslationService::WITHHELD === $e->getCode() || $kept ) {
 						++$skipped;
 					} else {
 						++$failed;
+					}
+
+					// No credit or no provider: every later post would fail the same way.
+					$stop = \PerfLocale\MachineTranslation\AbstractProvider::stop_reason( $e );
+
+					if ( 'no_provider' === $stop ) {
+						$no_credit = 'No AI provider is connected, so the run stopped. Connect one under Settings → Connectors. ';
+						break 2;
+					}
+
+					if ( 'quota' === $stop ) {
+						$no_credit = 456 === $e->getCode()
+							? 'The provider quota for this period is used up, so the run stopped. Change the plan with the provider or wait for the next period. '
+							: 'The provider account has no credit left, so the run stopped. Add credit or check billing with the provider. ';
+						break 2;
 					}
 				}
 
@@ -717,12 +795,33 @@ final class PerfLocaleCommand {
 		$guard_count();
 		$progress->finish();
 
+		self::log_kept_fields( $no_record, $kept_edits );
+
+		$list_unread = $last_seen > 0 ? "The list of posts to translate could not be read after post {$last_seen} (database error), so the run stopped. " : 'The list of posts to translate could not be read (database error), so the run stopped. ';
+
+		if ( $meta_dry ) {
+			// Posts not reached or not read: the cost shown is too low, so never a success (exit codes as the run).
+			if ( $failed > 0 || $not_source > 0 || $unread || $interrupted ) {
+				$why = $unread ? $list_unread : ( $interrupted ? 'Interrupted by SIGINT - ' : '' );
+
+				\WP_CLI::warning( "{$why}Dry run incomplete - nothing was translated. Fields to translate: {$planned} ({$planned_chars} characters of source text), Failed: {$failed}" . ( $not_source > 0 ? ", Not a source: {$not_source}" : '' ) . '.' );
+				\WP_CLI::halt( $interrupted && ! $unread ? 130 : 1 );
+			}
+
+			\WP_CLI::success( "Dry run complete - nothing was translated. Fields to translate: {$planned} ({$planned_chars} characters of source text)." );
+			return;
+		}
+
 		// Non-zero exit after a failure or an interrupt (scripts read only the exit code), with the same summary either way;
 		// --skip-existing skips are no failure.
 		$summary = "Done. Translated: {$translated}" . ( $warned > 0 ? " (With warnings: {$warned})" : '' ) . ", Skipped: {$skipped}, Failed: {$failed}" . ( $not_source > 0 ? ", Not a source: {$not_source}" : '' ) . '.';
 
 		if ( $unread ) {
-			\WP_CLI::error( ( $last_seen > 0 ? "The list of posts to translate could not be read after post {$last_seen} (database error), so the run stopped. " : 'The list of posts to translate could not be read (database error), so the run stopped. ' ) . $summary . ' Run the command again with --skip-existing to continue.' );
+			\WP_CLI::error( $list_unread . $summary . ' Run the command again with --skip-existing to continue.' );
+		}
+
+		if ( '' !== $no_credit ) {
+			\WP_CLI::error( $no_credit . $summary . ' Run the command again with --skip-existing to continue.' );
 		}
 
 		if ( $interrupted ) {
@@ -749,6 +848,16 @@ final class PerfLocaleCommand {
 	 * @param CacheManager         $cache Cache.
 	 * @return void
 	 */
+	/**
+	 * The --refresh-meta list: trimmed, non-empty, unique meta keys.
+	 *
+	 * @param string $raw Comma-separated keys.
+	 * @return list<string>
+	 */
+	private static function meta_key_list( string $raw ): array {
+		return array_values( array_unique( array_filter( array_map( 'trim', explode( ',', $raw ) ), static fn( string $k ): bool => '' !== $k ) ) );
+	}
+
 	/**
 	 * The --post-ids list: positive, unique, in the given order, so the estimate, the cap and the sends see one list.
 	 *
@@ -813,14 +922,16 @@ final class PerfLocaleCommand {
 		}
 
 		$trigger = $named ? 'cli_ids' : 'cli_all';
-		$counts  = $this->dry_run_counts( array_values( array_diff( $post_ids, array_keys( $refusal ) ) ), (int) $lang->id, isset( $assoc_args['skip-existing'] ), isset( $assoc_args['include-meta'] ), $trigger, $settings );
+		// As the run, which sends through the named provider.
+		$provider = sanitize_key( \PerfLocale\Util\Scalar::str( $assoc_args['provider'] ?? '' ) );
+		$counts   = $this->dry_run_counts( array_values( array_diff( $post_ids, array_keys( $refusal ) ) ), (int) $lang->id, isset( $assoc_args['skip-existing'] ), isset( $assoc_args['include-meta'] ), $trigger, $settings, isset( $assoc_args['include-edited'] ), $provider );
 
 		if ( null === $counts ) {
 			\WP_CLI::error( 'The translations of the selected posts could not be read, so nothing was estimated. Try again.' );
 			return;
 		}
 
-		$estimator = new \PerfLocale\MachineTranslation\CostEstimator( $settings );
+		$estimator = new \PerfLocale\MachineTranslation\CostEstimator( $settings, $provider );
 		$estimate  = $estimator->summarize( $counts['chars'], $counts['create'] + $counts['update'], $counts['existing'] );
 
 		\WP_CLI::log( sprintf( 'Items to translate:   %d', $counts['create'] + $counts['update'] ) );
@@ -829,6 +940,7 @@ final class PerfLocaleCommand {
 		\WP_CLI::log( sprintf( 'Skipped (existing):   %d', $counts['existing'] ) );
 
 		$other = [
+			'Kept (edited):        %d (edits made after the last machine translation; --include-edited replaces them)' => $counts['kept'],
 			'Not a source:         %d'            => count( $refusal ),
 			'Password-protected:   %d (not sent)' => $counts['protected'],
 			'Not found:            %d'            => $counts['missing'],
@@ -840,7 +952,7 @@ final class PerfLocaleCommand {
 			}
 		}
 
-		\WP_CLI::log( sprintf( 'Estimated characters: %d', $counts['chars'] ) );
+		\WP_CLI::log( sprintf( 'Estimated characters: %s%d', $counts['chars'] > 0 && $estimator->counts_calls() ? 'at least ' : '', $counts['chars'] ) );
 		\WP_CLI::log( sprintf( 'Monthly usage:        %d / %s', (int) $estimate['monthly_used'], $estimate['monthly_limit'] === 0 ? 'unlimited' : (string) $estimate['monthly_limit'] ) );
 
 		$notes = array_filter(
@@ -859,7 +971,8 @@ final class PerfLocaleCommand {
 
 	/**
 	 * What the run would do with each source in one language, as `translate` decides it: an existing translation is
-	 * translated again (skipped with --skip-existing), a password-protected post is not sent. Null when a read failed.
+	 * translated again (skipped with --skip-existing, kept for its edits without --include-edited), a password-protected
+	 * post is not sent. Null when a read failed.
 	 *
 	 * @param array<int, int>      $post_ids      Source ids.
 	 * @param int                  $lang_id       Target language id.
@@ -867,9 +980,11 @@ final class PerfLocaleCommand {
 	 * @param bool                 $include_meta  --include-meta.
 	 * @param string               $trigger       The run's trigger (cli_ids or cli_all).
 	 * @param \PerfLocale\Settings $settings      Settings.
-	 * @return array{create: int, update: int, outdated: int, existing: int, protected: int, missing: int, chars: int, layouts: int}|null
+	 * @param bool                 $include_edited --include-edited.
+	 * @param string               $provider      --provider ('' = the setting).
+	 * @return array{create: int, update: int, outdated: int, existing: int, kept: int, protected: int, missing: int, chars: int, layouts: int}|null
 	 */
-	private function dry_run_counts( array $post_ids, int $lang_id, bool $skip_existing, bool $include_meta, string $trigger, \PerfLocale\Settings $settings ): ?array {
+	private function dry_run_counts( array $post_ids, int $lang_id, bool $skip_existing, bool $include_meta, string $trigger, \PerfLocale\Settings $settings, bool $include_edited = false, string $provider = '' ): ?array {
 		global $wpdb;
 
 		$out = [
@@ -877,6 +992,7 @@ final class PerfLocaleCommand {
 			'update'    => 0,
 			'outdated'  => 0,
 			'existing'  => 0,
+			'kept'      => 0,
 			'protected' => 0,
 			'missing'   => 0,
 			'chars'     => 0,
@@ -887,7 +1003,7 @@ final class PerfLocaleCommand {
 			return null;
 		}
 
-		$estimator = new \PerfLocale\MachineTranslation\CostEstimator( $settings );
+		$estimator = new \PerfLocale\MachineTranslation\CostEstimator( $settings, $provider );
 		$links     = Schema::table( 'translation_links' );
 
 		foreach ( array_chunk( array_values( array_unique( $post_ids ) ), 500 ) as $chunk ) {
@@ -896,7 +1012,7 @@ final class PerfLocaleCommand {
 			// phpcs:disable WordPress.DB.PreparedSQL.InterpolatedNotPrepared, WordPress.DB.PreparedSQLPlaceholders.ReplacementsWrongNumber, WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, PluginCheck.Security.DirectDB.UnescapedDBParameter -- %d list built from array_fill; tables bound through %i.
 			$rows = $wpdb->get_results(
 				$wpdb->prepare(
-					"SELECT l1.object_id AS source_id, l2.status FROM %i l1 INNER JOIN %i l2 ON l2.group_id = l1.group_id AND l2.language_id = %d WHERE l1.type = %s AND l1.object_id IN ({$in})",
+					"SELECT l1.object_id AS source_id, l2.object_id AS translation_id, l2.status FROM %i l1 INNER JOIN %i l2 ON l2.group_id = l1.group_id AND l2.language_id = %d WHERE l1.type = %s AND l1.object_id IN ({$in})",
 					array_merge( [ $links, $links, $lang_id, 'post' ], $chunk )
 				),
 				ARRAY_A
@@ -907,10 +1023,12 @@ final class PerfLocaleCommand {
 				return null;
 			}
 
-			$existing = [];
+			$existing     = [];
+			$translations = [];
 
 			foreach ( $rows as $row ) {
-				$existing[ \PerfLocale\Util\Scalar::int( $row['source_id'] ?? 0 ) ] = \PerfLocale\Util\Scalar::str( $row['status'] ?? '' );
+				$existing[ \PerfLocale\Util\Scalar::int( $row['source_id'] ?? 0 ) ]     = \PerfLocale\Util\Scalar::str( $row['status'] ?? '' );
+				$translations[ \PerfLocale\Util\Scalar::int( $row['source_id'] ?? 0 ) ] = \PerfLocale\Util\Scalar::int( $row['translation_id'] ?? 0 );
 			}
 
 			$chars = $estimator->chars_by_post( $chunk, $include_meta );
@@ -938,6 +1056,18 @@ final class PerfLocaleCommand {
 
 				if ( ! TranslationService::may_send_post( $post, $trigger ) ) {
 					++$out['protected'];
+					continue;
+				}
+
+				// Kept as translate_post() keeps it; a failed read estimates nothing.
+				$kept = isset( $existing[ $pid ] ) && ! $include_edited ? TranslationService::kept_for_edits( $pid, $translations[ $pid ] ) : '';
+
+				if ( null === $kept ) {
+					return null;
+				}
+
+				if ( '' !== $kept ) {
+					++$out['kept'];
 					continue;
 				}
 
@@ -1014,7 +1144,7 @@ final class PerfLocaleCommand {
 		return $out;
 	}
 
-	private function translate_single( int $post_id, string $target_lang, string $provider, $settings, CacheManager $cache, bool $include_meta = false, bool $skip_existing = false ): void {
+	private function translate_single( int $post_id, string $target_lang, string $provider, $settings, CacheManager $cache, bool $include_meta = false, bool $skip_existing = false, bool $include_edited = false ): void {
 		if ( $post_id === 0 ) {
 			\WP_CLI::error( 'Invalid post ID.' );
 		}
@@ -1062,7 +1192,7 @@ final class PerfLocaleCommand {
 		try {
 			\WP_CLI::log( "Translating post {$post_id} to {$target_lang}..." );
 
-			$result = \PerfLocale\MachineTranslation\SendGate::within( \PerfLocale\MachineTranslation\SendOrigin::post( $post_id, 'cli_ids' ), fn() => $service->translate_post( $post_id, $target_lang, $provider, false, TranslationService::include_meta( $include_meta, 'cli', $post_id, $target_lang ) ) );
+			$result = \PerfLocale\MachineTranslation\SendGate::within( \PerfLocale\MachineTranslation\SendOrigin::post( $post_id, 'cli_ids' ), fn() => $service->translate_post( $post_id, $target_lang, $provider, false, TranslationService::include_meta( $include_meta, 'cli', $post_id, $target_lang ), include_edited: $include_edited ) );
 
 			foreach ( (array) ( $result['warnings'] ?? [] ) as $warning ) {
 				if ( is_string( $warning ) ) {
@@ -1070,12 +1200,53 @@ final class PerfLocaleCommand {
 				}
 			}
 
+			$fields = is_array( $result['meta'] ?? null ) ? $result['meta'] : [];
+			self::log_kept_fields( \PerfLocale\Util\Scalar::int( $fields['no_record'] ?? 0 ), \PerfLocale\Util\Scalar::int( $fields['edited'] ?? 0 ) );
+
 			[ $level, $message ] = self::translate_single_message( $result );
 
 			'warning' === $level ? \WP_CLI::warning( $message ) : \WP_CLI::success( $message );
+		} catch ( \PerfLocale\MachineTranslation\NotSavedException $e ) {
+			if ( TranslationService::KEPT_EDITED !== $e->getCode() ) {
+				\WP_CLI::error( 'Translation failed: ' . wp_specialchars_decode( $e->getMessage(), ENT_QUOTES ) );
+			}
+
+			// Kept for its edits: nothing was sent or changed, so not a failure.
+			\WP_CLI::warning( self::edited_line( $post_id, $target_lang, new PostTranslationManager( $cache, $this->plugin->settings() ) ) );
 		} catch ( \Throwable $e ) {
 			\WP_CLI::error( 'Translation failed: ' . wp_specialchars_decode( $e->getMessage(), ENT_QUOTES ) );
 		}
+	}
+
+	/**
+	 * The meta fields a run or dry run kept, so none is left silent.
+	 *
+	 * @param int $no_record Fields that differ from the source and have no record.
+	 * @param int $edited    Fields changed since their record.
+	 * @return void
+	 */
+	private static function log_kept_fields( int $no_record, int $edited ): void {
+		if ( $no_record > 0 ) {
+			\WP_CLI::log( sprintf( 'Kept: %d meta fields that differ from the source and have no record of PerfLocale filling them (edited by a person, or filled before version 1.0.8.3). To translate them, run with --refresh-meta=<keys> --dry-run first.', $no_record ) );
+		}
+
+		if ( $edited > 0 ) {
+			\WP_CLI::log( sprintf( 'Kept: %d meta field(s) changed after PerfLocale filled them.', $edited ) );
+		}
+	}
+
+	/**
+	 * The line for a translation kept for its edits (TranslationService::KEPT_EDITED).
+	 *
+	 * @param int                    $post_id     Source post.
+	 * @param string                 $target_lang Target language slug.
+	 * @param PostTranslationManager $manager     Post translation manager.
+	 * @return string
+	 */
+	private static function edited_line( int $post_id, string $target_lang, PostTranslationManager $manager ): string {
+		$id = (int) $manager->get_translation_id( $post_id, $target_lang );
+
+		return "Translation {$id} of post {$post_id} was not changed: it has edits made after its last machine translation. Use --include-edited to replace them.";
 	}
 
 	/**
@@ -1592,22 +1763,72 @@ final class PerfLocaleCommand {
 	// =========================================================================
 
 	/**
-	 * Manage translatable strings.
+	 * Manage translatable strings: scan code for them, or machine translate one text domain.
+	 *
+	 * `translate` does what the Strings screen's "Translate filtered" button does for a filter by that domain: it sends
+	 * the strings that have no translation yet, as the --user, with that user's rights and the same monthly and hourly
+	 * limits. It shows the size first and asks. Existing translations stay as they are.
 	 *
 	 * ## OPTIONS
 	 *
 	 * <subcommand>
-	 * : Subcommand (scan).
+	 * : Subcommand (scan, translate).
 	 *
 	 * [--domain=<domain>]
-	 * : Filter by text domain.
+	 * : Text domain. scan: only its strings. translate: required.
 	 *
 	 * [--dir=<dir>]
-	 * : Directory to scan (default: active theme). Named --dir, not --path:
+	 * : scan: directory, or one .php file, to scan (default: active theme). Named --dir, not --path:
 	 * wp-cli extracts its GLOBAL --path (the WordPress root) from anywhere
 	 * on the command line, so a subcommand --path flag can never reach the
 	 * command - wp-cli consumes it and tries to bootstrap WordPress from
 	 * the scan directory instead.
+	 *
+	 * [--to=<langs>]
+	 * : translate: target language slugs, comma-separated, or all (every active language except the default). Required.
+	 *
+	 * [--provider[=<provider>]]
+	 * : translate: translation provider. Default: the one selected in the settings; only an administrator can choose
+	 * another.
+	 *
+	 * [--dry-run]
+	 * : translate: print the estimate only; nothing is written or sent.
+	 *
+	 * [--format=<format>]
+	 * : translate, with --dry-run only: json prints one JSON object instead of text, also when the run is refused (exit
+	 * code 1).
+	 * ---
+	 * options:
+	 *   - json
+	 * ---
+	 *
+	 * [--async]
+	 * : translate: queue the run as a background job (see `wp perflocale jobs`) instead of running it here.
+	 *
+	 * [--yes]
+	 * : translate: start the run without asking after the estimate.
+	 *
+	 * ## EXAMPLES
+	 *
+	 *     wp perflocale strings scan --domain=my-theme
+	 *     wp perflocale strings translate --domain=my-theme --to=de --dry-run --user=1
+	 *     wp perflocale strings translate --domain=my-theme --to=de,fr --user=1
+	 *     wp perflocale strings translate --domain=my-theme --to=all --async --yes --user=1
+	 *     wp perflocale strings translate --domain=my-theme --to=all --dry-run --format=json --user=1
+	 *
+	 * ## JSON FIELDS
+	 *
+	 * Every field is always there; null means not known (a refusal before the estimate).
+	 *
+	 * - can_start: whether a real run with these options would start (the hourly limit is asked only by a real run).
+	 * - refusal_code, refusal_text: why not; both "" when it would. Codes: no_user, no_permission,
+	 *   machine_translation_not_allowed, machine_translation_off, bulk_strings_off, no_domain, unknown_domain, no_default_language, no_target_language, unknown_language,
+	 *   provider_not_allowed, machine_translation_no_provider, read_failed, estimate_not_available, monthly_limit.
+	 * - domain, languages: the text domain and the target languages, as slugs.
+	 * - strings: strings in the run, 0 when every string has its translations (no refusal, exit code 0); translations: strings times the languages they miss; characters: characters sent.
+	 * - strings_per_run: the most strings one run translates; run it again when strings reaches it.
+	 * - monthly_limit, monthly_used, monthly_remaining: characters; null without a limit.
+	 * - warnings: always an empty list for now.
 	 *
 	 * @param array<int, string>    $args Positional args.
 	 * @param array<string, string> $assoc_args Named args.
@@ -1616,8 +1837,20 @@ final class PerfLocaleCommand {
 	public function strings( array $args, array $assoc_args ): void {
 		$subcommand = $args[0] ?? 'scan';
 
+		// The options are declared for the whole command: `scan --dry-run` must not store rows.
+		foreach ( 'translate' === $subcommand ? [ 'dir' ] : [ 'to', 'provider', 'dry-run', 'format', 'async', 'yes' ] as $option ) {
+			if ( isset( $assoc_args[ $option ] ) ) {
+				\WP_CLI::error( "--{$option} works only with " . ( 'translate' === $subcommand ? 'scan' : 'translate' ) . '. Nothing was run.' );
+			}
+		}
+
+		if ( 'translate' === $subcommand ) {
+			StringsTranslateCommand::run( $assoc_args );
+			return;
+		}
+
 		if ( $subcommand !== 'scan' ) {
-			\WP_CLI::error( "Unknown subcommand: {$subcommand}. Available: scan" );
+			\WP_CLI::error( "Unknown subcommand: {$subcommand}. Available: scan, translate" );
 		}
 
 		$cache   = $this->plugin->get( 'cache' );
@@ -1625,8 +1858,8 @@ final class PerfLocaleCommand {
 		$domain  = $assoc_args['domain'] ?? '';
 		$path    = $assoc_args['dir'] ?? get_stylesheet_directory();
 
-		if ( ! is_dir( $path ) || ! is_readable( $path ) ) {
-			\WP_CLI::error( "Path is not a readable directory: {$path}" );
+		if ( ! is_readable( $path ) || ! ( is_dir( $path ) || ( is_file( $path ) && 'php' === strtolower( pathinfo( $path, PATHINFO_EXTENSION ) ) ) ) ) {
+			\WP_CLI::error( "Path is not a readable directory or .php file: {$path}" );
 		}
 
 		\WP_CLI::log( "Scanning {$path}..." );
@@ -1827,11 +2060,15 @@ final class PerfLocaleCommand {
 		$subcommand = $args[0] ?? 'flush';
 
 		if ( $subcommand === 'flush' ) {
-			$cache = $this->plugin->get( 'cache' );
-			$cache->flush_all();
+			$cache   = $this->plugin->get( 'cache' );
+			$deleted = $cache->flush_all();
 
 			// The add-on bootable-set transient too, so `cache flush` resets every cached decision.
 			\PerfLocale\Addon\AddonRegistry::flush_bootable_cache();
+
+			if ( false === $deleted ) {
+				\WP_CLI::error( 'The cache was not flushed completely: the stored entries could not be deleted because of a database error. Run the command again.' );
+			}
 
 			\WP_CLI::success( 'All PerfLocale caches flushed.' );
 		} else {
@@ -1883,18 +2120,22 @@ final class PerfLocaleCommand {
 		$bytes = $exporter->write_to_file( $file, [], null, shared_ok: true );
 
 		if ( $bytes === false || $bytes === 0 ) {
-			$cause = \PerfLocale\Admin\DataExporter::refusal();
+			$cause = \PerfLocale\Util\OwnerOnlyFile::refusal();
 			\WP_CLI::error( "Failed to write to: {$file}" . ( '' === $cause ? '' : ". {$cause}" ) );
 		}
 
-		$shared = \PerfLocale\Admin\DataExporter::shared_mode();
+		$shared = \PerfLocale\Util\OwnerOnlyFile::shared_mode();
 
-		if ( -1 === $shared ) {
-			\WP_CLI::warning( "{$file} was written, but its permissions could not be read. Check that only this account can read it." );
-		} elseif ( null !== $shared ) {
+		if ( null !== $shared ) {
 			// Others' bits, else the owner lacks read or write (a 0400 or 0200 file).
 			$what = 0 !== ( $shared & 0077 ) ? 'other accounts on this server have access to it' : 'this account cannot both read and write it';
 			\WP_CLI::warning( sprintf( '%1$s was written, but %2$s (mode %3$o). Either its folder has a default ACL, or its disk sets one mode for every file (for example a CIFS, WSL or Docker Desktop mount). Choose a folder on a disk that keeps file permissions, or remove that folder\'s default ACL.', $file, $what, $shared ) );
+		}
+
+		$left_out = $exporter->last_left_out_note();
+
+		if ( '' !== $left_out ) {
+			\WP_CLI::warning( self::printable( $left_out ) );
 		}
 
 		$size_kb = round( $bytes / 1024, 1 );
@@ -1915,7 +2156,9 @@ final class PerfLocaleCommand {
 	 *   they are. Replace clears this site's rows for every section the file
 	 *   declares, then loads the file and applies its configuration; the
 	 *   site's own domains, provider addresses, uninstall choice and paused
-	 *   queue are kept and named in a warning when the file differs.
+	 *   queue are kept and named in a warning when the file differs. Where it
+	 *   keeps an add-on's own passwords or keys, it can also keep this site's
+	 *   other settings for that add-on.
 	 * ---
 	 * default: merge
 	 * options:
@@ -2228,10 +2471,10 @@ final class PerfLocaleCommand {
 		// renamed over the target, so a crash never leaves a truncated file.
 		$out_tmp = $file . '.' . bin2hex( random_bytes( 6 ) ) . '.tmp';
 
-		$out = \PerfLocale\Admin\DataExporter::owner_only_file( $out_tmp );
+		$out = \PerfLocale\Admin\DataExporter::owner_only_file( $out_tmp, name: basename( $file ) );
 
 		if ( false === $out ) {
-			$cause = \PerfLocale\Admin\DataExporter::refusal( \PerfLocale\Admin\DataExporter::REFUSED_NEXT_STEP_NETWORK );
+			$cause = \PerfLocale\Util\OwnerOnlyFile::refusal( \PerfLocale\Admin\DataExporter::REFUSED_NEXT_STEP_NETWORK );
 			self::drop_stage( $stage );
 			\WP_CLI::error( "Failed to write to: {$file}" . ( '' === $cause ? '' : '. ' . $cause ) );
 			return;
@@ -2303,11 +2546,17 @@ final class PerfLocaleCommand {
 					$bytes = $exporter->write_to_file( $tmp, [] );
 
 					if ( $bytes === false || $bytes <= 0 ) {
-						$cause = false === $bytes ? \PerfLocale\Admin\DataExporter::refusal() : '';
+						$cause = false === $bytes ? \PerfLocale\Util\OwnerOnlyFile::refusal() : '';
 						\WP_CLI::warning( "Failed to export site {$site_id}." . ( '' === $cause ? '' : ' ' . $cause ) );
 						wp_delete_file( $tmp );
 						$failed_sites[] = $site_id;
 						continue;
+					}
+
+					$left_out = $exporter->last_left_out_note();
+
+					if ( '' !== $left_out ) {
+						\WP_CLI::warning( "Site {$site_id}: " . self::printable( $left_out ) );
 					}
 
 					// phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fopen -- Streaming read of the file written above.
@@ -2614,6 +2863,8 @@ final class PerfLocaleCommand {
 
 			// The slice copied into its own file (DataImporter reads a path in pieces); its address is read from that envelope.
 			$tmp = $stage . "/site-{$source_site_id}.json";
+			// copy_export() may fail before create(): the warning below must not repeat an earlier slice's refusal.
+			\PerfLocale\Util\OwnerOnlyFile::forget();
 
 			try {
 				$staged = $reader->copy_export( $source_site_id, $tmp );
@@ -2638,9 +2889,9 @@ final class PerfLocaleCommand {
 				}
 			}
 
+			// A failed stage removed only its own file; anything else at $tmp is left for drop_stage().
 			if ( null === $slice_env ) {
-				wp_delete_file( $tmp );
-				\WP_CLI::warning( "Failed to stage slice for site {$source_site_id}; skipping." );
+				\WP_CLI::warning( trim( "Failed to stage slice for site {$source_site_id}; skipping. " . \PerfLocale\Util\OwnerOnlyFile::refusal() ) );
 				++$total_errors;
 				continue;
 			}
@@ -2838,7 +3089,7 @@ final class PerfLocaleCommand {
 		if ( ! empty( $report['forms_not_written'] ) ) {
 			\WP_CLI::warning(
 				sprintf(
-					'%1$d plural string(s) have plural forms that are not in this file: their singular string could not be identified, or the language has fewer plural forms. A --replace import of this file removes those forms; a merge import keeps them. First ids: %2$s',
+					'%1$d plural string(s) have plural forms that are not in this file: their singular string could not be identified, or the language has fewer plural forms. Importing this file keeps those forms as they are. First ids: %2$s',
 					(int) $report['forms_not_written'],
 					implode( ', ', array_map( 'intval', (array) $report['forms_not_written_ids'] ) )
 				)
@@ -2847,6 +3098,16 @@ final class PerfLocaleCommand {
 
 		$kb = round( ( (int) $bytes ) / 1024, 1 );
 		\WP_CLI::success( "PO exported to {$file} ({$kb} KB)." );
+	}
+
+	/**
+	 * Text from a file, for the terminal: a control or text-direction character could hide or rewrite the line.
+	 *
+	 * @param string $text Text, UTF-8.
+	 * @return string With "?" for each; '?' alone when it is not UTF-8.
+	 */
+	private static function printable( string $text ): string {
+		return preg_replace( '/[\p{Cc}\x{2028}\x{2029}\x{202A}-\x{202E}\x{2066}-\x{2069}]/u', '?', $text ) ?? '?';
 	}
 
 	/**
@@ -2861,10 +3122,10 @@ final class PerfLocaleCommand {
 	 * : Target language slug.
 	 *
 	 * [--replace]
-	 * : Wipe every existing translation for this language before importing.
+	 * : Delete this language's translations that are not in the file, only in the text domains the file contains.
 	 *
 	 * [--yes]
-	 * : Skip the confirmation prompt shown in --replace mode.
+	 * : Skip the confirmation prompt that --replace shows when it deletes something.
 	 *
 	 * ## EXAMPLES
 	 *
@@ -2889,16 +3150,51 @@ final class PerfLocaleCommand {
 		}
 
 		$replace = isset( $assoc_args['replace'] );
+		// A --user without unfiltered_html imports at that user's trust level (L-9224).
+		$sanitize  = \PerfLocale\Strings\UntrustedTranslation::trusted() ? null : [ \PerfLocale\Strings\UntrustedTranslation::class, 'clean' ];
+		$confirmed = ! empty( $assoc_args['yes'] );
+		$plan      = [];
 
-		if ( $replace ) {
-			\WP_CLI::confirm( "Replace mode will delete every existing {$lang} translation. Continue?", $assoc_args );
+		// Asked with what the plan counts, and only when something goes; the import then deletes exactly that or nothing.
+		if ( $replace && ! $confirmed ) {
+			$plan = \PerfLocale\Admin\PoSync::import_from_file( $file, $lang, true, $sanitize, [], true );
+
+			if ( isset( $plan['unlisted'], $plan['links'], $plan['domains'], $plan['language'] ) ) {
+				$confirmed = [
+					'unlisted' => $plan['unlisted'],
+					'links'    => $plan['links'],
+					'domains'  => $plan['domains'],
+					'language' => $plan['language'],
+				];
+				$where     = 'in these text domains: ' . self::printable( implode( ', ', $plan['domains'] ) ) . '. Continue?';
+
+				if ( $plan['unlisted'] > 0 ) {
+					\WP_CLI::confirm( "Replace mode will delete {$plan['unlisted']} {$lang} translation(s) that are not in the file, {$where}", $assoc_args );
+				} elseif ( $plan['links'] > 0 ) {
+					\WP_CLI::confirm( "Replace mode will remove {$plan['links']} {$lang} \"translated\" mark(s) without a translation that are not in the file, {$where}", $assoc_args );
+				}
+			}
 		}
 
-		// A --user without unfiltered_html imports at that user's trust level (L-9224).
-		$result = \PerfLocale\Admin\PoSync::import_from_file( $file, $lang, $replace, \PerfLocale\Strings\UntrustedTranslation::trusted() ? null : [ \PerfLocale\Strings\UntrustedTranslation::class, 'clean' ] );
+		// A plan that could not count is the answer: its errors, and exit code 1.
+		/** @var array{imported: int, skipped: int, errors: array<int, string>, inserted: int, updated: int, unchanged: int, no_translation: int, fuzzy_skipped: int, total_entries: int, sanitized: int, sanitized_empty: int, unlisted?: int, links?: int, domains?: list<string>, language?: int, note?: string, kept_forms?: string} $result Never the empty first plan: an unconfirmed Replace asked for one. */
+		$result = $replace && false === $confirmed ? $plan : \PerfLocale\Admin\PoSync::import_from_file( $file, $lang, $replace, $sanitize, [], false, $confirmed );
 
+		// These lines name domains of the file too.
 		foreach ( $result['errors'] as $err ) {
-			\WP_CLI::warning( $err );
+			\WP_CLI::warning( self::printable( $err ) );
+		}
+
+		if ( isset( $result['note'] ) ) {
+			\WP_CLI::warning( self::printable( $result['note'] ) );
+		}
+
+		if ( isset( $result['kept_forms'] ) ) {
+			\WP_CLI::warning( $result['kept_forms'] );
+		}
+
+		if ( isset( $result['unlisted'] ) ) {
+			\WP_CLI::warning( 'What this import deletes has changed since the question. Run the command again.' );
 		}
 
 		// As `wp perflocale import`: an unreadable PO that changed nothing must not exit 0.
@@ -4594,7 +4890,8 @@ final class PerfLocaleCommand {
 	 * Show translation completeness overview: one row per language and content kind (posts, terms, strings).
 	 *
 	 * Published counts every live translation, outdated ones too; Needs Update counts every outdated one; Published But
-	 * Outdated counts the live ones that need an update (in both).
+	 * Outdated counts the live ones that need an update (in both). Translations whose original is not published are
+	 * counted too; the Dashboard leaves them out.
 	 *
 	 * ## OPTIONS
 	 *
@@ -5061,9 +5358,8 @@ final class PerfLocaleCommand {
 			\WP_CLI::error( "Job not found: {$job_id}" );
 		}
 
-		// A bulk translation's `cut` (the pair its next slice redoes), the answers kept for it and its run state: internal.
-		if ( 'bulk_translate' === ( $state['type'] ?? null ) && is_array( $state['result'] ?? null ) ) {
-			unset( $state['result']['cut'], $state['result']['pieces'], $state['result'][ \PerfLocale\Background\JobResume::PARTIAL_KEY ], $state['result']['__perflocale_latency'], $state['result']['__perflocale_paced'] );
+		if ( is_array( $state['result'] ?? null ) ) {
+			$state['result'] = \PerfLocale\Api\JobsController::shown_result( is_string( $state['type'] ?? null ) ? $state['type'] : '', $state['result'] );
 		}
 
 		$format = isset( $assoc_args['format'] ) ? (string) $assoc_args['format'] : 'yaml';
@@ -5193,12 +5489,21 @@ final class PerfLocaleCommand {
 			$blog_id
 		);
 
+		$refused = \PerfLocale\Background\Dispatcher::retry_admission( $state );
+
+		if ( null !== $refused ) {
+			return [ 'error', wp_specialchars_decode( $refused->get_error_message(), ENT_QUOTES ) ];
+		}
+
 		// Only the row version checked above is reset, as the REST retry does.
 		$version = $state['version'] ?? null;
 		if ( ! is_int( $version ) || ! \PerfLocale\Background\JobState::reset_for_retry( $job_id, true, -1, -1, $version ) ) {
 			$why = \PerfLocale\Background\JobState::retry_refused();
 			return [ 'error', '' !== $why ? $why : "Could not reset job {$job_id} for retry (its state changed concurrently)." ];
 		}
+
+		/** @var non-empty-array<string, mixed>&array{type: string, hook: mixed, args?: array<string, mixed>} $state As JobState::hydrate() builds it. */
+		\PerfLocale\Background\Dispatcher::before_retry( (string) $state['type'], (array) ( $state['args'] ?? [] ) );
 
 		// Record the engine that re-queued (as WorkerRunner::schedule_recording_engine()), so cancel and is_scheduled probe
 		// the right store.
@@ -5271,6 +5576,16 @@ final class PerfLocaleCommand {
 	}
 
 	/**
+	 * Whether the current user may delete a job, as the REST endpoint asks.
+	 *
+	 * @param array<string, mixed> $row Job row.
+	 * @return bool
+	 */
+	private static function may_delete_job( array $row ): bool {
+		return \PerfLocale\Background\JobAccess::may_handle( $row ) && \PerfLocale\Background\JobAccess::may_delete( $row );
+	}
+
+	/**
 	 * Delete a finished job's row, as the REST endpoint: a queued or running job is refused (cancel it first, so its event
 	 * is unscheduled).
 	 *
@@ -5282,14 +5597,33 @@ final class PerfLocaleCommand {
 			\WP_CLI::error( 'Job ID required.' );
 		}
 
-		$state = \PerfLocale\Background\JobState::get( $job_id );
+		$state = \PerfLocale\Background\JobState::read( $job_id );
 
-		if ( ! $state ) {
-			\WP_CLI::error( "Job not found: {$job_id}" );
+		if ( ! is_array( $state ) || [] === $state ) {
+			\WP_CLI::error( false === $state ? __( 'Could not read or delete the job. Try again.', 'perflocale' ) : "Job not found: {$job_id}" );
+			return;
 		}
 
-		if ( ! \PerfLocale\Background\JobState::delete_finished( $job_id ) ) {
-			$state = \PerfLocale\Background\JobState::get( $job_id ) ?? $state;
+		// A named user (--user) follows the REST rule; without one the shell operator is trusted, as core.
+		$may = get_current_user_id() > 0 ? self::may_delete_job( ... ) : null;
+
+		$deleted = \PerfLocale\Background\JobState::delete_finished( $job_id, $may );
+		/** @var array<string, mixed>|false|null $latest Refused: the reason comes from the row as it is now. */
+		$latest = false === $deleted ? \PerfLocale\Background\JobState::read( $job_id ) : null;
+
+		if ( null === $deleted || false === $latest ) {
+			\WP_CLI::error( __( 'Could not read or delete the job. Try again.', 'perflocale' ) );
+			return;
+		}
+
+		if ( ! $deleted ) {
+			$state = $latest ?? $state;
+
+			if ( null !== $may && ! $may( $state ) ) {
+				\WP_CLI::error( 'Insufficient permissions.' );
+				return;
+			}
+
 			\WP_CLI::warning(
 				"Job is in status '{$state['status']}' - cancel it first ('wp perflocale jobs cancel {$job_id}') before deleting."
 			);
@@ -5306,7 +5640,9 @@ final class PerfLocaleCommand {
 	 * @return void
 	 */
 	private function jobs_pause( bool $paused ): void {
-		$this->plugin->get( 'settings' )->update( [ 'background_paused' => $paused ] );
+		if ( ! $this->plugin->get( 'settings' )->update( [ 'background_paused' => $paused ] ) && ! \PerfLocale\Settings::last_update_was_noop() ) {
+			\WP_CLI::error( AddonSettingsCommand::refusal( 'background_paused' ) );
+		}
 
 		\WP_CLI::success(
 			$paused
@@ -5328,7 +5664,8 @@ final class PerfLocaleCommand {
 	/**
 	 * Run the resume sweep by hand (when `perflocale_resume_jobs` was lost). A running job with a held lock is skipped and
 	 * a follow-up sweep scheduled; after the lock's expiry (30 min default, 2 h exports and scans, 4 h imports and
-	 * migrations) run it again, or cancel and retry.
+	 * migrations) run it again, or cancel and retry. A data import that had started and lost its worker is marked failed
+	 * instead (`jobs retry` runs it again).
 	 *
 	 * @return void
 	 */
@@ -5371,7 +5708,7 @@ final class PerfLocaleCommand {
 	 *
 	 * [<key>]
 	 * : Breaker key (required for `status`; required for `reset` unless `--all`).
-	 *   Examples: `mt_deepl`, `mt_wp_ai_client`, `webhook_<uuid>`, `fx_sync`,
+	 *   Examples: `mt_deepl`, `mt_wp_ai_client_openai`, `webhook_<uuid>`, `fx_sync`,
 	 *   `geo_<provider>`. Use `wp perflocale breakers list`
 	 *   to discover live keys.
 	 *
@@ -5504,7 +5841,7 @@ final class PerfLocaleCommand {
 			],
 			[
 				'field' => 'reason',
-				'value' => (string) ( $status['reason'] ?? '' ),
+				'value' => \PerfLocale\Util\Scalar::str( $status['reason'] ?? '' ),
 			],
 			[
 				'field' => 'first_failure',
@@ -5657,6 +5994,13 @@ final class PerfLocaleCommand {
 	 * [--dry-run]
 	 * : Print the estimate only; nothing is written or sent.
 	 *
+	 * [--format=<format>]
+	 * : With --dry-run only: json prints one JSON object instead of text, also when the run is refused (exit code 1).
+	 * ---
+	 * options:
+	 *   - json
+	 * ---
+	 *
 	 * [--async]
 	 * : Queue the run as a background job (see `wp perflocale jobs`) instead of running it here.
 	 *
@@ -5666,9 +6010,34 @@ final class PerfLocaleCommand {
 	 * ## EXAMPLES
 	 *
 	 *     wp perflocale resync --outdated --dry-run --user=1
+	 *     wp perflocale resync --outdated --dry-run --format=json --user=1
 	 *     wp perflocale resync --outdated --post-types=page --langs=de,fr --user=1
 	 *     wp perflocale resync 42 57 --langs=de --yes --user=1
 	 *     wp perflocale resync --missing --fill=empty --async --yes --user=1
+	 *
+	 * ## JSON FIELDS
+	 *
+	 * Every field is always there; null means not known (a refusal before the estimate) or, where noted, not counted.
+	 *
+	 * - can_start: whether a real run with these options would start.
+	 * - refusal_code, refusal_text: why not; both "" when it would. Codes: no_user, not_ready, resync_off, no_permission,
+	 *   invalid_id, unknown_language, no_target_language, fill_needs_missing, fill_not_allowed, option_not_with_ids,
+	 *   nothing_selected, type_not_covered, post_not_found, not_a_source, read_failed, import_running, estimate_stopped,
+	 *   estimate_not_available, monthly_limit, machine_translation_off, machine_translation_not_allowed,
+	 *   machine_translation_no_provider.
+	 * - languages: the target languages, as slugs.
+	 * - translations: translations in the run.
+	 * - to_update, already_up_to_date, still_outdated (not changed, waits for a person), to_create_or_fill,
+	 *   missing_or_empty_left, needing_machine_translation: numbers of translations.
+	 * - create_as: empty, machine, or "" when nothing is created.
+	 * - skipped_no_permission, skipped_busy, skipped_not_supported: translations the run leaves out.
+	 * - skipped_other (original not published, or this update rejected before), waiting_for_review (the same update waits
+	 *   already), parts_reused, parts_left_in_source_language, parts_machine_translated: null for a run too large to count.
+	 * - characters: characters sent to machine translation; characters_accuracy says how to read it: exact, at_most,
+	 *   at_least, or approximate (source characters counted; more or fewer may be sent).
+	 * - monthly_limit, monthly_used, monthly_remaining: characters; null without a limit or when the usage is not known.
+	 * - reads_every_source_again: true when Content ReSync was off before, so the run reads every source.
+	 * - warnings: a list of code and text. Code: import_not_finished.
 	 *
 	 * @param array<int, string>    $args       Positional args.
 	 * @param array<string, string> $assoc_args Named args.
@@ -5682,9 +6051,10 @@ final class PerfLocaleCommand {
 	 * Decide on updates Content ReSync holds for review: list, approve, reject or keep.
 	 *
 	 * Approve writes the update; Reject drops it (the translation stays marked Outdated); Keep leaves the translation
-	 * as it is and marks it as up to date with its source (post updates only, each named by its change id; keep --all
-	 * is refused). Runs as the --user, with the review screen's rights. While Content ReSync is off, approve, reject
-	 * and keep are refused (exit code 1); list still works.
+	 * as it is and marks it as up to date with its source (post updates only). keep --all takes updates held because
+	 * the translation was changed outside ReSync; a held update is kept for review when it cannot be shown that a person
+	 * saved the translation after it, or when custom fields of the original may have changed too, and listed. Runs as the --user, with the review screen's rights. While Content
+	 * ReSync is off, approve, reject and keep are refused (exit code 1); list still works.
 	 *
 	 * ## OPTIONS
 	 *
@@ -5702,8 +6072,7 @@ final class PerfLocaleCommand {
 	 * : Waiting updates to decide (ids from `review list`).
 	 *
 	 * [--all]
-	 * : Approve or reject every waiting update you may decide, narrowed by --lang and --type; asks first unless --yes.
-	 * Not for keep.
+	 * : Decide every waiting update you may decide, narrowed by --lang and --type; asks first unless --yes.
 	 *
 	 * [--lang=<slugs>]
 	 * : Only these languages, comma-separated.
@@ -5735,6 +6104,7 @@ final class PerfLocaleCommand {
 	 *     wp perflocale review list --lang=de --user=1
 	 *     wp perflocale review approve 12 13 --user=1
 	 *     wp perflocale review keep 15 --user=1
+	 *     wp perflocale review keep --all --lang=de --yes --user=1
 	 *     wp perflocale review reject 14 --format=json --user=1
 	 *
 	 * @param array<int, string>    $args       Action, then change ids.

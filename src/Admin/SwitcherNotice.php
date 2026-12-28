@@ -148,35 +148,40 @@ final class SwitcherNotice {
 	}
 
 	/**
-	 * Stop unless this is a POST with $action's body nonce from a manager; the PerfLocale page to return to.
+	 * Stop unless this is a POST with $action's body nonce from a manager (a GET goes back); the PerfLocale page to return to.
 	 *
 	 * @param string $action admin-post action.
 	 * @return string
 	 */
 	private static function verified( string $action ): string {
-		// A nonce in an address must never act.
-		$method = isset( $_SERVER['REQUEST_METHOD'] ) && is_string( $_SERVER['REQUEST_METHOD'] ) ? strtoupper( sanitize_text_field( wp_unslash( $_SERVER['REQUEST_METHOD'] ) ) ) : '';
-
-		if ( 'POST' !== $method ) {
-			if ( ! headers_sent() ) {
-				header( 'Allow: POST' );
-			}
-			wp_die( esc_html__( 'This runs only when you press the button.', 'perflocale' ), '', [ 'response' => 405 ] );
-		}
-
-		// phpcs:disable WordPress.Security.NonceVerification.Missing -- Verified here.
-		$nonce = isset( $_POST['_wpnonce'] ) && is_string( $_POST['_wpnonce'] ) ? sanitize_text_field( wp_unslash( $_POST['_wpnonce'] ) ) : '';
-		$page  = isset( $_POST['page'] ) && is_string( $_POST['page'] ) ? sanitize_key( wp_unslash( $_POST['page'] ) ) : '';
-		// phpcs:enable WordPress.Security.NonceVerification.Missing
-
-		if ( ! wp_verify_nonce( $nonce, $action ) ) {
-			wp_nonce_ays( $action );
-		}
-
+		// Capability first, then POST only; a nonce in an address never acts.
 		if ( ! current_user_can( 'manage_options' ) ) {
 			wp_die( esc_html__( 'You do not have permission to do this.', 'perflocale' ), '', [ 'response' => 403 ] );
 		}
 
-		return str_starts_with( $page, 'perflocale' ) ? $page : 'perflocale';
+		$post = PostGate::is_post();
+
+		// phpcs:disable WordPress.Security.NonceVerification -- Verified below; a GET only goes back.
+		if ( $post ) {
+			$page = isset( $_POST['page'] ) && is_string( $_POST['page'] ) ? sanitize_key( wp_unslash( $_POST['page'] ) ) : '';
+		} else {
+			$page = isset( $_GET['page'] ) && is_string( $_GET['page'] ) ? sanitize_key( wp_unslash( $_GET['page'] ) ) : '';
+		}
+
+		$page  = str_starts_with( $page, 'perflocale' ) ? $page : 'perflocale';
+		$nonce = ! isset( $_GET['_wpnonce'] ) && is_string( $_POST['_wpnonce'] ?? null ) ? sanitize_key( $_POST['_wpnonce'] ) : ''; // phpcs:ignore WordPress.Security.ValidatedSanitizedInput.MissingUnslash -- A nonce has no slashes.
+		// phpcs:enable WordPress.Security.NonceVerification
+
+		// Nothing acts on a GET: back to the screen the notice is on.
+		if ( ! $post ) {
+			wp_safe_redirect( admin_url( 'admin.php?page=' . $page ), 303 );
+			exit;
+		}
+
+		if ( '' === $nonce || false === wp_verify_nonce( $nonce, $action ) ) {
+			wp_die( esc_html__( 'Security check failed.', 'perflocale' ), '', [ 'response' => 403, 'back_link' => true ] );
+		}
+
+		return $page;
 	}
 }

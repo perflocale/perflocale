@@ -30,6 +30,15 @@ final class PiecesHandOff extends \RuntimeException {
 	public readonly bool $exists;
 
 	/**
+	 * Why queue() got no job while another one may be sending the post ('' when it did not get that far): the caller
+	 * answers it and never translates the post itself.
+	 *
+	 * @since 1.0.8.3
+	 * @var string
+	 */
+	private string $refusal = '';
+
+	/**
 	 * Constructor.
 	 *
 	 * @param int               $post_id      Source post.
@@ -42,8 +51,9 @@ final class PiecesHandOff extends \RuntimeException {
 	 * @param int               $latency      The request's slowest call in seconds, negative when cut; the job starts from it.
 	 * @param int|null          $asked        Seconds the provider asked for ({@see DeadlineReachedException::asked()}).
 	 * @param PieceAnswers|null $answers      Answers the request was paid for; the queued job starts from them.
+	 * @param bool              $include_edited The request may replace edits made after the last machine write; its job too.
 	 */
-	public function __construct( public readonly int $post_id, public readonly string $target_lang, public readonly bool $include_meta, public readonly int $translation, public readonly int $pieces, public readonly string $reason = 'parts', public readonly int $wait = 0, public readonly int $latency = 0, public readonly ?int $asked = null, public readonly ?PieceAnswers $answers = null ) {
+	public function __construct( public readonly int $post_id, public readonly string $target_lang, public readonly bool $include_meta, public readonly int $translation, public readonly int $pieces, public readonly string $reason = 'parts', public readonly int $wait = 0, public readonly int $latency = 0, public readonly ?int $asked = null, public readonly ?PieceAnswers $answers = null, public readonly bool $include_edited = false ) {
 		$this->exists = $translation > 0;
 		parent::__construct( esc_html( $this->notice() ) );
 	}
@@ -62,12 +72,23 @@ final class PiecesHandOff extends \RuntimeException {
 	}
 
 	/**
-	 * Why the post was not translated when it could not be queued and a stop, not its length, sent it here.
+	 * Whether the dispatch was refused for now (a busy admission lock, a database error, a job not proven absent).
+	 *
+	 * @since 1.0.8.3
+	 * @return bool
+	 */
+	public function refused(): bool {
+		return '' !== $this->refusal;
+	}
+
+	/**
+	 * Why the post was not translated when it could not be queued: a refused dispatch, or a stop (not its length) that sent
+	 * it here.
 	 *
 	 * @return string '' for 'parts' (the caller translates it in the request).
 	 */
 	public function unqueued(): string {
-		return match ( $this->reason ) {
+		return '' !== $this->refusal ? $this->refusal : match ( $this->reason ) {
 			'wait'  => DeadlineReachedException::wait_text( $this->wait, $this->asked ),
 			'slow'  => __( 'The provider did not answer within the time this request has, so nothing was saved. Translate the post with the bulk action (a background job) or with WP-CLI.', 'perflocale' ),
 			default => '',
@@ -115,14 +136,216 @@ final class PiecesHandOff extends \RuntimeException {
 
 	/**
 	 * Queue the pair as a bulk translation job, or join the user's own one in flight for it; '' when it cannot be (the
-	 * user may not run it or edit the translation, or the dispatch failed), and the caller translates it in the request
-	 * instead. An existing translation is overwritten by that job only while it stays as it is now (overwrite_args()).
-	 * A new job starts from this request's answers and provider wait (seed()).
+	 * user may not run it or edit the translation: the caller translates it in the request instead; or refused()). An
+	 * existing translation is overwritten by that job only while it stays as it is now (overwrite_args()).
+	 * A new job starts from this request's answers and provider wait (seed()); with no job they are kept for the next request.
 	 *
 	 * @param string $trigger BulkTranslateJob trigger: 'rest', or 'auto_create' for + Create (its password policy).
 	 * @return string Job id, or ''.
 	 */
 	public function queue( string $trigger ): string {
+		$seeded = false;
+		$job    = $this->dispatch( $trigger, $seeded );
+
+		if ( null !== $this->answers && $this->answers->count() > 0 ) {
+			if ( '' === $job ) {
+				$this->keep();
+			} elseif ( $seeded ) {
+				self::forget( $this->post_id, $this->target_lang );
+			}
+		}
+
+		return $job;
+	}
+
+	/**
+	 * The key of a pair's answers kept with no job, in ReSync's kept-set storage (its expiry, index, uninstall and export rules).
+	 *
+	 * @param int    $post_id Source post.
+	 * @param string $lang    Target language slug.
+	 * @return string
+	 */
+	private static function kept_key( int $post_id, string $lang ): string {
+		return 'perflocale_resync_units_' . md5( \PerfLocale\Util\StateHash::plain( 'handoff', (string) get_current_blog_id(), (string) $post_id, $lang ) );
+	}
+
+	/**
+	 * The key of a pair's answers a ReSync fill kept: Filler::units_key() of the post route, in 1.0.8.2 too. Built here so a
+	 * save with nothing kept loads no ReSync class.
+	 *
+	 * @param int $post_id     Source post.
+	 * @param int $language_id Language.
+	 * @return string
+	 */
+	private static function fill_key( int $post_id, int $language_id ): string {
+		return 'perflocale_resync_units_' . md5( get_current_blog_id() . ':fill:' . $post_id . ':' . $language_id . ':post' );
+	}
+
+	/**
+	 * A kept set's chunk as stored now, past this process's own copy: false for none, null when it could not be read. One
+	 * query where a transient that is not there costs two.
+	 *
+	 * @since 1.0.8.3
+	 * @internal UnitTranslator.
+	 * @param string $name The chunk's transient.
+	 * @return mixed
+	 */
+	public static function stored( string $name ): mixed {
+		global $wpdb;
+
+		if ( wp_using_ext_object_cache() ) {
+			return wp_cache_get( $name, 'transient', true );
+		}
+
+		if ( ! $wpdb instanceof \wpdb ) {
+			return get_transient( $name );
+		}
+
+		$rows = \PerfLocale\Database\Readback::select( $wpdb, $wpdb->prepare( 'SELECT option_value FROM %i WHERE option_name = %s LIMIT 1', $wpdb->options, '_transient_' . $name ) );
+
+		if ( null === $rows ) {
+			return null;
+		}
+
+		return [] === $rows ? false : maybe_unserialize( \PerfLocale\Util\Scalar::str( $rows[0]['option_value'] ?? '' ) );
+	}
+
+	/**
+	 * Keep this request's answers for the next one; a store that refuses them changes nothing.
+	 *
+	 * @return void
+	 */
+	private function keep(): void {
+		$plugin   = \PerfLocale\Plugin::get_instance();
+		$settings = $plugin->get( 'settings' );
+		$cache    = $plugin->get( 'cache' );
+		$post     = SendGate::post_row( $this->post_id );
+
+		if ( null === $this->answers || ! $post instanceof \WP_Post || ! $settings instanceof \PerfLocale\Settings || ! $cache instanceof \PerfLocale\Cache\CacheManager ) {
+			return;
+		}
+
+		try {
+			[ $key, $version, $request ] = \PerfLocale\Resync\Filler::post_set( $post, $this->target_lang, self::kept_key( $this->post_id, $this->target_lang ), new TranslationService( $settings, $cache ) );
+		} catch ( \RuntimeException ) {
+			// No provider any more: no answer of it could be used.
+			return;
+		}
+
+		$reuse = \PerfLocale\Resync\UnitTranslator::kept( $key, $version, $request );
+		$kept  = $reuse['kept'];
+
+		// Another request's answers of the same pair stay.
+		$this->answers->merge( new PieceAnswers( PieceAnswers::unpack( $reuse['texts']['answers'] ?? '' ), $settings, static function (): void {} ) );
+
+		$write = \PerfLocale\Resync\UnitTranslator::checkpoint(
+			$key,
+			$version,
+			$request,
+			[
+				'kept'    => $kept,
+				'next'    => 0,
+				'expires' => $reuse['expires'],
+			],
+			$kept
+		);
+		$write( [ 'answers' => $this->answers->pack() ], [] );
+	}
+
+	/**
+	 * The answers an earlier request paid for and could not hand to a job, or a stopped ReSync fill left before it saved the
+	 * text; null for none of this source and these settings.
+	 *
+	 * @since 1.0.8.3
+	 * @param \WP_Post           $post     Source post as sent.
+	 * @param string             $lang     Target language slug.
+	 * @param TranslationService $service  The service.
+	 * @param object             $settings Plugin settings (get()).
+	 * @param bool               $fill     The caller is a ReSync fill (it reads its own answers itself).
+	 * @return PieceAnswers|null
+	 * @throws NotSentException When a fill's answers could not be read, or one runs now (NotSentException::UNREAD).
+	 */
+	public static function carried( \WP_Post $post, string $lang, TranslationService $service, object $settings, bool $fill = false ): ?PieceAnswers {
+		require_once __DIR__ . '/PieceAnswers.php';
+
+		$key    = self::kept_key( $post->ID, $lang );
+		$row    = self::stored( $key );
+		$own    = null === $row || false === $row ? [ 'unread' => null === $row ] : \PerfLocale\Resync\UnitTranslator::kept( ...\PerfLocale\Resync\Filler::post_set( $post, $lang, $key, $service ) );
+		$stored = PieceAnswers::unpack( $own['texts']['answers'] ?? '' );
+
+		// Paid answers may be there: sent now, they would be bought again.
+		if ( $own['unread'] ) {
+			NotSentException::refuse_unread();
+		}
+
+		if ( ! $fill ) {
+			$id = self::language_id( $lang );
+			// Nearly every pair has no set: one read. A translation with text does not use it, so it never waits for it.
+			$first  = self::stored( self::fill_key( $post->ID, $id ) );
+			$linked = false === $first ? -1 : TranslationService::linked_now( $post->ID, $id );
+			$unread = false;
+			$target = $linked > 0 ? SendGate::post_row( $linked, $unread ) : null;
+			$empty  = 0 === $linked || ( null !== $target && '' === trim( $target->post_content ) );
+			$left   = $empty && null !== $first ? \PerfLocale\Resync\Filler::left_answers( $post, $lang, $id, $service ) : null;
+
+			if ( null === $linked || $unread || ( $empty && null === $left ) ) {
+				NotSentException::refuse_unread();
+			}
+
+			$runs = [] !== ( $left['answers'] ?? [] ) && \PerfLocale\Background\JobLock::type_held_now( \PerfLocale\Background\Jobs\ContentResyncJob::TYPE );
+
+			if ( $runs || ( $left['damaged'] ?? false ) ) {
+				NotSentException::refuse_kept( $runs );
+			}
+
+			$stored += $left['answers'] ?? [];
+		}
+
+		return [] === $stored ? null : new PieceAnswers( $stored, $settings, static function (): void {} );
+	}
+
+	/**
+	 * Drop a pair's kept answers: saved, handed to a job, or part of a result that was refused. With $saved a ReSync fill's too:
+	 * the translation is there, or the answers cannot be used.
+	 *
+	 * @since 1.0.8.3
+	 * @param int    $post_id Source post.
+	 * @param string $lang    Target language slug.
+	 * @param bool   $saved   Also a ReSync fill's.
+	 * @return void
+	 */
+	public static function forget( int $post_id, string $lang, bool $saved = false ): void {
+		foreach ( [ self::kept_key( $post_id, $lang ), ...( $saved ? [ self::fill_key( $post_id, self::language_id( $lang ) ) ] : [] ) ] as $key ) {
+			if ( false !== get_transient( $key ) ) {
+				\PerfLocale\Resync\UnitTranslator::settle(
+					[
+						'key'    => $key,
+						'chunks' => 1,
+					],
+					'filled'
+				);
+			}
+		}
+	}
+
+	/**
+	 * A language's id by its slug; 0 for none.
+	 *
+	 * @param string $lang Slug.
+	 * @return int
+	 */
+	private static function language_id( string $lang ): int {
+		return \PerfLocale\Util\Scalar::int( \PerfLocale\Util\Scalar::prop( \PerfLocale\Plugin::get_instance()->lang_repo()->find_by_slug( $lang ), 'id' ) );
+	}
+
+	/**
+	 * queue()'s job: joined, or new.
+	 *
+	 * @param string $trigger The trigger.
+	 * @param bool   $seeded  Set when a new job holds this request's answers.
+	 * @return string Job id, or ''.
+	 */
+	private function dispatch( string $trigger, bool &$seeded ): string {
 		$repo = \PerfLocale\Plugin::get_instance()->get( 'lang_repo' );
 		$lang = $repo instanceof \PerfLocale\Database\Repository\LanguageRepository ? $repo->find_by_slug( $this->target_lang ) : null;
 
@@ -154,7 +377,8 @@ final class PiecesHandOff extends \RuntimeException {
 				return '';
 			}
 
-			$args['overwrite'] = $overwrite;
+			// Only while the translation stays as this request checked it (BulkTranslateJob::may_overwrite()).
+			$args['overwrite'] = $overwrite + ( $this->include_edited ? [ 'include_edited' => true ] : [] );
 		}
 
 		$twin = self::in_flight( $args );
@@ -163,32 +387,44 @@ final class PiecesHandOff extends \RuntimeException {
 			return $twin;
 		}
 
-		$queued = \PerfLocale\Background\Dispatcher::enqueue( new \PerfLocale\Background\Jobs\BulkTranslateJob(), $args );
-		$job    = is_string( $queued['job_id'] ?? null ) ? $queued['job_id'] : '';
+		$seed   = $this->seed();
+		$queued = \PerfLocale\Background\Dispatcher::enqueue( new \PerfLocale\Background\Jobs\BulkTranslateJob(), $args, $seed );
 
-		if ( '' !== $job && empty( $queued['duplicate'] ) ) {
-			$this->seed( $job );
+		// Refused for now: the job that held the lock may be this pair's; else once more, unless a row may exist.
+		if ( ! empty( $queued['retry'] ) || ! empty( $queued['busy'] ) || ! empty( $queued['unconfirmed'] ) ) {
+			$twin = self::in_flight( $args );
+
+			if ( '' !== $twin ) {
+				return $twin;
+			}
+
+			if ( ! empty( $queued['retry'] ) ) {
+				$queued = \PerfLocale\Background\Dispatcher::enqueue( new \PerfLocale\Background\Jobs\BulkTranslateJob(), $args, $seed );
+			}
+
+			if ( ! empty( $queued['retry'] ) || ! empty( $queued['busy'] ) || ! empty( $queued['unconfirmed'] ) ) {
+				$this->refusal = $queued['error'];
+			}
 		}
 
-		return $job;
+		$seeded = isset( $seed['pieces'] ) && empty( $queued['duplicate'] );
+
+		return is_string( $queued['job_id'] ?? null ) ? $queued['job_id'] : '';
 	}
 
 	/**
-	 * Write the new job's first checkpoint: the answers paid for in this request and the provider's wait (not_before),
-	 * in its result column, never its args. Only while the row was never claimed: else the job just sends them again.
+	 * A new job's first checkpoint: the answers paid for in this request and the provider's wait (not_before), for its
+	 * result column, never its args; [] for none. Dispatcher writes it with the row, so no worker claims it unseeded.
 	 *
-	 * @param string $job Job id.
-	 * @return void
+	 * @return array<string, mixed>
 	 */
-	private function seed( string $job ): void {
-		global $wpdb;
-
+	private function seed(): array {
 		$answers = $this->answers;
 		$wait    = 'wait' === $this->reason ? max( 1, $this->wait ) : 0;
 		$n       = null === $answers ? 0 : $answers->count();
 
-		if ( ( 0 === $wait && 0 === $n ) || ! $wpdb instanceof \wpdb ) {
-			return;
+		if ( 0 === $wait && 0 === $n ) {
+			return [];
 		}
 
 		// BulkTranslateJob's checkpoint before its first pair.
@@ -225,23 +461,10 @@ final class PiecesHandOff extends \RuntimeException {
 
 		// As BulkTranslateJob::with_pieces(): room for the resume state, else the wait alone.
 		if ( '' === $data || ! is_string( $json ) || strlen( $json ) + 2048 > \PerfLocale\Background\JobState::MAX_RESULT_BYTES ) {
-			$json = 0 === $wait ? false : wp_json_encode( $point );
+			return 0 === $wait ? [] : $point;
 		}
 
-		if ( ! is_string( $json ) ) {
-			return;
-		}
-
-		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- The queued row this request created; never cached.
-		$wpdb->query(
-			(string) $wpdb->prepare(
-				"UPDATE %i SET result = %s, version = version + 1 WHERE uuid = %s AND status = 'queued' AND attempts = 0 AND created_by = %d",
-				\PerfLocale\Database\Schema::table( 'jobs' ),
-				$json,
-				$job,
-				get_current_user_id()
-			)
-		);
+		return $with;
 	}
 
 	/**
@@ -289,6 +512,11 @@ final class PiecesHandOff extends \RuntimeException {
 				continue;
 			}
 
+			// A copied database: another site's job answers nothing here. Unread counts as this site's (no second payment).
+			if ( false === \PerfLocale\Background\JobSite::is_here( $stored ) ) {
+				continue;
+			}
+
 			// As in_flight(): a job whose worker died is failed (or requeued), not counted.
 			if ( ! \PerfLocale\Background\JobState::fail_if_worker_gone( $row['uuid'] ) ) {
 				return true;
@@ -308,7 +536,7 @@ final class PiecesHandOff extends \RuntimeException {
 	 * @return array{post: int, lang: int, translation: int, modified: string, sum: string}|null
 	 */
 	public static function overwrite_args( int $post_id, int $lang_id, int $translation ): ?array {
-		if ( ! current_user_can( 'edit_post', $translation ) || ! current_user_can( 'perflocale_use_mt' ) ) {
+		if ( ! \PerfLocale\Util\ObjectPermission::edit_narrowed( $translation ) || ! current_user_can( 'perflocale_use_mt' ) ) {
 			return null;
 		}
 
@@ -378,6 +606,11 @@ final class PiecesHandOff extends \RuntimeException {
 			$stored = is_string( $row['args'] ?? null ) ? json_decode( $row['args'], true ) : null;
 
 			if ( ! is_array( $stored ) || ! is_string( $row['uuid'] ?? null ) || ( $stored['overwrite'] ?? null ) !== ( $args['overwrite'] ?? null ) || ( ! empty( $args['include_meta'] ) && empty( $stored['include_meta'] ) ) ) {
+				continue;
+			}
+
+			// As pair_in_flight().
+			if ( false === \PerfLocale\Background\JobSite::is_here( $stored ) ) {
 				continue;
 			}
 

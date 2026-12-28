@@ -23,6 +23,16 @@ final class GoogleProvider extends AbstractProvider {
 	private const API_URL = 'https://translation.googleapis.com/language/translate/v2';
 
 	/**
+	 * Most `q` values Google accepts in one request.
+	 */
+	private const BATCH_MAX_ITEMS = 128;
+
+	/**
+	 * Most bytes of a request's texts: Google refuses a body over 204,800 bytes.
+	 */
+	private const BATCH_MAX_BYTES = 190000;
+
+	/**
 	 * {@inheritDoc}
 	 */
 	public function get_name(): string {
@@ -110,7 +120,7 @@ final class GoogleProvider extends AbstractProvider {
 	/**
 	 * {@inheritDoc}
 	 *
-	 * One request for the whole batch (`q` as an array).
+	 * One request per group of request_groups() (`q` as an array).
 	 *
 	 * @param string $format Destination format hint ('html'|'text'), as in translate().
 	 *
@@ -121,7 +131,16 @@ final class GoogleProvider extends AbstractProvider {
 	}
 
 	/**
-	 * One request for a list of texts that are not whitespace.
+	 * {@inheritDoc}
+	 *
+	 * @internal TranslationService::send().
+	 */
+	public function request_groups( array $texts ): array {
+		return self::chunk_sizes( $texts, self::BATCH_MAX_ITEMS, self::BATCH_MAX_BYTES, true );
+	}
+
+	/**
+	 * One request per group of texts that are not whitespace.
 	 *
 	 * @param array<int, string> $texts       Texts.
 	 * @param string             $source_lang Source language.
@@ -144,9 +163,34 @@ final class GoogleProvider extends AbstractProvider {
 			$filtered[] = (string) $this->before_send( (string) $text, 'google', $target_lang );
 		}
 
-		$chars = (int) array_sum( array_map( [ \PerfLocale\Util\Utf8::class, 'length' ], $filtered ) );
-		$this->guard_send( $chars );
+		$this->guard_send( (int) array_sum( array_map( [ \PerfLocale\Util\Utf8::class, 'length' ], $filtered ) ) );
 
+		$results = [];
+
+		// Grouped before text_before_send, as TranslationService groups them: one of its groups is one request here.
+		foreach ( $this->request_groups( $values ) as $size ) {
+			$from = count( $results );
+
+			array_push( $results, ...$this->send_group( array_slice( $filtered, $from, $size ), array_slice( $values, $from, $size ), $source_lang, $target_lang, $fast_fail, $format ) );
+		}
+
+		return $results;
+	}
+
+	/**
+	 * One request, its usage counted.
+	 *
+	 * @param list<string>       $filtered    Texts as sent.
+	 * @param array<int, string> $values      The same texts before text_before_send.
+	 * @param string             $source_lang Source language.
+	 * @param string             $target_lang Target language.
+	 * @param bool               $fast_fail   Fewer retries, shorter timeout.
+	 * @param string             $format      'html' or 'text'.
+	 * @return list<string>
+	 * @throws \RuntimeException When the request or its answer fails.
+	 */
+	private function send_group( array $filtered, array $values, string $source_lang, string $target_lang, bool $fast_fail, string $format ): array {
+		$chars    = (int) array_sum( array_map( [ \PerfLocale\Util\Utf8::class, 'length' ], $filtered ) );
 		$response = $this->sized_request(
 			self::API_URL,
 			[
@@ -204,12 +248,8 @@ final class GoogleProvider extends AbstractProvider {
 			$results[] = (string) apply_filters( 'perflocale/machine_translation/result', $text, $original, 'google' );
 		}
 
-		// Usage is tracked once per batch: one option write, not one per text.
-		$total_chars = 0;
-		foreach ( $filtered as $text ) {
-			$total_chars += \PerfLocale\Util\Utf8::length( (string) $text );
-		}
-		$this->track_usage_chars( $total_chars );
+		// Usage per completed request: Google charged for it even when a later one fails.
+		$this->track_usage_chars( $chars );
 
 		return $results;
 	}

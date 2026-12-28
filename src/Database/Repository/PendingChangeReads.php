@@ -155,6 +155,38 @@ final class PendingChangeReads {
 	}
 
 	/**
+	 * Translations of these posts marked Outdated without a held update: a bulk Keep has nothing to decide on them.
+	 *
+	 * @since 1.0.8.3
+	 *
+	 * @param array<int, int> $source_ids   Posts, any member of their groups.
+	 * @param array<int, int> $language_ids Target languages.
+	 * @return list<int>|null Post ids; null when the read failed.
+	 */
+	public static function flagged_without_hold( array $source_ids, array $language_ids ): ?array {
+		global $wpdb;
+
+		$sources = array_values( array_unique( array_filter( array_map( [ Scalar::class, 'int' ], $source_ids ), static fn ( int $id ): bool => $id > 0 ) ) );
+		$langs   = array_values( array_unique( array_filter( array_map( [ Scalar::class, 'int' ], $language_ids ), static fn ( int $id ): bool => $id > 0 ) ) );
+
+		if ( ! $wpdb instanceof \wpdb || [] === $sources || [] === $langs ) {
+			return [];
+		}
+
+		$links = Schema::table( 'translation_links' );
+		$sql   = 'SELECT DISTINCT t.object_id FROM %i s INNER JOIN %i t ON t.group_id = s.group_id AND t.type = %s AND t.status = %s'
+			. ' LEFT JOIN %i p ON p.object_type = %s AND p.object_id = t.object_id AND p.status = %s AND p.decided_at IS NULL'
+			. ' WHERE s.type = %s AND p.id IS NULL AND s.object_id IN (' . implode( ',', array_fill( 0, count( $sources ), '%d' ) ) . ')'
+			. ' AND t.language_id IN (' . implode( ',', array_fill( 0, count( $langs ), '%d' ) ) . ')';
+
+		// phpcs:disable WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, PluginCheck.Security.DirectDB.UnescapedDBParameter, WordPress.DB.PreparedSQL.NotPrepared, WordPress.DB.PreparedSQLPlaceholders -- The IN lists are placeholders only.
+		$ids = $wpdb->get_col( $wpdb->prepare( $sql, array_merge( [ $links, $links, 'post', 'needs_update', Schema::table( 'pending_changes' ), 'post', self::PENDING, 'post' ], $sources, $langs ) ) );
+		// phpcs:enable WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, PluginCheck.Security.DirectDB.UnescapedDBParameter, WordPress.DB.PreparedSQL.NotPrepared, WordPress.DB.PreparedSQLPlaceholders
+
+		return '' !== $wpdb->last_error ? null : array_values( array_map( [ Scalar::class, 'int' ], $ids ) );
+	}
+
+	/**
 	 * The newest pending string changes with payload, for the Strings review list.
 	 *
 	 * @param int                $limit           Most rows.

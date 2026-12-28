@@ -91,8 +91,8 @@ final class LanguageWrites {
 
 	/**
 	 * Why the last slug change was not done ('busy', 'data', 'data_new', 'changed', 'unknown', 'failed'), '' when it was or
-	 * when the slug was invalid; 'delete_data' after a refused delete, 'delete_unknown' after an unconfirmed one;
-	 * 'default_inactive' after an update that would deactivate the default language.
+	 * when the slug was invalid; 'delete_data' or 'delete_default' after a refused delete, 'delete_unknown' after an unconfirmed one;
+	 * 'default_inactive' after an update that would deactivate the default language; 'add_unknown' after an unconfirmed insert.
 	 *
 	 * @var string
 	 */
@@ -151,10 +151,11 @@ final class LanguageWrites {
 	 * Insert a language.
 	 *
 	 * @param array<string, mixed> $data Language data.
-	 * @return int|false Inserted ID or false.
+	 * @return int|false Inserted ID or false (refused() 'add_unknown' when the database could not confirm either).
 	 */
 	public function insert( array $data ): int|false {
-		$sanitized = self::sanitize_data( $data );
+		self::$refused = '';
+		$sanitized     = self::sanitize_data( $data );
 
 		if ( '' !== self::too_long( $sanitized ) ) {
 			return false;
@@ -173,12 +174,20 @@ final class LanguageWrites {
 
 		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery
 		$result = $this->wpdb->insert( $this->table(), $sanitized );
+		$id     = false === $result ? $this->landed( $sanitized ) : (int) $this->wpdb->insert_id;
 
-		if ( $result === false ) {
+		if ( null === $id ) {
+			// It may have landed: no 301 change (it would break the old slug if not), only what a reload needs to show the truth.
+			self::$refused = 'add_unknown';
+			$this->cache->flush_languages();
+			update_option( 'perflocale_flush_rules', 1, true );
+
 			return false;
 		}
 
-		$id = (int) $this->wpdb->insert_id;
+		if ( false === $result && 0 === $id ) {
+			return false;
+		}
 
 		$this->cache->flush_languages();
 
@@ -194,6 +203,29 @@ final class LanguageWrites {
 		do_action( 'perflocale/language/added', $language );
 
 		return $id;
+	}
+
+	/**
+	 * After a false INSERT, the row by slug and locale (wpdb resends after a lost reply; the resend hits the UNIQUE slug):
+	 * its id when every column is as sent, 0 when not (another row or none), null when it cannot be read.
+	 *
+	 * @param array<string, mixed> $sanitized Columns sent.
+	 * @return int|null
+	 */
+	private function landed( array $sanitized ): ?int {
+		$columns = implode( ', ', array_fill( 0, count( $sanitized ), '%i' ) );
+		$args    = array_merge( array_keys( $sanitized ), [ $this->table(), \PerfLocale\Util\Scalar::str( $sanitized['slug'] ?? '' ), \PerfLocale\Util\Scalar::str( $sanitized['locale'] ?? '' ) ] );
+
+		for ( $read = 0; $read < 2; $read++ ) {
+			// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.NotPrepared, WordPress.DB.PreparedSQL.InterpolatedNotPrepared, WordPress.DB.PreparedSQLPlaceholders.UnfinishedPrepare, WordPress.DB.PreparedSQLPlaceholders.ReplacementsWrongNumber, PluginCheck.Security.DirectDB.UnescapedDBParameter -- $columns holds one %i per column.
+			$row = $this->wpdb->get_row( $this->wpdb->prepare( "SELECT id, {$columns} FROM %i WHERE slug = %s AND locale = %s", ...$args ), ARRAY_A );
+
+			if ( '' === $this->wpdb->last_error ) {
+				return is_array( $row ) && 'done' === self::row_outcome( $row, $sanitized, '', '', false ) && is_numeric( $row['id'] ?? null ) ? (int) $row['id'] : 0;
+			}
+		}
+
+		return null;
 	}
 
 	/**
@@ -899,8 +931,9 @@ final class LanguageWrites {
 	/**
 	 * The notice for a refused slug change (refused() when no reason is given); '' for none.
 	 *
-	 * @param string|null $reason 'busy', 'data', 'data_new', 'content', 'changed', 'unknown', 'failed', 'delete_data', 'delete_unknown' or 'default_inactive'.
-	 * @param string      $slug   The new slug, named by 'data_new' and 'content'.
+	 * @param string|null $reason 'busy', 'data', 'data_new', 'content', 'changed', 'unknown', 'failed', 'delete_data', 'delete_default', 'delete_unknown',
+	 *                            'default_inactive', 'add_failed' or 'add_unknown'.
+	 * @param string      $slug   The new slug, named by 'data_new' and 'content'; the language named by 'add_failed' and 'add_unknown'.
 	 * @return string
 	 */
 	public static function refusal( ?string $reason = null, string $slug = '' ): string {
@@ -929,8 +962,16 @@ final class LanguageWrites {
 				return __( 'The language slug was not changed: the database did not save it. Try again.', 'perflocale' );
 			case 'delete_data':
 				return __( 'The language was not deleted: it has translated URL bases, and this site\'s database cannot remove them together with the language. Under Settings > URL & Routing > URL Bases, clear them and stop redirecting their old addresses, then delete the language.', 'perflocale' );
+			case 'delete_default':
+				return __( 'The default language cannot be turned off or deleted. Set another language as default first.', 'perflocale' );
 			case 'delete_unknown':
 				return __( 'Deleting the language could not be confirmed: the database did not answer. Reload the Languages list to see whether it was deleted.', 'perflocale' );
+			case 'add_failed':
+				/* translators: %s: the language, e.g. "German (de)". */
+				return sprintf( __( 'The language %s was not added: the database did not save it. Try again.', 'perflocale' ), $slug );
+			case 'add_unknown':
+				/* translators: %s: the language, e.g. "German (de)". */
+				return sprintf( __( 'Adding the language %s could not be confirmed: the database did not answer. Reload the Languages list to see whether it was added.', 'perflocale' ), $slug );
 			case 'default_inactive':
 				return __( 'The language was not saved: the default language must stay active. Make another language the default first.', 'perflocale' );
 		}
@@ -1114,7 +1155,7 @@ final class LanguageWrites {
 			}
 		}
 
-		return $settings;
+		return \PerfLocale\MachineTranslation\MtOnCreate::settings_scope_after( $settings, $old_slug, $new_slug );
 	}
 
 	/**
@@ -1158,7 +1199,7 @@ final class LanguageWrites {
 			}
 		}
 
-		return $settings;
+		return \PerfLocale\MachineTranslation\MtOnCreate::settings_scope_after( $settings, $slug, null );
 	}
 
 	/**
@@ -1696,6 +1737,11 @@ final class LanguageWrites {
 				}
 				$this->flush_translation_link_caches();
 			}
+
+			// SEO plugins' stored sitemaps list the languages active when they were built.
+			if ( $active_changed ) {
+				\PerfLocale\Router\UrlBases\Publication::flush_seo_sitemaps();
+			}
 		}
 
 		$language = $this->repo->find( $id );
@@ -1797,19 +1843,19 @@ final class LanguageWrites {
 	 * delete(); keep the two in step.
 	 *
 	 * @param int $id Language ID.
-	 * @return array<string, int> Table-ish label => row count.
+	 * @return array<string, int>|null Table-ish label => row count; null when a count failed (callers must refuse).
 	 */
-	public function count_cascade( int $id ): array {
+	public function count_cascade( int $id ): ?array {
 		$links_table  = Schema::table( 'translation_links' );
 		$groups_table = Schema::table( 'translation_groups' );
 
 		// phpcs:disable WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.NotPrepared, PluginCheck.Security.DirectDB.UnescapedDBParameter
 		$counts = [
-			'translation_links'   => (int) $this->wpdb->get_var(
+			'translation_links'   => $this->wpdb->get_var(
 				$this->wpdb->prepare( 'SELECT COUNT(*) FROM %i WHERE language_id = %d', $links_table, $id )
 			),
 			// Groups left empty once this language's links go, as delete()'s group GC removes them (string groups excluded).
-			'translation_groups'  => (int) $this->wpdb->get_var(
+			'translation_groups'  => $this->wpdb->get_var(
 				$this->wpdb->prepare(
 					"SELECT COUNT(*) FROM %i g
 					 WHERE g.type != 'string'
@@ -1822,16 +1868,17 @@ final class LanguageWrites {
 					$id
 				)
 			),
-			'string_translations' => (int) $this->wpdb->get_var(
+			'string_translations' => $this->wpdb->get_var(
 				$this->wpdb->prepare( 'SELECT COUNT(*) FROM %i WHERE language_id = %d', Schema::table( 'string_translations' ), $id )
 			),
-			'slug_translations'   => (int) $this->wpdb->get_var(
+			'slug_translations'   => $this->wpdb->get_var(
 				$this->wpdb->prepare( 'SELECT COUNT(*) FROM %i WHERE language_id = %d', Schema::table( 'slug_translations' ), $id )
 			),
 		];
 		// phpcs:enable WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.NotPrepared, PluginCheck.Security.DirectDB.UnescapedDBParameter
 
-		return $counts;
+		// COUNT(*) is never NULL: a null is a read that failed.
+		return in_array( null, $counts, true ) ? null : array_map( static fn( $n ): int => (int) $n, $counts );
 	}
 
 	/**
@@ -1956,6 +2003,17 @@ final class LanguageWrites {
 						throw new \RuntimeException( 'delete_language: the languages row is gone' );
 					}
 
+					// Made the default since the caller's check: kept. An unread answer is no proof either.
+					// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.NotPrepared, WordPress.DB.PreparedSQLPlaceholders, PluginCheck.Security.DirectDB.UnescapedDBParameter -- As above.
+					$is_default = $wpdb->get_var( $wpdb->prepare( 'SELECT is_default FROM %i WHERE id = %d' . \PerfLocale\Database\ConnectionGuard::lock_suffix(), $table, $id ) );
+					$tx->check();
+
+					if ( ! is_numeric( $is_default ) || 0 !== (int) $is_default ) {
+						self::$refused = is_numeric( $is_default ) ? 'delete_default' : '';
+
+						throw new \RuntimeException( 'delete_language: the language is the default, or its row could not be read' );
+					}
+
 					$slug = is_string( $slug_now ) ? $slug_now : $read_slug;
 
 					// The values row, then the map row, locked before the cascade (lock order); a failed read proves nothing.
@@ -1984,7 +2042,7 @@ final class LanguageWrites {
 
 					// phpcs:disable WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.NotPrepared, WordPress.DB.PreparedSQL.InterpolatedNotPrepared, PluginCheck.Security.DirectDB.UnescapedDBParameter -- Prepared; $and is the guard condition.
 					// The locked row: exactly one (0 without an error is a statement resent on a new connection).
-					if ( 1 !== $wpdb->query( $wpdb->prepare( 'DELETE FROM %i WHERE id = %d', $table, $id ) . $and ) ) {
+					if ( 1 !== $wpdb->query( $wpdb->prepare( 'DELETE FROM %i WHERE id = %d AND is_default = 0', $table, $id ) . $and ) ) {
 						throw new \RuntimeException( 'delete_language: failed to delete languages row' );
 					}
 
@@ -2118,6 +2176,9 @@ final class LanguageWrites {
 		);
 		// phpcs:enable WordPress.DB.PreparedSQL.NotPrepared, WordPress.DB.PreparedSQL.InterpolatedNotPrepared, PluginCheck.Security.DirectDB.UnescapedDBParameter
 
+		// The users whose post lists remember this language see all languages again.
+		delete_metadata( 'user', 0, \PerfLocale\Admin\ListLanguage::META_PREFIX . get_current_blog_id(), (string) $id, true );
+
 		// Everything here is keyed by the slug; with '' the meta sweeps would match every row: skipped.
 		if ( '' !== (string) $language->slug ) {
 			// Slug-keyed attachment and menu meta, through delete_metadata( $type, 0, $key, '', true ) so the meta caches go too.
@@ -2219,6 +2280,9 @@ final class LanguageWrites {
 		$this->cache->flush_languages();
 		$this->cache->delete( "language_{$id}", 'perflocale_langs' );
 
+		// Its posts and terms are unlinked now, and listed again.
+		\PerfLocale\Router\UrlBases\Publication::flush_seo_sitemaps();
+
 		/** @hook perflocale/language/deleted Fires after a language is deleted. */
 		do_action( 'perflocale/language/deleted', $id, $language->slug );
 
@@ -2317,7 +2381,7 @@ final class LanguageWrites {
 		$sanitized = [];
 
 		$string_fields = [ 'slug', 'locale', 'name', 'native_name', 'flag', 'date_format', 'time_format', 'text_direction' ];
-		$int_fields    = [ 'is_default', 'is_active', 'sort_order' ];
+		$bool_fields   = [ 'is_default', 'is_active' ];
 
 		foreach ( $string_fields as $field ) {
 			if ( isset( $data[ $field ] ) ) {
@@ -2325,10 +2389,17 @@ final class LanguageWrites {
 			}
 		}
 
-		foreach ( $int_fields as $field ) {
-			if ( isset( $data[ $field ] ) ) {
-				$sanitized[ $field ] = absint( $data[ $field ] );
+		// 0 or 1 only: the readers match is_active = 1. A list is no answer.
+		foreach ( $bool_fields as $field ) {
+			$value = $data[ $field ] ?? null;
+
+			if ( is_scalar( $value ) ) {
+				$sanitized[ $field ] = (int) rest_sanitize_boolean( is_string( $value ) ? $value : (bool) $value );
 			}
+		}
+
+		if ( isset( $data['sort_order'] ) ) {
+			$sanitized['sort_order'] = absint( $data['sort_order'] );
 		}
 
 		// Lowercase, trimmed to the VARCHAR(10) column, so callers see the stored value, not a silent truncation.

@@ -30,7 +30,8 @@ final class BulkStringCap {
 	 */
 	public static function max_per_dispatch(): int {
 		/**
-		 * Filter the most strings one bulk string translation dispatch touches.
+		 * Filter the most strings one bulk string translation dispatch touches. An Overwrite run with more is not started,
+		 * except over a filter by status "Untranslated" or "Needs Update" and the only target language.
 		 * A value that is not a whole number of 1 or more keeps the default.
 		 *
 		 * @hook perflocale/mt/bulk_string_max_per_dispatch

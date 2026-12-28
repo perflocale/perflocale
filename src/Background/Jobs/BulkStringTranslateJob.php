@@ -14,6 +14,7 @@ use PerfLocale\Database\Repository\StringRepository;
 use PerfLocale\Database\Repository\StringTranslationRepository;
 use PerfLocale\Database\Repository\TranslationGroupWrites;
 use PerfLocale\Database\Schema;
+use PerfLocale\MachineTranslation\AbstractProvider;
 use PerfLocale\MachineTranslation\BlockStructureGuard;
 use PerfLocale\MachineTranslation\CallDeadline;
 use PerfLocale\MachineTranslation\CostEstimator;
@@ -71,10 +72,18 @@ final class BulkStringTranslateJob extends AbstractJob {
 		'chunk_failed' => false,
 	];
 
+	/** Progress of one settled string beside the kept answers of the next one: more than a string has requests. */
+	private const SETTLED_PARTS = 1000;
+
 	/**
 	 * Seconds one slice runs on a web request (as BulkTranslateJob).
 	 */
 	private const SLICE_SECONDS = 20;
+
+	/**
+	 * Open-breaker waits in a row before the run stops at its checkpoint (as BulkTranslateJob's provider waits).
+	 */
+	private const PACED_STOPS = 10;
 
 	/**
 	 * Pairs one slice runs on a web request: a backstop when the clock never binds.
@@ -155,6 +164,16 @@ final class BulkStringTranslateJob extends AbstractJob {
 	}
 
 	/**
+	 * The strings a caller named, each once in first occurrence order: a repeated id would be sent, and paid, again.
+	 *
+	 * @param array<mixed> $ids Requested strings.
+	 * @return list<int>
+	 */
+	public static function string_ids( array $ids ): array {
+		return self::target_ids( array_filter( $ids, 'is_scalar' ) );
+	}
+
+	/**
 	 * How many strings this dispatch touches, without loading rows: for args_size() and execute()'s count of rows left
 	 * beyond the per-dispatch cap.
 	 *
@@ -169,8 +188,7 @@ final class BulkStringTranslateJob extends AbstractJob {
 		}
 
 		if ( $mode === 'ids' ) {
-			$ids = is_array( $args['string_ids'] ?? null ) ? $args['string_ids'] : [];
-			$ids = array_values( array_filter( array_map( 'intval', $ids ), static fn( int $id ): bool => $id > 0 ) );
+			$ids = self::string_ids( is_array( $args['string_ids'] ?? null ) ? $args['string_ids'] : [] );
 			// The filters resolve_string_ids() uses, so the reported 'capped' shortfall is exact.
 			return count( $this->without_excluded_domains( $ids, $this->excluded_domains( $args ), PHP_INT_MAX ) ?? [] );
 		}
@@ -201,6 +219,33 @@ final class BulkStringTranslateJob extends AbstractJob {
 	}
 
 	/**
+	 * Why an Overwrite run is not started, '' when it may: over the limit, a run would send the first strings again.
+	 *
+	 * @param array<string, mixed> $args Dispatch args.
+	 * @return string
+	 */
+	public function overwrite_refusal( array $args ): string {
+		$by_id = 'ids' === ( $args['mode'] ?? 'ids' );
+		$cap   = min( self::max_per_dispatch(), PHP_INT_MAX - 1 ); // One more is still an int.
+		if ( 'outdated' === ( $args['mode'] ?? '' ) || (bool) ( $args['skip_existing'] ?? true ) ) {
+			return '';
+		}
+		// A string saved in the only target leaves these filters, so the next run goes on with the others.
+		$filter = $by_id ? [] : $this->selection_filter( $args, false );
+		if ( in_array( $filter['status'] ?? '', [ 'untranslated', 'needs_update' ], true ) && self::target_ids( (array) ( $args['target_lang_ids'] ?? [] ) ) === [ $filter['language_id'] ] ) {
+			return '';
+		}
+		$found = $by_id
+			? $this->without_excluded_domains( self::string_ids( (array) ( $args['string_ids'] ?? [] ) ), $this->excluded_domains( $args ), $cap + 1 )
+			: ( new StringRepository( Plugin::get_instance()->cache() ) )->find_all_checked( [ 'limit' => 1, 'offset' => $cap ] + $filter );
+		if ( null === $found ) {
+			return \PerfLocale\MachineTranslation\CostEstimator::chars_unread_text();
+		}
+		/* translators: %s: the most strings one run translates, for example 5,000. */
+		return count( $found ) > ( $by_id ? $cap : 0 ) ? sprintf( __( 'Overwrite replaces every selected translation in one run, and one run translates at most %s strings. Filter the list and use "Translate filtered", select strings page by page, or turn Overwrite off.', 'perflocale' ), number_format_i18n( $cap ) ) : '';
+	}
+
+	/**
 	 * The string ids to translate, capped at max_per_dispatch(). Filter mode goes through StringRepository, so the
 	 * admin page's filters behave the same; with skip-existing each run advances past the rows the previous one
 	 * translated (an overwrite run takes table order).
@@ -219,8 +264,7 @@ final class BulkStringTranslateJob extends AbstractJob {
 		}
 
 		if ( $mode === 'ids' ) {
-			$ids = (array) ( $args['string_ids'] ?? [] );
-			$ids = array_values( array_filter( array_map( 'intval', $ids ), static fn( int $id ): bool => $id > 0 ) );
+			$ids = self::string_ids( (array) ( $args['string_ids'] ?? [] ) );
 			return $this->without_excluded_domains( $ids, $this->excluded_domains( $args ), $cap );
 		}
 
@@ -734,14 +778,14 @@ final class BulkStringTranslateJob extends AbstractJob {
 				? __( 'Machine translation is not permitted for the dispatching user (perflocale_use_mt).', 'perflocale' )
 				: __( 'Permission revoked or dispatching user no longer has access.', 'perflocale' );
 
-			return $this->run_result( 0, 0, 0, 0, 0, 0, $reason, true );
+			return $this->refused( $args, $reason );
 		}
 
 		$provider_id = sanitize_key( \PerfLocale\Util\Scalar::str( $args['provider_id'] ?? '' ) );
 
 		// The stored provider again, for the job owner: a queued run cannot carry one its owner may not pick.
 		if ( ! \PerfLocale\MachineTranslation\ProviderChoice::allowed( $provider_id ) ) {
-			return $this->run_result( 0, 0, 0, 0, 0, 0, __( 'Only an administrator can choose a provider other than the one selected in the settings.', 'perflocale' ), true );
+			return $this->refused( $args, __( 'Only an administrator can choose a provider other than the one selected in the settings.', 'perflocale' ) );
 		}
 
 		// Domains this user may not see now are left out, whatever the dispatch recorded.
@@ -751,7 +795,7 @@ final class BulkStringTranslateJob extends AbstractJob {
 		$outdated        = ( $args['mode'] ?? '' ) === 'outdated';
 
 		if ( $outdated && ! \PerfLocale\Util\ResyncSwitch::on() ) {
-			return $this->run_result( 0, 0, 0, 0, 0, 0, \PerfLocale\Util\ResyncOff::refused_text(), true );
+			return $this->refused( $args, \PerfLocale\Util\ResyncOff::refused_text() );
 		}
 
 		// An outdated run sends strings that have a translation: it never skips them.
@@ -789,6 +833,14 @@ final class BulkStringTranslateJob extends AbstractJob {
 		$string_ids = null !== $resume ? $resume['string_ids'] : ( null !== $split ? $split['ids'] : $this->checked_selection( $args ) );
 		if ( $string_ids === [] ) {
 			return $this->nothing_left( $args, $rejected );
+		}
+
+		// Again at run time: strings may have been added since the dispatch.
+		$refusal = null === $resume ? $this->overwrite_refusal( $args ) : '';
+		if ( '' !== $refusal ) {
+			self::stop_on_failed_read( \PerfLocale\MachineTranslation\CostEstimator::chars_unread_text() === $refusal );
+
+			return $this->run_result( 0, 0, 0, 0, 0, 0, $refusal, true );
 		}
 
 		// Report rows beyond the per-dispatch cap, so the operator knows to run again.
@@ -841,6 +893,11 @@ final class BulkStringTranslateJob extends AbstractJob {
 			throw new \RuntimeException( esc_html__( 'Machine translation is disabled in settings.', 'perflocale' ) );
 		}
 
+		// Asked again by every slice: the dispatch saw the switch as it was then.
+		if ( ! $plugin->settings()->mt_bulk_strings_enabled() ) {
+			return $this->refused( $args, __( 'Bulk machine translation of strings is disabled in Settings.', 'perflocale' ) );
+		}
+
 		$lang_repo  = \PerfLocale\Plugin::get_instance()->get( 'lang_repo' );
 		$lang_by_id = [];
 		foreach ( $lang_repo->get_active() as $lang ) {
@@ -859,7 +916,8 @@ final class BulkStringTranslateJob extends AbstractJob {
 		$translation_repo = new StringTranslationRepository( $cache );
 		$group_repo       = new \PerfLocale\Database\Repository\TranslationGroupRepository( $cache );
 
-		$per_string = ! $this->provider_batches_natively( $service, $provider_id );
+		$per_text   = ! $this->provider_batches_natively( $service, $provider_id );
+		$per_string = $per_text;
 
 		// With context each string's live translation goes with it: one request per string, progress after each.
 		$with_context = $outdated && self::outdated_context_on( $service, $provider_id );
@@ -868,6 +926,13 @@ final class BulkStringTranslateJob extends AbstractJob {
 
 		// Load every source row once; the set is already capped, so the SELECT-IN stays tractable.
 		$strings_by_id = $this->load_strings_by_ids( $string_ids, $outdated );
+
+		// A resumed run names its strings: one of a domain hidden from this user since is skipped like a missing row.
+		$hidden = $this->excluded_domains( $args );
+
+		if ( [] !== $hidden ) {
+			$strings_by_id = array_filter( $strings_by_id, static fn( object $row ): bool => ! in_array( \PerfLocale\Util\Scalar::str( \PerfLocale\Util\Scalar::prop( $row, 'domain' ) ), $hidden, true ) );
+		}
 
 		// An outdated run's pairs to send per language (a pair a person's Reject or Undo leaves out is not among them).
 		$outdated_in = [];
@@ -889,6 +954,7 @@ final class BulkStringTranslateJob extends AbstractJob {
 		$first_error        = '';
 		$breaker_stopped    = false;
 		$breaker_error      = '';
+		$paced              = null !== $resume ? ( $resume['paced'] ?? 0 ) : 0;
 
 		if ( null !== $resume ) {
 			[
@@ -907,6 +973,12 @@ final class BulkStringTranslateJob extends AbstractJob {
 		$chunk_settled = null !== $resume ? $resume['settled'] : [];
 		$unit_settled  = [];
 		$stop_settled  = [];
+		// Paid form answers of the stopped unit (own_pieces() matches them to it), and those of the unit in flight.
+		$resumed_pieces = null !== $resume ? ( $resume['pieces'] ?? null ) : null;
+		$kept_pieces    = null;
+		$abort          = null;
+		$kept_full      = false;
+		$full_note      = '';
 
 		// A worker run's checkpoints carry the selection; one too large for a checkpoint is neither sliced nor
 		// checkpointed.
@@ -1040,8 +1112,8 @@ final class BulkStringTranslateJob extends AbstractJob {
 								if ( $chunk_settled[ $sid ] && $outdated ) {
 									++$held;
 								} elseif ( $chunk_settled[ $sid ] ) {
-									++$skipped;
-									++$already_translated;
+									// Stored by the stopped run, whose counts went back to the unit's start.
+									++$translated;
 								} else {
 									++$failed;
 								}
@@ -1079,7 +1151,16 @@ final class BulkStringTranslateJob extends AbstractJob {
 								continue;
 							}
 
-							$items[] = self::build_item( $row, $target_locale );
+							// A string its masking cannot clean (the MT allowlist's kses failed) fails alone, unsent.
+							try {
+								$items[] = self::build_item( $row, $target_locale );
+							} catch ( \PerfLocale\Translation\KsesFailed $e ) {
+								++$failed;
+								++$processed;
+								if ( $first_error === '' ) {
+									$first_error = $e->getMessage();
+								}
+							}
 						}
 
 						if ( $items === [] ) {
@@ -1089,11 +1170,22 @@ final class BulkStringTranslateJob extends AbstractJob {
 
 						if ( '' !== $encoded_ids ) {
 							try {
-								$this->unit_checkpoint( $progress, $unit_start, $total, count( $target_lang_ids ), $dropped, $encoded_ids, (int) $items[0]['id'], $target_lang_slug, $chunk_settled, $rejected );
+								// The resumed unit's kept answers stay in its checkpoint until it settles.
+								$own = null;
+
+								foreach ( $items as $item ) {
+									$own ??= self::own_pieces( $resumed_pieces, (int) $item['id'], $target_lang_slug );
+								}
+
+								if ( null === $own || ! $this->unit_checkpoint( $progress, $unit_start, $total, count( $target_lang_ids ), $dropped, $encoded_ids, (int) $items[0]['id'], $target_lang_slug, $chunk_settled, $rejected, $own ) ) {
+									$this->unit_checkpoint( $progress, $unit_start, $total, count( $target_lang_ids ), $dropped, $encoded_ids, (int) $items[0]['id'], $target_lang_slug, $chunk_settled, $rejected );
+								}
 							} catch ( \PerfLocale\Background\JobCanceledException $e ) {
 								// A cancel here stores the unit's start: strings the chunk only skipped can lie before
 								// unsent ones.
 								[ $processed, $translated, $skipped, $already_translated, $failed, $first_error, $held ] = $unit_start;
+								// With the resumed unit's answers, or Retry buys them again.
+								$kept_pieces = $own;
 								throw $e;
 							}
 						}
@@ -1165,6 +1257,15 @@ final class BulkStringTranslateJob extends AbstractJob {
 
 						if ( $per_string ) {
 							foreach ( $items as $k => $item ) {
+								$kept_pieces = null;
+								$kept_full   = false;
+
+								// Forms sent in more than one request (a per-text provider: one each): in a slice each paid one is kept in the
+								// checkpoint.
+								if ( '' !== $encoded_ids && count( $item['texts'] ) > 1 && ( $per_text || count( $service->request_sizes( array_values( $item['texts'] ), $item['format'], $provider_id ) ) > 1 ) ) {
+									self::keep_forms( $service, $settings, (int) $item['id'], $target_lang_slug, $resumed_pieces, fn( array $entry ): bool => $this->unit_checkpoint( $progress, $unit_start, $total, count( $target_lang_ids ), $dropped, $encoded_ids, (int) $item['id'], $target_lang_slug, $chunk_settled, $rejected, $entry ), $kept_pieces, $abort, $kept_full );
+								}
+
 								try {
 									$labels  = array_fill( 0, count( $item['texts'] ), self::item_label( $item ) );
 									$context = (string) ( $contexts[ $k ] ?? '' );
@@ -1175,8 +1276,24 @@ final class BulkStringTranslateJob extends AbstractJob {
 											: $service->translate_batch_texts_with_context( $item['texts'], array_fill( 0, count( $item['texts'] ), $context ), $source_lang_slug, $target_lang_slug, $provider_id, false, $item['format'], $labels )
 									);
 								} catch ( \PerfLocale\Concurrency\BreakerOpenException $e ) {
-									// Provider breaker tripped: every further call would throw at once. The job pauses
-									// at this unit.
+									// A cancel at a kept answer wins. An open breaker is waited out at this unit (a slice
+									// only); a refused key, no credit, or PACED_STOPS waits in a row, pauses the job here.
+									if ( null !== $abort ) {
+										throw $abort;
+									}
+
+									$wait = '' !== $encoded_ids ? \PerfLocale\Resync\Outcome::breaker_wait( $e ) : 0;
+
+									// A paid answer the row cannot keep: no wait, which would buy it again; the job stops.
+									if ( $wait > 0 && ! $kept_full && ++$paced < self::PACED_STOPS ) {
+										[ $processed, $translated, $skipped, $already_translated, $failed, $first_error, $held ] = $unit_start;
+										$continue_at  = time() + $wait;
+										$stopped      = true;
+										$stop_settled = $chunk_settled;
+										break 4;
+									}
+
+									$full_note       = $kept_full ? self::full_note( $item, $target_lang_slug ) : self::no_credit_note( $e );
 									$breaker_error   = $e->getMessage();
 									$breaker_stopped = true;
 									$stop_settled    = $chunk_settled;
@@ -1188,12 +1305,26 @@ final class BulkStringTranslateJob extends AbstractJob {
 									}
 
 									[ $processed, $translated, $skipped, $already_translated, $failed, $first_error, $held ] = $unit_start;
+
+									if ( null !== $abort ) {
+										throw $abort;
+									}
+
+									// A paid answer the row cannot keep: the job stops, so no next slice buys it again.
+									if ( $kept_full ) {
+										$full_note       = self::full_note( $item, $target_lang_slug );
+										$breaker_stopped = true;
+										$stop_settled    = $chunk_settled;
+										break 4;
+									}
+
 									$continue_at  = $e->retry_at();
 									$unit_stopped = ! $e->paced();
 									$stopped      = true;
 									$stop_settled = $chunk_settled;
 									break 4;
 								} catch ( \Throwable $e ) {
+									$kept_pieces = null;
 									++$failed;
 									++$processed;
 									if ( $first_error === '' ) {
@@ -1201,8 +1332,12 @@ final class BulkStringTranslateJob extends AbstractJob {
 									}
 									$progress( $processed, $total );
 									continue;
+								} finally {
+									$service->keep_answers( null );
 								}
 
+								$kept_pieces = null;
+								$paced       = 0;
 								$this->settle_item( $group_repo, $translation_repo, $item, $outputs, $target_lang_id, $translated, $failed, $processed, $first_error, $skip_existing, $skipped, $already_translated, $outdated, $held );
 								$progress( $processed, $total );
 							}
@@ -1216,7 +1351,16 @@ final class BulkStringTranslateJob extends AbstractJob {
 							$keys_by_format[ $item['format'] ][] = $k;
 						}
 
-						foreach ( $keys_by_format as $format => $keys ) {
+						// One call per provider request: each request's strings are settled before the next is sent.
+						$calls = [];
+
+						foreach ( $keys_by_format as $format => $format_keys ) {
+							foreach ( self::per_request( $service, $provider_id, $items, $format_keys, (string) $format ) as $keys ) {
+								$calls[] = [ $format, $keys ];
+							}
+						}
+
+						foreach ( $calls as [ $format, $keys ] ) {
 							$flat   = [];
 							$labels = [];
 							$slices = [];
@@ -1228,16 +1372,41 @@ final class BulkStringTranslateJob extends AbstractJob {
 								}
 							}
 
+							$kept_pieces = null;
+							$kept_full   = false;
+
+							// A string larger than one request goes alone (per_request()): in a slice each paid request is kept.
+							if ( '' !== $encoded_ids && 1 === count( $keys ) && count( $flat ) > 1 && count( $service->request_sizes( $flat, (string) $format, $provider_id ) ) > 1 ) {
+								$only    = (int) $items[ $keys[0] ]['id'];
+								$settled = $unit_settled + $chunk_settled;
+								self::keep_forms( $service, $settings, $only, $target_lang_slug, $resumed_pieces, fn( array $entry ): bool => $this->unit_checkpoint( $progress, $unit_start, $total, count( $target_lang_ids ), $dropped, $encoded_ids, $only, $target_lang_slug, $settled, $rejected, $entry ), $kept_pieces, $abort, $kept_full );
+							}
+
 							// A run with context goes one string at a time (per_string): a batch has none.
 							try {
 								$results = \PerfLocale\MachineTranslation\SendGate::within( \PerfLocale\MachineTranslation\SendOrigin::site( 'string' ), fn() => $service->translate_batch_texts( $flat, $source_lang_slug, $target_lang_slug, $provider_id, false, (string) $format, $labels ) );
 							} catch ( \PerfLocale\Concurrency\BreakerOpenException $e ) {
-								// The chunk runs again on Retry, its settled format groups named, so its counts go back
-								// too.
+								// The chunk runs again after the wait or on Retry, its settled format groups named, so its
+								// counts go back too.
 								[ $processed, $translated, $skipped, $already_translated, $failed, $first_error, $held ] = $unit_start;
+								$stop_settled = $unit_settled + $chunk_settled;
+
+								if ( null !== $abort ) {
+									throw $abort;
+								}
+
+								$wait = '' !== $encoded_ids ? \PerfLocale\Resync\Outcome::breaker_wait( $e ) : 0;
+
+								// A paid request the row cannot keep: no wait, which would buy it again; the job stops.
+								if ( $wait > 0 && ! $kept_full && ++$paced < self::PACED_STOPS ) {
+									$continue_at = time() + $wait;
+									$stopped     = true;
+									break 4;
+								}
+
+								$full_note       = $kept_full ? self::full_note( $items[ $keys[0] ], $target_lang_slug ) : self::no_credit_note( $e );
 								$breaker_error   = $e->getMessage();
 								$breaker_stopped = true;
-								$stop_settled    = $unit_settled + $chunk_settled;
 								break 4;
 							} catch ( DeadlineReachedException $e ) {
 								// The chunk is sent again in the next slice, its settled format groups named, so its
@@ -1247,14 +1416,26 @@ final class BulkStringTranslateJob extends AbstractJob {
 								}
 
 								[ $processed, $translated, $skipped, $already_translated, $failed, $first_error, $held ] = $unit_start;
+								$stop_settled = $unit_settled + $chunk_settled;
+
+								if ( null !== $abort ) {
+									throw $abort;
+								}
+
+								if ( $kept_full ) {
+									$full_note       = self::full_note( $items[ $keys[0] ], $target_lang_slug );
+									$breaker_stopped = true;
+									break 4;
+								}
+
 								$continue_at  = $e->retry_at();
 								$unit_stopped = ! $e->paced();
 								$stopped      = true;
-								$stop_settled = $unit_settled + $chunk_settled;
 								break 4;
 							} catch ( \Throwable $e ) {
 								// The whole request failed: every string in it was attempted.
-								$failed    += count( $keys );
+								$kept_pieces = null;
+								$failed     += count( $keys );
 								$processed += count( $keys );
 								if ( $first_error === '' ) {
 									$first_error = $e->getMessage();
@@ -1263,7 +1444,12 @@ final class BulkStringTranslateJob extends AbstractJob {
 									$unit_settled[ (int) $items[ $k ]['id'] ] = false;
 								}
 								continue;
+							} finally {
+								$service->keep_answers( null );
 							}
+
+							$kept_pieces = null;
+							$paced       = 0;
 
 							foreach ( $keys as $k ) {
 								$failed_before = $failed;
@@ -1274,6 +1460,9 @@ final class BulkStringTranslateJob extends AbstractJob {
 
 						$tick( $processed );
 					}
+
+					// The resumed seed names strings of the first batch only; a later stop names its own unit's.
+					$chunk_settled = [];
 				}
 			}
 
@@ -1312,8 +1501,8 @@ final class BulkStringTranslateJob extends AbstractJob {
 			if ( '' === $encoded_ids ) {
 				$e->set_result( $this->run_result( $total, $translated, $skipped, $failed, count( $target_lang_ids ), $dropped, $first_error, false, $held, $rejected ) );
 			} else {
-				// The resumed chunk's settled strings still count when the cancel came at its start.
-				$point = self::with_settled( $this->stopped_result( $total, $translated, $skipped, $failed, count( $target_lang_ids ), $dropped, $first_error, $processed, $already_translated, $encoded_ids, $held, $rejected ), $chunk_settled );
+				// The strings a stopped chunk settled, and the resumed chunk's when the cancel came at its start, never past it.
+				$point = self::with_pieces( self::with_settled( $this->stopped_result( $total, $translated, $skipped, $failed, count( $target_lang_ids ), $dropped, $first_error, $processed, $already_translated, $encoded_ids, $held, $rejected ), $stop_settled + ( $processed === $slice_start ? $chunk_settled : [] ) ), $kept_pieces );
 				unset( $point['__perflocale_continue'] );
 				$e->set_result( [ '__perflocale_checkpoint' => true ] + $point );
 			}
@@ -1345,10 +1534,14 @@ final class BulkStringTranslateJob extends AbstractJob {
 		}
 
 		if ( $stopped ) {
-			$result = self::with_settled( $this->stopped_result( $total, $translated, $skipped, $failed, count( $target_lang_ids ), $dropped, $first_error, $processed, $already_translated, $encoded_ids, $held, $rejected ), $stop_settled );
+			$result = self::with_pieces( self::with_settled( $this->stopped_result( $total, $translated, $skipped, $failed, count( $target_lang_ids ), $dropped, $first_error, $processed, $already_translated, $encoded_ids, $held, $rejected ), $stop_settled ), $kept_pieces );
 
 			if ( $continue_at > 0 ) {
 				$result['__perflocale_continue_at'] = $continue_at;
+			}
+
+			if ( $paced > 0 ) {
+				$result['__perflocale_paced'] = $paced;
 			}
 
 			// The worker counts it like a kill at this unit.
@@ -1362,13 +1555,13 @@ final class BulkStringTranslateJob extends AbstractJob {
 		// An open breaker with strings left fails the run (never complete), at a checkpoint Retry continues from.
 		if ( $breaker_stopped ) {
 			$result = '' !== $encoded_ids
-				? self::with_settled( $this->stopped_result( $total, $translated, $skipped, $failed, count( $target_lang_ids ), $dropped, $first_error, $processed, $already_translated, $encoded_ids, $held, $rejected ), $stop_settled )
+				? self::with_pieces( self::with_settled( $this->stopped_result( $total, $translated, $skipped, $failed, count( $target_lang_ids ), $dropped, $first_error, $processed, $already_translated, $encoded_ids, $held, $rejected ), $stop_settled ), $kept_pieces )
 				: $this->run_result( $total, $translated, $skipped, $failed, count( $target_lang_ids ), $dropped, $first_error, false, $held, $rejected );
 
 			unset( $result['__perflocale_continue'] );
 			$result['run_failed']                 = true;
 			$result['__perflocale_checkpoint']    = '' !== $encoded_ids;
-			$result['__perflocale_failed_reason'] = sprintf(
+			$result['__perflocale_failed_reason'] = '' !== $full_note ? $full_note : sprintf(
 				/* translators: %s: the provider breaker's reason, e.g. "The provider is failing; calls are paused for a few minutes." */
 				__( 'Paused by the provider breaker (%s). Retry the job to continue.', 'perflocale' ),
 				$breaker_error
@@ -1380,6 +1573,42 @@ final class BulkStringTranslateJob extends AbstractJob {
 		$run_failed = $translated === 0 && $held === 0 && $failed > 0 && $first_error !== '';
 
 		return $this->run_result( $total, $translated, $skipped, $failed, count( $target_lang_ids ), $dropped, $first_error, $run_failed, $held, $rejected );
+	}
+
+	/**
+	 * A run refused before it sends anything; a resumed one fails with its checkpoint, so Retry goes on with the counts and
+	 * the answers paid so far.
+	 *
+	 * @param array<string, mixed> $args   Dispatch args.
+	 * @param string               $reason Why.
+	 * @return array<string, mixed>
+	 */
+	private function refused( array $args, string $reason ): array {
+		$slice  = is_array( $args['__perflocale_slice'] ?? null ) ? $args['__perflocale_slice'] : [];
+		$resume = is_array( $slice['resume'] ?? null ) ? $slice['resume'] : [];
+
+		if ( null === self::checkpoint( $resume, count( self::target_ids( (array) ( $args['target_lang_ids'] ?? [] ) ) ) ) ) {
+			return $this->run_result( 0, 0, 0, 0, 0, 0, $reason, true );
+		}
+
+		// Retry starts without the waits counted so far, as after an open breaker.
+		unset( $resume['__perflocale_continue'], $resume['__perflocale_paced'] );
+
+		return [
+			'run_failed'                 => true,
+			'__perflocale_checkpoint'    => true,
+			'__perflocale_failed_reason' => $reason,
+		] + array_filter( $resume, 'is_string', ARRAY_FILTER_USE_KEY );
+	}
+
+	/**
+	 * The run's stop reason when the provider account has no credit or its quota is used up, else ''.
+	 *
+	 * @param \PerfLocale\Concurrency\BreakerOpenException $e The refusal.
+	 * @return string
+	 */
+	private static function no_credit_note( \PerfLocale\Concurrency\BreakerOpenException $e ): string {
+		return 'quota' === AbstractProvider::stop_reason( $e ) ? AbstractProvider::no_credit_stop( $e ) : '';
 	}
 
 	/**
@@ -1479,6 +1708,15 @@ final class BulkStringTranslateJob extends AbstractJob {
 	 * @return array<string, mixed>
 	 */
 	public function outdated_estimate( array $args, CostEstimator $ce ): array {
+		// Only the targets the run sends to.
+		$langs = \PerfLocale\MachineTranslation\TargetLanguageGuard::sent_targets( self::target_ids( (array) ( $args['target_lang_ids'] ?? [] ) ) );
+
+		if ( null === $langs ) {
+			return $ce->estimate_strings( null, [] );
+		}
+
+		$args['target_lang_ids'] = $langs;
+
 		$split = $this->outdated_of_args( $args, self::keep_of( self::max_per_dispatch() ) );
 		$chars = $split['unread'] ? null : $this->outdated_page_chars( $split['send'], $ce );
 
@@ -1568,6 +1806,7 @@ final class BulkStringTranslateJob extends AbstractJob {
 		$source_slug = \PerfLocale\Util\Scalar::str( get_object_vars( $default )['slug'] ?? '' );
 		$live        = ( new StringTranslationRepository( $plugin->cache() ) )->read_many( $ids, $language_id );
 		$max_chars   = \PerfLocale\MachineTranslation\ContextSettings::max_chars( $settings );
+		$provider    = $service->get_provider( $provider_id );
 		$chars       = 0;
 
 		if ( null === $live ) {
@@ -1583,8 +1822,17 @@ final class BulkStringTranslateJob extends AbstractJob {
 		}
 
 		foreach ( $rows as $row ) {
-			$item   = self::build_item( $row, $locale );
-			$chars += \PerfLocale\Util\Utf8::length( self::string_context( $item, $live[ $item['id'] ] ?? '', $max_chars, $source_slug, $slug, $service, $provider_id ) ) * count( $item['texts'] );
+			try {
+				$item = self::build_item( $row, $locale );
+			} catch ( \PerfLocale\Translation\KsesFailed ) {
+				// The run refuses this string alone, unsent: nothing to count for it.
+				continue;
+			}
+
+			$context = self::string_context( $item, $live[ $item['id'] ] ?? '', $max_chars, $source_slug, $slug, $service, $provider_id );
+			// With a context, the prompt around the text is longer than the one estimate_strings() counts.
+			$around = '' === $context || ! $provider instanceof AbstractProvider ? 0 : $provider->call_overhead( $source_slug, $slug, $item['format'], true ) - $provider->call_overhead( $source_slug, $slug, $item['format'] );
+			$chars += ( \PerfLocale\Util\Utf8::length( $context ) + $around ) * count( $item['texts'] );
 		}
 
 		return $chars;
@@ -1663,7 +1911,7 @@ final class BulkStringTranslateJob extends AbstractJob {
 		$settings = $plugin->get( 'settings' );
 
 		foreach ( $target_lang_ids as $tlid ) {
-			$cache->delete( 'all_str2_translations_' . (int) $tlid, 'perflocale_strings' );
+			$cache->delete( 'all_str3_translations_' . (int) $tlid, 'perflocale_strings' );
 		}
 
 		if ( $cache instanceof \PerfLocale\Cache\CacheManager ) {
@@ -1720,7 +1968,7 @@ final class BulkStringTranslateJob extends AbstractJob {
 	 *
 	 * @param array<mixed> $resume    Result stored by the previous slice.
 	 * @param int          $n_targets Target languages of the job.
-	 * @return array{string_ids: array<int, int>, processed: int, translated: int, skipped: int, already_translated: int, failed: int, first_error: string, capped: int, settled: array<int, bool>, held?: int, skipped_rejected?: int, part_base?: int, part_all?: int, part_last?: array{0: string, 1: int}|null, part_end?: array{0: string, 1: int}|null, part_rest?: bool}|null
+	 * @return array{string_ids: array<int, int>, processed: int, translated: int, skipped: int, already_translated: int, failed: int, first_error: string, capped: int, settled: array<int, bool>, pieces?: array{id: int, lang: string, data: string, n: int}, paced?: int, held?: int, skipped_rejected?: int, part_base?: int, part_all?: int, part_last?: array{0: string, 1: int}|null, part_end?: array{0: string, 1: int}|null, part_rest?: bool}|null
 	 */
 	private static function checkpoint( array $resume, int $n_targets ): ?array {
 		$ids = is_string( $resume['string_ids'] ?? null ) ? self::decode_ids( $resume['string_ids'] ) : null;
@@ -1761,6 +2009,20 @@ final class BulkStringTranslateJob extends AbstractJob {
 		}
 
 		$out['settled'] = self::settled( $resume );
+		$pieces         = $resume['pieces'] ?? null;
+
+		if ( is_int( $resume['__perflocale_paced'] ?? null ) && $resume['__perflocale_paced'] > 0 ) {
+			$out['paced'] = $resume['__perflocale_paced'];
+		}
+
+		if ( is_array( $pieces ) && is_int( $pieces['id'] ?? null ) && is_string( $pieces['lang'] ?? null ) && is_string( $pieces['data'] ?? null ) && is_int( $pieces['n'] ?? null ) ) {
+			$out['pieces'] = [
+				'id'   => $pieces['id'],
+				'lang' => $pieces['lang'],
+				'data' => $pieces['data'],
+				'n'    => $pieces['n'],
+			];
+		}
 
 		if ( $all > 0 ) {
 			$legacy = ! array_key_exists( 'part_last', $resume ) && ! array_key_exists( 'part_end', $resume );
@@ -1835,7 +2097,8 @@ final class BulkStringTranslateJob extends AbstractJob {
 	}
 
 	/**
-	 * A checkpoint naming the strings of its chunk that settled (settled()).
+	 * A checkpoint naming the strings of its chunk that settled (settled()), and their number as its progress
+	 * (JobResume::PARTIAL_KEY).
 	 *
 	 * @param array<string, mixed> $point   Checkpoint.
 	 * @param array<int, bool>     $settled Id => stored or kept.
@@ -1852,7 +2115,125 @@ final class BulkStringTranslateJob extends AbstractJob {
 			}
 		}
 
+		if ( [] !== $settled ) {
+			$point[ \PerfLocale\Background\JobResume::PARTIAL_KEY ] = self::SETTLED_PARTS * count( $settled );
+		}
+
 		return $point;
+	}
+
+	/**
+	 * A checkpoint with a unit's kept form answers, and their count as its progress (JobResume::PARTIAL_KEY); as it was
+	 * when there are none or they would pass the row's result cap (with room for the resume state).
+	 *
+	 * @param array<string, mixed>                                     $point  Checkpoint.
+	 * @param array{id: int, lang: string, data: string, n: int}|null $pieces Kept answers.
+	 * @return array<string, mixed>
+	 */
+	private static function with_pieces( array $point, ?array $pieces ): array {
+		if ( null === $pieces ) {
+			return $point;
+		}
+
+		$partial = \PerfLocale\Background\JobResume::PARTIAL_KEY;
+		$with    = [
+			'pieces' => $pieces,
+			$partial => \PerfLocale\Util\Scalar::int( $point[ $partial ] ?? 0 ) + $pieces['n'],
+		] + $point;
+		$json    = wp_json_encode( $with );
+
+		return is_string( $json ) && strlen( $json ) + 2048 <= \PerfLocale\Background\JobState::MAX_RESULT_BYTES ? $with : $point;
+	}
+
+	/**
+	 * Why the job stopped at a string whose paid answers the row cannot keep; plain text, escaped where shown.
+	 *
+	 * @param array  $item String item.
+	 * @param string $slug Target language slug.
+	 * @phpstan-param StringItem $item
+	 * @return string
+	 */
+	private static function full_note( array $item, string $slug ): string {
+		return sprintf(
+			/* translators: 1: the start of the string's source text, without tags, 2: target language slug */
+			__( 'The string "%1$s" into %2$s: its translated parts are too long to keep between background runs, so the job stopped. Run background jobs with WP-CLI (system cron, no time limit).', 'perflocale' ),
+			wp_html_excerpt( $item['original'], 40, '…' ),
+			$slug
+		);
+	}
+
+	/**
+	 * Keep each paid request of one string's call in the checkpoint (PieceAnswers); the stopped unit's answers are reused.
+	 *
+	 * @param TranslationService $service  Service.
+	 * @param object             $settings Plugin settings.
+	 * @param int                $id       String id.
+	 * @param string             $slug     Target language slug.
+	 * @param array|null         $resumed  The stopped unit's kept answers.
+	 * @param callable           $write    Writes the checkpoint with an entry; false when it would not fit.
+	 * @param array|null         $kept     Set to the entry last written (the reused one to start).
+	 * @param \Throwable|null    $abort    Set to what a write threw (a cancel); the call then stops as at a deadline.
+	 * @param bool               $full     Set to true once an answer did not fit the row (it is then not kept).
+	 * @phpstan-param array{id: int, lang: string, data: string, n: int}|null $resumed
+	 * @phpstan-param callable(array{id: int, lang: string, data: string, n: int}): bool $write
+	 * @phpstan-param array{id: int, lang: string, data: string, n: int}|null $kept
+	 * @return void
+	 */
+	private static function keep_forms( TranslationService $service, object $settings, int $id, string $slug, ?array $resumed, callable $write, ?array &$kept, ?\Throwable &$abort, bool &$full ): void {
+		require_once __DIR__ . '/../../MachineTranslation/PieceAnswers.php';
+
+		$kept = self::own_pieces( $resumed, $id, $slug );
+		$full = false;
+
+		$service->keep_answers(
+			new \PerfLocale\MachineTranslation\PieceAnswers(
+				null === $kept ? [] : \PerfLocale\MachineTranslation\PieceAnswers::unpack( $kept['data'] ),
+				$settings,
+				static function ( \PerfLocale\MachineTranslation\PieceAnswers $answers ) use ( $id, $slug, $write, &$kept, &$abort, &$full ): void {
+					$entry = [
+						'id'   => $id,
+						'lang' => $slug,
+						'data' => $answers->pack(),
+						'n'    => $answers->count(),
+					];
+
+					try {
+						$written = '' !== $entry['data'] && $write( $entry );
+					} catch ( \Throwable $e ) {
+						// It fits (else false), so a cancel's own checkpoint keeps this paid answer too.
+						$kept  = $entry;
+						$abort = $e;
+
+						throw new DeadlineReachedException();
+					}
+
+					if ( $written ) {
+						$kept = $entry;
+					} else {
+						$full = true;
+					}
+				}
+			)
+		);
+	}
+
+	/**
+	 * The resumed unit's kept form answers when they are this string's in this language and readable (else none: the
+	 * forms are sent again).
+	 *
+	 * @param array{id: int, lang: string, data: string, n: int}|null $stored    The resumed unit's kept answers.
+	 * @param int                                                      $string_id String id.
+	 * @param string                                                   $slug      Target language slug.
+	 * @return array{id: int, lang: string, data: string, n: int}|null
+	 */
+	private static function own_pieces( ?array $stored, int $string_id, string $slug ): ?array {
+		if ( null === $stored ) {
+			return null;
+		}
+
+		require_once __DIR__ . '/../../MachineTranslation/PieceAnswers.php';
+
+		return $stored['id'] === $string_id && $stored['lang'] === $slug && '' === \PerfLocale\MachineTranslation\PieceAnswers::unreadable( $stored['data'], $stored['n'] ) ? $stored : null;
 	}
 
 	/**
@@ -2012,7 +2393,7 @@ final class BulkStringTranslateJob extends AbstractJob {
 	 * @throws \RuntimeException When a lookup failed.
 	 */
 	private function checked_ids_outside_excluded( array $args ): array {
-		$ids      = array_values( array_filter( array_map( static fn( $id ): int => is_scalar( $id ) ? (int) $id : 0, (array) ( $args['string_ids'] ?? [] ) ), static fn( int $id ): bool => $id > 0 ) );
+		$ids      = self::string_ids( (array) ( $args['string_ids'] ?? [] ) );
 		$excluded = $this->excluded_domains( $args );
 		$cap      = self::max_per_dispatch();
 
@@ -2280,14 +2661,24 @@ final class BulkStringTranslateJob extends AbstractJob {
 	 * @param string                 $slug        Target language slug.
 	 * @param array<int, bool>       $settled     Strings of the chunk a stopped run settled.
 	 * @param int                    $rejected    Outdated pairs a person's Reject or Undo left out.
+	 * @param array|null             $pieces      The unit's kept form answers (with_pieces()).
 	 * @phpstan-param array{0: int, 1: int, 2: int, 3: int, 4: int, 5: string, 6: int} $at
-	 * @return void
+	 * @phpstan-param array{id: int, lang: string, data: string, n: int}|null $pieces
+	 * @return bool False when $pieces would pass the result cap: nothing is written then.
 	 */
-	private function unit_checkpoint( callable $progress, array $at, int $total, int $targets, int $capped, string $encoded_ids, int $string_id, string $slug, array $settled, int $rejected = 0 ): void {
+	private function unit_checkpoint( callable $progress, array $at, int $total, int $targets, int $capped, string $encoded_ids, int $string_id, string $slug, array $settled, int $rejected = 0, ?array $pieces = null ): bool {
 		[ $processed, $translated, $skipped, $already_translated, $failed, $first_error, $held ] = $at;
 
 		$point = self::with_settled( $this->stopped_result( $total, $translated, $skipped, $failed, $targets, $capped, $first_error, $processed, $already_translated, $encoded_ids, $held, $rejected ), $settled );
 		unset( $point['__perflocale_continue'] );
+
+		if ( null !== $pieces ) {
+			$point = self::with_pieces( $point, $pieces );
+
+			if ( ! isset( $point['pieces'] ) ) {
+				return false;
+			}
+		}
 
 		$progress(
 			$processed,
@@ -2298,6 +2689,8 @@ final class BulkStringTranslateJob extends AbstractJob {
 				'unit'       => sprintf( __( 'string %1$d into %2$s', 'perflocale' ), $string_id, $slug ),
 			]
 		);
+
+		return true;
 	}
 
 	/**
@@ -2330,6 +2723,51 @@ final class BulkStringTranslateJob extends AbstractJob {
 		}
 
 		return ! $provider instanceof \PerfLocale\MachineTranslation\AbstractProvider || $provider->batches_natively();
+	}
+
+	/**
+	 * $keys (items of one format) cut into calls of one provider request each; a string's forms stay together, so a
+	 * string larger than one request goes alone.
+	 *
+	 * @param TranslationService $service     The service.
+	 * @param string             $provider_id Provider id.
+	 * @param array<int, mixed>  $items       Items by key.
+	 * @param list<int>          $keys        Keys of one format.
+	 * @param string             $format      That format.
+	 * @phpstan-param array<int, StringItem> $items
+	 * @return list<list<int>>
+	 */
+	private static function per_request( TranslationService $service, string $provider_id, array $items, array $keys, string $format ): array {
+		$parts = [];
+
+		// Each call from its own start: whole strings while they fit the first request; a larger first string goes alone.
+		while ( [] !== $keys ) {
+			$flat = [];
+
+			foreach ( $keys as $k ) {
+				array_push( $flat, ...$items[ $k ]['texts'] );
+			}
+
+			$first = $service->request_sizes( $flat, $format, $provider_id )[0] ?? count( $flat );
+			$part  = [];
+			$at    = 0;
+
+			foreach ( $keys as $k ) {
+				$n = count( $items[ $k ]['texts'] );
+
+				if ( [] !== $part && $at + $n > $first ) {
+					break;
+				}
+
+				$part[] = $k;
+				$at    += $n;
+			}
+
+			$parts[] = $part;
+			$keys    = array_slice( $keys, count( $part ) );
+		}
+
+		return $parts;
 	}
 
 	/**
@@ -2593,31 +3031,57 @@ final class BulkStringTranslateJob extends AbstractJob {
 				break;
 			}
 
-			// The MT allowlist with the placeholders back, the source form's own held elements kept.
-			$form_source  = PlaceholderMasker::restore( (string) ( $item['texts'][ $i ] ?? '' ), $item['phs'][ $i ] ?? [] );
-			$text         = TranslationService::sanitize_mt_value_kept( PlaceholderMasker::restore( $out, $item['phs'][ $i ] ?? [] ), $form_source, $kept );
-			$check_source = $original;
+			// A kses failure in the MT allowlist or the acting user's rules refuses this item.
+			try {
+				// The MT allowlist with the placeholders back, the source form's own held elements kept.
+				$form_source  = PlaceholderMasker::restore( (string) ( $item['texts'][ $i ] ?? '' ), $item['phs'][ $i ] ?? [] );
+				$text         = TranslationService::sanitize_mt_value_kept( PlaceholderMasker::restore( $out, $item['phs'][ $i ] ?? [] ), $form_source, $kept );
+				$check_source = $original;
 
-			if ( is_array( $item['numbers'] ) ) {
-				$number = (int) $item['numbers'][ $i ];
+				if ( is_array( $item['numbers'] ) ) {
+					$number = (int) $item['numbers'][ $i ];
 
-				if ( ! empty( $item['only'][ $i ] ) && 0 === self::count_occurrences( $text, $number ) ) {
-					// A form only one count selects, answered without the number, is kept as it is; every other
-					// placeholder is still required.
-					$token        = (string) $item['token'];
-					$check_source = substr_replace( $original, '', (int) strpos( $original, $token ), strlen( $token ) );
-				} else {
-					$text = self::put_back_count( $text, $number, (string) $item['token'] );
+					if ( ! empty( $item['only'][ $i ] ) && 0 === self::count_occurrences( $text, $number ) ) {
+						// A form only one count selects, answered without the number, is kept as it is; every other
+						// placeholder is still required.
+						$token        = (string) $item['token'];
+						$check_source = substr_replace( $original, '', (int) strpos( $original, $token ), strlen( $token ) );
+					} else {
+						$text = self::put_back_count( $text, $number, (string) $item['token'] );
+					}
+
+					if ( $text === null ) {
+						if ( $i === 0 ) {
+							return [
+								'saved'       => false,
+								'error'       => sprintf(
+									/* translators: 1: plural form number, 2: id of the row in the plugin's strings table. */
+									__( 'Plural form %1$d of string #%2$d could not be matched to its count; it was not saved.', 'perflocale' ),
+									$i + 1,
+									$string_id
+								),
+								'translation' => '',
+							];
+						}
+
+						$forms_error = sprintf(
+							/* translators: 1: plural form number, 2: id of the row in the plugin's strings table. */
+							__( 'Plural form %1$d of string #%2$d could not be matched to its count; it was not saved.', 'perflocale' ),
+							$i + 1,
+							$string_id
+						);
+						break;
+					}
 				}
 
-				if ( $text === null ) {
+				// Reject a translation that lost a placeholder: a failed row beats a malformed string on every page.
+				if ( ! PlaceholderMasker::preserves_placeholders( $check_source, $text ) ) {
 					if ( $i === 0 ) {
 						return [
 							'saved'       => false,
 							'error'       => sprintf(
-								/* translators: 1: plural form number, 2: id of the row in the plugin's strings table. */
-								__( 'Plural form %1$d of string #%2$d could not be matched to its count; it was not saved.', 'perflocale' ),
-								$i + 1,
+								/* translators: %d: string ID. */
+								__( 'Translation for string #%d dropped a placeholder; rejected.', 'perflocale' ),
 								$string_id
 							),
 							'translation' => '',
@@ -2625,45 +3089,29 @@ final class BulkStringTranslateJob extends AbstractJob {
 					}
 
 					$forms_error = sprintf(
-						/* translators: 1: plural form number, 2: id of the row in the plugin's strings table. */
-						__( 'Plural form %1$d of string #%2$d could not be matched to its count; it was not saved.', 'perflocale' ),
-						$i + 1,
+						/* translators: %d: string ID. */
+						__( 'Translation for string #%d dropped a placeholder; rejected.', 'perflocale' ),
 						$string_id
 					);
 					break;
 				}
-			}
 
-			// Reject a translation that lost a placeholder: a failed row beats a malformed string on every page.
-			if ( ! PlaceholderMasker::preserves_placeholders( $check_source, $text ) ) {
-				if ( $i === 0 ) {
-					return [
-						'saved'       => false,
-						'error'       => sprintf(
-							/* translators: %d: string ID. */
-							__( 'Translation for string #%d dropped a placeholder; rejected.', 'perflocale' ),
-							$string_id
-						),
-						'translation' => '',
-					];
+				if ( $item['format'] === 'text' ) {
+					$text = self::keep_edge_whitespace( $original, $text );
 				}
 
-				$forms_error = sprintf(
-					/* translators: %d: string ID. */
-					__( 'Translation for string #%d dropped a placeholder; rejected.', 'perflocale' ),
-					$string_id
-				);
-				break;
+				// Kept source markup under the acting user's rules (the Strings screen's KSES without unfiltered_html).
+				$text = $kept ? \PerfLocale\Resync\SaveProbe::as_user( $text ) : $text;
+			} catch ( \PerfLocale\Translation\KsesFailed $e ) {
+				return [
+					'saved'       => false,
+					'error'       => $e->getMessage(),
+					'translation' => '',
+				];
 			}
-
-			if ( $item['format'] === 'text' ) {
-				$text = self::keep_edge_whitespace( $original, $text );
-			}
-
-			// Kept source markup under the acting user's rules (the Strings screen's KSES without unfiltered_html).
-			$text = $kept ? \PerfLocale\Resync\SaveProbe::as_user( $text ) : $text;
-			// Without unfiltered_html no raw `"` the original lacks (L-9224 stopgap; remove with MUST #10, L-9225).
-			$forms[] = \PerfLocale\Strings\UntrustedTranslation::trusted() ? $text : \PerfLocale\Strings\UntrustedTranslation::quotes( $text, $original );
+			// No raw `"` the original lacks, whoever runs the job: the writer is the provider (rule 23; L-9224 stopgap, remove
+			// with MUST #10, L-9225).
+			$forms[] = \PerfLocale\Strings\UntrustedTranslation::quotes( $text, $original, $language_id );
 		}
 
 		// On the forms as stored (L-8970): one the theme's sprintf() would throw on fatals its pages. A later form
@@ -2671,7 +3119,7 @@ final class BulkStringTranslateJob extends AbstractJob {
 		require_once __DIR__ . '/../../Strings/Placeholders.php';
 
 		foreach ( $forms as $k => $form ) {
-			$why = \PerfLocale\Strings\Placeholders::refusal( $original, $form, $language_id );
+			[ $why, $plural ] = \PerfLocale\Strings\Placeholders::row_verdict( \PerfLocale\Util\Scalar::str( $item['row']->domain ?? '' ), \PerfLocale\Util\Scalar::str( $item['row']->context ?? '' ), $original, [ $form ], $language_id, $string_id );
 
 			if ( '' === $why ) {
 				continue;
@@ -2681,7 +3129,7 @@ final class BulkStringTranslateJob extends AbstractJob {
 				/* translators: 1: string ID, 2: why the pages could not print it. */
 				__( 'Translation for string #%1$d was rejected: the pages that show it could not print it (%2$s).', 'perflocale' ),
 				$string_id,
-				\PerfLocale\Strings\Placeholders::message( $why )
+				\PerfLocale\Strings\Placeholders::message( $why, $original, '', $plural )
 			);
 
 			if ( 0 === $k ) {

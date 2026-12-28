@@ -253,13 +253,15 @@ final class SaveProbe {
 	 *
 	 * @param string $value The value.
 	 * @return string
+	 * @throws \PerfLocale\Translation\KsesFailed When kses failed: the caller refuses the item.
 	 */
 	public static function as_user( string $value ): string {
 		if ( current_user_can( 'unfiltered_html' ) ) {
 			return $value;
 		}
 
-		$kept = wp_kses_post( $value );
+		require_once __DIR__ . '/../Translation/KsesFailed.php';
+		$kept = \PerfLocale\Translation\KsesFailed::unless_cleaned( 'wp_kses_post', $value );
 
 		return $kept === self::lone_amp( $value ) ? $value : $kept;
 	}
@@ -297,8 +299,28 @@ final class SaveProbe {
 	}
 
 	/**
-	 * The text fields a save of a validated payload runs through the chain: the proposal's, plus the stored title or
-	 * excerpt where it has none, because `wp_update_post()` merges the stored row and re-filters all of it.
+	 * The text fields a save of a validated payload writes: the content, and the title and excerpt it has. Only these
+	 * run through the chain; PostTarget::write() keeps the others as stored (UnwrittenPin).
+	 *
+	 * @param array<string, mixed> $clean The validated payload (post_title and post_excerpt null when absent).
+	 * @return array<string, string>
+	 */
+	public static function written( array $clean ): array {
+		$content = $clean['post_content'] ?? '';
+		$fields  = [ 'post_content' => is_string( $content ) ? $content : '' ];
+
+		foreach ( [ 'post_title', 'post_excerpt' ] as $field ) {
+			if ( is_string( $clean[ $field ] ?? null ) ) {
+				$fields[ $field ] = $clean[ $field ];
+			}
+		}
+
+		return $fields;
+	}
+
+	/**
+	 * The text fields the row holds after a save of a validated payload: written(), plus the stored title or excerpt
+	 * where it has none.
 	 *
 	 * @param array<string, mixed> $clean        The validated payload (post_title and post_excerpt null when absent).
 	 * @param string               $live_title   The stored title.
@@ -323,6 +345,7 @@ final class SaveProbe {
 	 * @param array<string, mixed> $fields  post_title, post_content, post_excerpt (strings; others ignored).
 	 * @param int                  $post_id The post the fields would be written to.
 	 * @return array<string, string> The value each field would be stored as.
+	 * @throws \PerfLocale\Translation\KsesFailed When the chain failed on a field (its '' would be stored).
 	 */
 	public static function probe( array $fields, int $post_id ): array {
 		global $wpdb;
@@ -330,13 +353,15 @@ final class SaveProbe {
 		$out = [];
 		$db  = $wpdb instanceof \wpdb ? $wpdb : null;
 
+		require_once __DIR__ . '/../Translation/KsesFailed.php';
+
 		foreach ( self::FIELDS as $field ) {
 			if ( ! is_string( $fields[ $field ] ?? null ) ) {
 				continue;
 			}
 
-			$value = sanitize_post_field( $field, wp_slash( $fields[ $field ] ), $post_id, 'db' );
-			$value = is_string( $value ) ? wp_unslash( $value ) : '';
+			$value = \PerfLocale\Translation\KsesFailed::unless_cleaned( static fn ( string $v ) => sanitize_post_field( $field, wp_slash( $v ), $post_id, 'db' ), $fields[ $field ] );
+			$value = wp_unslash( $value );
 
 			$charset = null === $db ? '' : $db->get_col_charset( $db->posts, $field );
 

@@ -10,6 +10,7 @@ declare( strict_types=1 );
 namespace PerfLocale\WooCommerce;
 
 use PerfLocale\Concurrency\Lock;
+use PerfLocale\Util\Scalar;
 
 if ( ! defined( 'ABSPATH' ) ) {
 	exit;
@@ -383,6 +384,10 @@ final class WcStockAlignBackend implements StockAlignBackend {
 			wp_cache_delete( $id, 'post_meta' );
 		}
 
+		// With a callback on the attributes the signature is read from WooCommerce's kept product objects.
+		require_once __DIR__ . '/OptOutMemo.php';
+		OptOutMemo::forget_objects( $meta_ids );
+
 		$this->sync->forget_opt_outs();
 		update_meta_cache( 'post', $meta_ids );
 
@@ -399,6 +404,7 @@ final class WcStockAlignBackend implements StockAlignBackend {
 			$managed    = null === $proved ? get_post_meta( $id, '_manage_stock', true ) : ( $proved[ $id ]['_manage_stock'] ?? '' );
 			$group      = $groups[ 0 === $parent ? $id : $parent ] ?? null;
 			$sig        = 0 === $parent || null === $group ? '' : $this->sync->variation_signature( $id, $parent );
+			$sig        = '' === $sig || null === $sig || $this->is_chosen( $id, $parent, $sig ) ? $sig : null;
 			$out[ $id ] = [
 				'stock'     => is_numeric( $stock ) ? (float) $stock : null,
 				'managed'   => 'yes' === $managed,
@@ -414,6 +420,38 @@ final class WcStockAlignBackend implements StockAlignBackend {
 		}
 
 		return $out;
+	}
+
+	/**
+	 * Whether the stock mirror takes this variation for its signature now: one its product offers, else the mirror's own match.
+	 *
+	 * @param int    $id     Variation, its meta and its parent's just read.
+	 * @param int    $parent Its product.
+	 * @param string $sig    Its signature.
+	 * @return bool
+	 * @throws \RuntimeException When the read fails.
+	 */
+	private function is_chosen( int $id, int $parent, string $sig ): bool {
+		$offered = VariationDouble::offered( $parent, [ $id ] );
+
+		if ( null === $offered ) {
+			throw new \RuntimeException( esc_html__( 'The stock check stopped because a database read failed. Try again.', 'perflocale' ) );
+		}
+
+		if ( $id === $offered ) {
+			return true;
+		}
+
+		// Rare: every variation of the product is read again.
+		OptOutMemo::reread( $this->sync, [ $parent ], 0, true );
+
+		$attrs = [];
+
+		foreach ( (array) json_decode( $sig, true ) as $key => $value ) {
+			$attrs[ (string) $key ] = Scalar::str( $value );
+		}
+
+		return $id === $this->sync->match_sibling_variation( $parent, $attrs );
 	}
 
 	/**

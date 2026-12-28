@@ -127,15 +127,6 @@ final class InventorySyncHooks {
 		self::$order_id         = 0;
 		self::$order_step       = 0;
 
-		// Replay WooCommerce's relative stock change on siblings, never an absolute snapshot:
-		// concurrent sales of two siblings must not lose a decrement. Priority 1: before others rewrite it.
-		add_filter( 'woocommerce_update_product_stock_query', [ self::class, 'capture_stock_operation' ], 1, 4 );
-
-		// wc_update_product_stock() announces its statement here (a direct data-store call does not).
-		// Last, so the note is taken right before the statement runs.
-		add_action( 'woocommerce_product_before_set_stock', [ self::class, 'expect_stock_operation' ], PHP_INT_MAX, 1 );
-		add_action( 'woocommerce_variation_before_set_stock', [ self::class, 'expect_stock_operation' ], PHP_INT_MAX, 1 );
-
 		// Sync after WooCommerce saves all product meta.
 		add_action( 'woocommerce_process_product_meta', [ self::class, 'sync_product_fields' ], 100, 1 );
 
@@ -168,9 +159,66 @@ final class InventorySyncHooks {
 		add_action( 'woocommerce_attribute_updated', [ self::class, 'renew_copy_map_epoch' ], 10, 0 );
 		add_action( 'woocommerce_attribute_deleted', [ self::class, 'renew_copy_map_epoch' ], 10, 0 );
 		add_action( 'set_object_terms', [ self::class, 'forget_after_product_type_terms' ], 10, 6 );
+		add_action( 'deleted_term_relationships', [ VariationDouble::class, 'after_terms_removed' ], 10, 3 );
 
 		// Which data stores read variations is a per-blog answer.
 		add_action( 'switch_blog', [ self::class, 'forget_store_verdicts' ], 10, 0 );
+
+		// Variation saves (admin panel, REST): copy shared fields to the matched sibling variations.
+		// Priority 20: after WooCommerce persists the variation's own meta.
+		add_action( 'woocommerce_save_product_variation', [ self::class, 'sync_variation_fields' ], 20, 1 );
+		add_action( 'woocommerce_rest_insert_product_variation_object', [ self::class, 'sync_on_rest_variation_save' ], 10, 1 );
+
+		// Variation bulk actions never fire woocommerce_save_product_variation; one rollup per run.
+		add_action( 'woocommerce_bulk_edit_variations', [ self::class, 'sync_after_bulk_variation_edit' ], 20, 4 );
+
+		// Quick Edit and Bulk Edit never fire woocommerce_process_product_meta; both run after the save.
+		add_action( 'woocommerce_product_quick_edit_save', [ self::class, 'sync_on_quick_or_bulk_edit' ] );
+		add_action( 'woocommerce_product_bulk_edit_save', [ self::class, 'sync_on_quick_or_bulk_edit' ] );
+
+		// CSV importer rows, products and variations.
+		add_action( 'woocommerce_product_importer_before_set_parsed_data', [ ProductCsv::class, 'read_cells' ], 10, 2 );
+		add_filter( 'woocommerce_product_import_process_item_data', [ ProductCsv::class, 'prepare_row' ] );
+		add_action( 'woocommerce_product_import_inserted_product_object', [ self::class, 'sync_on_import' ], 10, 2 );
+
+		// Any other CRUD update (custom code, plugins): record the changed shared keys, copy after the
+		// save. A create drops the record. Order-path saves leave note_crud_update() before any I/O.
+		add_action( 'woocommerce_product_object_updated_props', [ self::class, 'note_crud_update' ], 10, 2 );
+		add_action( 'woocommerce_update_product', [ self::class, 'sync_after_crud_update' ] );
+		add_action( 'woocommerce_update_product_variation', [ self::class, 'sync_after_crud_update' ] );
+		add_action( 'woocommerce_new_product', [ self::class, 'forget_crud_update' ] );
+		add_action( 'woocommerce_new_product_variation', [ self::class, 'forget_crud_update' ], 10, 1 );
+
+		// A save inside a flow with its own sync (OWN_SYNC_FLOWS) waits for that flow's handlers.
+		// The two ajax flows end in wp_die(): theirs is the action after WooCommerce's save loop.
+		foreach ( [ 'woocommerce_process_product_meta', 'woocommerce_product_bulk_and_quick_edit', 'woocommerce_ajax_save_product_variations', 'woocommerce_bulk_edit_variations' ] as $flow ) {
+			add_action( $flow, [ self::class, 'flush_crud_updates' ], PHP_INT_MAX, 0 );
+		}
+
+		add_action( 'perflocale/translation/created', [ self::class, 'finish_translation_flow' ], PHP_INT_MAX, 2 );
+
+		// REST and CSV import sync the object themselves. Claimed last: the object WooCommerce saves.
+		add_filter( 'woocommerce_rest_pre_insert_product_object', [ self::class, 'claim_for_flow' ], PHP_INT_MAX, 1 );
+		add_filter( 'woocommerce_rest_pre_insert_product_variation_object', [ self::class, 'claim_for_flow' ], PHP_INT_MAX, 1 );
+		add_filter( 'woocommerce_product_import_pre_insert_product_object', [ self::class, 'claim_for_flow' ], PHP_INT_MAX, 1 );
+
+		// Shared SKUs save because PerfLocaleWooCommerce::allow_translation_duplicate_sku exempts siblings.
+	}
+
+	/**
+	 * The stock, order and cart hooks, after register() and only while Inventory Sync is on.
+	 *
+	 * @return void
+	 */
+	public static function register_stock(): void {
+		// Replay WooCommerce's relative stock change on siblings, never an absolute snapshot:
+		// concurrent sales of two siblings must not lose a decrement. Priority 1: before others rewrite it.
+		add_filter( 'woocommerce_update_product_stock_query', [ self::class, 'capture_stock_operation' ], 1, 4 );
+
+		// wc_update_product_stock() announces its statement here (a direct data-store call does not).
+		// Last, so the note is taken right before the statement runs.
+		add_action( 'woocommerce_product_before_set_stock', [ self::class, 'expect_stock_operation' ], PHP_INT_MAX, 1 );
+		add_action( 'woocommerce_variation_before_set_stock', [ self::class, 'expect_stock_operation' ], PHP_INT_MAX, 1 );
 
 		// Order stock changes (purchase, cancel, refund) via wc_update_product_stock().
 		add_action( 'woocommerce_product_set_stock', [ self::class, 'sync_on_stock_change' ], 10, 1 );
@@ -208,55 +256,24 @@ final class InventorySyncHooks {
 		add_action( 'woocommerce_store_api_validate_cart_item', [ self::class, 'validate_store_api_cart_item' ], 10, 2 );
 		add_filter( 'woocommerce_add_to_cart_validation', [ self::class, 'validate_add_to_cart_group_stock' ], 10, 4 );
 
+		// Paying for a failed order: WooCommerce sums its lines per stock id too. PayOrderStock loads on that check only.
+		// Before 10: a shop's own filter has the last word.
+		add_filter( 'woocommerce_pay_order_product_has_enough_stock', [ PayOrderStock::class, 'has_enough_stock' ], 5, 3 );
+
 		// Sold individually covers all language copies; WooCommerce looks for the same cart id only.
 		add_filter( 'woocommerce_add_to_cart_sold_individually_found_in_cart', [ self::class, 'sold_individually_found_in_cart' ], 10, 3 );
 		add_action( 'woocommerce_store_api_validate_cart_item', [ self::class, 'validate_store_api_sold_individually' ], 10, 2 );
 		add_action( 'woocommerce_check_cart_items', [ self::class, 'merge_sold_individually_copies' ], 0, 0 );
 
-		// Variation saves (admin panel, REST): copy shared fields to the matched sibling variations.
-		// Priority 20: after WooCommerce persists the variation's own meta.
-		add_action( 'woocommerce_save_product_variation', [ self::class, 'sync_variation_fields' ], 20, 1 );
-		add_action( 'woocommerce_rest_insert_product_variation_object', [ self::class, 'sync_on_rest_variation_save' ], 10, 1 );
-
-		// Variation bulk actions never fire woocommerce_save_product_variation; one rollup per run.
-		add_action( 'woocommerce_bulk_edit_variations', [ self::class, 'sync_after_bulk_variation_edit' ], 20, 4 );
-
-		// Quick Edit and Bulk Edit never fire woocommerce_process_product_meta; both run after the save.
-		add_action( 'woocommerce_product_quick_edit_save', [ self::class, 'sync_on_quick_or_bulk_edit' ], 10, 1 );
-		add_action( 'woocommerce_product_bulk_edit_save', [ self::class, 'sync_on_quick_or_bulk_edit' ], 10, 1 );
-
 		// Quick/Bulk Edit "In stock?" on a variable product is saved per child before the parent action.
 		add_action( 'woocommerce_variation_set_stock_status', [ self::class, 'note_quick_edit_child' ], 10, 3 );
 
-		// CSV importer rows, products and variations.
-		add_action( 'woocommerce_product_import_inserted_product_object', [ self::class, 'sync_on_import' ], 10, 2 );
-
-		// Any other CRUD update (custom code, plugins): record the changed shared keys, copy after the
-		// save. A create drops the record. Order-path saves leave note_crud_update() before any I/O.
-		add_action( 'woocommerce_product_object_updated_props', [ self::class, 'note_crud_update' ], 10, 2 );
-		add_action( 'woocommerce_update_product', [ self::class, 'sync_after_crud_update' ], 10, 1 );
-		add_action( 'woocommerce_update_product_variation', [ self::class, 'sync_after_crud_update' ], 10, 1 );
-		add_action( 'woocommerce_new_product', [ self::class, 'forget_crud_update' ], 10, 1 );
-		add_action( 'woocommerce_new_product_variation', [ self::class, 'forget_crud_update' ], 10, 1 );
-
-		// A save inside a flow with its own sync (OWN_SYNC_FLOWS) waits for that flow's handlers.
-		// The two ajax flows end in wp_die(): theirs is the action after WooCommerce's save loop.
-		add_action( 'woocommerce_process_product_meta', [ self::class, 'flush_crud_updates' ], PHP_INT_MAX, 0 );
-		add_action( 'woocommerce_product_bulk_and_quick_edit', [ self::class, 'flush_crud_updates' ], PHP_INT_MAX, 0 );
-		add_action( 'woocommerce_ajax_save_product_variations', [ self::class, 'flush_crud_updates' ], PHP_INT_MAX, 0 );
-		add_action( 'woocommerce_bulk_edit_variations', [ self::class, 'flush_crud_updates' ], PHP_INT_MAX, 0 );
-		add_action( 'perflocale/translation/created', [ self::class, 'finish_translation_flow' ], PHP_INT_MAX, 2 );
-
-		// REST and CSV import sync the object themselves. Claimed last: the object WooCommerce saves.
-		add_filter( 'woocommerce_rest_pre_insert_product_object', [ self::class, 'claim_for_flow' ], PHP_INT_MAX, 1 );
-		add_filter( 'woocommerce_rest_pre_insert_product_variation_object', [ self::class, 'claim_for_flow' ], PHP_INT_MAX, 1 );
-		add_filter( 'woocommerce_product_import_pre_insert_product_object', [ self::class, 'claim_for_flow' ], PHP_INT_MAX, 1 );
-
-		// Shared SKUs save because PerfLocaleWooCommerce::allow_translation_duplicate_sku exempts siblings.
+		// Square's sync job stores prices past WooCommerce's change tracking.
+		add_action( 'wc_square_job_runner', [ SquareFieldSync::class, 'open' ], PHP_INT_MIN, 0 );
 	}
 
 	/**
-	 * The instance, built on first use; null while inventory sync is off.
+	 * The instance, built on first use; null while no hooks are attached.
 	 *
 	 * It builds InventorySync: do not call it just to learn whether inventory sync is on.
 	 *
@@ -390,8 +407,8 @@ final class InventorySyncHooks {
 	/**
 	 * InventorySync::forget_variation_map().
 	 *
-	 * @param int|mixed $variation_id Variation id.
-	 * @param mixed     $variation    The variation object, when WooCommerce passes it.
+	 * @param int|string $variation_id Variation id.
+	 * @param mixed      $variation    The variation object, when WooCommerce passes it.
 	 * @return void
 	 */
 	public static function forget_variation_map( $variation_id = 0, $variation = null ): void {

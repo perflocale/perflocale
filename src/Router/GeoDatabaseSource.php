@@ -43,17 +43,18 @@ final class GeoDatabaseSource {
 	private static array $open = [];
 
 	/**
-	 * Country code for a visitor IP; '' when the file lists none or cannot be used. Only file errors count toward the breaker.
+	 * Country code for a visitor IP: '' when the file lists none, null when it cannot be read or the breaker is open.
+	 * Only file errors count toward the breaker.
 	 *
 	 * @param Settings $settings Plugin settings.
 	 * @param string   $ip       Visitor IP.
-	 * @return string
+	 * @return string|null
 	 */
-	public static function lookup( Settings $settings, string $ip ): string {
+	public static function lookup( Settings $settings, string $ip ): ?string {
 		self::breaker_profile();
 
 		if ( Breaker::is_open( self::BREAKER ) ) {
-			return '';
+			return null;
 		}
 
 		[ $reader, $path ] = self::open( $settings );
@@ -66,7 +67,7 @@ final class GeoDatabaseSource {
 
 		if ( null === $code ) {
 			Breaker::record_failure( self::BREAKER, 'database_file' );
-			return '';
+			return null;
 		}
 
 		Breaker::record_success( self::BREAKER );

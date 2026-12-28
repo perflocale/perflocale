@@ -22,6 +22,7 @@ use PerfLocale\Resync\PostReads;
 use PerfLocale\Resync\RunOptions;
 use PerfLocale\Resync\RunRequest;
 use PerfLocale\Resync\Scope;
+use PerfLocale\Resync\StartPoints;
 use PerfLocale\Resync\Store;
 use PerfLocale\Util\Scalar;
 
@@ -31,7 +32,8 @@ if ( ! defined( 'ABSPATH' ) ) {
 
 /**
  * The handlers behind every Content ReSync button: per-post "Resync from source", the Translations page bulk
- * action and dialog, the Strings page run, the estimate step's Start and Cancel, and "Start from now".
+ * action and dialog, the Strings page run, the estimate step's Start and Cancel, "Start from now" and the owed
+ * starting-points run.
  * Order in every handler: method, nonce, capability, objects, then act; a run acts as the person who pressed it.
  *
  * @phpstan-import-type Args from ContentResyncJob
@@ -44,7 +46,7 @@ final class ResyncEntry {
 	/** The redirect flag of an estimate step (its value is the token). */
 	public const CONFIRM_FLAG = 'perflocale_resync_confirm';
 
-	/** The nonce action of the per-post link. */
+	/** The per-post link's nonce action base (ResyncLinks::action() binds it). */
 	public const NONCE = ResyncLinks::NONCE;
 
 	/** The nonce action of the Strings page dialog. */
@@ -59,26 +61,22 @@ final class ResyncEntry {
 	 * @return void
 	 */
 	public static function handle_resync(): void {
-		self::require_post( self::NONCE, current_user_can( 'perflocale_translate' ), __( 'Resync from source', 'perflocale' ), [ self::class, 'resync_detail' ] );
-
-		if ( ! current_user_can( 'perflocale_translate' ) ) {
-			wp_die( esc_html__( 'You do not have permission to do this.', 'perflocale' ), '', [ 'response' => 403 ] );
-		}
-
-		// phpcs:disable WordPress.Security.NonceVerification.Recommended -- Verified above by check_admin_referer().
+		// phpcs:disable WordPress.Security.NonceVerification.Recommended -- The target of the nonce PostGate verifies next; nothing acts before.
 		$post_id = max( 0, Scalar::int( wp_unslash( $_GET['post'] ?? 0 ) ) ); // phpcs:ignore WordPress.Security.ValidatedSanitizedInput.InputNotSanitized -- A non-negative integer through Scalar::int(); never output or stored as text.
 		$lang    = sanitize_key( Scalar::str( wp_unslash( $_GET['lang'] ?? 'all' ) ) ); // phpcs:ignore WordPress.Security.ValidatedSanitizedInput.InputNotSanitized -- sanitize_key() is the sanitiser; Scalar::str() only types the value for it.
 		$return  = sanitize_key( Scalar::str( wp_unslash( $_GET['return'] ?? 'referer' ) ) ); // phpcs:ignore WordPress.Security.ValidatedSanitizedInput.InputNotSanitized -- sanitize_key() is the sanitiser; the value is then matched against a fixed list.
 		// phpcs:enable WordPress.Security.NonceVerification.Recommended
 
 		$return = in_array( $return, [ 'edit', 'translations', 'referer' ], true ) ? $return : 'referer';
-		$back   = self::back_url( $return, $post_id );
+		$lang   = '' === $lang ? 'all' : $lang;
+		PostGate::require_post( 'resync', [ 'post' => $post_id, 'lang' => $lang ], self::may_resync( $post_id, $lang ), [ 'return' => $return ] );
+		$back = self::back_url( $return, $post_id );
 
 		if ( ! Store::available() ) {
 			self::done( $back, self::message( RunRequest::KIND_POST, Store::unavailable_text() ) );
 		}
 
-		$resolved = self::resolve_post( $post_id, '' === $lang ? 'all' : $lang );
+		$resolved = self::resolve_post( $post_id, $lang );
 
 		if ( '' !== $resolved['error'] ) {
 			wp_die( esc_html( $resolved['error'] ), '', [ 'response' => 403 ] );
@@ -114,7 +112,7 @@ final class ResyncEntry {
 			self::done( $back, self::message( RunRequest::KIND_POST, Scalar::str( $estimate['first_error'] ) ) );
 		}
 
-		$retry = ResyncLinks::resync_url( $post_id, '' === $lang ? 'all' : $lang, $return );
+		$retry = ResyncLinks::resync_url( $post_id, $lang, $return );
 
 		if ( '' === self::machine_refusal( $args ) && RunRequest::starts_at_once( RunRequest::KIND_POST, $estimate ) ) {
 			$args['mt_budget'] = 0;
@@ -138,11 +136,7 @@ final class ResyncEntry {
 	 */
 	public static function handle_start(): void {
 		$token = RunRequest::valid_token( Scalar::str( wp_unslash( $_GET['token'] ?? '' ) ) ); // phpcs:ignore WordPress.Security.NonceVerification.Recommended, WordPress.Security.ValidatedSanitizedInput.InputNotSanitized -- Only a 32-character hex token passes valid_token(); it scopes the nonce action verified next, and nothing is acted upon before.
-		self::require_post( 'perflocale_resync_start_' . $token, RunRequest::any_capability(), __( 'Start', 'perflocale' ) );
-
-		if ( ! RunRequest::any_capability() ) {
-			wp_die( esc_html__( 'You do not have permission to do this.', 'perflocale' ), '', [ 'response' => 403 ] );
-		}
+		PostGate::require_post( 'resync_start', [ 'token' => $token ], self::may_run( $token, true ) );
 
 		$request = '' === $token ? null : RunRequest::get( $token );
 
@@ -170,7 +164,11 @@ final class ResyncEntry {
 			self::done( $back, self::message( $kind, __( 'This run was already started.', 'perflocale' ) ) );
 		}
 
-		RunRequest::forget( $token );
+		// Only the request that took the token dispatches (a failed or repeated delete starts nothing).
+		if ( ! RunRequest::claim( $token ) ) {
+			Lock::release( RunRequest::lock_name( $token ) );
+			self::done( $back, self::message( $kind, __( 'This run could not be started, and nothing was sent. Press the button again.', 'perflocale' ) ) );
+		}
 
 		$summary = self::start_run( $kind, $request );
 
@@ -207,6 +205,9 @@ final class ResyncEntry {
 			return self::message( $kind, __( 'Nothing is left to run: the languages or content types of this estimate are no longer available.', 'perflocale' ) );
 		}
 
+		// The run sends at most what the person approved; the rest waits for a new estimate (L-9536 Q1).
+		$args['mt_budget'] = Estimator::ceiling( $request['estimate'] );
+
 		// An inline machine-mode run is one request to the hourly limiter.
 		if ( $args['machine'] && self::counts_hourly( $request['estimate'] )
 			&& ! ( new ContentResyncJob() )->should_run_async( $args, \PerfLocale\Plugin::get_instance()->settings() )
@@ -230,14 +231,10 @@ final class ResyncEntry {
 	public static function handle_from_now(): void {
 		// phpcs:disable WordPress.Security.NonceVerification.Recommended -- The translation id scopes the nonce verified next; nothing is acted upon before.
 		$translation_id = max( 0, Scalar::int( wp_unslash( $_GET['translation'] ?? 0 ) ) ); // phpcs:ignore WordPress.Security.ValidatedSanitizedInput.InputNotSanitized -- A non-negative integer through Scalar::int().
-		self::require_post( self::FROM_NOW . '_' . $translation_id, current_user_can( 'perflocale_translate' ), __( 'Track changes from now', 'perflocale' ) );
 		$source_id   = max( 0, Scalar::int( wp_unslash( $_GET['source'] ?? 0 ) ) ); // phpcs:ignore WordPress.Security.ValidatedSanitizedInput.InputNotSanitized -- A non-negative integer through Scalar::int().
 		$language_id = max( 0, Scalar::int( wp_unslash( $_GET['lang'] ?? 0 ) ) ); // phpcs:ignore WordPress.Security.ValidatedSanitizedInput.InputNotSanitized -- A non-negative integer through Scalar::int().
 		// phpcs:enable WordPress.Security.NonceVerification.Recommended
-
-		if ( ! current_user_can( 'perflocale_translate' ) ) {
-			wp_die( esc_html__( 'You do not have permission to do this.', 'perflocale' ), '', [ 'response' => 403 ] );
-		}
+		PostGate::require_post( 'resync_from_now', [ 'translation' => $translation_id ], self::may_from_now( $translation_id ), [ 'source' => $source_id, 'lang' => $language_id ] );
 
 		$back = self::back_url( 'referer', 0 );
 
@@ -275,17 +272,31 @@ final class ResyncEntry {
 	}
 
 	/**
+	 * Whether the user may start (or cancel) this run request, from reads only; a gone or expired one answers by any
+	 * kind's capability, so it keeps its "expired" message.
+	 *
+	 * @param string $token Request token.
+	 * @param bool   $start Start (Strings runs also need perflocale_use_mt) or Cancel.
+	 * @return bool
+	 */
+	public static function may_run( string $token, bool $start ): bool {
+		$request = '' === $token ? null : RunRequest::get( $token );
+
+		if ( null === $request ) {
+			return RunRequest::any_capability();
+		}
+
+		return current_user_can( RunRequest::capability( $request['kind'] ) ) && ( ! $start || RunRequest::KIND_STRINGS !== $request['kind'] || current_user_can( 'perflocale_use_mt' ) );
+	}
+
+	/**
 	 * The admin-post handler `perflocale_resync_cancel`: drop a run request.
 	 *
 	 * @return void
 	 */
 	public static function handle_cancel(): void {
 		$token = RunRequest::valid_token( Scalar::str( wp_unslash( $_GET['token'] ?? '' ) ) ); // phpcs:ignore WordPress.Security.NonceVerification.Recommended, WordPress.Security.ValidatedSanitizedInput.InputNotSanitized -- Only a 32-character hex token passes valid_token(); it scopes the nonce action verified next, and nothing is acted upon before.
-		self::require_post( 'perflocale_resync_cancel_' . $token, RunRequest::any_capability(), __( 'Cancel', 'perflocale' ) );
-
-		if ( ! RunRequest::any_capability() ) {
-			wp_die( esc_html__( 'You do not have permission to do this.', 'perflocale' ), '', [ 'response' => 403 ] );
-		}
+		PostGate::require_post( 'resync_cancel', [ 'token' => $token ], self::may_run( $token, false ) );
 
 		$request = '' === $token ? null : RunRequest::get( $token );
 		$back    = null !== $request && '' !== $request['return'] ? $request['return'] : self::back_url( 'referer', 0 );
@@ -295,6 +306,26 @@ final class ResyncEntry {
 		}
 
 		wp_safe_redirect( $back );
+		exit;
+	}
+
+	/**
+	 * The admin-post handler `perflocale_resync_start_catch_up`: the owed starting-points run's button (a POST with its
+	 * nonce, by a manager); back where it was pressed with its answer.
+	 *
+	 * @return void
+	 */
+	public static function handle_catch_up(): void {
+		if ( ! current_user_can( 'perflocale_manage_translations' ) ) {
+			wp_die( esc_html__( 'You do not have permission to do this.', 'perflocale' ), '', [ 'response' => 403 ] );
+		}
+
+		PostGate::require_body_nonce( 'resync_start_catch_up' );
+		$answer = StartPoints::press();
+
+		$back = wp_get_referer();
+
+		wp_safe_redirect( add_query_arg( 'perflocale-resync-start', $answer, is_string( $back ) && '' !== $back ? $back : admin_url() ) );
 		exit;
 	}
 
@@ -393,12 +424,12 @@ final class ResyncEntry {
 	 * @return void
 	 */
 	public static function process_strings(): void {
-		if ( ! wp_verify_nonce( sanitize_key( Scalar::str( wp_unslash( $_POST['_wpnonce'] ?? '' ) ) ), self::STRINGS_NONCE ) ) { // phpcs:ignore WordPress.Security.ValidatedSanitizedInput.InputNotSanitized -- sanitize_key() is the sanitiser.
-			wp_die( esc_html__( 'Security check failed.', 'perflocale' ), '', [ 'response' => 403 ] );
-		}
-
 		if ( ! current_user_can( 'perflocale_manage_translations' ) || ! current_user_can( 'perflocale_use_mt' ) ) {
 			wp_die( esc_html__( 'You do not have permission to do this.', 'perflocale' ), '', [ 'response' => 403 ] );
+		}
+
+		if ( ! wp_verify_nonce( sanitize_key( Scalar::str( wp_unslash( $_POST['_wpnonce'] ?? '' ) ) ), self::STRINGS_NONCE ) ) { // phpcs:ignore WordPress.Security.ValidatedSanitizedInput.InputNotSanitized -- sanitize_key() is the sanitiser.
+			wp_die( esc_html__( 'Security check failed.', 'perflocale' ), '', [ 'response' => 403 ] );
 		}
 
 		$back = admin_url( 'admin.php?page=perflocale-strings' );
@@ -612,6 +643,43 @@ final class ResyncEntry {
 	}
 
 	/**
+	 * Whether the user may resync this post, checked before the confirm page and the nonce: a readable source and, when
+	 * the asked translations exist, at least one the user may edit. Scope and language errors are answered after the nonce.
+	 *
+	 * @param int    $post_id The post the button was pressed on.
+	 * @param string $lang    A language slug or `all`.
+	 * @return bool
+	 */
+	public static function may_resync( int $post_id, string $lang ): bool {
+		if ( $post_id <= 0 || ! current_user_can( 'perflocale_translate' ) ) {
+			return false;
+		}
+
+		$resolved = self::resolve_post( $post_id, '' === $lang ? 'all' : $lang );
+
+		return self::denied_text() !== $resolved['error'] && ( [] !== $resolved['language_ids'] || 0 === $resolved['skipped'] );
+	}
+
+	/**
+	 * Whether the user may record "track changes from now" on this translation (before the confirm page and the nonce).
+	 *
+	 * @param int $translation_id Translation post ID.
+	 * @return bool
+	 */
+	public static function may_from_now( int $translation_id ): bool {
+		return $translation_id > 0 && current_user_can( 'perflocale_translate' ) && Helper::user_can_edit_object( $translation_id );
+	}
+
+	/**
+	 * The one refusal of resolve_post() for every object check, so it tells nothing about posts the user may not read.
+	 *
+	 * @return string
+	 */
+	private static function denied_text(): string {
+		return __( 'This post cannot be resynced: it does not exist, it has no source, or you may not read its source.', 'perflocale' );
+	}
+
+	/**
 	 * The source and languages of a per-post request: a readable in-scope default-language source; a translation's
 	 * own language, or for the source the asked or every translated language; only editable ones (`skipped` counts the rest).
 	 *
@@ -626,8 +694,8 @@ final class ResyncEntry {
 			'skipped'      => 0,
 			'error'        => $error,
 		];
-		// One refusal for every object check, so it tells nothing about posts the user may not read.
-		$denied = __( 'This post cannot be resynced: it does not exist, it has no source, or you may not read its source.', 'perflocale' );
+
+		$denied = self::denied_text();
 		$post   = $post_id > 0 ? get_post( $post_id ) : null;
 
 		if ( ! $post instanceof \WP_Post || in_array( $post->post_status, [ 'trash', 'auto-draft' ], true ) ) {
@@ -811,28 +879,35 @@ final class ResyncEntry {
 		$result = $r['result'];
 		$counts = [];
 
-		foreach ( [ 'pairs', 'applied', 'held', 'unchanged', 'outdated', 'confirmed', 'filled', 'created', 'filled_existing', 'fills', 'empty', 'missing', 'skipped', 'skipped_permission', 'busy', 'deferred', 'too_slow', 'no_base', 'unsupported', 'failed', 'not_processed', 'needs_estimate' ] as $key ) {
+		foreach ( [ 'pairs', 'applied', 'held', 'unchanged', 'outdated', 'confirmed', 'filled', 'created', 'filled_existing', 'fills', 'empty', 'missing', 'skipped', 'skipped_permission', 'busy', 'deferred', 'too_slow', 'no_base', 'unproven', 'unsupported', 'failed', 'not_processed', 'needs_estimate' ] as $key ) {
 			$counts[ $key ] = Scalar::int( $result[ $key ] ?? 0 );
 		}
 
-		$items = [];
+		$counts['emptied'] = $result['emptied'] ?? [];
 
-		foreach ( is_array( $result['items'] ?? null ) ? $result['items'] : [] as $item ) {
-			if ( is_array( $item ) ) {
-				$items[] = [
-					Scalar::int( $item[0] ?? 0 ),
-					Scalar::int( $item[1] ?? 0 ),
-					Scalar::int( $item[2] ?? 0 ),
-					Scalar::str( $item[3] ?? '' ),
-					Scalar::str( $item[4] ?? '' ),
-					Scalar::int( $item[5] ?? 0 ),
-				];
+		$lists = [];
+
+		foreach ( [ 'items', 'memory_items' ] as $list ) {
+			$lists[ $list ] = [];
+
+			foreach ( is_array( $result[ $list ] ?? null ) ? $result[ $list ] : [] as $item ) {
+				if ( is_array( $item ) ) {
+					$lists[ $list ][] = [
+						Scalar::int( $item[0] ?? 0 ),
+						Scalar::int( $item[1] ?? 0 ),
+						Scalar::int( $item[2] ?? 0 ),
+						Scalar::str( $item[3] ?? '' ),
+						Scalar::str( $item[4] ?? '' ),
+						Scalar::int( $item[5] ?? 0 ),
+					];
+				}
 			}
 		}
 
 		return $summary + [
 			'counts'         => $counts,
-			'items'          => $items,
+			'items'          => $lists['items'],
+			'memory_items'   => $lists['memory_items'],
 			'continued'      => Scalar::str( $result['continued'] ?? '' ),
 			'first_error'    => Scalar::str( $result['first_error'] ?? '' ),
 			'stopped'        => Scalar::str( $result['stopped'] ?? '' ),
@@ -928,85 +1003,31 @@ final class ResyncEntry {
 	}
 
 	/**
-	 * The admin-post handlers act only on a POST with the nonce in the body and not in the address.
-	 * Any other method (reload, prefetch, new tab) changes nothing: a capable user gets a one-button page
-	 * that posts with a fresh nonce (405), anyone else 403.
+	 * What a "Resync from source" address names: the post (its title where the user may read it), its content type and the
+	 * languages. Whole sentences, so a translation can order the parts.
 	 *
-	 * @param string        $action The nonce action.
-	 * @param bool          $can    Whether the current user holds the handler's capability.
-	 * @param string        $label  The button's text on the page for another method.
-	 * @param callable|null $detail fn(): string, what the button acts on, shown on that page (plain text).
-	 * @return void
-	 */
-	private static function require_post( string $action, bool $can, string $label, ?callable $detail = null ): void {
-		$method = strtoupper( sanitize_text_field( Scalar::str( wp_unslash( $_SERVER['REQUEST_METHOD'] ?? '' ) ) ) ); // phpcs:ignore WordPress.Security.ValidatedSanitizedInput.InputNotSanitized -- sanitize_text_field() is the sanitiser; the value is only compared.
-
-		if ( 'POST' !== $method ) {
-			if ( ! $can ) {
-				wp_die( esc_html__( 'You do not have permission to do this.', 'perflocale' ), '', [ 'response' => 403 ] );
-			}
-
-			self::post_page( $action, $label, null === $detail ? '' : Scalar::str( $detail() ) );
-		}
-
-		// phpcs:ignore WordPress.Security.NonceVerification.Recommended, WordPress.Security.NonceVerification.Missing -- Where the nonce is, before check_admin_referer() verifies it.
-		if ( ! isset( $_POST['_wpnonce'] ) || isset( $_GET['_wpnonce'] ) ) {
-			wp_nonce_ays( $action );
-		}
-
-		check_admin_referer( $action );
-	}
-
-	/**
-	 * The page a non-POST handler address gets: one button posting the same address with a fresh nonce.
-	 *
-	 * @param string $action The nonce action.
-	 * @param string $label  The button's text.
-	 * @param string $detail What the button acts on (plain text), or ''.
-	 * @return never
-	 */
-	private static function post_page( string $action, string $label, string $detail = '' ): never {
-		$uri     = remove_query_arg( '_wpnonce', Scalar::str( wp_unslash( $_SERVER['REQUEST_URI'] ?? '' ) ) ); // phpcs:ignore WordPress.Security.ValidatedSanitizedInput.InputNotSanitized -- Escaped by esc_url() where it is written; only the query of admin-post.php is kept.
-		$query   = Scalar::str( wp_parse_url( $uri, PHP_URL_QUERY ) );
-		$target  = admin_url( 'admin-post.php' ) . ( '' === $query ? '' : '?' . $query );
-		$referer = wp_get_referer();
-
-		$html  = '<p>' . esc_html__( 'This runs only when you press the button.', 'perflocale' ) . '</p>';
-		$html .= '' === $detail ? '' : '<p>' . esc_html( $detail ) . '</p>';
-		$html .= '<form method="post" action="' . esc_url( $target ) . '">';
-		$html .= '<input type="hidden" name="_wpnonce" value="' . esc_attr( wp_create_nonce( $action ) ) . '">';
-
-		if ( is_string( $referer ) && '' !== $referer ) {
-			$html .= '<input type="hidden" name="_wp_http_referer" value="' . esc_attr( $referer ) . '">';
-		}
-
-		$html .= '<p><button type="submit" class="button button-primary">' . esc_html( $label ) . '</button></p></form>';
-
-		if ( ! headers_sent() ) {
-			header( 'Allow: POST' );
-		}
-
-		wp_die( $html, esc_html( $label ), [ 'response' => 405 ] ); // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped -- Every part of $html is escaped where it is built.
-	}
-
-	/**
-	 * What a "Resync from source" address names: the post (its title where the user may read it) and the languages.
-	 *
+	 * @param int    $post_id The post the button acts on.
+	 * @param string $lang    A language slug, `all` or ''.
 	 * @return string
 	 */
-	public static function resync_detail(): string {
-		// phpcs:disable WordPress.Security.NonceVerification.Recommended -- Shown only, on the page that asks for the press.
-		$post_id = max( 0, Scalar::int( wp_unslash( $_GET['post'] ?? 0 ) ) ); // phpcs:ignore WordPress.Security.ValidatedSanitizedInput.InputNotSanitized -- A non-negative integer through Scalar::int().
-		$lang    = sanitize_key( Scalar::str( wp_unslash( $_GET['lang'] ?? 'all' ) ) ); // phpcs:ignore WordPress.Security.ValidatedSanitizedInput.InputNotSanitized -- sanitize_key() is the sanitiser.
-		// phpcs:enable WordPress.Security.NonceVerification.Recommended
-
+	public static function resync_detail( int $post_id, string $lang ): string {
 		$title = $post_id > 0 && current_user_can( 'read_post', $post_id ) ? get_the_title( $post_id ) : '';
-		/* translators: %d: post ID. */
-		$post = sprintf( __( 'post %d', 'perflocale' ), $post_id ) . ( '' !== $title ? ' (' . $title . ')' : '' );
-		$lang = '' === $lang || 'all' === $lang ? __( 'all languages', 'perflocale' ) : $lang;
+		$type  = '' !== $title ? get_post_type_object( (string) get_post_type( $post_id ) ) : null;
+		$type  = null !== $type ? Scalar::str( $type->labels->singular_name ?? '' ) : '';
+		$lang  = '' === $lang || 'all' === $lang ? __( 'all languages', 'perflocale' ) : $lang;
 
-		/* translators: 1: a post ("post 12 (About us)"), 2: a language slug or "all languages". */
-		return sprintf( __( 'Resync %1$s from its source, for %2$s.', 'perflocale' ), $post, $lang );
+		if ( '' === $title ) {
+			/* translators: 1: a post ID, 2: a language slug or "all languages". */
+			return sprintf( __( 'Resync the content with ID %1$d from its source, for %2$s.', 'perflocale' ), $post_id, $lang );
+		}
+
+		if ( '' === $type ) {
+			/* translators: 1: a title, 2: a post ID, 3: a language slug or "all languages". */
+			return sprintf( __( 'Resync "%1$s" (ID %2$d) from its source, for %3$s.', 'perflocale' ), $title, $post_id, $lang );
+		}
+
+		/* translators: 1: a title, 2: a content type ("Page"), 3: a post ID, 4: a language slug or "all languages". */
+		return sprintf( __( 'Resync "%1$s" (%2$s, ID %3$d) from its source, for %4$s.', 'perflocale' ), $title, $type, $post_id, $lang );
 	}
 
 	/**

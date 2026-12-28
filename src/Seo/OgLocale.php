@@ -9,7 +9,6 @@ declare( strict_types=1 );
 
 namespace PerfLocale\Seo;
 
-use PerfLocale\Enum\ObjectType;
 use PerfLocale\Helper;
 use PerfLocale\Plugin;
 
@@ -108,22 +107,10 @@ final class OgLocale {
 		}
 
 		// SEO exclusion applies here as in HreflangTags: nothing from an excluded page, no excluded siblings.
-		$excluded_slugs = [];
+		$excluded_slugs = ( is_singular() || is_post_type_archive( 'product' ) ) && \PerfLocale\Util\SeoExclusion::ids() !== [] ? IndexableSibling::opted_out_slugs() : [];
 
-		if ( is_singular() && Helper::seo_excluded_post_ids() !== [] ) {
-			$post_id = (int) get_queried_object_id();
-
-			if ( Helper::is_seo_excluded( $post_id ) ) {
-				return $cached;
-			}
-
-			if ( $post_id > 0 && $plugin->has( 'group_repo' ) ) {
-				foreach ( $plugin->get( 'group_repo' )->get_translations( $post_id, ObjectType::Post ) as $link ) {
-					if ( ! empty( $link->language_slug ) && Helper::is_seo_excluded( (int) $link->object_id ) ) {
-						$excluded_slugs[ (string) $link->language_slug ] = true;
-					}
-				}
-			}
+		if ( null === $excluded_slugs ) {
+			return $cached;
 		}
 
 		$seen = [];

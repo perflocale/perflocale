@@ -28,11 +28,6 @@ final class QuarantineNotice {
 	private const RETRY_ARG = 'perflocale_retry_addon';
 
 	/**
-	 * Nonce action for the retry link.
-	 */
-	private const RETRY_NONCE = 'perflocale_retry_addon';
-
-	/**
 	 * Register hooks.
 	 *
 	 * @return void
@@ -77,10 +72,7 @@ final class QuarantineNotice {
 			<ul style="list-style:disc; margin-left:20px;">
 				<?php foreach ( $ids as $id ) : ?>
 					<?php
-					$retry_url = wp_nonce_url(
-						add_query_arg( self::RETRY_ARG, $id ),
-						self::RETRY_NONCE
-					);
+					$retry_url = Pages\ConfirmPage::url( 'addon_retry', [ 'addon' => sanitize_key( $id ) ] );
 					$label     = $labels[ $id ] ?? $id;
 					?>
 					<li>
@@ -107,18 +99,14 @@ final class QuarantineNotice {
 			return;
 		}
 
-		// Nonce first (it dies on failure), then the capability check.
-		check_admin_referer( self::RETRY_NONCE );
-
-		if ( ! current_user_can( 'manage_options' ) ) {
-			wp_die( esc_html__( 'Insufficient permissions.', 'perflocale' ), '', [ 'response' => 403 ] );
-		}
-
-		$id = sanitize_key( wp_unslash( $_GET[ self::RETRY_ARG ] ) );
+		$id = sanitize_key( wp_unslash( $_GET[ self::RETRY_ARG ] ) ); // phpcs:ignore WordPress.Security.NonceVerification.Recommended -- Names the nonce action verified next; nothing acts before it.
 
 		if ( $id === '' ) {
 			return;
 		}
+
+		// Capability, then only the confirm page's POST, its nonce bound to the add-on.
+		PostGate::require_post( 'addon_retry', [ 'addon' => $id ], current_user_can( 'manage_options' ) );
 
 		$registry = $this->registry();
 

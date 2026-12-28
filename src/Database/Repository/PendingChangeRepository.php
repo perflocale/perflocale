@@ -448,6 +448,11 @@ final class PendingChangeRepository {
 			return 0;
 		}
 
+		// A row other than a string change: a permanent delete closes it, so its skip marker goes first.
+		if ( [] !== array_filter( $rows, static fn( array $row ): bool => 'string' !== ( $row['object_type'] ?? '' ) ) && ! \PerfLocale\Util\ResyncUnused::clear() ) {
+			return 0;
+		}
+
 		$placeholders = [];
 		$tuples       = [];
 		$values       = [ $this->table() ];
@@ -543,14 +548,51 @@ final class PendingChangeRepository {
 	}
 
 	/**
+	 * The row of newest_applied_narrow() and, in the same statement, whether a newer change of the target was undone: only
+	 * a person undoes one, so the text live since is theirs.
+	 *
+	 * @param string $object_type Object type.
+	 * @param int    $object_id   Object id.
+	 * @param int    $language_id Language id.
+	 * @return array{id: int, reason: string, result_hash: string, summary: string, undone: int}|null
+	 */
+	public function newest_applied_or_undone( string $object_type, int $object_id, int $language_id ): ?array {
+		$target = [ $this->table(), $object_type, $object_id, $language_id ];
+
+		// phpcs:disable WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, PluginCheck.Security.DirectDB.UnescapedDBParameter, WordPress.DB.PreparedSQL.NotPrepared, WordPress.DB.PreparedSQLPlaceholders.ReplacementsWrongNumber -- $target fills four placeholders each time.
+		$row = $this->wpdb->get_row(
+			$this->wpdb->prepare(
+				'SELECT id, reason, result_hash, summary, ( SELECT MAX(u.id) FROM %i u WHERE u.object_type = %s AND u.object_id = %d AND u.language_id = %d AND u.status = %s ) AS undone FROM %i WHERE object_type = %s AND object_id = %d AND language_id = %d AND status = %s ORDER BY id DESC LIMIT 1',
+				[ ...$target, self::STATUS_REVERTED, ...$target, self::STATUS_APPLIED ]
+			),
+			ARRAY_A
+		);
+		// phpcs:enable WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, PluginCheck.Security.DirectDB.UnescapedDBParameter, WordPress.DB.PreparedSQL.NotPrepared, WordPress.DB.PreparedSQLPlaceholders.ReplacementsWrongNumber
+
+		if ( ! is_array( $row ) ) {
+			return null;
+		}
+
+		$id = \PerfLocale\Util\Scalar::int( $row['id'] ?? 0 );
+
+		return [
+			'id'          => $id,
+			'reason'      => \PerfLocale\Util\Scalar::str( $row['reason'] ?? '' ),
+			'result_hash' => \PerfLocale\Util\Scalar::str( $row['result_hash'] ?? '' ),
+			'summary'     => \PerfLocale\Util\Scalar::str( $row['summary'] ?? '' ),
+			'undone'      => \PerfLocale\Util\Scalar::int( $row['undone'] ?? 0 ) > $id ? 1 : 0,
+		];
+	}
+
+	/**
 	 * The target's pending row, narrow: the held-same check's columns, never `payload` or `previous`.
 	 *
 	 * @param string $object_type Object type.
 	 * @param int    $object_id   Object id.
 	 * @param int    $language_id Language id.
-	 * @return array{id: int, status: string, reason: string, base_hash: string, summary: string}|null
+	 * @return array{id: int, status: string, reason: string, base_hash: string, summary: string}|false|null Null for none, false when the read failed.
 	 */
-	public function pending_narrow_for_target( string $object_type, int $object_id, int $language_id ): ?array {
+	public function pending_narrow_for_target( string $object_type, int $object_id, int $language_id ): array|false|null {
 		return $this->narrow_row( true, $object_type, $object_id, $language_id );
 	}
 
@@ -560,9 +602,9 @@ final class PendingChangeRepository {
 	 * @param string $object_type Object type.
 	 * @param int    $object_id   Object id.
 	 * @param int    $language_id Language id.
-	 * @return array{id: int, status: string, reason: string, base_hash: string, summary: string}|null
+	 * @return array{id: int, status: string, reason: string, base_hash: string, summary: string}|false|null Null for none, false when the read failed.
 	 */
-	public function newest_decided_narrow( string $object_type, int $object_id, int $language_id ): ?array {
+	public function newest_decided_narrow( string $object_type, int $object_id, int $language_id ): array|false|null {
 		return $this->narrow_row( false, $object_type, $object_id, $language_id );
 	}
 
@@ -573,29 +615,41 @@ final class PendingChangeRepository {
 	 * @param string $object_type Object type.
 	 * @param int    $object_id   Object id.
 	 * @param int    $language_id Language id.
-	 * @return array{id: int, status: string, reason: string, base_hash: string, summary: string}|null
+	 * @return array{id: int, status: string, reason: string, base_hash: string, summary: string}|false|null Null for none, false when the read failed.
 	 */
-	private function narrow_row( bool $pending, string $object_type, int $object_id, int $language_id ): ?array {
-		// phpcs:disable WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, PluginCheck.Security.DirectDB.UnescapedDBParameter, WordPress.DB.PreparedSQL.NotPrepared
+	private function narrow_row( bool $pending, string $object_type, int $object_id, int $language_id ): array|false|null {
+		$target = [ $this->table(), $object_type, $object_id, $language_id, self::STATUS_PENDING ];
+
 		if ( $pending ) {
-			$row = $this->wpdb->get_row(
-				$this->wpdb->prepare( 'SELECT id, status, reason, base_hash, summary FROM %i WHERE object_type = %s AND object_id = %d AND language_id = %d AND status = %s ORDER BY id DESC LIMIT 1', $this->table(), $object_type, $object_id, $language_id, self::STATUS_PENDING ),
-				ARRAY_A
-			);
+			$sql = $this->wpdb->prepare( 'SELECT id, status, reason, base_hash, summary FROM %i WHERE object_type = %s AND object_id = %d AND language_id = %d AND status = %s ORDER BY id DESC LIMIT 1', $target ); // phpcs:ignore WordPress.DB.PreparedSQLPlaceholders.ReplacementsWrongNumber -- $target holds the five values.
 		} else {
 			// MAX(id) first: with ORDER BY id DESC LIMIT 1 a server may walk PRIMARY back from the table's end.
-			$id  = \PerfLocale\Util\Scalar::int(
-				$this->wpdb->get_var(
-					$this->wpdb->prepare( 'SELECT MAX(id) FROM %i WHERE object_type = %s AND object_id = %d AND language_id = %d AND status <> %s', $this->table(), $object_type, $object_id, $language_id, self::STATUS_PENDING )
-				)
-			);
-			$row = $id > 0 ? $this->wpdb->get_row( $this->wpdb->prepare( 'SELECT id, status, reason, base_hash, summary FROM %i WHERE id = %d', $this->table(), $id ), ARRAY_A ) : null;
-		}
-		// phpcs:enable WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, PluginCheck.Security.DirectDB.UnescapedDBParameter, WordPress.DB.PreparedSQL.NotPrepared
+			$newest = \PerfLocale\Database\Readback::select( $this->wpdb, $this->wpdb->prepare( 'SELECT MAX(id) AS id FROM %i WHERE object_type = %s AND object_id = %d AND language_id = %d AND status <> %s', $target ) ); // phpcs:ignore WordPress.DB.PreparedSQLPlaceholders.ReplacementsWrongNumber -- $target holds the five values.
 
-		if ( ! is_array( $row ) ) {
+			if ( null === $newest ) {
+				return false;
+			}
+
+			$id = \PerfLocale\Util\Scalar::int( $newest[0]['id'] ?? 0 );
+
+			if ( $id <= 0 ) {
+				return null;
+			}
+
+			$sql = $this->wpdb->prepare( 'SELECT id, status, reason, base_hash, summary FROM %i WHERE id = %d', $this->table(), $id );
+		}
+
+		$rows = \PerfLocale\Database\Readback::select( $this->wpdb, $sql );
+
+		if ( null === $rows ) {
+			return false;
+		}
+
+		if ( [] === $rows ) {
 			return null;
 		}
+
+		$row = $rows[0];
 
 		return [
 			'id'        => \PerfLocale\Util\Scalar::int( $row['id'] ?? 0 ),
@@ -955,6 +1009,51 @@ final class PendingChangeRepository {
 				$status
 			)
 		);
+		// phpcs:enable WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, PluginCheck.Security.DirectDB.UnescapedDBParameter, WordPress.DB.PreparedSQL.NotPrepared
+
+		return false !== $result;
+	}
+
+	/**
+	 * The stored summaries of a post's pending rows (one, unless its language changed), on the `target` index.
+	 *
+	 * @since 1.0.8.3
+	 *
+	 * @param int $post_id Translation id.
+	 * @return array<int, string> Per row id; [] when none or the read failed.
+	 */
+	public function pending_post_summaries( int $post_id ): array {
+		// phpcs:disable WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, PluginCheck.Security.DirectDB.UnescapedDBParameter, WordPress.DB.PreparedSQL.NotPrepared
+		$rows = $this->wpdb->get_results( $this->wpdb->prepare( 'SELECT id, summary FROM %i WHERE object_type = %s AND object_id = %d AND status = %s', $this->table(), 'post', $post_id, self::STATUS_PENDING ), ARRAY_A );
+		// phpcs:enable WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, PluginCheck.Security.DirectDB.UnescapedDBParameter, WordPress.DB.PreparedSQL.NotPrepared
+		$out  = [];
+
+		foreach ( is_array( $rows ) ? $rows : [] as $row ) {
+			$out[ \PerfLocale\Util\Scalar::int( $row['id'] ?? 0 ) ] = \PerfLocale\Util\Scalar::str( $row['summary'] ?? '' );
+		}
+
+		return $out;
+	}
+
+	/**
+	 * Replace a pending row's summary while it still is the one read; a second run matches nothing.
+	 *
+	 * @since 1.0.8.3
+	 *
+	 * @param int          $id      Row id.
+	 * @param string       $from    The summary as read.
+	 * @param array<mixed> $summary The new summary.
+	 * @return bool Whether the statement ran.
+	 */
+	public function replace_pending_summary( int $id, string $from, array $summary ): bool {
+		$to = self::encode( $summary );
+
+		if ( '' === $to ) {
+			return false;
+		}
+
+		// phpcs:disable WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, PluginCheck.Security.DirectDB.UnescapedDBParameter, WordPress.DB.PreparedSQL.NotPrepared
+		$result = $this->run( $this->wpdb->prepare( 'UPDATE %i SET summary = %s WHERE id = %d AND status = %s AND summary = %s', $this->table(), $to, $id, self::STATUS_PENDING, $from ) );
 		// phpcs:enable WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, PluginCheck.Security.DirectDB.UnescapedDBParameter, WordPress.DB.PreparedSQL.NotPrepared
 
 		return false !== $result;

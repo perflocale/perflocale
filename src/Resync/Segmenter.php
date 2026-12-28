@@ -78,7 +78,7 @@ final class Segmenter {
 	private const OVERRIDE_TEXT = [ 'label', 'alt', 'title' ];
 
 	/**
-	 * Comment leaves mirrored in the HTML: the background image's alt, the text of the `<!--more ...-->` comment.
+	 * Comment leaves mirrored in the HTML: the background image's alt or label, the text of the `<!--more ...-->` comment.
 	 *
 	 * @var array<string, array<string, string>>
 	 */
@@ -846,8 +846,18 @@ final class Segmenter {
 	}
 
 	/**
-	 * The mirror of a comment leaf in the block's HTML: the first img's alt for a cover's `alt`, the `<!--more ...-->`
-	 * text for a more block's `customText`; only in a first or last own chunk.
+	 * Whether a div is a cover's fixed or repeated background image, whose alt core writes as its aria-label.
+	 *
+	 * @param array<string, string> $attrs The div's attributes.
+	 * @return bool
+	 */
+	private static function is_cover_background( array $attrs ): bool {
+		return strtolower( $attrs['role'] ?? '' ) === 'img' && in_array( 'wp-block-cover__image-background', (array) preg_split( '/\s+/', $attrs['class'] ?? '' ), true );
+	}
+
+	/**
+	 * The mirror of a comment leaf in the block's HTML: the background's alt (img) or aria-label (div) for a cover's
+	 * `alt`, the `<!--more ...-->` text for a more block's `customText`; only in a first or last own chunk.
 	 *
 	 * @param BlockNode       $node    Node.
 	 * @param string          $name    Block name.
@@ -873,18 +883,22 @@ final class Segmenter {
 			}
 
 			foreach ( $doc['tag'] as $i => $tag ) {
-				if ( $tag !== 'img' || ! isset( $doc['values'][ $i ]['alt'] ) ) {
+				$label = $tag === 'div' && self::is_cover_background( $doc['attrs'][ $i ] );
+				$place = $label ? 'aria-label' : 'alt';
+
+				if ( ( $tag !== 'img' && ! $label ) || ! isset( $doc['values'][ $i ][ $place ] ) ) {
 					continue;
 				}
 
-				[ $start, $end, $quote ] = $doc['values'][ $i ]['alt'];
+				[ $start, $end, $quote ] = $doc['values'][ $i ][ $place ];
 
 				// A valueless attribute has no value token to write into.
-				if ( $start >= $end && $quote === '' ) {
-					return null;
-				}
+				$range = $start >= $end && $quote === '' ? null : $this->to_document( $node, $offsets, $start, $end );
 
-				$range = $this->to_document( $node, $offsets, $start, $end );
+				// An img's alt outside a shell chunk is a unit of its own; a label there would keep the old text.
+				if ( $range === null && $label ) {
+					$this->flag( Segmentation::path_key( $node ), self::FLAG_STRUCTURE );
+				}
 
 				return $range === null ? null : [
 					'range' => $range,

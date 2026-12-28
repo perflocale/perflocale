@@ -61,15 +61,15 @@ final class ExportItems {
 	private const REPORTED = 'reported';
 
 	/**
-	 * A machine translation's pending mark (TranslationService::PENDING_META_KEY): "<time>", or "<time>:c" while created,
-	 * either with ":<row fingerprint>".
+	 * A machine translation's pending mark (TranslationService::PENDING_META_KEY): "<time>", "<time>:c" while created, "<time>:o" while a
+	 * finished one is overwritten or "<time>:a" in a job until the after action returned, each with or without ":<row fingerprint>".
 	 */
 	private const PENDING_KEY = '_perflocale_mt_pending';
 
 	/**
 	 * The shape of a pending mark.
 	 */
-	private const PENDING_SHAPE = '/^[1-9][0-9]{0,18}(?::c)?(?::[0-9a-f]{32})?$/D';
+	private const PENDING_SHAPE = '/^[1-9][0-9]{0,18}(?::[co])?(?::[0-9a-f]{32})?$/D';
 
 	/**
 	 * The rows of one row list, for the exporter.
@@ -126,6 +126,11 @@ final class ExportItems {
 					}
 
 					$value = self::without_webhook_secrets( $value );
+
+					// The row every site keeps, not data: a replace import must not clear the target's.
+					if ( [] === $value ) {
+						continue;
+					}
 				}
 
 				yield [
@@ -147,6 +152,16 @@ final class ExportItems {
 		}
 
 		return \PerfLocale\Api\WebhookController::user_can_register();
+	}
+
+	/**
+	 * Whether an export of the Settings section by the current user holds a webhook, for the export screen's note.
+	 *
+	 * @param mixed $stored Stored webhooks.
+	 * @return bool
+	 */
+	public static function exports_webhooks( $stored ): bool {
+		return [] !== self::without_webhook_secrets( $stored ) && self::may_carry_webhooks();
 	}
 
 	/**
@@ -454,9 +469,10 @@ final class ExportItems {
 	 * @param int                                                                                                                  $max_row Largest row read, in bytes.
 	 * @param int                                                                                                                  $size    Rows per piece.
 	 * @param bool                                                                                                                 $same_site The file matched this site or the user confirmed a copy: only then is this site's redirect history replaced.
+	 * @param bool                                                                                                                 $webhooks The file's uploader might register webhooks; the current user must too.
 	 * @return array{imported: int, skipped: int, reasons: array<string, int>, notes: array<int, string>, matched: array<string, int>, errors: array<int, string>}
 	 */
-	public static function import( ImportReader $reader, array $lists, bool $replace, int $max_row, int $size, bool $same_site = false ): array {
+	public static function import( ImportReader $reader, array $lists, bool $replace, int $max_row, int $size, bool $same_site = false, bool $webhooks = false ): array {
 		$out = [
 			'imported' => 0,
 			'skipped'  => 0,
@@ -483,13 +499,13 @@ final class ExportItems {
 
 				if ( count( $piece ) >= $size ) {
 					ImportLock::heartbeat();
-					self::import_piece( $pseudo, $items, $piece, $replace, $out, $same_site );
+					self::import_piece( $pseudo, $items, $piece, $replace, $out, $same_site, $webhooks );
 					$piece = [];
 				}
 			}
 
 			if ( [] !== $piece ) {
-				self::import_piece( $pseudo, $items, $piece, $replace, $out, $same_site );
+				self::import_piece( $pseudo, $items, $piece, $replace, $out, $same_site, $webhooks );
 			}
 		}
 
@@ -531,12 +547,13 @@ final class ExportItems {
 	 * @param bool                                                                                                                                                              $replace Replace mode.
 	 * @param array{imported: int, skipped: int, reasons: array<string, int>, notes: array<int, string>, matched: array<string, int>, errors: array<int, string>} $out Result (updated).
 	 * @param bool                                                                                                                                                              $same_site The file matched this site or a copy was confirmed.
+	 * @param bool $webhooks The file's uploader might register webhooks.
 	 * @return void
 	 */
-	private static function import_piece( string $pseudo, array $items, array $piece, bool $replace, array &$out, bool $same_site ): void {
+	private static function import_piece( string $pseudo, array $items, array $piece, bool $replace, array &$out, bool $same_site, bool $webhooks ): void {
 		if ( 'options' === $pseudo ) {
 			foreach ( $piece as $row ) {
-				self::import_option( $row, $items, $replace, $out, $same_site );
+				self::import_option( $row, $items, $replace, $out, $same_site, $webhooks );
 			}
 
 			return;
@@ -654,10 +671,10 @@ final class ExportItems {
 			return null;
 		}
 
-		$sql  = $wpdb->prepare( 'SELECT meta_value FROM %i WHERE %i = %d AND meta_key = %s', $table, $object_col, $id, $key );
+		$sql  = $wpdb->prepare( 'SELECT meta_key, meta_value FROM %i WHERE %i = %d AND meta_key = %s', $table, $object_col, $id, $key );
 		$rows = Readback::select( $wpdb, is_string( $sql ) ? $sql : null );
 
-		return null === $rows ? null : array_map( static fn( array $r ): string => is_scalar( $r['meta_value'] ?? null ) ? (string) $r['meta_value'] : '', $rows );
+		return null === $rows ? null : array_map( static fn( array $r ): string => is_scalar( $r['meta_value'] ?? null ) ? (string) $r['meta_value'] : '', \PerfLocale\Database\MetaRows::only( $rows, $key ) );
 	}
 
 	/**
@@ -667,9 +684,10 @@ final class ExportItems {
 	 * @param array<int, array{0: string, 1: string, 2: string|null, 3: string|null, 4: callable|null, 5?: string}>                                                             $items   Option items of the declared sections.
 	 * @param bool                                                                                                                                                              $replace Replace mode.
 	 * @param array{imported: int, skipped: int, reasons: array<string, int>, notes: array<int, string>, matched: array<string, int>, errors: array<int, string>} $out Result (updated).
+	 * @param bool $webhooks The file's uploader might register webhooks.
 	 * @return void
 	 */
-	private static function import_option( $row, array $items, bool $replace, array &$out, bool $same_site = false ): void {
+	private static function import_option( $row, array $items, bool $replace, array &$out, bool $same_site = false, bool $webhooks = false ): void {
 		$row  = Typed::map( $row );
 		$name = Typed::str( $row['name'] ?? null );
 		$item = '' !== $name ? self::item_for( $items, $name ) : null;
@@ -689,7 +707,7 @@ final class ExportItems {
 
 		// An unread stored value is never "none": a merge would drop this site's keys, a replace its webhook secrets.
 		try {
-			$written = self::write_option( $name, $value, $item, $replace, $out, $same_site );
+			$written = self::write_option( $name, $value, $item, $replace, $out, $same_site, $webhooks );
 		} catch ( \RuntimeException $e ) {
 			$out['errors'][] = self::READ_FAILED === $e->getCode()
 				/* translators: %s: option name */
@@ -727,16 +745,17 @@ final class ExportItems {
 	 * @param bool                                                                                                                                                $replace   Replace mode.
 	 * @param array{imported: int, skipped: int, reasons: array<string, int>, notes: array<int, string>, matched: array<string, int>, errors: array<int, string>} $out       Result (updated).
 	 * @param bool                                                                                                                                                $same_site The file matched this site.
+	 * @param bool $webhooks The file's uploader might register webhooks.
 	 * @return bool|string|null As save_option(); null when the value is refused.
 	 * @throws \RuntimeException When this site's stored value could not be read.
 	 */
-	private static function write_option( string $name, $value, array $item, bool $replace, array &$out, bool $same_site ) {
+	private static function write_option( string $name, $value, array $item, bool $replace, array &$out, bool $same_site, bool $webhooks ) {
 		switch ( true ) {
 			case 'perflocale_slug_redirects' === $name:
 				// Another site's old language codes are not this site's: its own redirects stay.
 				return $same_site ? self::import_slug_redirects( $value, $replace, $out ) : false;
 			case 'perflocale_webhooks' === $name:
-				return self::import_webhooks( $value, $out );
+				return self::import_webhooks( $value, $out, $webhooks );
 			case \PerfLocale\Router\UrlBases\Values::OPTION === $name:
 				return self::urlbases_import_option( $value, $out, $same_site );
 			case 'perflocale_translator_caps' === $name:
@@ -1092,19 +1111,24 @@ final class ExportItems {
 	/**
 	 * The webhooks (replace only), for a user who may register them.
 	 *
-	 * The file carries no secrets: a known address keeps this site's secret, any other gets a new random one. A refusal
-	 * adds its own line and answers REPORTED.
+	 * Adds and updates the file's webhooks and keeps the others: an empty list is no data. A refusal adds its own line and
+	 * answers REPORTED.
 	 *
 	 * @param mixed                                                                                                                                                             $value File value.
 	 * @param array{imported: int, skipped: int, reasons: array<string, int>, notes: array<int, string>, matched: array<string, int>, errors: array<int, string>} $out   Result (updated).
+	 * @param bool $allowed The file's uploader might register webhooks.
 	 * @return bool|string|null
 	 */
-	private static function import_webhooks( $value, array &$out ) {
+	private static function import_webhooks( $value, array &$out, bool $allowed ) {
 		if ( ! is_array( $value ) ) {
 			return null;
 		}
 
-		if ( ! self::may_carry_webhooks() ) {
+		if ( [] === $value ) {
+			return false;
+		}
+
+		if ( ! $allowed || ! self::may_carry_webhooks() ) {
 			$out['notes'][] = \PerfLocale\Api\WebhookController::register_denied_message();
 
 			return false;
@@ -1133,6 +1157,8 @@ final class ExportItems {
 	/**
 	 * The webhooks replace, run under the `webhooks_write` lock.
 	 *
+	 * The file carries no secrets: a stored webhook it updates keeps its id and secret, an added one gets a new secret.
+	 *
 	 * @param array<mixed>                                                                                                                                        $value File value.
 	 * @param array{imported: int, skipped: int, reasons: array<string, int>, notes: array<int, string>, matched: array<string, int>, errors: array<int, string>} $out   Result (updated).
 	 * @return bool|string
@@ -1155,16 +1181,8 @@ final class ExportItems {
 		}
 
 		$current = $stored[0];
-		$secrets = [];
-
-		foreach ( $current as $hook ) {
-			if ( is_array( $hook ) && is_string( $hook['url'] ?? null ) && is_string( $hook['secret'] ?? null ) && '' !== $hook['secret'] ) {
-				$secrets[ $hook['url'] ] = $hook['secret'];
-			}
-		}
-
-		$events = \PerfLocale\Api\WebhookController::valid_events();
-		$next   = [];
+		$events  = \PerfLocale\Api\WebhookController::valid_events();
+		$file    = [];
 
 		foreach ( $value as $hook ) {
 			if ( ! is_array( $hook ) || ! is_string( $hook['url'] ?? null ) ) {
@@ -1186,20 +1204,33 @@ final class ExportItems {
 
 			$id = is_string( $hook['id'] ?? null ) && 1 === preg_match( '/^[A-Za-z0-9-]{1,64}\z/', $hook['id'] ) ? $hook['id'] : wp_generate_uuid4();
 
-			if ( isset( $secrets[ $url ] ) ) {
-				$secret = $secrets[ $url ];
-			} else {
-				$secret = wp_generate_password( 48, true, true );
+			$file[ $id ] = [
+				'url'        => $url,
+				'events'     => $hook_events,
+				'created_at' => is_string( $hook['created_at'] ?? null ) && 1 === preg_match( '/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\z/', $hook['created_at'] ) ? $hook['created_at'] : gmdate( 'Y-m-d H:i:s' ),
+			];
+		}
+
+		$next   = $current;
+		$claims = self::claim_webhooks( $file, $current );
+
+		foreach ( $file as $id => $hook ) {
+			$key = $claims[ $id ] ?? null;
+			$own = null === $key ? null : $current[ $key ];
+
+			// Another address under a stored id is another webhook.
+			$key ??= array_key_exists( $id, $next ) ? wp_generate_uuid4() : $id;
+
+			$entry           = is_array( $own ) ? $own : $hook;
+			$entry['id']     = (string) $key;
+			$entry['events'] = $hook['events'];
+
+			if ( ! is_string( $entry['secret'] ?? null ) || '' === $entry['secret'] ) {
+				$entry['secret'] = wp_generate_password( 48, true, true );
 				self::skip( $out, 'webhook_secret_new', false );
 			}
 
-			$next[ $id ] = [
-				'id'         => $id,
-				'url'        => $url,
-				'events'     => $hook_events,
-				'secret'     => $secret,
-				'created_at' => is_string( $hook['created_at'] ?? null ) && 1 === preg_match( '/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\z/', $hook['created_at'] ) ? $hook['created_at'] : gmdate( 'Y-m-d H:i:s' ),
-			];
+			$next[ $key ] = $entry;
 		}
 
 		if ( $next === $current ) {
@@ -1207,7 +1238,7 @@ final class ExportItems {
 		}
 
 		// As WebhookController stores it: autoloaded only while empty, so the secrets stay out of alloptions.
-		$written = \PerfLocale\Database\OptionWriter::compare_and_set( 'perflocale_webhooks', $next, $current, $stored[1], [] === $next, true );
+		$written = \PerfLocale\Api\WebhookController::store_list( $next, $current, $stored[1], [] === $next );
 
 		// The file's list differs, so 'unchanged' is a pre_update_option filter that kept the stored list.
 		if ( false === $written ) {
@@ -1218,6 +1249,38 @@ final class ExportItems {
 		}
 
 		return null === $written ? self::NOT_SAVED : $written;
+	}
+
+	/**
+	 * The stored webhook each file webhook updates: same id and address first, then same address, each claimed once.
+	 *
+	 * @param array<array-key, array{url: string, events: array<int, string>, created_at: string}> $file   File webhooks by id.
+	 * @param array<mixed>                                                                         $stored Stored list.
+	 * @return array<array-key, array-key> File id => stored key.
+	 */
+	private static function claim_webhooks( array $file, array $stored ): array {
+		$claims = [];
+		$free   = [];
+
+		foreach ( $stored as $key => $hook ) {
+			if ( ! is_array( $hook ) || ! is_string( $hook['url'] ?? null ) ) {
+				continue;
+			}
+
+			if ( isset( $file[ $key ] ) && $file[ $key ]['url'] === $hook['url'] ) {
+				$claims[ $key ] = $key;
+			} else {
+				$free[ $hook['url'] ][] = $key;
+			}
+		}
+
+		foreach ( $file as $id => $hook ) {
+			if ( ! isset( $claims[ $id ] ) && [] !== ( $free[ $hook['url'] ] ?? [] ) ) {
+				$claims[ $id ] = array_shift( $free[ $hook['url'] ] );
+			}
+		}
+
+		return $claims;
 	}
 
 	/**

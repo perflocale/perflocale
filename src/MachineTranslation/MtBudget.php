@@ -58,7 +58,7 @@ final class MtBudget {
 	 * @param bool   $network  Network-wide cap and counter.
 	 * @param int    $limit    Monthly cap, 0 for none.
 	 * @param string $table    Options table holding the counter.
-	 * @param bool   $unread   The cap could not be read (the budget refuses every send).
+	 * @param bool   $unread   The cap could not be read (callers refuse every send).
 	 * @param string $provider Provider id whose calls spend it.
 	 * @param string $month    Its month (Y_m, UTC).
 	 */
@@ -283,7 +283,7 @@ final class MtBudget {
 	}
 
 	/**
-	 * Characters counted this month; null when the read failed (callers refuse then).
+	 * Characters counted this month, read past every cache; null when the read failed (callers refuse then).
 	 *
 	 * @return int|null
 	 */
@@ -292,10 +292,16 @@ final class MtBudget {
 			return null;
 		}
 
-		// The row itself, not get_option(): a failed option read gives the default, which would read as 0 used.
-		$values = self::stored( 'SELECT option_value FROM %i WHERE option_name = %s', $this->table, $this->month_key() );
+		global $wpdb;
 
-		return null === $values ? null : Typed::int( $values[0] ?? 0 );
+		if ( ! $wpdb instanceof \wpdb || '' === $this->table ) {
+			return null;
+		}
+
+		// Not get_option(): it caches a failed read as a missing row and gives 0. A value that is no counter is unread.
+		$row = \PerfLocale\Database\OpCounter::read( $wpdb, $this->table, $this->month_key() );
+
+		return null === $row ? null : ( false === $row ? 0 : $row['spent'] );
 	}
 
 	/**
@@ -320,11 +326,10 @@ final class MtBudget {
 	}
 
 	/**
-	 * Count $chars of one send under the cap, before it goes out: one conditional UPDATE (an upsert without a cap). Only
-	 * ever adds, so a statement wpdb runs twice over-counts and never opens room.
+	 * Count $chars of one send under the cap, before it goes out.
 	 *
 	 * @param int $chars Characters (> 0).
-	 * @return bool|null True counted, false over the cap (0 rows: also a replay that already counted), null a failed write.
+	 * @return bool|null True counted, false over the cap, null not counted or unknown (nothing may be sent).
 	 */
 	public function admit( int $chars ): ?bool {
 		if ( 0 === $this->limit ) {
@@ -333,58 +338,55 @@ final class MtBudget {
 			return true;
 		}
 
-		global $wpdb;
-		/**
-		 * WordPress database access object (also a test double: hence not Typed::wpdb()).
-		 *
-		 * @var \wpdb $wpdb
-		 */
-
-		// phpcs:disable WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.NotPrepared, PluginCheck.Security.DirectDB.UnescapedDBParameter -- The counter row past the object cache; each statement is the prepare() result just before it.
-		$update = $wpdb->prepare( 'UPDATE %i SET option_value = option_value + %d WHERE option_name = %s AND option_value + %d <= %d', $this->table, $chars, $this->month_key(), $chars, $this->limit );
-		$won    = null === $update ? false : $wpdb->query( $update );
-
-		// No row for this month yet: add it at 0 (adds nothing to a row another worker wrote), then once more.
-		if ( 0 === $won ) {
-			$row = $wpdb->prepare( "INSERT INTO %i (option_name, option_value, autoload) VALUES (%s, 0, 'no') ON DUPLICATE KEY UPDATE option_value = option_value + 0", $this->table, $this->month_key() );
-			$won = null === $row || false === $wpdb->query( $row ) ? false : $wpdb->query( $update );
-		}
-		// phpcs:enable WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.NotPrepared, PluginCheck.Security.DirectDB.UnescapedDBParameter
-
-		$this->forget_cache();
-
-		return is_int( $won ) ? $won > 0 : null;
+		return $this->add( $chars, $this->limit );
 	}
 
 	/**
-	 * Add $chars to the counter unconditionally (a send no cap gates, or one a provider counted without admit()).
+	 * Add $chars to the counter with no cap. A count add() cannot prove is added relatively (OpCounter::add_relative()),
+	 * never dropped: a cap set later the same month must see it; a resend may count it twice (over, never under).
 	 *
 	 * @param int $chars Characters (> 0).
 	 * @return void
 	 */
 	public function count( int $chars ): void {
 		global $wpdb;
-		/**
-		 * WordPress database access object (also a test double: hence not Typed::wpdb()).
-		 *
-		 * @var \wpdb $wpdb
-		 */
 
-		// One atomic upsert: a get_option() read-modify-write undercounts under parallel runs; not add_option(), whose
-		// upsert resets a row another worker incremented. Docs: docs-ai/11-code-rationale.md, "MtBudget: who pays, and a counter that only grows".
-		$sql = $wpdb->prepare( "INSERT INTO %i (option_name, option_value, autoload) VALUES (%s, %d, 'no') ON DUPLICATE KEY UPDATE option_value = option_value + %d", $this->table, $this->month_key(), $chars, $chars );
-
-		if ( null !== $sql ) {
-			// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.NotPrepared, PluginCheck.Security.DirectDB.UnescapedDBParameter -- As admit().
-			$wpdb->query( $sql );
+		if ( null !== $this->add( $chars, 0 ) || ! $wpdb instanceof \wpdb || '' === $this->table ) {
+			return;
 		}
 
-		$this->forget_cache();
+		try {
+			\PerfLocale\Database\OpCounter::add_relative( $wpdb, $this->table, $this->month_key(), $chars );
+		} finally {
+			$this->forget_cache();
+		}
 	}
 
 	/**
-	 * As add_option() does: drop the counter from core's `notoptions` (else every get_option() answers 0 and the cap is
-	 * off) and its cached value. Only this site's table is in that cache.
+	 * Add $chars by compare-and-set (Database\OpCounter: grant only on proof of this write or its own value read back).
+	 * Docs: docs-ai/11-code-rationale.md, "MtBudget: who pays, and a counter that only grows".
+	 *
+	 * @param int $chars Characters (> 0).
+	 * @param int $cap   Monthly cap, 0 for none.
+	 * @return bool|null True counted, false over the cap, null not counted or unknown.
+	 */
+	private function add( int $chars, int $cap ): ?bool {
+		global $wpdb;
+
+		if ( ! $wpdb instanceof \wpdb || '' === $this->table ) {
+			return null;
+		}
+
+		try {
+			return \PerfLocale\Database\OpCounter::add( $wpdb, $this->table, $this->month_key(), $chars, $cap );
+		} finally {
+			$this->forget_cache();
+		}
+	}
+
+	/**
+	 * As add_option() does: drop the counter from core's `notoptions` and its cached value, so get_option() sees the row.
+	 * Only this site's table is in that cache.
 	 *
 	 * @return void
 	 */

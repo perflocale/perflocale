@@ -31,6 +31,12 @@ final class TranslationsController extends RestController {
 	 */
 	private const ESTIMATE_MAX = 9007199254740991;
 
+	/** Posts per page of a site-wide estimate: the time is checked between pages. */
+	private const ESTIMATE_PAGE = 500;
+
+	/** Seconds after which a site-wide estimate request starts no further page of posts. */
+	private const ESTIMATE_SECONDS = 8;
+
 	/**
 	 * Register routes.
 	 *
@@ -50,8 +56,7 @@ final class TranslationsController extends RestController {
 					'methods'             => \WP_REST_Server::CREATABLE,
 					'callback'            => [ $this, 'create_translation' ],
 					'permission_callback' => [ $this, 'object_permissions_check' ],
-					// target_lang is not `required`: the handler returns its own 'missing_lang' error. copy_content is undeclared:
-					// the handler's (bool) cast differs from REST boolean coercion ('0').
+					// target_lang is not `required`: the handler returns its own 'missing_lang' error.
 					'args'                => [
 						'target_lang'         => [
 							'type'              => 'string',
@@ -59,6 +64,7 @@ final class TranslationsController extends RestController {
 							'sanitize_callback' => 'sanitize_key',
 						],
 						'copy_content'        => [
+							'type'        => 'boolean',
 							'description' => __( 'Whether to copy the source content into the new translation.', 'perflocale' ),
 						],
 						'translate_on_create' => [
@@ -143,6 +149,7 @@ final class TranslationsController extends RestController {
 				'methods'             => \WP_REST_Server::CREATABLE,
 				'callback'            => [ $this, 'bulk_translate' ],
 				'permission_callback' => [ $this, 'manage_translations_permissions_check' ],
+				// The flags are typed: core reads a form's or query's "false" as false, a (bool) cast does not.
 				'args'                => [
 					'post_ids'        => [
 						'description' => __( 'Source post IDs to translate.', 'perflocale' ),
@@ -151,12 +158,15 @@ final class TranslationsController extends RestController {
 						'description' => __( 'Target language IDs.', 'perflocale' ),
 					],
 					'include_meta'    => [
+						'type'        => 'boolean',
 						'description' => __( 'Also machine-translate registered meta fields.', 'perflocale' ),
 					],
 					'estimate_only'   => [
+						'type'        => 'boolean',
 						'description' => __( 'Return the character/cost estimate without dispatching.', 'perflocale' ),
 					],
 					'site_wide'       => [
+						'type'        => 'boolean',
 						'description' => __( 'Translate ALL published posts of the given post types (chunked background chain) instead of an explicit ID list.', 'perflocale' ),
 					],
 					'post_types'      => [
@@ -294,7 +304,7 @@ final class TranslationsController extends RestController {
 					}
 
 					$tph        = implode( ',', array_fill( 0, count( $post_types ), '%s' ) );
-				// 10,000 posts the caller may view per request (pages of 2,000 ids), added to the client's running `totals`;
+				// 10,000 posts the caller may view per request (pages of ESTIMATE_PAGE ids), added to the client's running `totals`;
 				// `next_after_id` (0 when done) continues. Only posts the caller may edit are counted, as the job does. A post it
 				// may not view takes no room, so the answers equal those of a site without it.
 				$after  = $request->get_param( 'after_id' );
@@ -309,12 +319,13 @@ final class TranslationsController extends RestController {
 					}
 					$totals[ $key ] = $value;
 				}
-				$next = 0;
-				$room = 10000;
+				$next  = 0;
+				$room  = 10000;
+				$began = microtime( true );
 				while ( true ) {
 					// phpcs:disable WordPress.DB.PreparedSQL.NotPrepared, WordPress.DB.PreparedSQL.InterpolatedNotPrepared, WordPress.DB.PreparedSQLPlaceholders.UnfinishedPrepare, WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, PluginCheck.Security.DirectDB.UnescapedDBParameter
 					$db   = \PerfLocale\Admin\Typed::wpdb();
-					$rows = \PerfLocale\Database\Readback::select( $db, $db->prepare( "SELECT ID FROM %i WHERE post_type IN ({$tph}) AND post_status = 'publish' AND ID > %d ORDER BY ID ASC LIMIT 2000", array_merge( [ $db->posts ], $post_types, [ $after ] ) ) );
+					$rows = \PerfLocale\Database\Readback::select( $db, $db->prepare( "SELECT ID FROM %i WHERE post_type IN ({$tph}) AND post_status = 'publish' AND ID > %d ORDER BY ID ASC LIMIT %d", array_merge( [ $db->posts ], $post_types, [ $after, self::ESTIMATE_PAGE ] ) ) );
 					// phpcs:enable
 					// An unread page is unknown: an empty one would end the estimate short.
 					if ( null === $rows ) {
@@ -348,7 +359,12 @@ final class TranslationsController extends RestController {
 						}
 						$totals[ $key ] += $n;
 					}
-					if ( $filled > 0 || count( $page ) < 2000 ) {
+					if ( $filled > 0 || count( $page ) < self::ESTIMATE_PAGE ) {
+						break;
+					}
+					// Slow contents: the next request goes on after the last post counted (never one the caller may not view).
+					if ( [] !== $editable && microtime( true ) - $began > self::ESTIMATE_SECONDS ) {
+						$next = (int) end( $editable );
 						break;
 					}
 				}
@@ -363,6 +379,7 @@ final class TranslationsController extends RestController {
 					$summary
 					+ \PerfLocale\MachineTranslation\CostEstimator::builder_fields( $totals['builder_layouts'] )
 					+ [
+						'chars_note'    => $estimator->chars_note( $totals['chars'] ),
 						'checked'       => $totals['checked'],
 						'next_after_id' => $next,
 					]
@@ -418,6 +435,8 @@ final class TranslationsController extends RestController {
 			$status = 503;
 		} elseif ( 'denied' === $outcome['mode'] ) {
 			$status = 403;
+		} elseif ( ! empty( $outcome['retry'] ) ) {
+			$status = 503;
 		} elseif ( ! empty( $outcome['busy'] ) ) {
 			$status = 409;
 		} elseif ( 'error' === $outcome['mode'] ) {
@@ -606,11 +625,40 @@ final class TranslationsController extends RestController {
 			];
 		}
 
+		require_once __DIR__ . '/RestIntent.php';
+
+		// The editors' X-PerfLocale-Intent for Create (per language; copy and translate-on-create both on or both off, as
+		// the editors send them) and Set as (per language) on this post; the Site Editor changes post without a reload.
+		$intent = [
+			'create' => [],
+			'assign' => [],
+		];
+
+		foreach ( $result as $row ) {
+			$slug                      = \PerfLocale\Util\Scalar::str( $row['slug'] );
+			$intent['create'][ $slug ] = [
+				'1' => RestIntent::nonce( 'translations_create', 'post', $id, $slug, '1', '1' ),
+				'0' => RestIntent::nonce( 'translations_create', 'post', $id, $slug, '0', '0' ),
+			];
+			$intent['assign'][ $slug ] = RestIntent::nonce( 'translations_assign', 'post', $id, $slug );
+		}
+
+		// "Resync from source" per language and `all`, bound to this post; ResyncEntry refuses everything else.
+		if ( \PerfLocale\Util\ResyncSwitch::on() && current_user_can( 'perflocale_translate' ) ) {
+			$intent['resync'] = [ 'all' => \PerfLocale\Admin\ResyncLinks::bound_nonce( $id, 'all' ) ];
+
+			foreach ( $result as $row ) {
+				$slug                      = \PerfLocale\Util\Scalar::str( $row['slug'] );
+				$intent['resync'][ $slug ] = \PerfLocale\Admin\ResyncLinks::bound_nonce( $id, $slug );
+			}
+		}
+
 		return $this->success(
 			[
 				'languages'     => $result,
 				// A post without a language: the sidebar offers "Set as <lang>" instead of "+ Create".
 				'is_unassigned' => ( $type === 'post' ) ? ( $post_lang === null ) : false,
+				'intent'        => $intent,
 			]
 		);
 	}
@@ -741,8 +789,8 @@ final class TranslationsController extends RestController {
 
 		// Also on the translation's own screen, as after the classic panel's Create.
 		if ( null !== $mt && '' !== $mt['reason'] ) {
-			\PerfLocale\Admin\MtCreateNotice::remember( (int) $new_id, $mt['reason'], $mt['own'] );
-			$body['mt_notice'] = $mt['reason'];
+			// The stored form: the raw reason can hold a provider's credential.
+			$body['mt_notice'] = \PerfLocale\Admin\MtCreateNotice::remember( (int) $new_id, $mt['reason'], $mt['own'] );
 		} elseif ( null !== $mt && '' !== $mt['warning'] ) {
 			\PerfLocale\Admin\MtCreateNotice::remember_warning( (int) $new_id, $mt['warning'] );
 			$body['mt_notice'] = $mt['warning'];
@@ -998,8 +1046,15 @@ final class TranslationsController extends RestController {
 
 		if ( $request->has_param( 'content' ) ) {
 			require_once __DIR__ . '/../Translation/SourceTrust.php';
+			require_once __DIR__ . '/../Translation/KsesFailed.php';
 			$content = is_scalar( $request->get_param( 'content' ) ) ? (string) $request->get_param( 'content' ) : '';
-			$update_data['post_content'] = \PerfLocale\Translation\ProtectedUnits::sanitize_around( $content, \PerfLocale\Translation\SourceTrust::read( $id ), 'wp_kses_post' );
+
+			// Content kses cannot clean (it failed to '') is refused: never written as '' over the stored translation.
+			try {
+				$update_data['post_content'] = \PerfLocale\Translation\ProtectedUnits::sanitize_around( $content, \PerfLocale\Translation\SourceTrust::read( $id ), static fn( string $html ): string => \PerfLocale\Translation\KsesFailed::unless_cleaned( 'wp_kses_post', $html ) );
+			} catch ( \PerfLocale\Translation\KsesFailed $e ) {
+				return $this->error( $e->reason(), $e->getMessage(), 400 );
+			}
 		}
 
 		if ( $request->has_param( 'excerpt' ) ) {
@@ -1039,7 +1094,9 @@ final class TranslationsController extends RestController {
 					return $this->error( 'rest_forbidden', __( 'You cannot edit this translation.', 'perflocale' ), 403 );
 				}
 
-				return isset( $update_data['post_status'] ) && is_object( $status_obj ) ? $this->status_refusal( (int) $translated_id, (string) $update_data['post_status'], $status_obj ) : null;
+				$refused = isset( $update_data['post_status'] ) && is_object( $status_obj ) ? $this->status_refusal( (int) $translated_id, (string) $update_data['post_status'], $status_obj ) : null;
+
+				return $refused ?? $this->rewrite_refusal( (int) $translated_id, (string) ( $update_data['post_status'] ?? get_post_status( (int) $translated_id ) ) );
 			};
 
 			$result = $this->pair_write(
@@ -1219,14 +1276,24 @@ final class TranslationsController extends RestController {
 		$result = $translated_id;
 
 		if ( [] !== array_diff_key( $update_data, [ 'ID' => true, 'page_template' => true ] ) ) {
+			$unkeep = null;
+
 			// Core would rename a published translation whose slug a same-language draft holds; a publish keeps core's check.
 			$unpin = \PerfLocale\MachineTranslation\SlugPin::keep( $translated_id );
 
 			try {
+				// A text column not sent keeps its stored bytes: core's merge would run the saver's kses on it again.
+				require_once dirname( __DIR__ ) . '/Translation/UnwrittenPin.php';
+				$unkeep = \PerfLocale\Translation\UnwrittenPin::keep( $translated_id, $update_data );
+
 				// wp_update_post() unslashes and REST params arrive unslashed: without wp_slash every backslash is lost.
 				$result = wp_update_post( wp_slash( $update_data ), true );
 			} finally {
 				$unpin();
+
+				if ( null !== $unkeep ) {
+					$unkeep();
+				}
 			}
 
 			if ( is_wp_error( $result ) ) {
@@ -1240,6 +1307,25 @@ final class TranslationsController extends RestController {
 		}
 
 		return (int) $result;
+	}
+
+	/**
+	 * The refusal of a save Duplicate Post could answer by replacing the original (ForeignStateKeys::settle_rewrite() could not decide or delete), or null.
+	 *
+	 * @param int    $translated_id Translation post.
+	 * @param string $status        Status the save leaves; a draft, pending or trashed post is never republished.
+	 * @return \WP_Error|null
+	 */
+	private function rewrite_refusal( int $translated_id, string $status ): ?\WP_Error {
+		if ( in_array( $status, [ 'draft', 'pending', 'trash' ], true ) ) {
+			return null;
+		}
+
+		require_once __DIR__ . '/../Translation/ForeignStateKeys.php';
+
+		return null === \PerfLocale\Translation\ForeignStateKeys::settle_rewrite( $translated_id )
+			? $this->error( 'translation_is_rewrite', __( 'Nothing was changed: this post is marked as a Duplicate Post rewrite, and publishing it could replace the original post. Please try again. If it is your rewrite, republish it in the editor.', 'perflocale' ), 409 )
+			: null;
 	}
 
 	/**

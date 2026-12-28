@@ -50,6 +50,9 @@ final class Migrator {
 		add_action( 'wp_loaded', [ $this, 'maybe_update' ], 1 );
 		add_action( 'wp_loaded', [ $this, 'maybe_migrate_addons' ], 2 );
 
+		// Currency rows without a store currency are for the one before this change.
+		add_filter( 'pre_update_option_woocommerce_currency', [ UpgradeRunner::class, 'keep_currency_base' ], 10, 2 );
+
 		// Retry now of the upgrade failure notice; a literal name, as the constant would load UpgradeNotice.
 		add_action( 'admin_post_perflocale_upgrade_retry', [ \PerfLocale\Admin\UpgradeNotice::class, 'handle_retry' ] );
 	}
@@ -162,7 +165,15 @@ final class Migrator {
 	 * @return void
 	 */
 	public function maybe_update(): void {
-		if ( version_compare( (string) get_option( 'perflocale_version', '0' ), PERFLOCALE_VERSION, '>=' ) ) {
+		$stored = (string) get_option( 'perflocale_version', '0' );
+
+		if ( version_compare( $stored, PERFLOCALE_VERSION, '>=' ) ) {
+			return;
+		}
+
+		// A repair that a visitor's request must not make: the whole update stays due, queued for cron.
+		if ( \PerfLocale\WooCommerce\AttributeSlugRepair::waits( $stored ) ) {
+			UpgradeEvent::arm();
 			return;
 		}
 
@@ -181,7 +192,8 @@ final class Migrator {
 
 	/**
 	 * Whether this request may run schema steps: WP-CLI or a user who can manage options; never a visitor's REST or
-	 * admin-ajax request, where a failing step would scan whole tables again after each backoff. This class never boots on cron.
+	 * admin-ajax request, where a failing step would scan whole tables again after each backoff. A visitor's page view only
+	 * queues UpgradeEvent, which runs them in cron, where this class never boots.
 	 *
 	 * @return bool
 	 */

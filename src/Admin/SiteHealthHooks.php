@@ -45,12 +45,28 @@ final class SiteHealthHooks {
 			add_action( \PerfLocale\Database\NetworkUpgrade::HOOK, [ \PerfLocale\Database\NetworkUpgrade::class, 'run' ] );
 		}
 
-		// The Status screen runs the language-pack test through this admin-ajax action.
+		// The Status screen's async tests: POST only with `_wpnonce` in the body, as core's own (admin-ajax.php POST list,
+		// site-health.js). Literal hook names: the entry-point inventory reads them.
 		if ( wp_doing_ajax() ) {
-			add_action( 'wp_ajax_health-check-perflocale-language-packs', [ self::class, 'ajax_language_packs' ] );
-			add_action( 'wp_ajax_health-check-perflocale-duplicate-post-slugs', [ self::class, 'ajax_duplicate_post_slugs' ] );
-			add_action( 'wp_ajax_health-check-perflocale-fallback-pages', [ self::class, 'ajax_fallback_pages' ] );
-			add_action( 'wp_ajax_health-check-perflocale-term-slug-review', [ self::class, 'ajax_term_slug_review' ] );
+			if ( \PerfLocale\BootstrapAjax::posts( 'health-check-perflocale-language-packs', '_wpnonce' ) ) {
+				add_action( 'wp_ajax_health-check-perflocale-language-packs', [ self::class, 'ajax_language_packs' ] );
+			}
+
+			if ( \PerfLocale\BootstrapAjax::posts( 'health-check-perflocale-duplicate-post-slugs', '_wpnonce' ) ) {
+				add_action( 'wp_ajax_health-check-perflocale-duplicate-post-slugs', [ self::class, 'ajax_duplicate_post_slugs' ] );
+			}
+
+			if ( \PerfLocale\BootstrapAjax::posts( 'health-check-perflocale-fallback-pages', '_wpnonce' ) ) {
+				add_action( 'wp_ajax_health-check-perflocale-fallback-pages', [ self::class, 'ajax_fallback_pages' ] );
+			}
+
+			if ( \PerfLocale\BootstrapAjax::posts( 'health-check-perflocale-term-slug-review', '_wpnonce' ) ) {
+				add_action( 'wp_ajax_health-check-perflocale-term-slug-review', [ self::class, 'ajax_term_slug_review' ] );
+			}
+
+			if ( \PerfLocale\BootstrapAjax::posts( 'health-check-perflocale-menu-languages', '_wpnonce' ) ) {
+				add_action( 'wp_ajax_health-check-perflocale-menu-languages', [ self::class, 'ajax_menu_languages' ] );
+			}
 		}
 	}
 
@@ -154,6 +170,17 @@ final class SiteHealthHooks {
 	}
 
 	/**
+	 * Translated variations that may have lost their attribute value (LostAttributeValues, outside the class map).
+	 *
+	 * @return array<string, mixed>
+	 */
+	public static function lost_attribute_values(): array {
+		require_once __DIR__ . '/SiteHealth/LostAttributeValues.php';
+
+		return SiteHealth\LostAttributeValues::test();
+	}
+
+	/**
 	 * The term address review (weekly check); the class is outside the class map, so it is required here.
 	 *
 	 * @return array<string, mixed>
@@ -172,5 +199,26 @@ final class SiteHealthHooks {
 	public static function ajax_term_slug_review(): void {
 		require_once __DIR__ . '/SiteHealth/TermSlugReview.php';
 		SiteHealth\TermSlugReview::ajax();
+	}
+
+	/**
+	 * The menu language check (weekly check); the class is outside the class map.
+	 *
+	 * @return array<string, mixed>
+	 */
+	public static function menu_languages(): array {
+		require_once __DIR__ . '/SiteHealth/MenuLanguages.php';
+
+		return SiteHealth\MenuLanguages::test();
+	}
+
+	/**
+	 * Admin-ajax endpoint of the menu language check (Status screen).
+	 *
+	 * @return void
+	 */
+	public static function ajax_menu_languages(): void {
+		require_once __DIR__ . '/SiteHealth/MenuLanguages.php';
+		SiteHealth\MenuLanguages::ajax();
 	}
 }

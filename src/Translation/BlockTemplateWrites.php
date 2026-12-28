@@ -146,6 +146,11 @@ final class BlockTemplateWrites {
 			return;
 		}
 
+		// The host refuses this user the template: no copy and no relink, as by hand.
+		if ( \PerfLocale\Util\ObjectPermission::saver( $post_id ) < 0 ) {
+			return;
+		}
+
 		$existing = $manager->get_translations( $post_id );
 		$running  = true;
 
@@ -187,9 +192,10 @@ final class BlockTemplateWrites {
 	 * @param string    $lang_slug Target language slug.
 	 * @param bool|null $created   Set to true when a new copy was inserted.
 	 * @param bool      $create    Whether a missing copy is created.
+	 * @param bool      $link      Whether an orphan is relinked; false (an estimate) only finds it.
 	 * @return int The translation's id; 0 when the conditions refuse one or the create failed; -1 when a copy would be created but $create is false.
 	 */
-	public static function ensure_translation( WP_Post $post, string $lang_slug, ?bool &$created = null, bool $create = true ): int {
+	public static function ensure_translation( WP_Post $post, string $lang_slug, ?bool &$created = null, bool $create = true, bool $link = true ): int {
 		$created = false;
 
 		if ( ! BlockTemplateSupport::is_template_type( $post->post_type ) || wp_is_post_revision( $post->ID ) || wp_is_post_autosave( $post->ID ) ) {
@@ -237,7 +243,7 @@ final class BlockTemplateWrites {
 			return $found;
 		}
 
-		$orphan = self::relink_orphan( $post, $theme, $slug, \PerfLocale\Util\Scalar::int( \PerfLocale\Util\Scalar::prop( $lang, 'id' ) ), \PerfLocale\Util\Scalar::int( \PerfLocale\Util\Scalar::prop( $default, 'id' ) ) );
+		$orphan = self::relink_orphan( $post, $theme, $slug, \PerfLocale\Util\Scalar::int( \PerfLocale\Util\Scalar::prop( $lang, 'id' ) ), \PerfLocale\Util\Scalar::int( \PerfLocale\Util\Scalar::prop( $default, 'id' ) ), $link );
 
 		if ( $orphan > 0 ) {
 			return $orphan;
@@ -264,9 +270,10 @@ final class BlockTemplateWrites {
 	 * @param string   $lang_slug  Target language slug.
 	 * @param int      $lang_id    Target language ID.
 	 * @param int      $default_id Default language ID.
+	 * @param bool     $link       Whether it is relinked.
 	 * @return int The orphan's id when one was found (the caller then seeds no copy), else 0.
 	 */
-	private static function relink_orphan( WP_Post $source, \WP_Term $theme, string $lang_slug, int $lang_id, int $default_id ): int {
+	private static function relink_orphan( WP_Post $source, \WP_Term $theme, string $lang_slug, int $lang_id, int $default_id, bool $link = true ): int {
 		$plugin = \PerfLocale\Plugin::get_instance();
 
 		if ( $source->post_name === '' || ! $plugin->has( 'group_repo' ) ) {
@@ -302,8 +309,8 @@ final class BlockTemplateWrites {
 			)
 		);
 
-		if ( $orphan_id <= 0 ) {
-			return 0;
+		if ( $orphan_id <= 0 || ! $link ) {
+			return max( 0, $orphan_id );
 		}
 
 		$groups = $plugin->get( 'group_repo' );
@@ -416,22 +423,37 @@ final class BlockTemplateWrites {
 				$expected = BlockTemplateSupport::translation_slug( $source->post_name, $lang_slug );
 
 				if ( $new_post->post_name !== $expected ) {
-					// The update saves the copied content again; it keeps the
-					// source's markup as the insert did.
-					require_once __DIR__ . '/SourceTrust.php';
-					$copied = new CopiedContentSave( $source_id, $source_id, SourceTrust::verdict( $source_id ), $new_post_id );
+					$sent = [
+						'ID'        => $new_post_id,
+						'post_name' => $expected,
+					];
+
+					// Core blanks the slug again on this update too (no publish_post): put it back for this save only.
+					$blog  = get_current_blog_id();
+					$named = null;
+					$named = static function ( $data, $postarr = [] ) use ( $new_post_id, $expected, $blog, &$named ) {
+						if ( is_array( $data ) && is_array( $postarr ) && is_numeric( $postarr['ID'] ?? null ) && (int) $postarr['ID'] === $new_post_id && get_current_blog_id() === $blog ) {
+							remove_filter( 'wp_insert_post_data', $named, 10 );
+
+							if ( '' === ( $data['post_name'] ?? '' ) ) {
+								$data['post_name'] = $expected;
+							}
+						}
+
+						return $data;
+					};
+
+					add_filter( 'wp_insert_post_data', $named, 10, 2 );
+
+					// The text columns keep the bytes the insert stored: a slug repair decides no trust again.
+					require_once __DIR__ . '/UnwrittenPin.php';
+					$unkeep = UnwrittenPin::keep( $new_post_id, $sent );
 
 					try {
-						$copied->arm();
-
-						wp_update_post(
-							[
-								'ID'        => $new_post_id,
-								'post_name' => $expected,
-							]
-						);
+						wp_update_post( $sent );
 					} finally {
-						$copied->disarm();
+						$unkeep();
+						remove_filter( 'wp_insert_post_data', $named, 10 );
 					}
 				}
 			}

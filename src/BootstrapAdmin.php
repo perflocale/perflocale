@@ -98,6 +98,19 @@ final class BootstrapAdmin {
 	}
 
 	/**
+	 * `wxr_export_skip_postmeta`: skip MetaTranslator::ERRORS_META_KEY (written out: the constant would load that class).
+	 *
+	 * Its rows hold provider error text (DataRegistry: not exported). Another filter's skip is kept.
+	 *
+	 * @param mixed $skip     Whether to skip the meta row.
+	 * @param mixed $meta_key Meta key.
+	 * @return mixed
+	 */
+	public static function skip_wxr_meta( mixed $skip, mixed $meta_key ): mixed {
+		return '_perflocale_meta_mt_errors' === $meta_key ? true : $skip;
+	}
+
+	/**
 	 * Register admin-only services.
 	 *
 	 * @param Plugin $plugin Service container.
@@ -113,6 +126,11 @@ final class BootstrapAdmin {
 			if ( 'admin-post.php' === ( $GLOBALS['pagenow'] ?? self::script_from_php_self() ) ) {
 				add_action( 'admin_post_perflocale_save_url_bases', [ Admin\UrlBases\Tab::class, 'handle_save' ] );
 			}
+		}
+
+		// Tools > Export (core's WXR): leave out the MT error meta, as PerfLocale's own export does.
+		if ( 'export.php' === ( $GLOBALS['pagenow'] ?? self::script_from_php_self() ) ) {
+			add_filter( 'wxr_export_skip_postmeta', [ self::class, 'skip_wxr_meta' ], 10, 2 );
 		}
 
 		$plugin->register(
@@ -142,6 +160,9 @@ final class BootstrapAdmin {
 		);
 		add_action( 'wp_dashboard_setup', [ self::class, 'dashboard_widget_setup' ] );
 
+		// Fires on WooCommerce's product import screen only.
+		add_action( 'load-product_page_product_importer', [ WooCommerce\ProductCsv::class, 'import_screen' ] );
+
 		// A full string scan the identity switch-over asked for is queued by an admin (a job needs a user).
 		add_action(
 			'admin_init',
@@ -159,6 +180,22 @@ final class BootstrapAdmin {
 				}
 			}
 		);
+
+		// ReSync starting points an update owes (Resync\StartPoints::DUE_OPTION, autoloaded, gone once recorded): the notice of
+		// a run that failed, with its button (a POST with its nonce); not on a network screen (the main site's run).
+		if ( isset( wp_load_alloptions()['perflocale_resync_start_due'] ) && ! wp_doing_ajax() && ! is_network_admin() ) {
+			add_action( 'admin_notices', [ Resync\StartPoints::class, 'due_notice' ] );
+		}
+
+		// Always: a second press finds the marker gone and is answered, not sent to core's empty 400.
+		// The literal name (Resync\StartPoints::CATCH_UP) keeps the handler classes unloaded on every admin page.
+		add_action( 'admin_post_perflocale_resync_start_catch_up', [ Admin\ResyncEntry::class, 'handle_catch_up' ] );
+
+		// The answer of that button, after its redirect.
+		// phpcs:ignore WordPress.Security.NonceVerification.Recommended -- A display flag only; nothing is acted upon.
+		if ( isset( $_GET['perflocale-resync-start'] ) ) {
+			add_action( 'admin_notices', [ Resync\StartPoints::class, 'result_notice' ] );
+		}
 
 		// Quarantined add-on notice: eager so its admin_notices hooks register in time.
 		$plugin->register(
@@ -272,6 +309,9 @@ final class BootstrapAdmin {
 		} else {
 			self::url_bases_shop_watch();
 		}
+
+		// `wp export` (WP-CLI's own WXR writer, not export_wp()) applies the same per-key filter as Tools > Export.
+		add_filter( 'wxr_export_skip_postmeta', [ self::class, 'skip_wxr_meta' ], 10, 2 );
 
 		// `wp cron event run` defines DOING_CRON only after boot: the network upgrade pass is registered here as well.
 		if ( is_multisite() ) {
@@ -427,13 +467,13 @@ final class BootstrapAdmin {
 	 * @return void
 	 */
 	public static function save_hidden_columns() : void {
-		// Default $die=true: an invalid nonce ends the request before any input is read.
-		check_ajax_referer( 'perflocale_hidden_columns', '_wpnonce' );
-
 		// Per-user UI state: `read` is the minimum authenticated capability.
 		if ( ! is_user_logged_in() || ! current_user_can( 'read' ) ) {
 			wp_send_json_error( 'Insufficient permissions.', 403 );
 		}
+
+		// Default $die=true: an invalid nonce ends the request before any input is read.
+		check_ajax_referer( 'perflocale_hidden_columns', '_wpnonce' );
 
 		// Cap the payload so user meta cannot be flooded. sanitize_text_field() keeps the
 		// JSON punctuation; per-element sanitize_key() runs after decode.
@@ -462,6 +502,11 @@ final class BootstrapAdmin {
 	 * @return void
 	 */
 	public static function save_hidden_columns_generic() : void {
+		// Capability first: a user without it never learns whether a key is valid.
+		if ( ! is_user_logged_in() || ! current_user_can( 'read' ) ) {
+			wp_send_json_error( 'Insufficient permissions.', 403 );
+		}
+
 		$meta_key_raw = isset( $_POST['meta_key'] ) ? sanitize_key( wp_unslash( $_POST['meta_key'] ) ) : '';
 
 		$allowed = [
@@ -474,10 +519,6 @@ final class BootstrapAdmin {
 
 		// Default $die=true: an invalid nonce ends the request before any input is read.
 		check_ajax_referer( $allowed[ $meta_key_raw ], '_wpnonce' );
-
-		if ( ! is_user_logged_in() || ! current_user_can( 'read' ) ) {
-			wp_send_json_error( 'Insufficient permissions.', 403 );
-		}
 
 		$raw = isset( $_POST['hidden'] ) ? (string) wp_unslash( $_POST['hidden'] ) : '[]'; // phpcs:ignore WordPress.Security.ValidatedSanitizedInput.InputNotSanitized -- sanitize_text_field applied below on the serialized-JSON string before decode.
 

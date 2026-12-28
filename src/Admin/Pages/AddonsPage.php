@@ -852,7 +852,7 @@ final class AddonsPage {
 								<a href="<?php echo esc_url( $settings_url ); ?>" class="perflocale-addon-card__link">
 									<?php echo esc_html__( 'Manage', 'perflocale' ); ?> &rarr;
 								</a>
-								<span class="perflocale-addon-card__auto perflocale-btn-icon perflocale-btn-icon--sm" style="color: var(--perflocale-green-text);">
+								<span class="perflocale-addon-card__auto perflocale-btn-icon perflocale-btn-icon--md" style="color: var(--perflocale-green-text);">
 									<span class="dashicons dashicons-yes-alt"></span>
 									<?php echo esc_html__( 'Detected', 'perflocale' ); ?>
 								</span>
@@ -876,7 +876,7 @@ final class AddonsPage {
 										<?php echo esc_html__( 'Detected', 'perflocale' ); ?>
 									</span>
 								<?php elseif ( $is_installed ) : ?>
-									<span class="perflocale-addon-card__auto perflocale-btn-icon perflocale-btn-icon--sm" style="color: var(--perflocale-amber-text, #b45309);">
+									<span class="perflocale-addon-card__auto perflocale-btn-icon perflocale-btn-icon--md" style="color: var(--perflocale-amber-text, #b45309);">
 										<span class="dashicons dashicons-marker"></span>
 										<?php echo esc_html__( 'Installed', 'perflocale' ); ?>
 									</span>

@@ -245,7 +245,7 @@ final class StringReview {
 		return '<form method="post" class="perflocale-string-review__form" action="' . esc_url( admin_url( 'admin-post.php' ) ) . '">'
 			. '<input type="hidden" name="action" value="' . esc_attr( 'perflocale_review_' . $decision ) . '">'
 			. '<input type="hidden" name="change" value="' . esc_attr( (string) $id ) . '">'
-			. '<input type="hidden" name="_wpnonce" value="' . esc_attr( wp_create_nonce( 'perflocale_review_' . $decision . '_' . $id ) ) . '">'
+			. '<input type="hidden" name="_wpnonce" value="' . esc_attr( PostGate::nonce( 'review_' . $decision, $id ) ) . '">'
 			. '<button type="submit" class="' . esc_attr( $classes ) . '"' . ( '' === $cells ? '' : ' aria-describedby="' . esc_attr( $cells ) . '"' ) . '>' . esc_html( $label ) . '</button>'
 			. '</form>';
 	}

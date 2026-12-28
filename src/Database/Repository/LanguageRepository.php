@@ -291,9 +291,10 @@ final class LanguageRepository implements RepositoryInterface {
 		);
 
 		if ( $is_canonical_default ) {
+			// Null: the loader stored nothing (a failed read).
 			return $this->cache->get(
 				'all_sorted',
-				function (): array {
+				function (): array|string {
 					// phpcs:disable WordPress.DB.PreparedSQL.NotPrepared, WordPress.DB.PreparedSQL.InterpolatedNotPrepared, PluginCheck.Security.DirectDB.UnescapedDBParameter, WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
 					$rows = $this->wpdb->get_results(
 						$this->wpdb->prepare(
@@ -302,11 +303,17 @@ final class LanguageRepository implements RepositoryInterface {
 						)
 					);
 					// phpcs:enable
+
+					// A failed read is never stored: cached as [] it would hide every language for a day.
+					if ( $this->wpdb->last_error !== '' ) {
+						return CacheManager::SKIP_STORE;
+					}
+
 					return is_array( $rows ) ? $rows : [];
 				},
 				DAY_IN_SECONDS,
 				'perflocale_langs'
-			);
+			) ?? [];
 		}
 
 		// phpcs:disable WordPress.DB.PreparedSQL.NotPrepared, WordPress.DB.PreparedSQL.InterpolatedNotPrepared, WordPress.DB.PreparedSQLPlaceholders, PluginCheck.Security.DirectDB.UnescapedDBParameter
@@ -408,9 +415,9 @@ final class LanguageRepository implements RepositoryInterface {
 	 * delete(); keep the two in step.
 	 *
 	 * @param int $id Language ID.
-	 * @return array<string, int> Table-ish label => row count.
+	 * @return array<string, int>|null Table-ish label => row count; null when a count failed (callers must refuse).
 	 */
-	public function count_cascade( int $id ): array {
+	public function count_cascade( int $id ): ?array {
 		return $this->writes()->count_cascade( $id );
 	}
 

@@ -35,7 +35,7 @@ final class StringsController extends RestController {
 			[
 				'methods'             => \WP_REST_Server::READABLE,
 				'callback'            => [ $this, 'get_strings' ],
-				'permission_callback' => [ $this, 'translate_permissions_check' ],
+				'permission_callback' => [ $this, 'read_permissions_check' ],
 				// Sanitizers mirror get_strings(): REST sanitizes before it validates, so absint keeps non-numeric input
 				// accepted as 0. No `page`: the handler reads offset.
 				'args'                => [
@@ -80,6 +80,17 @@ final class StringsController extends RestController {
 			]
 		);
 
+		// Read only: the editor asks what a save would refuse (the save checks again and decides).
+		register_rest_route(
+			$this->namespace,
+			'/strings/placeholder-check',
+			[
+				'methods'             => \WP_REST_Server::CREATABLE,
+				'callback'            => [ $this, 'placeholder_check' ],
+				'permission_callback' => [ $this, 'manage_translations_permissions_check' ],
+			]
+		);
+
 		register_rest_route(
 			$this->namespace,
 			'/strings/machine-translate',
@@ -106,6 +117,32 @@ final class StringsController extends RestController {
 	}
 
 	/**
+	 * Whether the user may save string translations (the Strings screen's own capability).
+	 *
+	 * @param \WP_REST_Request $request Request.
+	 * @return bool|\WP_Error
+	 */
+	public function manage_translations_permissions_check( \WP_REST_Request $request ): bool|\WP_Error {
+		if ( ! current_user_can( 'perflocale_manage_translations' ) ) {
+			return new \WP_Error( 'rest_forbidden', __( 'You do not have permission to perform this action.', 'perflocale' ), [ 'status' => rest_authorization_required_code() ] );
+		}
+
+		return true;
+	}
+
+	/**
+	 * The placeholder check of the Strings editor; its class loads here only.
+	 *
+	 * @param \WP_REST_Request $request Request.
+	 * @return \WP_REST_Response|\WP_Error
+	 */
+	public function placeholder_check( \WP_REST_Request $request ): \WP_REST_Response|\WP_Error {
+		require_once __DIR__ . '/../Strings/PlaceholderCheck.php';
+
+		return \PerfLocale\Strings\PlaceholderCheck::answer( $request );
+	}
+
+	/**
 	 * Dispatch a bulk string machine-translation job (mode ids, filter or all, plus target_lang_ids).
 	 *
 	 * The Dispatcher runs it inline or queues it by its threshold.
@@ -128,7 +165,7 @@ final class StringsController extends RestController {
 		if ( ! $settings->mt_bulk_strings_enabled() ) {
 			return new \WP_Error(
 				'mt_bulk_disabled',
-				__( 'Bulk MT translation for strings is disabled in Settings.', 'perflocale' ),
+				__( 'Bulk machine translation of strings is disabled in Settings.', 'perflocale' ),
 				[ 'status' => 403 ]
 			);
 		}
@@ -168,8 +205,7 @@ final class StringsController extends RestController {
 		];
 
 		if ( $mode === 'ids' ) {
-			$ids                = (array) $request->get_param( 'string_ids' );
-			$args['string_ids'] = array_values( array_filter( array_map( 'intval', $ids ), static fn( int $id ): bool => $id > 0 ) );
+			$args['string_ids'] = \PerfLocale\Background\Jobs\BulkStringTranslateJob::string_ids( (array) $request->get_param( 'string_ids' ) );
 			if ( $args['string_ids'] === [] ) {
 				return new \WP_Error(
 					'no_strings',
@@ -218,6 +254,8 @@ final class StringsController extends RestController {
 			$response->set_status( 503 );
 		} elseif ( 'denied' === $mode ) {
 			$response->set_status( rest_authorization_required_code() );
+		} elseif ( ! empty( $result['retry'] ) ) {
+			$response->set_status( 503 );
 		} elseif ( ! empty( $result['busy'] ) ) {
 			$response->set_status( 409 );
 		} elseif ( 'error' === $mode || ( 'sync' === $mode && isset( $result['error'] ) ) ) {
@@ -292,12 +330,14 @@ final class StringsController extends RestController {
 	}
 
 	/**
-	 * Bulk string MT needs `perflocale_manage_translations` as well as `perflocale_use_mt`: it can overwrite every string.
+	 * Reading strings needs `perflocale_manage_translations`, as the Strings screen does: rows can hold option text.
+	 *
+	 * @since 1.0.8.3
 	 *
 	 * @param \WP_REST_Request $request Request.
 	 * @return bool|\WP_Error
 	 */
-	public function bulk_mt_permissions_check( \WP_REST_Request $request ): bool|\WP_Error {
+	public function read_permissions_check( \WP_REST_Request $request ): bool|\WP_Error {
 		if ( ! current_user_can( 'perflocale_manage_translations' ) ) {
 			return new \WP_Error(
 				'rest_forbidden',
@@ -306,6 +346,18 @@ final class StringsController extends RestController {
 			);
 		}
 
-		return $this->mt_permissions_check( $request );
+		return true;
+	}
+
+	/**
+	 * Bulk string MT needs `perflocale_manage_translations` as well as `perflocale_use_mt`: it can overwrite every string.
+	 *
+	 * @param \WP_REST_Request $request Request.
+	 * @return bool|\WP_Error
+	 */
+	public function bulk_mt_permissions_check( \WP_REST_Request $request ): bool|\WP_Error {
+		$read = $this->read_permissions_check( $request );
+
+		return true === $read ? $this->mt_permissions_check( $request ) : $read;
 	}
 }

@@ -18,7 +18,7 @@ if ( ! defined( 'ABSPATH' ) ) {
  *
  * The dispatcher, with the type's capability; another user also needs the supervisor capability, the type's
  * ALSO_REQUIRES and edit rights on the content a translation job names (another user's site run: manage_options). The map is a constant: a type's
- * worker is not registered in every request.
+ * worker is not registered in every request. A backup row (data_export, data_import) also needs BackupAccess::may_handle_job().
  *
  * @internal Internal to PerfLocale; not a public API.
  */
@@ -53,6 +53,7 @@ final class JobAccess {
 		'polylang_migration'       => 'manage_options',
 		'translatepress_migration' => 'manage_options',
 		'sqlite_group_repair'      => 'manage_options',
+		'aioseo_text_backfill'     => 'manage_options',
 		'template_refs_backfill'   => 'edit_theme_options',
 		'template_refs_fanout'     => 'edit_theme_options',
 		'wc_stock_check'           => 'manage_woocommerce',
@@ -69,8 +70,8 @@ final class JobAccess {
 	 * @var array<string, list<string>>
 	 */
 	public const ALSO_REQUIRES = [
-		'data_export' => [ 'manage_options' ],
-		'data_import' => [ 'manage_options' ],
+		'data_export' => [ 'manage_options', 'export' ],
+		'data_import' => [ 'manage_options', 'import' ],
 		'string_scan' => [ 'manage_options' ],
 	];
 
@@ -85,7 +86,8 @@ final class JobAccess {
 
 		/**
 		 * Filter the capability, besides perflocale_manage_translations, that another user needs to read, cancel, retry or
-		 * delete a job of this type. '' keeps the type dispatcher-only; a non-string is ignored.
+		 * delete a job of this type. '' keeps the type dispatcher-only; a non-string is ignored. For backup types it can
+		 * only narrow: the owner-or-super-admin rule applies on top (since 1.0.8.3).
 		 *
 		 * @hook  perflocale/jobs/type_capability
 		 * @since 1.0.7.4
@@ -108,12 +110,35 @@ final class JobAccess {
 	}
 
 	/**
-	 * Whether the current user may handle jobs of this type that another user dispatched.
+	 * Whether a job type is a backup (BackupAccess decides its rows); literals, so other types never load that class.
 	 *
 	 * @param string $type Job type.
 	 * @return bool
 	 */
-	public static function may_handle_others( string $type ): bool {
+	public static function is_backup( string $type ): bool {
+		return 'data_import' === $type || 'data_export' === $type;
+	}
+
+	/**
+	 * Whether jobs of this type carry a user's file, which keeps its uploader's trust (AbstractJob::carries_payload()).
+	 *
+	 * @since 1.0.8.3
+	 *
+	 * @param string $type Job type.
+	 * @return bool
+	 */
+	public static function carries_file( string $type ): bool {
+		return 'data_import' === $type || 'xliff_import' === $type;
+	}
+
+	/**
+	 * Whether the current user may handle jobs of this type that another user dispatched (per type; a backup row also
+	 * needs its per-row check).
+	 *
+	 * @param string $type Job type.
+	 * @return bool
+	 */
+	private static function may_handle_others( string $type ): bool {
 		$capability = self::type_capability( $type );
 
 		if ( '' === $capability || ! current_user_can( self::SUPERVISOR_CAPABILITY ) || ! current_user_can( $capability ) ) {
@@ -130,12 +155,12 @@ final class JobAccess {
 	}
 
 	/**
-	 * Whether the current user, as the dispatcher, may still handle their own jobs of this type.
+	 * Whether the current user, as the dispatcher, may still handle their own jobs of this type (per type).
 	 *
 	 * @param string $type Job type.
 	 * @return bool
 	 */
-	public static function may_handle_own( string $type ): bool {
+	private static function may_handle_own( string $type ): bool {
 		$capability = self::type_capability( $type );
 
 		return '' === $capability || current_user_can( $capability );
@@ -176,8 +201,60 @@ final class JobAccess {
 	}
 
 	/**
+	 * Whether the current user may take this export's file, besides may_handle(): on multisite only its dispatcher or a
+	 * super admin (core's export_others_personal_data needs manage_network there). An unknown owner, an unreadable super
+	 * admin list or a disagreement with is_super_admin() grants nothing.
+	 *
+	 * @since 1.0.8.3
+	 *
+	 * @param array<string, mixed> $state Job state or summary row (created_by).
+	 * @return bool
+	 */
+	public static function may_download( array $state ): bool {
+		if ( ! is_multisite() ) {
+			return true;
+		}
+
+		require_once dirname( __DIR__ ) . '/Admin/SiteHealth/GeoDatabase.php';
+
+		// Our read, not current_user_can(): on a failed read core grants login "admin" (capabilities.php:1166).
+		$super = \PerfLocale\Admin\SiteHealth\GeoDatabase::super_admin_read();
+
+		if ( null === $super ) {
+			return false;
+		}
+
+		if ( $super ) {
+			return true;
+		}
+
+		// Core's own read says super admin where ours said not: the two reads disagree, so nothing is granted.
+		if ( is_super_admin() ) {
+			return false;
+		}
+
+		$owner = $state['created_by'] ?? null;
+		$owner = is_string( $owner ) && \PerfLocale\Helper::is_ascii_digits( $owner ) ? (int) $owner : $owner;
+
+		return is_int( $owner ) && $owner > 0 && $owner === (int) get_current_user_id();
+	}
+
+	/**
+	 * Whether the current user may delete this finished job, besides may_handle(): a complete data export only under
+	 * may_download(), as its delete removes the file. Other jobs and statuses: no extra rule.
+	 *
+	 * @since 1.0.8.3
+	 *
+	 * @param array<string, mixed> $state Job state (type, status, created_by).
+	 * @return bool
+	 */
+	public static function may_delete( array $state ): bool {
+		return 'data_export' !== ( $state['type'] ?? '' ) || 'complete' !== ( $state['status'] ?? '' ) || self::may_download( $state );
+	}
+
+	/**
 	 * Whether the current user may handle this job row: their own under may_handle_own() (a hand-off: perflocale_use_mt),
-	 * another user's under may_handle_others() and may_edit_content().
+	 * another user's under may_handle_others() and may_edit_content(); a backup row also under the per-row rule.
 	 *
 	 * @param array<string, mixed> $state Job state row (type, created_by, args).
 	 * @return bool
@@ -187,10 +264,76 @@ final class JobAccess {
 		$type       = is_string( $state['type'] ?? null ) ? $state['type'] : '';
 
 		if ( $created_by > 0 && (int) get_current_user_id() === $created_by ) {
-			return self::may_handle_own( $type ) || ( self::is_handoff( $type, $state['args'] ?? null ) && current_user_can( 'perflocale_use_mt' ) );
+			$allowed = self::may_handle_own( $type ) || ( self::is_handoff( $type, $state['args'] ?? null ) && current_user_can( 'perflocale_use_mt' ) );
+		} else {
+			$allowed = self::may_handle_others( $type ) && self::may_edit_content( $state );
 		}
 
-		return self::may_handle_others( $type ) && self::may_edit_content( $state );
+		return $allowed && self::backup_row_allowed( $type, $state );
+	}
+
+	/**
+	 * Whether the current user may see this job's args: the owner, or another user who may handle its type; a backup
+	 * row also needs the per-row rule.
+	 *
+	 * @param array<string, mixed> $state Job state row (type, created_by).
+	 * @return bool
+	 */
+	public static function may_see_args( array $state ): bool {
+		$created_by = is_numeric( $state['created_by'] ?? null ) ? (int) $state['created_by'] : 0;
+		$type       = is_string( $state['type'] ?? null ) ? $state['type'] : '';
+		$allowed    = ( $created_by > 0 && (int) get_current_user_id() === $created_by ) || self::may_handle_others( $type );
+
+		return $allowed && self::backup_row_allowed( $type, $state );
+	}
+
+	/**
+	 * The per-row backup rule, ANDed after the per-type checks so it only narrows; true for other types.
+	 *
+	 * @param string               $type  Job type.
+	 * @param array<string, mixed> $state Job row (type, created_by).
+	 * @return bool
+	 */
+	private static function backup_row_allowed( string $type, array $state ): bool {
+		return ! self::is_backup( $type ) || \PerfLocale\Admin\BackupAccess::may_handle_job( $state );
+	}
+
+	/**
+	 * Whether the current user may retry this job: may_handle() and the capability its worker needs for these args (a
+	 * retry by another user makes them the owner, so the worker runs with their rights).
+	 *
+	 * @param array<string, mixed> $state Job state row (type, created_by, args).
+	 * @return bool
+	 */
+	public static function may_retry( array $state ): bool {
+		if ( ! self::may_handle( $state ) ) {
+			return false;
+		}
+
+		$type = is_string( $state['type'] ?? null ) ? $state['type'] : '';
+
+		// A worker not bound in this request (ReSync's on the confirm page, stock jobs): its capability from the map.
+		$factory  = WorkerRegistry::factory_for_type( $type );
+		$required = self::type_capability( $type );
+		$held     = true;
+
+		if ( is_callable( $factory ) ) {
+			try {
+				$probe = $factory();
+
+				if ( $probe instanceof AbstractJob ) {
+					$required = $probe->required_capability_for( is_array( $state['args'] ?? null ) ? $state['args'] : [] );
+					$held     = $probe->holds_also_required();
+				}
+			} catch ( \Throwable $e ) {
+				// A worker that cannot be built cannot be checked: no Retry (rule 23).
+				unset( $e );
+
+				return false;
+			}
+		}
+
+		return ( '' === $required || current_user_can( $required ) ) && $held;
 	}
 
 	/**
@@ -198,8 +341,9 @@ final class JobAccess {
 	 * args read for other users' translation jobs and one for the user's own refused bulk rows (hand-offs). A row whose
 	 * args cannot be read is left out.
 	 *
-	 * @param array<int|string, array<string, mixed>> $rows Summary rows by job id (type, created_by).
-	 * @return array<int|string, array<string, mixed>>
+	 * @template K of array-key
+	 * @param array<K, array<string, mixed>> $rows Summary rows by job id (type, created_by).
+	 * @return array<K, array<string, mixed>>
 	 */
 	public static function visible( array $rows ): array {
 		$uid      = (int) get_current_user_id();
@@ -224,6 +368,11 @@ final class JobAccess {
 
 			if ( 0 === $mine && in_array( $type, self::CONTENT_TYPES, true ) ) {
 				$content[] = (string) $id;
+			}
+
+			// A backup row: per row too, never from the per-type cache alone.
+			if ( ! self::backup_row_allowed( $type, $row ) ) {
+				continue;
 			}
 
 			$out[ $id ] = $row;

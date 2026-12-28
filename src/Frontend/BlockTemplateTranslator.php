@@ -187,11 +187,15 @@ final class BlockTemplateTranslator {
 	}
 
 	/**
-	 * Detach everything (REST).
+	 * Detach everything (REST); a page that starts the REST server itself keeps it (core serves REST before `wp`).
 	 *
 	 * @return void
 	 */
 	public function detach(): void {
+		if ( did_action( 'wp' ) ) {
+			return;
+		}
+
 		$this->attached = false;
 		remove_filter( 'render_block_data', [ $this, 'rewrite_template_part_slug' ], 10 );
 
@@ -596,9 +600,7 @@ final class BlockTemplateTranslator {
 			$ids = [];
 
 			foreach ( $map as $row ) {
-				if ( isset( $row['id'] ) ) {
-					$ids[] = (int) $row['id'];
-				}
+				$ids[] = (int) $row['id'];
 			}
 
 			if ( $ids !== [] ) {

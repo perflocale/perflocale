@@ -13,6 +13,7 @@ use PerfLocale\Cache\CacheManager;
 use PerfLocale\Database\ConnectionGuard;
 use PerfLocale\Database\Schema;
 use PerfLocale\Enum\ObjectType;
+use PerfLocale\Util\Scalar;
 
 if ( ! defined( 'ABSPATH' ) ) {
 	exit;
@@ -36,6 +37,17 @@ final class TranslationGroupWrites extends TranslationGroupRepository {
 	 * Object types that can hold an eager link map.
 	 */
 	private const EAGER_MAP_TYPES = [ 'post', 'term', 'option', 'string', 'post_type', 'taxonomy' ];
+
+	/**
+	 * Most link rows in the autoloaded eager map (about 35 bytes each); filter `perflocale/cache/eager_map_row_cap`.
+	 * Sites with a persistent object cache get the same speed from prime_translations() at any size.
+	 */
+	private const EAGER_LINK_MAP_ROW_CAP = 2000;
+
+	/**
+	 * Most bytes of the stored eager map, for a raised row cap; filter `perflocale/cache/eager_map_byte_cap`.
+	 */
+	private const EAGER_LINK_MAP_BYTE_CAP = 750 * 1024;
 
 	/**
 	 * Blogs whose generation bump failed in this process (blog id => true): no build publishes here, and the shutdown
@@ -131,7 +143,10 @@ final class TranslationGroupWrites extends TranslationGroupRepository {
 		// phpcs:enable WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.InterpolatedNotPrepared, WordPress.DB.PreparedSQL.NotPrepared, WordPress.DB.PreparedSQLPlaceholders, PluginCheck.Security.DirectDB.UnescapedDBParameter
 
 		foreach ( (array) $ids as $id ) {
-			$out[ (int) $id ] = true;
+			$id         = (int) $id;
+			$out[ $id ] = true;
+			// The listeners of each link ask is_string_group() next.
+			self::$is_string_group_memo[ $blog_id . ':' . $id ] = true;
 		}
 
 		return $out;
@@ -173,7 +188,13 @@ final class TranslationGroupWrites extends TranslationGroupRepository {
 
 		// phpcs:disable WordPress.DB.PreparedSQL.NotPrepared, WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, PluginCheck.Security.DirectDB.UnescapedDBParameter, WordPress.DB.PreparedSQLPlaceholders -- Replacements arrive via array_merge(), which WPCS cannot count.
 		if ( $status === 'empty' ) {
-			// Groups without a link in the target language.
+			// Groups without a link in the target language. A trashed translation is none (effective_status_sql()).
+			if ( ObjectType::Post === $type ) {
+				$sib_join = ' INNER JOIN %i pfl_sib ON pfl_sib.ID = t.object_id';
+				$sib_args = [ $this->wpdb->posts ];
+				$vis_sql .= " AND pfl_sib.post_status NOT IN ( 'trash', 'auto-draft' )";
+			}
+
 			$rows = $this->wpdb->get_col(
 				$this->wpdb->prepare(
 					'SELECT DISTINCT l.object_id
@@ -320,6 +341,48 @@ final class TranslationGroupWrites extends TranslationGroupRepository {
 
 		return array_values( array_filter( (array) $picked, 'is_int' ) );
 	}
+	/**
+	 * The originals behind a number of the Dashboard (TranslationLinkRepository::counted_sql()): one per translation of a
+	 * language counted there.
+	 *
+	 * @param int                  $language_id        Language ID; 0 = any but the default one.
+	 * @param string               $status             Status of counted_sql(); 'empty' = missing, needs a language.
+	 * @param int                  $source_language_id Default language ID.
+	 * @param array<string, mixed> $visible            As find_source_object_ids_by_language_status().
+	 * @return array<int, int>|null Post IDs; null when the read failed.
+	 */
+	public function find_counted_source_ids( int $language_id, string $status, int $source_language_id, array $visible = [] ): ?array {
+		[ $vis_sql, $vis_args ] = self::visible_sql( $visible );
+
+		$missing = 'empty' === $status;
+		$counted = ( $missing ? 'NOT ( ' : '( ' ) . TranslationLinkRepository::counted_sql( $status, 't', 'pfl_sib' ) . ' )';
+
+		// phpcs:disable WordPress.DB.PreparedSQL.NotPrepared, WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, PluginCheck.Security.DirectDB.UnescapedDBParameter, WordPress.DB.PreparedSQLPlaceholders -- Replacements arrive via array_merge(), which WPCS cannot count.
+		$rows = $this->wpdb->get_col(
+			$this->wpdb->prepare(
+				'SELECT l.object_id
+				FROM %i l
+				INNER JOIN %i g ON l.group_id = g.id
+				WHERE g.type = %s
+				AND l.language_id = %d
+				AND ' . ( $missing ? 'NOT EXISTS' : 'EXISTS' ) . ' (
+					SELECT 1 FROM %i t
+					INNER JOIN %i pfl_sib ON pfl_sib.ID = t.object_id
+					WHERE t.group_id = l.group_id
+					AND t.language_id ' . ( $language_id > 0 ? '=' : '<>' ) . ' %d
+					AND ' . $counted . $vis_sql . '
+				)',
+				array_merge(
+					[ $this->links_table(), $this->groups_table(), ObjectType::Post->value, $source_language_id, $this->links_table(), $this->wpdb->posts, $language_id > 0 ? $language_id : $source_language_id ],
+					$vis_args
+				)
+			)
+		);
+		// phpcs:enable
+
+		return '' !== $this->wpdb->last_error ? null : array_map( \PerfLocale\Util\Scalar::int( ... ), array_values( (array) $rows ) );
+	}
+
 	/**
 	 * A user's view rules as conditions on `pfl_sib` (a member's post) that hold when the user may view it, and their
 	 * values: other users' posts of a hidden status (rules `hide`: type => statuses, `user`) and the view sets of types
@@ -680,10 +743,10 @@ final class TranslationGroupWrites extends TranslationGroupRepository {
 	 *
 	 * @param int        $group_id Group the link was found in.
 	 * @param ObjectType $type     The group's type.
-	 * @return void
+	 * @return array<int, int> The group's members (as invalidate_group_cache()).
 	 */
-	public function forget_stale_group( int $group_id, ObjectType $type ): void {
-		$this->invalidate_group_cache( $group_id );
+	public function forget_stale_group( int $group_id, ObjectType $type ): array {
+		$member_ids = $this->invalidate_group_cache( $group_id );
 
 		if ( false === self::$has_any_groups_memo ) {
 			self::reset_static_caches();
@@ -692,7 +755,71 @@ final class TranslationGroupWrites extends TranslationGroupRepository {
 		if ( array_key_exists( 'perflocale_eager_links_' . $type->value, wp_load_alloptions() ) ) {
 			wp_cache_delete( 'alloptions', 'options' );
 		}
+
+		return $member_ids;
 	}
+
+	/**
+	 * After link_object() answered false for an object made just now: take its link as made when the tables hold it,
+	 * doing what link_object() does after its commit.
+	 *
+	 * @param ObjectType $type        Post or Term.
+	 * @param int        $object_id   New object.
+	 * @param int        $source_id   Object it translates.
+	 * @param int        $language_id Target language.
+	 * @return bool|null True: linked. False: proven to have no link. Null: not proven (failed read, or a link elsewhere).
+	 */
+	public function adopt_landed_link( ObjectType $type, int $object_id, int $source_id, int $language_id ): ?bool {
+		$links = self::stored_links( $this->wpdb, $type, $object_id, $source_id );
+
+		if ( [] === $links ) {
+			return false;
+		}
+
+		foreach ( $links ?? [] as $link ) {
+			$group_id = Scalar::int( $link['group_id'] ?? 0 );
+
+			if ( null === ( $link['source_link'] ?? null ) || $language_id !== Scalar::int( $link['language_id'] ?? 0 ) ) {
+				continue;
+			}
+
+			$member_ids = $this->forget_stale_group( $group_id, $type );
+
+			if ( ObjectType::Post === $type ) {
+				// A new post left no group; one it displaced is unknown here.
+				self::report_link_change( $group_id, $object_id, $member_ids, 0, [] );
+				\PerfLocale\Translation\TemplateBlockRefs::note_post_link( $object_id );
+			}
+
+			/** @hook perflocale/translation/linked Fires after an object is linked to a group. */
+			do_action( 'perflocale/translation/linked', $group_id, $object_id, $language_id );
+
+			return true;
+		}
+
+		return null;
+	}
+
+	/**
+	 * An object's links in groups of its type, read from the tables; a locking read, so a commit still under way is waited for.
+	 *
+	 * @param \wpdb      $wpdb      Database.
+	 * @param ObjectType $type      Post or Term.
+	 * @param int        $object_id Object.
+	 * @param int        $source_id Object whose membership of the same group is read along (`source_link`, null: not a member).
+	 * @return list<array<string, mixed>>|null Rows of group_id, language_id and source_link; null when the read failed.
+	 */
+	private static function stored_links( \wpdb $wpdb, ObjectType $type, int $object_id, int $source_id ): ?array {
+		// HyperDB / LudicrousDB: a replica behind the primary would answer "no link".
+		if ( method_exists( $wpdb, 'send_reads_to_masters' ) ) {
+			$wpdb->send_reads_to_masters();
+		}
+
+		$links = Schema::table( 'translation_links' );
+
+		return \PerfLocale\Database\Readback::select( $wpdb, $wpdb->prepare( 'SELECT l.group_id, l.language_id, s.id AS source_link FROM %i l INNER JOIN %i g ON g.id = l.group_id AND g.type = %s LEFT JOIN %i s ON s.group_id = l.group_id AND s.object_id = %d WHERE l.object_id = %d' . ConnectionGuard::lock_suffix(), $links, Schema::table( 'translation_groups' ), $type->value, $links, $source_id, $object_id ) ); // phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared -- The locking clause is a fixed literal.
+	}
+
 	/**
 	 * Create a group and link its first object; `$migration_source` is recorded in the same transaction, so a retry
 	 * after a crash or restore reuses the group (importers call get_group_id() first). Source keys and the transaction
@@ -1399,7 +1526,7 @@ final class TranslationGroupWrites extends TranslationGroupRepository {
 		};
 
 		// phpcs:disable WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.NotPrepared, WordPress.DB.PreparedSQLPlaceholders, PluginCheck.Security.DirectDB.UnescapedDBParameter -- Table bound with %i; the NotPrepared sniff misses $this->wpdb->prepare().
-		// Insert-only, for a caller that must never touch an existing group_lang row (no caller passes true now): insert
+		// Insert-only, for a caller that must never touch an existing group_lang row: insert
 		// only while the string names the group, and read the owner under the lock.
 		if ( $preserve_owner ) {
 			$lock   = \PerfLocale\Database\ConnectionGuard::lock_suffix();
@@ -1818,17 +1945,21 @@ final class TranslationGroupWrites extends TranslationGroupRepository {
 	 * @param int    $source_id   The source's post id.
 	 * @param string $source_hash The source's content hash the change was computed from.
 	 * @param string $legacy_hash The legacy hash of that state, '' when not known.
+	 * @param string|null $seen   The source's stored hash read before the change was made ('' for none): accepted too, as is
+	 *                            no stored hash. Null: only the two hashes above.
 	 * @return bool True when the row was written.
 	 */
-	public function clear_needs_update_if_source( int $object_id, int $language_id, string $new_status, int $source_id, string $source_hash, string $legacy_hash ): bool {
+	public function clear_needs_update_if_source( int $object_id, int $language_id, string $new_status, int $source_id, string $source_hash, string $legacy_hash, ?string $seen = null ): bool {
 		$new_status = sanitize_key( $new_status );
 		$written_at = current_time( 'mysql' );
 
-		// phpcs:disable WordPress.DB.PreparedSQL.NotPrepared, WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, PluginCheck.Security.DirectDB.UnescapedDBParameter -- Prepared through $this->wpdb, identifiers bound with %i.
+		// phpcs:disable WordPress.DB.PreparedSQL.NotPrepared, WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, PluginCheck.Security.DirectDB.UnescapedDBParameter, WordPress.DB.PreparedSQLPlaceholders.ReplacementsWrongNumber -- Prepared through $this->wpdb, identifiers bound with %i; one value per placeholder of either form.
 		$sql = $this->wpdb->prepare(
 			'UPDATE %i SET status = %s, updated_at = %s
 			WHERE object_id = %d AND language_id = %d AND type = %s AND status = %s
-			AND EXISTS (SELECT 1 FROM %i WHERE object_type = %s AND object_id = %d AND content_hash IN (%s, %s))',
+			AND ' . ( null !== $seen
+				? 'NOT EXISTS (SELECT 1 FROM %i WHERE object_type = %s AND object_id = %d AND content_hash NOT IN (%s, %s, %s))'
+				: 'EXISTS (SELECT 1 FROM %i WHERE object_type = %s AND object_id = %d AND content_hash IN (%s, %s))' ),
 			$this->links_table(),
 			$new_status,
 			$written_at,
@@ -1840,11 +1971,12 @@ final class TranslationGroupWrites extends TranslationGroupRepository {
 			ObjectType::Post->value,
 			$source_id,
 			$source_hash,
-			'' === $legacy_hash ? $source_hash : $legacy_hash
+			'' === $legacy_hash ? $source_hash : $legacy_hash,
+			...( null === $seen ? [] : [ '' === $seen ? $source_hash : $seen ] )
 		);
 
 		$result = is_string( $sql ) ? $this->wpdb->query( $sql ) : false;
-		// phpcs:enable WordPress.DB.PreparedSQL.NotPrepared, WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, PluginCheck.Security.DirectDB.UnescapedDBParameter
+		// phpcs:enable WordPress.DB.PreparedSQL.NotPrepared, WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, PluginCheck.Security.DirectDB.UnescapedDBParameter, WordPress.DB.PreparedSQLPlaceholders.ReplacementsWrongNumber
 
 		if ( ! is_int( $result ) || 0 === $result ) {
 			$this->after_unconfirmed_status_write( $object_id, $language_id, ObjectType::Post, $new_status, $written_at );
@@ -1855,6 +1987,24 @@ final class TranslationGroupWrites extends TranslationGroupRepository {
 		$this->after_link_status_write( $object_id, $language_id, $new_status, ObjectType::Post );
 
 		return true;
+	}
+
+	/**
+	 * Pin every layer of has_any_groups() to true after create_group() commits, so a later check in the same request
+	 * (CacheInvalidator's gate) sees the new group. Idempotent.
+	 *
+	 * @return void
+	 */
+	private function mark_has_any_groups(): void {
+		self::$has_any_groups_memo = true;
+		$this->cache->set_static( 'has_any_groups', 1, 'perflocale_trans' );
+
+		if ( $this->cache->l2_enabled() ) {
+			wp_cache_set( 'has_any_groups', 1, 'perflocale_trans', 0 );
+		}
+
+		// L0: update_option() is a no-op when already '1'.
+		update_option( 'perflocale_has_any_groups', '1', true );
 	}
 
 	/**
@@ -1888,6 +2038,16 @@ final class TranslationGroupWrites extends TranslationGroupRepository {
 		$deferral = &self::deferral();
 
 		++$deferral['depth'];
+		self::finish_at_shutdown();
+	}
+
+	/**
+	 * Register end_all_deferred_link_invalidation() for the request's end, once.
+	 *
+	 * @return void
+	 */
+	private static function finish_at_shutdown(): void {
+		$deferral = &self::deferral();
 
 		if ( ! $deferral['shutdown'] ) {
 			$deferral['shutdown'] = true;
@@ -1959,7 +2119,7 @@ final class TranslationGroupWrites extends TranslationGroupRepository {
 	}
 
 	/**
-	 * Shutdown: end every open deferral scope.
+	 * Shutdown: retry failed bumps, end every open deferral scope, then build the maps this request's writes deleted.
 	 *
 	 * @since 1.0.8
 	 *
@@ -1970,12 +2130,123 @@ final class TranslationGroupWrites extends TranslationGroupRepository {
 
 		$deferral = &self::deferral();
 
-		if ( $deferral['depth'] <= 0 ) {
+		if ( $deferral['depth'] > 0 ) {
+			$deferral['depth'] = 1;
+			self::end_deferred_link_invalidation();
+		}
+
+		// A link written by a later shutdown function registers again; only now, so a bump that keeps failing cannot loop.
+		$deferral['shutdown'] = false;
+		self::rebuild_written_maps();
+	}
+
+	/**
+	 * A link write changed these types on this blog: this request reads no map of them, and its end builds it once.
+	 *
+	 * @param array<int, string> $types Object type values.
+	 * @return void
+	 */
+	private static function note_written( array $types ): void {
+		foreach ( $types as $type ) {
+			$key = self::eager_memo_key( $type );
+
+			self::$links_written[ $key ]       = self::EAGER_MAP_RACED;
+			self::$eager_link_map_memo[ $key ] = self::EAGER_MAP_RACED;
+		}
+
+		self::finish_at_shutdown();
+	}
+
+	/**
+	 * Build the post and term maps this request's link writes deleted, once, so the next visitor does not pay for it.
+	 *
+	 * Not on a page view or in an open transaction: the next reader builds then. After an unproven bump
+	 * publish_eager_map() stores nothing.
+	 *
+	 * @return void
+	 */
+	private static function rebuild_written_maps(): void {
+		$written                   = self::$links_written;
+		self::$links_written       = [];
+		self::$eager_link_map_memo = array_diff_key( self::$eager_link_map_memo, $written );
+
+		if ( [] === $written || ! ( $GLOBALS['wpdb'] ?? null ) instanceof \wpdb || self::$in_transaction || \PerfLocale\Translation\SyncMeta::is_page_view() ) {
 			return;
 		}
 
-		$deferral['depth'] = 1;
-		self::end_deferred_link_invalidation();
+		$plugin = \PerfLocale\Plugin::get_instance();
+		$repo   = $plugin->has( 'group_repo' ) ? $plugin->get( 'group_repo' ) : null;
+
+		if ( ! $repo instanceof TranslationGroupRepository ) {
+			return;
+		}
+
+		foreach ( array_keys( $written ) as $key ) {
+			[ $blog_id, $type ] = explode( ':', $key, 2 );
+
+			$blog_id  = (int) $blog_id;
+			$type     = ObjectType::tryFrom( $type );
+			$switched = is_multisite() && $blog_id !== get_current_blog_id();
+
+			// Only these have a front-end reader. A site deleted since has no tables.
+			if ( ( ObjectType::Post !== $type && ObjectType::Term !== $type ) || ( $switched && ! get_site( $blog_id ) ) ) {
+				continue;
+			}
+
+			if ( $switched ) {
+				switch_to_blog( $blog_id );
+			}
+
+			try {
+				$repo->get_eager_link_map( $type );
+			} finally {
+				if ( $switched ) {
+					restore_current_blog();
+				}
+			}
+		}
+	}
+
+	/**
+	 * get_translations() after this request wrote a link, without a persistent cache: kept in request memory only, as the
+	 * map's answers are; a transient row per lookup would cost more than the map did.
+	 *
+	 * @param int        $object_id Object ID.
+	 * @param ObjectType $type      Object type.
+	 * @return array<\stdClass>|null Null when the read failed; not kept, the next lookup asks again.
+	 */
+	public function links_after_write( int $object_id, ObjectType $type ): ?array {
+		$rows = $this->select_rows(
+			$this->wpdb->prepare(
+				'SELECT l.*, lang.slug AS language_slug, lang.name AS language_name, lang.native_name AS language_native_name
+				FROM %i l
+				INNER JOIN %i g ON l.group_id = g.id
+				INNER JOIN %i lang ON l.language_id = lang.id
+				WHERE g.type = %s
+				AND l.group_id = (
+					SELECT l2.group_id FROM %i l2
+					INNER JOIN %i g2 ON l2.group_id = g2.id
+					WHERE l2.object_id = %d AND g2.type = %s
+					LIMIT 1
+				)',
+				$this->links_table(),
+				$this->groups_table(),
+				Schema::table( 'languages' ),
+				$type->value,
+				$this->links_table(),
+				$this->groups_table(),
+				$object_id,
+				$type->value
+			)
+		);
+
+		if ( null === $rows ) {
+			return null;
+		}
+
+		$this->cache->set_static( "translations_{$type->value}_{$object_id}", $rows, 'perflocale_trans' );
+
+		return $rows;
 	}
 
 	/**
@@ -2015,13 +2286,7 @@ final class TranslationGroupWrites extends TranslationGroupRepository {
 		}
 
 		self::$generation_unproven[ get_current_blog_id() ] = true;
-
-		$deferral = &self::deferral();
-
-		if ( ! $deferral['shutdown'] ) {
-			$deferral['shutdown'] = true;
-			register_shutdown_function( [ self::class, 'end_all_deferred_link_invalidation' ] );
-		}
+		self::finish_at_shutdown();
 	}
 
 	/**
@@ -2050,27 +2315,217 @@ final class TranslationGroupWrites extends TranslationGroupRepository {
 
 	/**
 	 * Delete every type's eager map and the request statics, for CacheManager::flush_all(): static, as deactivation must
-	 * not build a repository, and importers flush so their idempotency checks see fresh rows.
+	 * not build a repository, and importers flush so their idempotency checks see fresh rows. No rebuild at the end
+	 * either: a deactivated plugin stores nothing.
 	 *
 	 * @return void
 	 */
 	public static function drop_eager_maps(): void {
+		foreach ( self::EAGER_MAP_TYPES as $type ) {
+			unset( self::$links_written[ self::eager_memo_key( $type ) ] );
+		}
+
 		self::bump_link_generation();
 		CacheManager::delete_autoloaded_options( array_map( static fn( string $t ): string => 'perflocale_eager_links_' . $t, self::EAGER_MAP_TYPES ) );
 		self::reset_static_caches();
 	}
 
 	/**
+	 * Build and publish the eager map after a read that found none (eager_map()).
+	 *
+	 * @param ObjectType $type       Object type.
+	 * @param string     $memo_key   Memo key.
+	 * @param string     $option_key Autoloaded option name.
+	 * @return array{languages: array<int, list<string>>, states: list<list<string>>, groups: array<int, string>, objects: array<int, int>}|null
+	 */
+	public function build_eager_map( ObjectType $type, string $memo_key, string $option_key ): ?array {
+		// Inside a transaction the generation is a snapshot and the rows may roll back: nothing here can be published.
+		// No string map: string links have many direct writers (PO Replace, bulk jobs) outside the generation, and no reader.
+		if ( self::$in_transaction || ObjectType::String === $type ) {
+			return null;
+		}
+
+		// Read before the build's first SELECT; a failed read builds nothing.
+		$generation = $this->link_generation();
+
+		if ( null === $generation ) {
+			return null;
+		}
+
+		// Autoload size against prime_translations() queries.
+		$row_cap  = \PerfLocale\Util\Scalar::int( apply_filters( 'perflocale/cache/eager_map_row_cap', self::EAGER_LINK_MAP_ROW_CAP, $type ) );
+		$byte_cap = \PerfLocale\Util\Scalar::int( apply_filters( 'perflocale/cache/eager_map_byte_cap', self::EAGER_LINK_MAP_BYTE_CAP, $type ) );
+
+		// Cold build: count at most $row_cap + 1 rows, enough to tell 0, within the cap, and over it.
+		$count_limit = $row_cap < PHP_INT_MAX ? max( 0, $row_cap ) + 1 : PHP_INT_MAX;
+
+		// phpcs:disable WordPress.DB.PreparedSQL.NotPrepared, PluginCheck.Security.DirectDB.UnescapedDBParameter, WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQLPlaceholders -- Replacements arrive via array_merge(), which WPCS cannot count.
+		$count_raw = $this->wpdb->get_var(
+			$this->wpdb->prepare(
+				'SELECT COUNT(*) FROM (
+					SELECT 1 FROM %i l
+					INNER JOIN %i g ON l.group_id = g.id
+					WHERE g.type = %s
+					LIMIT %d
+				) bounded_links',
+				$this->links_table(),
+				$this->groups_table(),
+				$type->value,
+				$count_limit
+			)
+		);
+
+		// get_var() answers NULL on failure and (int) null is 0: on an error persist and memoise nothing (an empty map
+		// from a deadlock would read as "no translations"), as LanguageRepository::get_bootstrap().
+		if ( $count_raw === null || $this->wpdb->last_error !== '' ) {
+			return null;
+		}
+
+		$count = (int) $count_raw;
+
+		if ( $count === 0 ) {
+			$this->publish_eager_map( $memo_key, $option_key, self::EAGER_MAP_EMPTY, $generation );
+			return null;
+		}
+
+		if ( $count > $row_cap ) {
+			$this->publish_eager_map( $memo_key, $option_key, 'too_large', $generation );
+			return null;
+		}
+
+		$lang_table = Schema::table( 'languages' );
+
+		$rows = $this->wpdb->get_results(
+			$this->wpdb->prepare(
+				'SELECT l.*, lang.slug AS language_slug, lang.name AS language_name, lang.native_name AS language_native_name
+				 FROM %i l
+				 INNER JOIN %i g ON l.group_id = g.id
+				 INNER JOIN %i lang ON l.language_id = lang.id
+				 WHERE g.type = %s',
+				$this->links_table(),
+				$this->groups_table(),
+				$lang_table,
+				$type->value
+			)
+		);
+		// phpcs:enable
+
+		// A failed SELECT also gives []. So does a lost connection, without an error: only a positive COUNT above proved
+		// rows, so no rows here persists nothing (a write that removed them bumped the generation anyway).
+		if ( ! is_array( $rows ) || $rows === [] || $this->statement_failed() ) {
+			return null;
+		}
+
+		$map = self::pack_map( $rows );
+
+		if ( $map['objects'] === [] ) {
+			// Rows without a usable object_id: the sentinel, or it would rebuild every request.
+			$this->publish_eager_map( $memo_key, $option_key, self::EAGER_MAP_EMPTY, $generation );
+			return null;
+		}
+
+		// The leading "=" keeps it a string for get_option(): a version that expects an array of objects builds its own.
+		$stored = '=' . serialize( $map ); // phpcs:ignore WordPress.PHP.DiscouragedPHPFunctions.serialize_serialize -- Arrays of scalars, read back 4 times faster than JSON.
+
+		if ( strlen( $stored ) > $byte_cap ) {
+			$this->publish_eager_map( $memo_key, $option_key, 'too_large', $generation );
+			return null;
+		}
+
+		if ( ! $this->publish_eager_map( $memo_key, $option_key, $stored, $generation ) ) {
+			return null;
+		}
+
+		self::$eager_link_map_memo[ $memo_key ] = $map;
+
+		return $map;
+	}
+
+	/**
+	 * Link rows in the stored form eager_links() reads: each language and each type, status and source once, each group one
+	 * string of `object,language,state,updated` rows.
+	 *
+	 * @param array<object> $rows Link rows with their language columns.
+	 * @return array{languages: array<int, list<string>>, states: list<list<string>>, groups: array<int, string>, objects: array<int, int>}
+	 */
+	private static function pack_map( array $rows ): array {
+		$map    = [
+			'languages' => [],
+			'states'    => [],
+			'groups'    => [],
+			'objects'   => [],
+		];
+		$states = [];
+
+		/** @var \stdClass&object{group_id: int|string, object_id: int|string, language_id: int|string, type: string|null, status: string|null, source: string|null, updated_at: string|null, language_slug: string|null, language_name: string|null, language_native_name: string|null} $row Columns of build_eager_map()'s SELECT. */
+		foreach ( $rows as $row ) {
+			$group    = (int) $row->group_id;
+			$object   = (int) $row->object_id;
+			$language = (int) $row->language_id;
+			$state    = [ (string) $row->type, (string) $row->status, (string) $row->source ];
+			$name     = implode( "\0", $state );
+
+			if ( $group <= 0 ) {
+				continue;
+			}
+
+			if ( ! isset( $states[ $name ] ) ) {
+				$states[ $name ] = count( $states );
+				$map['states'][] = $state;
+			}
+
+			$map['languages'][ $language ] ??= [ (string) $row->language_slug, (string) $row->language_name, (string) $row->language_native_name ];
+
+			$map['groups'][ $group ] = ( isset( $map['groups'][ $group ] ) ? $map['groups'][ $group ] . ';' : '' ) . implode( ',', [ $object, $language, $states[ $name ], self::pack_date( (string) $row->updated_at ) ] );
+
+			if ( $object > 0 ) {
+				$map['objects'][ $object ] = $group;
+			}
+		}
+
+		return $map;
+	}
+
+	/**
+	 * A datetime column as base 36 seconds; a value that would not come back the same (a zero date) as it is.
+	 *
+	 * @param string $date As the database gives it.
+	 * @return string
+	 */
+	private static function pack_date( string $date ): string {
+		$seconds = (int) strtotime( $date . ' UTC' );
+
+		return $seconds > 0 && gmdate( 'Y-m-d H:i:s', $seconds ) === $date ? base_convert( (string) $seconds, 10, 36 ) : $date;
+	}
+
+	/**
+	 * Persist one eager-link-map option and take its name out of `notoptions`: add_option() returns
+	 * before it does that when its INSERT finds the row, and a listed name means a cold rebuild per request.
+	 *
+	 * @param string                          $option_key Autoloaded option name.
+	 * @param string $value      The stored map or a sentinel (EAGER_MAP_EMPTY).
+	 * @return void
+	 */
+	private static function persist_eager_map( string $option_key, string $value ): void {
+		update_option( $option_key, $value, true );
+		$listed = wp_cache_get( 'notoptions', 'options' );
+
+		if ( is_array( $listed ) && isset( $listed[ $option_key ] ) ) {
+			\PerfLocale\Database\NotOptions::unlist( [ $option_key ] );
+		}
+	}
+
+	/**
 	 * Publish a cold-built map unless a link write raced the build: the generation is checked before persisting and
 	 * again after, as a write landing between the check and the persist deleted nothing yet.
 	 *
-	 * @param string                          $memo_key   Memo key.
-	 * @param string                          $option_key Autoloaded option name.
-	 * @param array<int, list<object>>|string $value      The map or a sentinel.
-	 * @param string                          $generation The generation read before the build's first SELECT.
+	 * @param string $memo_key   Memo key.
+	 * @param string $option_key Autoloaded option name.
+	 * @param string $value      The stored map or a sentinel.
+	 * @param string $generation The generation read before the build's first SELECT.
 	 * @return bool False when discarded (the request uses the JOIN path).
 	 */
-	public function publish_eager_map( string $memo_key, string $option_key, array|string $value, string $generation ): bool {
+	public function publish_eager_map( string $memo_key, string $option_key, string $value, string $generation ): bool {
 		if ( ! isset( self::$generation_unproven[ get_current_blog_id() ] ) && $this->link_generation() === $generation ) {
 			self::persist_eager_map( $option_key, $value );
 
@@ -2105,19 +2560,15 @@ final class TranslationGroupWrites extends TranslationGroupRepository {
 		}
 
 		$types = $type ? [ $type->value ] : self::EAGER_MAP_TYPES;
-		$names = [];
-
-		foreach ( $types as $t ) {
-			unset( self::$eager_link_map_memo[ self::eager_memo_key( $t ) ] );
-			$names[] = 'perflocale_eager_links_' . $t;
-		}
+		$names = array_map( static fn( string $t ): string => 'perflocale_eager_links_' . $t, $types );
+		self::note_written( $types );
 
 		// Also from the cached alloptions list, or a map without its row (rollback, concurrent store) is served until the
 		// object cache is flushed (CacheManager::delete_autoloaded_options()).
 		CacheManager::delete_autoloaded_options( $names );
 
 		// A post link change moves posts between language buckets: bump the generation of PostQueryFilter's cached archive
-		// counts. Every post link write passes here.
+		// counts. Group invalidations bump in bump_found_rows().
 		if ( $type === null || $type === ObjectType::Post ) {
 			CacheManager::bump_group_generation( 'perflocale_found_rows' );
 		}
@@ -2129,7 +2580,7 @@ final class TranslationGroupWrites extends TranslationGroupRepository {
 	}
 
 	/**
-	 * Inside a deferral scope: drop this process's memo of the types and record them for the scope's end.
+	 * Inside a deferral scope: note the types as written and record them for the scope's end.
 	 *
 	 * @param ObjectType|null $type The type written; null for all.
 	 * @return bool True when deferred (the caller invalidates nothing more now).
@@ -2141,10 +2592,7 @@ final class TranslationGroupWrites extends TranslationGroupRepository {
 			return false;
 		}
 
-		foreach ( $type ? [ $type->value ] : self::EAGER_MAP_TYPES as $t ) {
-			unset( self::$eager_link_map_memo[ self::eager_memo_key( $t ) ] );
-		}
-
+		self::note_written( $type ? [ $type->value ] : self::EAGER_MAP_TYPES );
 		$deferral['types'][ get_current_blog_id() ][ $type ? $type->value : '*' ] = true;
 
 		return true;
@@ -2433,6 +2881,9 @@ final class TranslationGroupWrites extends TranslationGroupRepository {
 
 		if ( ! is_array( $links ) ) {
 			// phpcs:enable WordPress.DB.PreparedSQL.NotPrepared, WordPress.DB.PreparedSQLPlaceholders, PluginCheck.Security.DirectDB.UnescapedDBParameter
+			// The types are unknown: all of them (as the empty result below and invalidate_groups_cache()).
+			$this->invalidate_eager_link_map();
+
 			return [];
 		}
 
@@ -2457,14 +2908,15 @@ final class TranslationGroupWrites extends TranslationGroupRepository {
 			$names = [];
 
 			foreach ( array_keys( $dirty_types ) as $type_value ) {
-				unset( self::$eager_link_map_memo[ self::eager_memo_key( $type_value ) ] );
 				$names[] = 'perflocale_eager_links_' . $type_value;
 			}
 
+			self::note_written( array_keys( $dirty_types ) );
 			self::bump_link_generation();
 
 			// As invalidate_eager_link_map(): a cached map without its row goes too.
 			CacheManager::delete_autoloaded_options( $names );
+			self::bump_found_rows( $dirty_types );
 		}
 
 		return array_map( static fn( $id ): int => is_numeric( $id ) ? (int) $id : 0, array_column( $links, 'object_id' ) );
@@ -2702,12 +3154,26 @@ final class TranslationGroupWrites extends TranslationGroupRepository {
 		$names = [];
 
 		foreach ( array_keys( $dirty_types ) as $type_value ) {
-			unset( self::$eager_link_map_memo[ self::eager_memo_key( $type_value ) ] );
 			$names[] = 'perflocale_eager_links_' . $type_value;
 		}
 
+		self::note_written( array_keys( $dirty_types ) );
 		self::bump_link_generation();
 		CacheManager::delete_autoloaded_options( $names );
+		self::bump_found_rows( $dirty_types );
+	}
+
+	/**
+	 * A post link change moves posts between language buckets: PostQueryFilter's cached archive counts get a new generation.
+	 * In a deferral scope the scope's end bumps once, as invalidate_eager_link_map() does.
+	 *
+	 * @param array<string, true> $dirty_types Types the invalidated groups hold.
+	 * @return void
+	 */
+	private static function bump_found_rows( array $dirty_types ): void {
+		if ( isset( $dirty_types[ ObjectType::Post->value ] ) && ! self::defers( ObjectType::Post ) ) {
+			CacheManager::bump_group_generation( 'perflocale_found_rows' );
+		}
 	}
 	/**
 	 * Whether the statement that just ran failed (wpdb clears last_error at the start of every query).

@@ -37,6 +37,7 @@ final class Proof {
 	 * @param bool                                                        $unread Whether a cut history walk left the document unknown.
 	 * @param bool                                                        $same   Whether the live translation is that document.
 	 * @param bool                                                        $sticky Whether text outside blocks may hold a person's text.
+	 * @param bool                                                        $written Whether the record carries the writer seal ({@see OwnershipProof::seal()}).
 	 */
 	public function __construct(
 		public readonly string $status,
@@ -45,8 +46,28 @@ final class Proof {
 		public readonly ?array $doc,
 		public readonly bool $unread,
 		public readonly bool $same,
-		public readonly bool $sticky
+		public readonly bool $sticky,
+		public readonly bool $written = false
 	) {}
+
+	/**
+	 * Whether the live translation is, byte for byte, the text a machine write recorded, with no person's part in it.
+	 *
+	 * @return bool
+	 */
+	public function grants(): bool {
+		if ( self::PROVEN !== $this->status || ! $this->written || ! $this->same || $this->sticky ) {
+			return false;
+		}
+
+		foreach ( $this->marks as $mark ) {
+			if ( PersonBlocks::MARK === ( $mark[0] ?? '' ) ) {
+				return false;
+			}
+		}
+
+		return true;
+	}
 
 	/**
 	 * The block map the engine judges ownership by: the sealed entries of a proven record on its own base, else none.

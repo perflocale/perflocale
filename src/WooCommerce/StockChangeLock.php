@@ -582,6 +582,15 @@ final class StockChangeLock {
 	}
 
 	/**
+	 * Whether a stock change of this process is still open.
+	 *
+	 * @return bool
+	 */
+	public static function busy(): bool {
+		return [] !== self::$open;
+	}
+
+	/**
 	 * After the mirror (set_stock): end this object's newest change.
 	 *
 	 * @param mixed $product The product or variation.

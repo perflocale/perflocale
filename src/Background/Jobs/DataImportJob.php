@@ -42,6 +42,30 @@ final class DataImportJob extends AbstractJob {
 		return 'data_import';
 	}
 
+	/** {@inheritDoc} */
+	public function carries_payload(): bool {
+		return true;
+	}
+
+	/** {@inheritDoc} */
+	protected function payload_rights(): array {
+		return [
+			'webhooks'    => \PerfLocale\Api\WebhookController::user_can_register(),
+			'server_path' => self::may_set_path(),
+		];
+	}
+
+	/**
+	 * Whether the current user may set a server path (multisite: a super admin, also in WP-CLI).
+	 *
+	 * @return bool
+	 */
+	private static function may_set_path(): bool {
+		require_once __DIR__ . '/../../Admin/SiteHealth/GeoDatabase.php';
+
+		return \PerfLocale\Admin\SiteHealth\GeoDatabase::may_set_path();
+	}
+
 	/**
 	 * {@inheritDoc}
 	 *
@@ -107,20 +131,56 @@ final class DataImportJob extends AbstractJob {
 	 * @throws \RuntimeException When the import path is unsafe or unreadable.
 	 */
 	public function execute( array $args, callable $progress ): array {
-		$file    = isset( $args['file_path'] ) ? (string) $args['file_path'] : '';
+		$file = isset( $args['file_path'] ) ? (string) $args['file_path'] : '';
+
+		// Every text this run stores or throws names no file: the name is what keeps a staged backup from HTTP.
+		try {
+			$result = $this->run_import( $file, $args, $progress );
+		} catch ( \Throwable $e ) {
+			$clean = \PerfLocale\Admin\BackupAccess::without_name( $e->getMessage(), $file );
+
+			if ( $clean === $e->getMessage() ) {
+				throw $e;
+			}
+
+			// phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Plain text for the job's stored error; the Jobs screen and jobs.js escape it.
+			throw new \RuntimeException( $clean );
+		}
+
+		foreach ( [ 'errors', 'warnings', 'notes' ] as $list ) {
+			if ( isset( $result[ $list ] ) && is_array( $result[ $list ] ) ) {
+				$result[ $list ] = array_map( static fn( $text ) => is_string( $text ) ? \PerfLocale\Admin\BackupAccess::without_name( $text, $file ) : $text, $result[ $list ] );
+			}
+		}
+
+		foreach ( [ 'first_error', 'notice', 'address_notice' ] as $text ) {
+			if ( isset( $result[ $text ] ) && is_string( $result[ $text ] ) ) {
+				$result[ $text ] = \PerfLocale\Admin\BackupAccess::without_name( $result[ $text ], $file );
+			}
+		}
+
+		return $result;
+	}
+
+	/**
+	 * The import of execute(), on the row's staged file.
+	 *
+	 * @param string               $file     The staged file.
+	 * @param array<string, mixed> $args     Job args.
+	 * @param callable             $progress Progress callback.
+	 * @return array<string, mixed>
+	 * @throws \RuntimeException When the import path is unsafe or unreadable.
+	 */
+	private function run_import( string $file, array $args, callable $progress ): array {
 		$replace = ! empty( $args['replace'] );
 
 		// Path guard: the user has the cap, but args replayed from JobState after a crash are checked again.
 		if ( ! self::is_safe_upload_path( $file ) ) {
-			throw new \RuntimeException(
-				esc_html( sprintf( 'Import file path is not inside wp-content/uploads/: %s', $file ) )
-			);
+			throw new \RuntimeException( esc_html__( 'The uploaded import file is not inside wp-content/uploads/ or no longer exists. Import the file again.', 'perflocale' ) );
 		}
 
 		if ( ! is_readable( $file ) ) {
-			throw new \RuntimeException(
-				esc_html( sprintf( 'Import file not readable: %s', $file ) )
-			);
+			throw new \RuntimeException( esc_html__( 'The uploaded import file cannot be read by this website. Import the file again.', 'perflocale' ) );
 		}
 
 		// The staged copy is a full export of a site: it goes when this job ends, or an hour after a failure (Retry).
@@ -130,10 +190,8 @@ final class DataImportJob extends AbstractJob {
 
 		$progress( 0, 1 );
 
-		// Stored at the requesting user's trust level, the current user on both paths (inline: their request; worker:
-		// WorkerRunner switches to `created_by`). Decided at run time, so nothing in the args changes it; WP-CLI calls
-		// DataImporter directly at shell trust.
-		$sanitize_strings = ! current_user_can( 'unfiltered_html' );
+		// Least trust of the uploader and the user it runs as; WP-CLI calls DataImporter directly at shell trust.
+		$sanitize_strings = self::payload_least( $args );
 
 		$importer = new DataImporter();
 		$result   = $importer->import(
@@ -143,6 +201,8 @@ final class DataImportJob extends AbstractJob {
 			// ! empty(): JobState round-trips args through JSON, so a ticked checkbox comes back as true, 1 or '1'.
 			[
 				'allow_foreign_ids' => ! empty( $args['allow_foreign_ids'] ),
+				'webhooks'          => self::payload_right( $args, 'webhooks' ),
+				'server_path'       => self::payload_right( $args, 'server_path' ) && self::may_set_path(),
 				'addon_choices'     => isset( $args['addon_choices'] ) && is_array( $args['addon_choices'] ) ? \PerfLocale\Admin\Typed::strs( $args['addon_choices'] ) : null,
 			]
 		);
@@ -267,6 +327,40 @@ final class DataImportJob extends AbstractJob {
 		}
 
 		return (int) $count > 0;
+	}
+
+	/**
+	 * Whether the current user may cancel every queued or running import of this blog; false also when the jobs cannot
+	 * be read. For the refusal's text only.
+	 *
+	 * @return bool
+	 */
+	public static function may_cancel_live(): bool {
+		global $wpdb;
+
+		if ( ! $wpdb instanceof \wpdb ) {
+			return false;
+		}
+
+		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- The jobs table, read fresh as any_live().
+		$owners = $wpdb->get_col( $wpdb->prepare( "SELECT DISTINCT created_by FROM %i WHERE type = %s AND status IN ('queued', 'running') AND blog_id = %d", \PerfLocale\Database\Schema::table( 'jobs' ), 'data_import', get_current_blog_id() ) );
+
+		if ( '' !== $wpdb->last_error ) {
+			return false;
+		}
+
+		foreach ( $owners as $owner ) {
+			if ( ! \PerfLocale\Background\JobAccess::may_handle(
+				[
+					'type'       => 'data_import',
+					'created_by' => $owner,
+				]
+			) ) {
+				return false;
+			}
+		}
+
+		return true;
 	}
 
 	/**
@@ -416,8 +510,157 @@ final class DataImportJob extends AbstractJob {
 	 * @return void
 	 */
 	public static function keep_for_retry( string $file ): void {
+		self::disarm_cleanup( $file );
+		self::arm_cleanup( $file, self::KEEP_FOR_RETRY );
+	}
+
+	/**
+	 * $text without the staged file name of this job's row (texts written outside execute(): a fatal error, Action
+	 * Scheduler's failure), nor any other staged name (the row read may fail too).
+	 *
+	 * @param string $job_id Job id.
+	 * @param string $text   Text.
+	 * @return string
+	 */
+	public static function without_file_name( string $job_id, string $text ): string {
+		$file = \PerfLocale\Background\JobState::args( [ $job_id ] )[ $job_id ]['file_path'] ?? null;
+
+		return \PerfLocale\Admin\BackupAccess::without_staged_name( $text, is_string( $file ) ? $file : '' );
+	}
+
+	/**
+	 * The cleanup event's arg for a staged file: a one-way key of its exact name, so no queue names the file (the
+	 * claimed and unclaimed names of an upload get different keys, each cleanup reaches its own file only).
+	 *
+	 * @param string $file Staged file path or name.
+	 * @return string
+	 */
+	public static function cleanup_key( string $file ): string {
+		return 'import:' . substr( \PerfLocale\Util\StateHash::keyed( 'perflocale-import-key', basename( $file ) ), 0, 32 );
+	}
+
+	/**
+	 * Schedule the cleanup of a staged file, by its key.
+	 *
+	 * @param string $file  Staged file.
+	 * @param int    $delay Seconds.
+	 * @return void
+	 */
+	public static function arm_cleanup( string $file, int $delay ): void {
+		\PerfLocale\Background\BackgroundEvents::enqueue( self::CLEANUP_HOOK, [ self::cleanup_key( $file ) ], $delay );
+	}
+
+	/**
+	 * Drop the cleanup of a staged file: its key, and the path an event queued before 1.0.8.3 carries.
+	 *
+	 * @param string $file Staged file.
+	 * @return void
+	 */
+	public static function disarm_cleanup( string $file ): void {
+		\PerfLocale\Background\BackgroundEvents::unschedule( self::CLEANUP_HOOK, [ self::cleanup_key( $file ) ] );
 		\PerfLocale\Background\BackgroundEvents::unschedule( self::CLEANUP_HOOK, [ $file ] );
-		\PerfLocale\Background\BackgroundEvents::enqueue( self::CLEANUP_HOOK, [ $file ], self::KEEP_FOR_RETRY );
+	}
+
+	/**
+	 * The cleanup event (perflocale_cleanup_temp_import) for a key, or for a path an older event carries (turned into its
+	 * key first, so a re-arm never writes a path). Under the import lock: the one file of this blog's temp folder with
+	 * that key is deleted unless an import holds it; busy, an unreadable folder or a held file re-arm in an hour; no file
+	 * releases its upload's quota slot.
+	 *
+	 * @param string $arg The event's arg.
+	 * @return void
+	 */
+	public static function cleanup( string $arg ): void {
+		$key = 1 === preg_match( '/^import:[a-f0-9]{32}\z/', $arg ) ? $arg : self::legacy_key( $arg );
+
+		if ( '' === $key ) {
+			return;
+		}
+
+		if ( ! self::lock_files( 1 ) ) {
+			self::rearm( $key );
+			return;
+		}
+
+		try {
+			$temp  = \PerfLocale\Helper::uploads_temp_dir();
+			$dir   = '' === $temp ? false : realpath( $temp );
+			$names = false === $dir ? [] : @scandir( $dir ); // phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged -- false is handled.
+
+			// No uploads folder to read, or a folder that cannot be listed: no proof either way.
+			if ( '' === $temp || false === $names ) {
+				self::rearm( $key );
+				return;
+			}
+
+			$hits = array_values( array_filter( $names, static fn( string $name ): bool => self::staged_name( $name ) && self::cleanup_key( $name ) === $key ) );
+
+			if ( count( $hits ) > 1 ) {
+				self::rearm( $key );
+				return;
+			}
+
+			if ( [] === $hits ) {
+				\PerfLocale\Admin\ImportUpload::release_key( $key );
+				return;
+			}
+
+			$file = $dir . DIRECTORY_SEPARATOR . $hits[0];
+
+			// A queued or running import (a Retry) still reads it: checked again in an hour.
+			if ( self::holds( $file ) ) {
+				self::rearm( $key );
+				return;
+			}
+
+			// An unimported chunked upload frees its quota slot, whether or not its file remains.
+			\PerfLocale\Admin\ImportUpload::release_path( $file );
+
+			if ( ! is_link( $file ) && is_file( $file ) ) {
+				wp_delete_file( $file );
+			}
+		} finally {
+			\PerfLocale\Admin\ImportLock::release();
+		}
+	}
+
+	/**
+	 * Whether this event cleans files of this name: a staged data import, or a staged Replace PO import (AdminForms).
+	 *
+	 * @param string $name File name.
+	 * @return bool
+	 */
+	private static function staged_name( string $name ): bool {
+		return ( str_starts_with( $name, 'import-' ) && str_ends_with( $name, '.json' ) ) || 1 === preg_match( '/^po-replace-[a-f0-9]{32}\.po\z/', $name );
+	}
+
+	/**
+	 * The key of a path an event queued before 1.0.8.3 names: a staged-looking name directly in this blog's temp
+	 * folder; '' for anything else.
+	 *
+	 * @param string $path Old event arg.
+	 * @return string
+	 */
+	private static function legacy_key( string $path ): string {
+		$temp = \PerfLocale\Helper::uploads_temp_dir();
+		$dir  = '' === $temp ? false : realpath( $temp );
+
+		if ( false === $dir || 1 !== preg_match( '/^import-[A-Za-z0-9-]+\.json\z/', basename( $path ) ) || realpath( dirname( $path ) ) !== $dir ) {
+			return '';
+		}
+
+		return self::cleanup_key( $path );
+	}
+
+	/**
+	 * Schedule a key's cleanup again in an hour.
+	 *
+	 * @param string $key Cleanup key.
+	 * @return void
+	 */
+	private static function rearm( string $key ): void {
+		\PerfLocale\Background\BackgroundEvents::unschedule( self::CLEANUP_HOOK, [ $key ] );
+		\PerfLocale\Background\BackgroundEvents::enqueue( self::CLEANUP_HOOK, [ $key ], self::KEEP_FOR_RETRY );
 	}
 
 	/**
@@ -437,7 +680,7 @@ final class DataImportJob extends AbstractJob {
 		}
 
 		wp_delete_file( $file );
-		\PerfLocale\Background\BackgroundEvents::unschedule( self::CLEANUP_HOOK, [ $file ] );
+		self::disarm_cleanup( $file );
 
 		clearstatcache( true, $file );
 

@@ -11,6 +11,7 @@ namespace PerfLocale\Translation;
 
 use PerfLocale\Cache\CacheManager;
 use PerfLocale\Settings;
+use PerfLocale\Util\Scalar;
 
 if ( ! defined( 'ABSPATH' ) ) {
 	exit;
@@ -42,6 +43,14 @@ final class TermAssignmentFilter {
 	private array $in_progress = [];
 
 	/**
+	 * Terms wp_delete_term() is deleting, as "<blog id>:<term id>", and how often (a hook may delete the same one inside):
+	 * never a swap target (it moves their posts to the default term).
+	 *
+	 * @var array<string, int>
+	 */
+	private array $deleting = [];
+
+	/**
 	 * Constructor.
 	 *
 	 * @param CacheManager $cache Cache manager.
@@ -59,6 +68,10 @@ final class TermAssignmentFilter {
 	 */
 	public function register_hooks(): void {
 		add_action( 'set_object_terms', [ $this, 'normalize_assignment' ], 10, 6 );
+		add_action( 'pre_delete_term', [ $this, 'note_delete' ], 10, 1 );
+		add_action( 'delete_term', [ $this, 'forget_delete' ], 10, 1 );
+		add_action( 'set_object_terms', [ $this, 'product_terms_set' ], 10, 6 );
+		add_action( 'deleted_term_relationships', [ $this, 'product_visibility_changed' ], 10, 3 );
 
 		// WooCommerce's opt-in catalog sync: wired here, on writes only, so a page view pays nothing for it. In a write
 		// context this service boots before the add-ons (Bootstrap order), so it waits for them.
@@ -98,6 +111,90 @@ final class TermAssignmentFilter {
 			add_action( 'woocommerce_product_options_advanced', $render );
 			// Priority 5: before WooCommerce's own save (10) writes the terms, so the save that ticks the box is honoured.
 			add_action( 'woocommerce_process_product_meta', $save, 5, 1 );
+		}
+	}
+
+	/**
+	 * Note a term about to be deleted.
+	 *
+	 * @param mixed $term_id Term ID.
+	 * @return void
+	 */
+	public function note_delete( $term_id ): void {
+		$key                    = self::term_key( $term_id );
+		$this->deleting[ $key ] = ( $this->deleting[ $key ] ?? 0 ) + 1;
+	}
+
+	/**
+	 * Forget a deleted term.
+	 *
+	 * @param mixed $term_id Term ID.
+	 * @return void
+	 */
+	public function forget_delete( $term_id ): void {
+		$key = self::term_key( $term_id );
+
+		if ( ( $this->deleting[ $key ] ?? 0 ) > 1 ) {
+			--$this->deleting[ $key ];
+		} else {
+			unset( $this->deleting[ $key ] );
+		}
+	}
+
+	/**
+	 * A term of the current site, as a key of $deleting.
+	 *
+	 * @param mixed $term_id Term ID.
+	 * @return string
+	 */
+	private static function term_key( mixed $term_id ): string {
+		return get_current_blog_id() . ':' . ( is_numeric( $term_id ) ? (int) $term_id : 0 );
+	}
+
+	/**
+	 * The visibility terms a write added to a product or took from it.
+	 *
+	 * @param mixed $object_id  Object ID.
+	 * @param mixed $terms      Terms as passed in.
+	 * @param mixed $tt_ids     Term taxonomy IDs now assigned.
+	 * @param mixed $taxonomy   Taxonomy slug.
+	 * @param mixed $append     Whether the call appended.
+	 * @param mixed $old_tt_ids Previous term taxonomy IDs.
+	 * @return void
+	 */
+	public function product_terms_set( $object_id, $terms, $tt_ids, $taxonomy, $append = false, $old_tt_ids = [] ): void {
+		if ( 'product_visibility' === $taxonomy ) {
+			$now = Scalar::strings( $tt_ids );
+			$old = Scalar::strings( $old_tt_ids );
+			$this->product_visibility_changed( $object_id, array_merge( array_diff( $now, $old ), array_diff( $old, $now ) ), $taxonomy );
+		}
+	}
+
+	/**
+	 * Clear the stored listing totals: these terms decide which listings show a product.
+	 *
+	 * Each product clears after its own write, so a total counted between two languages does not stay.
+	 *
+	 * @param mixed $object_id Object ID.
+	 * @param mixed $tt_ids    Term taxonomy IDs added or removed.
+	 * @param mixed $taxonomy  Taxonomy slug.
+	 * @return void
+	 */
+	public function product_visibility_changed( $object_id, $tt_ids, $taxonomy ): void {
+		if ( 'product_visibility' !== $taxonomy || ! is_numeric( $object_id ) || 'product' !== get_post_type( (int) $object_id ) || 'publish' !== get_post_status( (int) $object_id ) ) {
+			return;
+		}
+
+		$tt_ids = Scalar::strings( $tt_ids );
+
+		// Listings read this term only while sold-out products are hidden.
+		if ( 'yes' !== get_option( 'woocommerce_hide_out_of_stock_items' ) ) {
+			$ids    = function_exists( 'wc_get_product_visibility_term_ids' ) ? wc_get_product_visibility_term_ids() : [];
+			$tt_ids = array_diff( $tt_ids, [ Scalar::str( is_array( $ids ) ? $ids['outofstock'] ?? '' : '' ) ] );
+		}
+
+		if ( [] !== $tt_ids ) {
+			CacheManager::bump_group_generation( 'perflocale_found_rows' );
 		}
 	}
 
@@ -226,7 +323,7 @@ final class TermAssignmentFilter {
 
 			$sibling_id = $term_manager->get_translation_id( $term_id, $post_lang_slug );
 
-			if ( $sibling_id && $sibling_id !== $term_id ) {
+			if ( $sibling_id && $sibling_id !== $term_id && ! isset( $this->deleting[ self::term_key( $sibling_id ) ] ) ) {
 				$swap[ $term_id ] = (int) $sibling_id;
 			}
 		}

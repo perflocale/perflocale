@@ -79,3 +79,34 @@ a.perflocale-badge:focus {
 	white-space: normal;
 	overflow-wrap: anywhere;
 }
+
+/* The languages below the status links; core floats its own row. */
+.subsubsub.perflocale-list-languages {
+	clear: both;
+	margin-top: 0;
+}
+
+.perflocale-list-languages li:first-child {
+	padding-inline-start: 2px;
+}
+
+@media screen and (max-width: 782px) {
+	.tablenav.top .actions:has(.perflocale-filter-shown) {
+		display: block;
+	}
+
+	/* A language's letters are a link: room for a finger, and between two of them. */
+	.perflocale-lang-badges {
+		gap: 8px;
+	}
+
+	.perflocale-lang-badges .perflocale-badge:not(.perflocale-badge--name) {
+		display: inline-flex;
+		align-items: center;
+		justify-content: center;
+		box-sizing: border-box;
+		min-width: 36px;
+		min-height: 36px;
+		font-size: 13px;
+	}
+}

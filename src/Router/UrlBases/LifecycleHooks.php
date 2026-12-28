@@ -43,9 +43,10 @@ final class LifecycleHooks {
 	 */
 	public const NONE = 'perflocale_url_bases_none';
 
-	/** Publication::MAP and CodeValues::HOOK, as literals for the same reason. */
-	private const MAP        = 'perflocale_url_bases_map';
-	private const VALUE_HOOK = 'perflocale/url_bases/value';
+	/** Publication::MAP, CodeValues::HOOK and the providers filter, as literals for the same reason. */
+	private const MAP            = 'perflocale_url_bases_map';
+	private const VALUE_HOOK     = 'perflocale/url_bases/value';
+	private const PROVIDERS_HOOK = 'perflocale/url_bases/providers';
 
 	/**
 	 * Set when a marker delete could not be confirmed: the marker is not trusted for the rest of the request.
@@ -188,8 +189,8 @@ final class LifecycleHooks {
 
 	/**
 	 * `added_option`, `updated_option`, `deleted_option`: a values or map write drops NONE (Lifecycle loads then);
-	 * Lifecycle::on_any_option()
-	 * for a name that may be an input.
+	 * Lifecycle::on_any_option() for a name that may be an input. Only a providers callback can list one (PerfLocale's
+	 * own providers list none), so without one no query runs.
 	 *
 	 * @param mixed $option Option name.
 	 * @return void
@@ -199,7 +200,7 @@ final class LifecycleHooks {
 			Lifecycle::clear_none();
 		}
 
-		if ( is_string( $option ) && ! in_array( $option, self::INPUT_OPTIONS, true ) && 1 !== preg_match( self::NOT_INPUT, $option ) ) {
+		if ( is_string( $option ) && has_filter( self::PROVIDERS_HOOK ) && ! in_array( $option, self::INPUT_OPTIONS, true ) && 1 !== preg_match( self::NOT_INPUT, $option ) ) {
 			Lifecycle::on_any_option( $option );
 		}
 	}

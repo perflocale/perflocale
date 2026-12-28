@@ -4,7 +4,7 @@ Tags: multilingual, translation, i18n, language, localization
 Requires at least: 6.4
 Tested up to: 7.2
 Requires PHP: 8.1
-Stable tag: 1.0.8.2
+Stable tag: 1.0.8.3
 License: GPL-2.0+
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
@@ -77,7 +77,7 @@ It adds some work to each page, as every multilingual plugin does, and it is wri
 
 = Does it work with WooCommerce? =
 
-Yes. You can translate products, variations, categories and attributes. Inventory (stock, SKU, GTIN, price, weight, dimensions) stays in sync across language variants whenever WooCommerce saves a product, whether the change comes from an order, the product editor, Quick Edit, the REST API, an import, or another plugin. Prices can be shown in several currencies, with exchange rates from the European Central Bank's daily reference rates or from a provider your site registers through a filter. Order emails are sent in the customer's language, and the mini-cart, cart and checkout use the visitor's language.
+Yes. You can translate products, variations, categories and attributes. Inventory (stock, SKU, GTIN, price, tax status and class, sold individually, weight, dimensions) stays in sync across language variants whenever WooCommerce saves a product, whether the change comes from an order, the product editor, Quick Edit, the REST API, an import, or another plugin. Prices can be shown in several currencies, with exchange rates from the European Central Bank's daily reference rates or from a provider your site registers through a filter. Order emails are sent in the customer's language, and the mini-cart, cart and checkout use the visitor's language.
 
 = Does it work with page builders? =
 
@@ -135,7 +135,7 @@ A background export (PerfLocale → Jobs) and `wp perflocale network-export` wri
 
 = What happens to my translations if I uninstall the plugin? =
 
-By default nothing is lost: uninstalling removes the Translator role and the plugin's scheduled tasks, but keeps all translations, languages, settings and the PerfLocale capabilities of Editors and Administrators, so a later re-install picks up exactly where you left off. If you want a complete removal instead, enable "Delete all plugin data when uninstalling" in PerfLocale → Settings → Advanced before uninstalling - then every plugin table and option and, by default, every capability is deleted. On an object cache that cannot clear groups, PerfLocale's cached copies expire on their own within a day, or within the GeoIP cache time you set. Your posts and pages (including translated ones) are always preserved as normal WordPress content.
+By default nothing is lost: uninstalling removes the Translator role, the plugin's scheduled tasks, and import and export files that still wait in the uploads folder, but keeps all translations, languages, settings and the PerfLocale capabilities of Editors and Administrators, so a later re-install picks up exactly where you left off. If you want a complete removal instead, enable "Delete all plugin data when uninstalling" in PerfLocale → Settings → Advanced before uninstalling - then every plugin table and option and, by default, every capability is deleted. On an object cache that cannot clear groups, PerfLocale's cached copies expire on their own within a day, or within the GeoIP cache time you set. Your posts and pages (including translated ones) are always preserved as normal WordPress content.
 
 On a multisite network each site's own choice is applied to that site, and your users' PerfLocale screen preferences, which every site shares, are removed only if no site chose to keep its data. Deleting the plugin from a very large network can run out of PHP execution time before every site is done: PerfLocale stops cleanly between sites, logs how many were purged and how many remain, and records where it stopped. Re-install the plugin and delete it again without activating it and the next pass carries on from there; from WP-CLI, `wp plugin uninstall perflocale` has no time limit and finishes the network in one pass. If a site fails, the log names it and the same steps retry it once the cause is fixed.
 
@@ -229,6 +229,14 @@ PerfLocale can also publish a read-only public REST endpoint for edge runtimes (
 == Changelog ==
 
 Full release notes for every version: [perflocale.com/changelog](https://perflocale.com/changelog/)
+
+= 1.0.8.3 =
+* Security hardening.
+* WooCommerce: a customer who switches language and places the same order again is asked before a second order is made; subscription renewals, refunds, coupons, REST API orders and PayPal payments in another currency are more reliable; prices from Discount Rules for WooCommerce are converted once; attributes with a non-Latin name work in every language; a product CSV import takes prices and stock from the original product's row; two variations of one product can no longer share a SKU or GTIN.
+* Content ReSync and Sync Fields: up-to-date translations get a starting point in the background after the update; bulk "Mark as up to date" clears an update only when a person saved the translation after the original changed; the Outdated mark goes away when you change and save the translation; a changed custom field is not marked as up to date too early; a translation keeps its own value when the field is empty on the original.
+* Machine translation and strings: text a person edits while a translation runs is kept; a stopped run says when the provider has no credit or quota left; image alt texts are translated; links in translations can point to the translated pages (off by default); new WP-CLI command `wp perflocale strings translate`.
+* Redesigned admin: a new design for the Dashboard and its widget, Jobs, Languages and Review update, and lists and tables that fit on a phone. Import and export: PO import with Replace asks first and deletes only translations of the plugins and themes in the file; an XLIFF file from another site no longer changes posts that only share the same ID. Developers: `PoSync::import_from_file()` with Replace needs the confirmation values.
+* SEO plugins, sitemaps, ACF, Meta Box, Pods, WPForms and Elementor: translated SEO texts, links and fields are kept when the original or a translation is saved, canonical URLs use the visitor's language, and large sitemaps need less memory. The filter perflocale/sitemap/max_prime is deprecated.
 
 = 1.0.8.2 =
 * Security hardening.
@@ -328,6 +336,9 @@ Full release notes for every version: [perflocale.com/changelog](https://perfloc
 * Many fixes, including previews of draft translations, synced patterns and menus, and the WPForms builder.
 
 == Upgrade Notice ==
+
+= 1.0.8.3 =
+A redesigned admin, security hardening, safer checkout and subscription renewals in several currencies, and more reliable Content ReSync and imports. Clear your page cache after updating.
 
 = 1.0.8.2 =
 Security hardening, more reliable pages, safer imports and bulk updates, and a simpler Settings screen.

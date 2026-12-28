@@ -191,7 +191,7 @@ final class TermReconcile {
 	 * @param array<string, list<Action>> $plans         Taxonomy => ordered actions.
 	 * @param string                      $default_slug  Default language slug.
 	 * @param array<string, string>       $locales       Language slug => locale.
-	 * @return array{busy: bool, stopped: bool, results: array<string, array<string, int>>}
+	 * @return array{busy: bool, stopped: bool, kept: int, lost: int, results: array<string, array<string, int>>}
 	 */
 	public function apply( array $plans, string $default_slug, array $locales ): array {
 		$results = [];
@@ -208,11 +208,15 @@ final class TermReconcile {
 			return [
 				'busy'    => true,
 				'stopped' => false,
+				'kept'    => 0,
+				'lost'    => 0,
 				'results' => $results,
 			];
 		}
 
 		$stopped = false;
+		$kept    = 0;
+		$lost    = 0;
 
 		try {
 			// As the bulk tool: a stale cached group would answer "exists" for a sibling the database lacks.
@@ -223,6 +227,7 @@ final class TermReconcile {
 			$source  = null !== $mt ? SourceType::MachineTranslation : SourceType::Manual;
 			$manager = new TermTranslationManager( $this->cache );
 			$pending = [];
+			$seen    = [];
 			$queued  = 0;
 			$renewed = microtime( true );
 			$local   = [];
@@ -256,8 +261,10 @@ final class TermReconcile {
 
 					$term = get_term( $action['term_id'], $taxonomy );
 					$name = $term instanceof \WP_Term ? $term->name : '';
+					$row  = TermWrite::read( $new_id, $taxonomy );
 
-					if ( '' === $name ) {
+					// Unread: it keeps its source name.
+					if ( '' === $name || null === $row ) {
 						continue;
 					}
 
@@ -267,17 +274,19 @@ final class TermReconcile {
 						$local[ $locale ][ $name ] ??= TermNames::local( $name, $locale );
 
 						if ( '' !== $local[ $locale ][ $name ] ) {
-							wp_update_term( $new_id, $taxonomy, [ 'name' => wp_slash( $local[ $locale ][ $name ] ) ] );
+							TermWrite::apply( $new_id, $taxonomy, [ 'name' => $local[ $locale ][ $name ] ], $row );
 							continue;
 						}
 					}
 
 					if ( null !== $mt ) {
 						$pending[ $action['source_lang'] ][ $action['lang'] ][ $taxonomy ][ $new_id ] = $name;
+						$seen[ $new_id ] = $row;
 
 						if ( ++$queued >= self::MT_FLUSH ) {
-							self::rename( $pending, $mt );
+							self::rename( $pending, $mt, $seen, $kept, $lost );
 							$pending = [];
+							$seen    = [];
 							$queued  = 0;
 						}
 					}
@@ -285,7 +294,7 @@ final class TermReconcile {
 			}
 
 			if ( null !== $mt && [] !== $pending ) {
-				self::rename( $pending, $mt );
+				self::rename( $pending, $mt, $seen, $kept, $lost );
 			}
 		} finally {
 			Lock::release( self::LOCK );
@@ -294,6 +303,8 @@ final class TermReconcile {
 		return [
 			'busy'    => false,
 			'stopped' => $stopped,
+			'kept'    => $kept,
+			'lost'    => $lost,
 			'results' => $results,
 		];
 	}
@@ -303,11 +314,14 @@ final class TermReconcile {
 	 *
 	 * @param array<string, array<string, array<string, array<int, string>>>> $pending Source => target => taxonomy => id => name.
 	 * @param TranslationService                                              $mt      MT service.
+	 * @param array<int, array<string, string>>                               $seen    New term id => TermWrite::read() when it was made.
+	 * @param int                                                             $kept    Raised by the names someone saved since.
+	 * @param int                                                             $lost    Raised by the names that could not be stored.
 	 * @return void
 	 */
-	private static function rename( array $pending, TranslationService $mt ): void {
+	private static function rename( array $pending, TranslationService $mt, array $seen, int &$kept, int &$lost ): void {
 		foreach ( $pending as $source_lang => $by_target ) {
-			TermNames::machine( $by_target, $mt, (string) $source_lang );
+			TermNames::machine( $by_target, $mt, (string) $source_lang, null, $seen, $kept, $lost );
 		}
 	}
 

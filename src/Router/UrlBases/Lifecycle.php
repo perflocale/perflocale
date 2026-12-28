@@ -702,20 +702,25 @@ final class Lifecycle {
 
 		$dirty = Publication::dirty( is_string( $marker ) ? $marker : '' );
 		$owed  = array_filter( $dirty['retire'], static fn( int $n ): bool => $n < Publication::RETIRE_ATTEMPTS );
+		$idle  = [] === $dirty['reasons'] && [] === $owed;
 
-		// Marker rows left where URL bases are not in use (a 1.0.8 RC compile, the switch turned off) go, once nothing is owed.
+		// The autoloaded hourly gate before configured(), whose map and values rows are not autoloaded.
+		if ( $idle && \PerfLocale\Admin\Typed::int( get_option( self::CHECKED_OPTION, 0 ) ) > time() - HOUR_IN_SECONDS ) {
+			return;
+		}
+
+		// Marker rows left where URL bases are not in use (a 1.0.8 RC compile, the switch turned off) go at the next
+		// hourly check, once nothing is owed. A kept idle marker moves the gate (retire_locked() deletes it on retiring).
 		if ( [] === $owed && ! self::configured() ) {
-			Publication::retire_unused();
+			if ( ! Publication::retire_unused() && $idle ) {
+				update_option( self::CHECKED_OPTION, time(), true );
+			}
 
 			return;
 		}
 
-		if ( [] !== $dirty['reasons'] || [] !== $owed ) {
+		if ( ! $idle ) {
 			self::schedule( 'dirty' );
-			return;
-		}
-
-		if ( \PerfLocale\Admin\Typed::int( get_option( self::CHECKED_OPTION, 0 ) ) > time() - HOUR_IN_SECONDS ) {
 			return;
 		}
 

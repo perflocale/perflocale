@@ -17,89 +17,106 @@ if ( ! defined( 'ABSPATH' ) ) {
 final class PerfLocaleWooCommerceOrderMeta {
 
 	/**
-	 * Translate variation attribute values in order item meta display.
+	 * An attribute value of an order line in the current language, changed before WooCommerce builds the HTML.
 	 *
-	 * @param string         $html  Formatted HTML of item meta.
-	 * @param \WC_Order_Item $item  Order item.
-	 * @param \Closure       $terms Returns the add-on's TermTranslationManager.
-	 * @return string Translated HTML.
+	 * Only when the value shown is the term's own name; any other text is left as it is.
+	 *
+	 * @param mixed    $value Display value.
+	 * @param mixed    $meta  Meta row (key and value URL-decoded by WooCommerce).
+	 * @param \Closure $terms Returns the add-on's TermTranslationManager.
+	 * @return mixed
 	 */
-	public static function translate_order_item_meta( string $html, $item, \Closure $terms ): string {
-		if ( ! method_exists( $item, 'get_meta_data' ) || $html === '' ) {
-			return $html;
+	public static function translate_value( $value, $meta, \Closure $terms ) {
+		if ( ! is_string( $value ) || $value === '' || ! is_object( $meta ) || ! isset( $meta->key, $meta->value ) || ! is_scalar( $meta->key ) || ! is_scalar( $meta->value ) ) {
+			return $value;
+		}
+
+		// As WooCommerce reads the row (WC_Order_Item::get_formatted_meta_data()).
+		$taxonomy = str_replace( 'attribute_', '', (string) $meta->key );
+
+		if ( $taxonomy === '' || ! taxonomy_exists( $taxonomy ) ) {
+			return $value;
 		}
 
 		$plugin = \PerfLocale\Plugin::get_instance();
 
 		if ( ! $plugin->has( 'router' ) ) {
-			return $html;
+			return $value;
 		}
 
 		$router       = $plugin->get( 'router' );
 		$current_slug = $router->get_current_slug();
+		$default      = $router->get_default_language();
 
-		if ( $current_slug === '' ) {
-			return $html;
+		// Stored values are already right in the default language.
+		if ( $current_slug === '' || ( $default && $current_slug === $default->slug ) ) {
+			return $value;
 		}
 
-		// Skip on default language - meta values are already correct.
-		$default = $router->get_default_language();
+		$term = get_term_by( 'slug', (string) $meta->value, $taxonomy );
 
-		if ( $default && $current_slug === $default->slug ) {
-			return $html;
+		if ( ! $term instanceof \WP_Term ) {
+			// The row can hold the term's name instead of its slug.
+			$term = get_term_by( 'name', (string) $meta->value, $taxonomy );
 		}
 
-		$term_manager = $terms();
+		// Decoded: a term name is stored with entities, a typed value is not.
+		if ( ! $term instanceof \WP_Term || wp_specialchars_decode( $value, ENT_QUOTES ) !== wp_specialchars_decode( $term->name, ENT_QUOTES ) ) {
+			return $value;
+		}
 
-		$meta_data = $item->get_meta_data();
+		$translated_id = $terms()->get_translation_id( $term->term_id, $current_slug );
+		$translated    = $translated_id !== null && $translated_id !== $term->term_id ? get_term( $translated_id ) : null;
 
-		foreach ( $meta_data as $meta ) {
-			$data     = $meta->get_data();
-			$meta_key = $data['key'] ?? '';
-			$value    = $data['value'] ?? '';
+		return $translated instanceof \WP_Term && $translated->name !== '' ? $translated->name : $value;
+	}
 
-			if ( $value === '' ) {
-				continue;
-			}
+	/**
+	 * Hide a variation line's attribute rows whose value, in any language, is already in its name.
+	 *
+	 * @param array<array-key, mixed>                                  $formatted_meta Formatted meta rows.
+	 * @param object                                                   $item           WC_Order_Item_Product.
+	 * @param \Closure(): \PerfLocale\Translation\TermTranslationManager $terms          Returns the add-on's manager.
+	 * @return array<array-key, mixed>
+	 */
+	public static function hide_attribute_meta_in_item_name( array $formatted_meta, object $item, \Closure $terms ): array {
+		if ( ! method_exists( $item, 'get_name' ) || ! function_exists( 'wc_is_attribute_in_product_name' ) ) {
+			return $formatted_meta;
+		}
 
-			// Attribute meta keys start with "pa_" for taxonomy-based attributes.
-			$taxonomy = $meta_key;
+		$item_name    = \PerfLocale\Util\Scalar::str( $item->get_name() );
+		$term_manager = null;
 
-			if ( ! taxonomy_exists( $taxonomy ) ) {
+		foreach ( $formatted_meta as $id => $meta ) {
+			$taxonomy = is_object( $meta ) && isset( $meta->key, $meta->value ) ? str_replace( 'attribute_', '', \PerfLocale\Util\Scalar::str( $meta->key ) ) : '';
+			$value    = is_object( $meta ) && isset( $meta->value ) ? \PerfLocale\Util\Scalar::str( $meta->value ) : '';
+
+			if ( $taxonomy === '' || ! taxonomy_exists( $taxonomy ) ) {
 				continue;
 			}
 
 			$term = get_term_by( 'slug', $value, $taxonomy );
 
 			if ( ! $term instanceof \WP_Term ) {
-				// Value might be the term name, not slug.
-				$term = get_term_by( 'name', $value, $taxonomy );
-			}
-
-			if ( ! $term instanceof \WP_Term ) {
 				continue;
 			}
 
-			$translated_id = $term_manager->get_translation_id( $term->term_id, $current_slug );
+			$term_manager ??= $terms();
+			$translations   = $term_manager->get_translations( (int) $term->term_id );
 
-			if ( $translated_id !== null && $translated_id !== $term->term_id ) {
-				$translated_term = get_term( $translated_id );
+			// The translated terms in one query, rather than one per language.
+			_prime_term_caches( array_values( array_diff( array_map( 'intval', $translations ), [ (int) $term->term_id ] ) ), false );
 
-				if ( $translated_term instanceof \WP_Term && $translated_term->name !== $term->name ) {
-					// Replace the escaped original term name with the translated one.
-					$escaped_original   = esc_html( $term->name );
-					$escaped_translated = esc_html( $translated_term->name );
+			foreach ( $translations as $translated_id ) {
+				$translated = (int) $translated_id === (int) $term->term_id ? $term : get_term( (int) $translated_id );
 
-					// Replace only the first occurrence to avoid unintended matches.
-					$pos = strpos( $html, $escaped_original );
-
-					if ( $pos !== false ) {
-						$html = substr_replace( $html, $escaped_translated, $pos, strlen( $escaped_original ) );
-					}
+				if ( $translated instanceof \WP_Term && $translated->name !== '' && wc_is_attribute_in_product_name( $translated->name, $item_name ) ) {
+					unset( $formatted_meta[ $id ] );
+					break;
 				}
 			}
 		}
 
-		return $html;
+		return $formatted_meta;
 	}
 }

@@ -198,8 +198,6 @@ final class EditorSidebar {
 			'perflocale-editor-sidebar',
 			'perflocaleEditor',
 			[
-				'restUrl'         => rest_url( 'perflocale/v1/' ),
-				'nonce'           => wp_create_nonce( 'wp_rest' ),
 				'postId'          => get_the_ID(),
 				'postType'        => $screen->post_type,
 				'mtCreateNotice' => AdminController::mt_create_notice_waiting( (int) get_the_ID() ) ? MtCreateNotice::editor_message( (int) get_the_ID() ) : '',
@@ -322,7 +320,7 @@ final class EditorSidebar {
 			'perflocale-block-translate-sidebar',
 			PERFLOCALE_URL . 'assets/js/block-translate-sidebar.js',
 			// The panel calls block-toolbar.js through window.perflocaleBlockTranslate.
-			[ 'wp-plugins', 'wp-edit-post', 'wp-element', 'wp-i18n', 'wp-data', 'wp-block-editor' ],
+			[ 'wp-plugins', 'wp-edit-post', 'wp-element', 'wp-i18n', 'wp-data', 'wp-block-editor', Assets::confirm_dialog() ],
 			PERFLOCALE_VERSION,
 			true
 		);
@@ -354,7 +352,7 @@ final class EditorSidebar {
 	 * @param string               $post_type The edited type.
 	 * @param int                  $post_id   The edited post.
 	 * @param array<string, mixed> $map       Its translations by language slug.
-	 * @return array{url: string, nonce: string, types: list<string>, estimate?: string}|null
+	 * @return array{url: string, types: list<string>, estimate?: string}|null
 	 */
 	private static function resync_config( string $post_type, int $post_id, array $map ): ?array {
 		// An empty map: editor_config() would refuse (no source), so ResyncLinks need not load.

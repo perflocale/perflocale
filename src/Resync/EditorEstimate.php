@@ -34,6 +34,10 @@ final class EditorEstimate {
 	 * @return void
 	 */
 	public static function handle(): void {
+		if ( ! current_user_can( 'perflocale_translate' ) ) {
+			wp_send_json_error( [ 'message' => __( 'You do not have permission to do this.', 'perflocale' ) ], 403 );
+		}
+
 		$method = strtoupper( sanitize_text_field( Scalar::str( wp_unslash( $_SERVER['REQUEST_METHOD'] ?? '' ) ) ) ); // phpcs:ignore WordPress.Security.ValidatedSanitizedInput.InputNotSanitized -- sanitize_text_field() is the sanitiser; the value is only compared.
 
 		if ( 'POST' !== $method ) {
@@ -44,17 +48,15 @@ final class EditorEstimate {
 		$field = isset( $_POST['_ajax_nonce'] ) ? '_ajax_nonce' : '_wpnonce';
 		$nonce = isset( $_POST[ $field ] ) && is_string( $_POST[ $field ] ) ? sanitize_text_field( wp_unslash( $_POST[ $field ] ) ) : '';
 
-		if ( ! wp_verify_nonce( $nonce, ResyncLinks::NONCE ) ) {
+		// The target the nonce is bound to.
+		$post_id = max( 0, Scalar::int( wp_unslash( $_POST['post'] ?? 0 ) ) ); // phpcs:ignore WordPress.Security.ValidatedSanitizedInput.InputNotSanitized, WordPress.Security.NonceVerification.Missing -- A non-negative integer through Scalar::int(); verified next.
+		$lang    = sanitize_key( Scalar::str( wp_unslash( $_POST['lang'] ?? 'all' ) ) ); // phpcs:ignore WordPress.Security.ValidatedSanitizedInput.InputNotSanitized, WordPress.Security.NonceVerification.Missing -- sanitize_key() is the sanitiser; verified next.
+		$lang    = '' === $lang ? 'all' : $lang;
+
+		if ( ! wp_verify_nonce( $nonce, ResyncLinks::action( $post_id, $lang ) ) ) {
 			wp_send_json_error( [ 'message' => __( 'This page expired. Reload it and press the button again.', 'perflocale' ) ], 403 );
 		}
 
-		if ( ! current_user_can( 'perflocale_translate' ) ) {
-			wp_send_json_error( [ 'message' => __( 'You do not have permission to do this.', 'perflocale' ) ], 403 );
-		}
-
-		$post_id  = max( 0, Scalar::int( wp_unslash( $_POST['post'] ?? 0 ) ) ); // phpcs:ignore WordPress.Security.ValidatedSanitizedInput.InputNotSanitized -- A non-negative integer through Scalar::int().
-		$lang     = sanitize_key( Scalar::str( wp_unslash( $_POST['lang'] ?? 'all' ) ) ); // phpcs:ignore WordPress.Security.ValidatedSanitizedInput.InputNotSanitized -- sanitize_key() is the sanitiser.
-		$lang     = '' === $lang ? 'all' : $lang;
 		$prepared = Runs::prepare(
 			[
 				'post_id'  => $post_id,

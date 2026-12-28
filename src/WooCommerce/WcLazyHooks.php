@@ -38,6 +38,8 @@ final class WcLazyHooks {
 		'customer_refunded_order',
 		'customer_invoice',
 		'customer_note',
+		'customer_failed_order',
+		'customer_cancelled_order',
 	];
 
 	/**
@@ -112,9 +114,7 @@ final class WcLazyHooks {
 
 		self::$email = $instance ?? self::$email;
 
-		$email_ids = apply_filters( 'perflocale/woocommerce/translatable_email_ids', self::ORDER_EMAIL_IDS );
-
-		foreach ( $email_ids as $id ) {
+		foreach ( apply_filters( 'perflocale/woocommerce/translatable_email_ids', self::ORDER_EMAIL_IDS ) as $id ) {
 			add_filter( "woocommerce_email_subject_{$id}", [ self::class, 'translate_email_subject' ], 10, 3 );
 			add_filter( "woocommerce_email_heading_{$id}", [ self::class, 'translate_email_heading' ], 10, 3 );
 			add_filter( "woocommerce_email_additional_content_{$id}", [ self::class, 'translate_email_additional_content' ], 10, 3 );

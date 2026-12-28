@@ -254,125 +254,6 @@ a.perflocale-badge:focus {
 }
 
 /* ==========================================================================
- Meta Box Styles
- ========================================================================== */
-/* Meta Box - Compact Translation Panel */
-.perflocale-mb {
-	margin: -6px -12px -12px;
-}
-
-.perflocale-mb__row {
-	display: flex;
-	align-items: center;
-	justify-content: space-between;
-	padding: 6px 12px;
-	border-bottom: 1px solid #f0f0f0;
-}
-
-.perflocale-mb__row:last-of-type {
-	border-bottom: none;
-}
-
-.perflocale-mb__row--active {
-	background: #f9f9f9;
-}
-
-.perflocale-mb__lang {
-	display: flex;
-	align-items: center;
-	gap: 6px;
-	min-width: 0;
-	overflow: hidden;
-}
-
-.perflocale-mb__badge {
-	flex-shrink: 0;
-	display: inline-flex;
-	align-items: center;
-	justify-content: center;
-	min-width: 26px;
-	height: 20px;
-	padding: 0 4px;
-	border-radius: 3px;
-	background: #f0f0f0;
-	font-size: 10px;
-	font-weight: 700;
-	color: #50575e;
-	letter-spacing: 0.03em;
-}
-
-.perflocale-mb__name {
-	font-size: 12px;
-	color: #50575e;
-	white-space: nowrap;
-	overflow: hidden;
-	text-overflow: ellipsis;
-}
-
-.perflocale-mb__action {
-	flex-shrink: 0;
-}
-
-.perflocale-mb__status {
-	display: inline-block;
-	padding: 1px 7px;
-	border-radius: 9px;
-	font-size: 10px;
-	font-weight: 600;
-	line-height: 1.6;
-	text-decoration: none;
-	white-space: nowrap;
-}
-
-a.perflocale-mb__status {
-	cursor: pointer;
-}
-
-a.perflocale-mb__status:hover {
-	opacity: 0.8;
-}
-
-.perflocale-mb__status--green {
-	background: var(--perflocale-green-bg);
-	color: #166534;
-}
-
-.perflocale-mb__create {
-	display: inline-block;
-	padding: 1px 7px;
-	border: 1px dashed #c0c0c0;
-	border-radius: 9px;
-	font-size: 10px;
-	font-weight: 600;
-	line-height: 1.4;
-	color: var(--wp-admin-theme-color, #2271b1);
-	text-decoration: none;
-	white-space: nowrap;
-}
-
-.perflocale-mb__create:hover {
-	border-color: var(--wp-admin-theme-color, #2271b1);
-	background: #f0f7ff;
-	color: var(--wp-admin-theme-color-darker-10, #135e96);
-}
-
-/* Term edit screen - translation panel inside table row */
-.perflocale-term-translations {
-	border: 1px solid #e0e0e0;
-	border-radius: 4px;
-	overflow: hidden;
-	max-width: 360px;
-}
-
-.perflocale-term-translations .perflocale-mb__row {
-	padding: 7px 10px;
-}
-
-.perflocale-term-translations .perflocale-mb__row:last-of-type {
-	border-bottom: none;
-}
-
-/* ==========================================================================
  Strings Page
  ========================================================================== */
 /* Pagination - matches WP admin style. Scoped to PerfLocale list pages
@@ -653,6 +534,7 @@ a.perflocale-mb__status:hover {
 	max-width: 100%;
 	min-width: 0;
 	line-height: 1.25;
+	vertical-align: middle;
 }
 
 .perflocale-th-lang__flag {
@@ -661,8 +543,15 @@ a.perflocale-mb__status:hover {
 	flex-shrink: 0;
 }
 
+/* No gap for a missing flag. */
+.perflocale-th-lang__flag:empty {
+	display: none;
+}
+
+/* A wrapped name stays beside its flag. */
 .perflocale-th-lang__name {
 	max-width: 100%;
+	text-align: start;
 	white-space: normal;
 	overflow-wrap: anywhere;
 	font-size: 13px;
@@ -674,10 +563,14 @@ a.perflocale-mb__status:hover {
  Prevents column compression at narrow viewports by letting the table
  exceed the viewport width and scrolling within this container instead
  of the whole page. */
+/* The table scrolls here, never the page: no width of its own (a fieldset or a table cell grows with its content), and
+   positioned, so that the screen reader texts inside, which core positions absolutely, are cut off here too. */
 .perflocale-table-responsive {
+	position: relative;
 	overflow-x: auto;
 	-webkit-overflow-scrolling: touch;
-	width: 100%;
+	width: 0;
+	min-width: 100%;
 }
 
 .perflocale-table-responsive > .wp-list-table {
@@ -739,6 +632,8 @@ a.perflocale-mb__status:hover {
 			flex: 0 0 auto;
 			height: 40px;
 			min-height: 40px;
+			display: inline-flex;
+			align-items: center;
 			line-height: 1;
 			box-sizing: border-box;
 			white-space: nowrap;
@@ -950,10 +845,9 @@ a.perflocale-btn-icon,
 	font-size: 16px;
 }
 
-.perflocale-btn-icon--sm.perflocale-btn-icon--sm .dashicons.dashicons {
-	width: 12px;
-	height: 12px;
-	font-size: 12px;
+/* On a filled button the icon has the text's colour, not the link blue. */
+.button-primary.perflocale-btn-icon.perflocale-btn-icon .dashicons.dashicons {
+	color: inherit;
 }
 
 /* Safety net: any existing inline `vertical-align: text-bottom;` on a
@@ -1159,7 +1053,7 @@ a.perflocale-status-badge--update-waiting:focus { box-shadow: inset 0 0 0 1px cu
 
 .perflocale-review__flags { list-style: disc; margin: 0 20px 16px 0; }
 
-.perflocale-review__parts td { vertical-align: top; white-space: pre-wrap; word-break: break-word; }
+.perflocale-review__parts td { vertical-align: top; white-space: pre-wrap; }
 
 .perflocale-review table.diff { margin: 0 0 16px; }
 
@@ -1170,7 +1064,7 @@ a.perflocale-status-badge--update-waiting:focus { box-shadow: inset 0 0 0 1px cu
 
 .perflocale-review__plain td { vertical-align: top; width: 50%; }
 
-.perflocale-review__plain pre { margin: 0; max-height: 40em; overflow: auto; white-space: pre-wrap; word-break: break-word; }
+.perflocale-review__plain pre { margin: 0; max-height: 40em; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; }
 
 .perflocale-review__actions { display: flex; flex-wrap: wrap; gap: 12px; align-items: center; margin: 16px 0 20px; }
 
@@ -1453,251 +1347,165 @@ a.perflocale-status-badge--update-waiting:focus { box-shadow: inset 0 0 0 1px cu
 	outline-offset: -2px;
 }
 
-/* PerfLocale data tables on mobile - keeps all cells visible (overrides
- * WP's hide-non-primary mobile rule) and relies on the
- * `.perflocale-table-responsive` wrapper for horizontal scroll. The
- * `:not([style*="display:none"])` qualifier preserves the inline
- * `style="display:none;"` that Screen Options emits for user-hidden
- * columns. */
+/* Translations and Strings on a phone: each row is a block as in core's lists, with every language open (no arrow) and
+   its heading beside it, so nothing scrolls sideways. Each screen's own sheet lays out its cells. */
 @media screen and (max-width: 782px) {
-	/* Restore the ROWS first. WordPress sets `.wp-list-table tr { display: flex }`
-	 * at this width, and a flex container blockifies its children - so the
-	 * `table-cell` below could never take effect while the row stayed flex, and
-	 * every cell rendered as a full-width block. That is what turned these
-	 * tables into a vertical stack of unlabelled fragments on a phone: the
-	 * horizontal-scroll design above was in place and simply outvoted. */
-	.perflocale-table-responsive .wp-list-table > thead > tr,
-		.perflocale-table-responsive .wp-list-table > tbody > tr,
-		.perflocale-table-responsive .wp-list-table > tfoot > tr {
-			display: table-row !important;
-		}
+	.perflocale-table-responsive > .wp-list-table,
+	.perflocale-table-responsive > .wp-list-table > thead,
+	.perflocale-table-responsive > .wp-list-table > tbody {
+		display: block;
+		min-width: 0;
+	}
 
-	.perflocale-table-responsive .wp-list-table > thead > tr > th:not([style*="display:none"]),
-		.perflocale-table-responsive .wp-list-table > tbody > tr > td:not([style*="display:none"]),
-		.perflocale-table-responsive .wp-list-table > tfoot > tr > th:not([style*="display:none"]) {
-			display: table-cell !important;
-		}
+	.perflocale-table-responsive > .wp-list-table > colgroup {
+		display: none;
+	}
 
-	.perflocale-table-responsive .wp-list-table > tbody > tr > td.column-primary {
-			padding-left: 10px !important;
-		}
+	/* Check box, title, a short cell at the end; every other cell takes a line of its own. */
+	.perflocale-table-responsive > .wp-list-table > thead > tr,
+	.perflocale-table-responsive > .wp-list-table > tbody > tr {
+		display: grid;
+		grid-template-columns: auto minmax(0, 1fr) auto;
+		align-items: start;
+	}
 
-	.perflocale-table-responsive .wp-list-table tr:not(.inline-edit-row):not(.no-items) > td:not(.column-primary):not(.check-column) {
-			padding: 8px 10px !important;
-		}
+	.perflocale-table-responsive > .wp-list-table > thead > tr {
+		border-block-end: 1px solid #c3c4c7;
+	}
 
-	.perflocale-table-responsive .wp-list-table tr:not(.inline-edit-row):not(.no-items) > td:not(.column-primary)::before {
-			display: none !important;
-		}
+	.perflocale-table-responsive > .wp-list-table > thead > tr > * {
+		border: 0;
+	}
 
-	.perflocale-table-responsive .wp-list-table tr:not(.inline-edit-row):not(.no-items) > td:not(.check-column):not(.perflocale-col-title):not(.perflocale-str-col-original) {
-			/* .perflocale-col-title is excluded: it is pinned sticky below, and this
-			 * reset would otherwise win on specificity (:not() args count) and
-			 * silently unpin it. */
-			position: static !important;
-		}
+	.perflocale-table-responsive > .wp-list-table > tbody > tr {
+		padding-block: 6px;
+	}
 
-	.perflocale-table-responsive .wp-list-table .row-actions {
-			right: auto !important;
-			opacity: 1 !important;
-			position: static !important;
-			padding: 2px 0 0 !important;
-		}
+	.perflocale-table-responsive > .wp-list-table > tbody > tr + tr {
+		border-block-start: 1px solid #dcdcde;
+	}
 
-	.perflocale-table-responsive .wp-list-table .toggle-row {
-			display: none !important;
-		}
+	.perflocale-table-responsive > .wp-list-table .check-column {
+		grid-column: 1;
+	}
 
-	.perflocale-table-responsive {
-			scrollbar-width: thin;
-			scrollbar-color: #8c8f94 transparent;
-		}
+	.perflocale-table-responsive > .wp-list-table .check-column input {
+		min-width: 25px;
+	}
 
-	.perflocale-table-responsive::-webkit-scrollbar {
-			height: 10px;
-		}
+	.perflocale-table-responsive > .wp-list-table > tbody > tr > td.column-primary {
+		grid-column: 2;
+		padding: 8px 10px;
+	}
 
-	.perflocale-table-responsive::-webkit-scrollbar-thumb {
-			background: #8c8f94;
-			border-radius: 5px;
-		}
+	.perflocale-table-responsive > .wp-list-table .perflocale-empty-row {
+		grid-column: 1 / -1;
+	}
 
-	.perflocale-table-responsive::-webkit-scrollbar-track {
-			background: #f0f0f1;
-			border-radius: 5px;
-		}
+	/* As specific as core's rule that hides these cells; a column hidden in Screen Options has it inline and stays hidden. */
+	.perflocale-table-responsive > .wp-list-table > tbody > tr:not(.inline-edit-row):not(.no-items) > td.column-primary ~ td:not(.check-column) {
+		display: grid;
+		grid-column: 2 / -1;
+		grid-template-columns: 9em minmax(0, 1fr);
+		column-gap: 12px;
+		align-items: center;
+		width: auto;
+		padding: 4px 10px;
+		text-align: start;
+	}
 
-	.perflocale-table-responsive .perflocale-str-edit-table .perflocale-str-input {
-			font-size: 13px;
-		}
+	.perflocale-table-responsive > .wp-list-table > tbody > tr:not(.inline-edit-row):not(.no-items) > td.column-primary ~ td[data-colname]::before {
+		position: static;
+		width: auto;
+		color: #50575e;
+		overflow-wrap: anywhere;
+		white-space: normal;
+	}
 
-	/* ⚠️ `normal`, NOT `nowrap`, and this is the rule that decides it - a
-	   lower-specificity attempt in admin-translations.css lost to this one and
-	   looked like it had no effect at all. Status labels are TRANSLATED: sized
-	   for English, "Needs Update" already clipped, and a German equivalent
-	   clips much harder. A two-line pill is better than a truncated one.
-	   The label needs BOTH releases below, because a flex item will not shrink
-	   under its min-content width and min-content for wrapped text is its
-	   longest word - measured, that word alone was wider than the cell. */
-	.perflocale-table-responsive .perflocale-translations-table .perflocale-status-badge {
-			min-width: 0;
-			max-width: 100%;
-			padding: 3px 9px;
-			font-size: 11px;
-			white-space: normal;
-			box-sizing: border-box;
-		}
+	.perflocale-table-responsive > .wp-list-table .row-actions {
+		position: static;
+		padding: 2px 0 0;
+	}
 
-	.perflocale-table-responsive .perflocale-translations-table .perflocale-status-badge__label {
-			min-width: 0;
-			overflow-wrap: anywhere;
-			word-break: break-word;
-		}
+	.perflocale-table-responsive > .wp-list-table .row-actions a {
+		display: inline-block;
+		padding-block: 6px;
+	}
+}
 
-	/* Touch targets. The checkboxes here are 25px because that is what
-	 * WordPress core sizes admin checkboxes to below 782px, and matching the
-	 * host admin is worth more than the few pixels an override would buy.
-	 * These two are ours, though, and they were the smallest things on the
-	 * page a phone user actually has to hit: 28px for a row action, 24px for
-	 * a badge that is also the link to that translation. */
-	.perflocale-table-responsive .perflocale-translations-table a.perflocale-status-badge {
-			min-height: 32px;
-		}
+/* A small table on a phone: each row is a block, its first cell the title, then one line per cell with the heading beside it. */
+@media screen and (max-width: 782px) {
+	.wrap .perflocale-stack,
+	.wrap .perflocale-stack > tbody,
+	.wrap .perflocale-stack > tbody > tr {
+		display: block;
+		min-width: 0;
+	}
 
-	.perflocale-table-responsive .wp-list-table .row-actions a {
-			display: inline-block;
-			padding: 6px 0;
-		}
+	.wrap .perflocale-stack > thead {
+		display: none;
+	}
 
-	/* Keep the row's identity on screen while the language matrix scrolls.
-	 * These tables are deliberately wider than a phone and scroll sideways, but
-	 * with the title scrolled away a column of status badges belongs to nothing.
-	 * Pinning the checkbox and the title keeps selection and identity together.
-	 *
-	 * Size the columns through the `col` elements, never the cells: the table is
-	 * `table-layout: fixed`, so a width or max-width on a cell fights the column
-	 * definition and collapses the title to one character per line. Fixed layout
-	 * honours an explicit `col` width exactly and spreads the rest over the
-	 * columns left auto, which is what the language columns want. Left auto, the
-	 * title takes ~397px of a 368px viewport -- pinned, it would cover the whole
-	 * matrix it exists to label. */
-	.perflocale-table-responsive > .perflocale-translations-table {
-			/* Release the 820px desktop floor: on a phone the column widths
-			 * below (plus the language columns' own floor) should decide how
-			 * far the table scrolls, so the distance tracks the number of
-			 * languages instead of a flat guess. */
-			min-width: 0;
-		}
+	.wrap .perflocale-stack > tbody > tr {
+		padding: 12px 4px;
+	}
 
-	.perflocale-translations-table > colgroup > col.check-column {
-			width: 32px;
-		}
+	.wrap .perflocale-stack > tbody > tr + tr {
+		border-block-start: 1px solid #dcdcde;
+	}
 
-	.perflocale-translations-table > colgroup > col.perflocale-col-title {
-			width: 168px;
-		}
+	.wrap .perflocale-stack > tbody > tr > * {
+		display: block;
+		width: auto;
+		min-width: 0;
+		margin: 0;
+		padding: 4px 8px;
+		font-size: 14px;
+		overflow-wrap: anywhere;
+	}
 
-	.perflocale-translations-table > colgroup > col.perflocale-col-type {
-			width: 84px;
-		}
+	.wrap .perflocale-stack > tbody > tr > :first-child {
+		font-weight: 600;
+	}
 
-	/* Sticky cells inherit this: without an opaque row background the
-	 * language columns would scroll visibly underneath them. Only the base
-	 * is set -- WordPress's own `.striped > tbody > :nth-child(odd)` is the
-	 * more specific selector, so the stripes survive untouched. */
-	.perflocale-translations-table > tbody > tr,
-		.perflocale-translations-table > thead > tr {
-			background-color: #fff;
-		}
+	.wrap .perflocale-stack > tbody > tr > [data-colname] {
+		display: grid;
+		grid-template-columns: 6.5em minmax(0, 1fr);
+		column-gap: 12px;
+		align-items: baseline;
+	}
 
-	.perflocale-table-responsive .perflocale-translations-table > thead > tr > th.check-column,
-		.perflocale-table-responsive .perflocale-translations-table > tbody > tr > th.check-column {
-			position: sticky !important;
-			right: 0;
-			z-index: 3;
-			background-color: inherit;
-		}
+	.wrap .perflocale-stack > tbody > tr > [data-colname]::before {
+		content: attr(data-colname);
+		grid-row: 1;
+		grid-column: 1;
+		color: #50575e;
+	}
 
-	.perflocale-table-responsive .perflocale-translations-table > thead > tr > th.perflocale-col-title,
-		.perflocale-table-responsive .perflocale-translations-table > tbody > tr > td.perflocale-col-title {
-			/* !important because WordPress's own mobile rule for
-			 * `td.column-primary` resets position, and the title cell carries
-			 * that class. Without it the `left` applied and the position did
-			 * not, so the cell scrolled away and left a gap. */
-			position: sticky !important;
-			right: 32px;
-			z-index: 2;
-			background-color: inherit;
-			box-shadow: -1px 0 0 rgba(0, 0, 0, .08);
-		}
+	/* A field has its own name, so a screen reader skips the visible label. */
+	.wrap .perflocale-stack > tbody > tr > [data-colname]:has(> input, > select)::before {
+		content: attr(data-colname);
+		content: attr(data-colname) / "";
+		align-self: center;
+	}
 
-	/* Translators get no check column: the title is then the first cell. */
-	.perflocale-table-responsive .perflocale-translations-table > thead > tr > th.perflocale-col-title:first-child,
-		.perflocale-table-responsive .perflocale-translations-table > tbody > tr > td.perflocale-col-title:first-child {
-			right: 0;
-		}
+	.wrap .perflocale-stack > tbody > tr > [data-colname] > * {
+		grid-column: 2;
+	}
 
+	.wrap .perflocale-stack > tbody > tr > [data-colname] > code {
+		justify-self: start;
+	}
 
-	/* Strings table, same reasoning: a row of translation inputs means nothing
-	 * without the source string beside it. The checkbox column is rendered only
-	 * when the MT toolbar is on, so the original pins behind it when it exists
-	 * and at the edge when it does not -- hence the `:first-child` variant. */
-	.perflocale-table-responsive > .perflocale-str-edit-table {
-			min-width: 0;
-		}
+	.wrap .perflocale-stack > tbody > tr > [data-colname] > input:not([type="checkbox"]),
+	.wrap .perflocale-stack > tbody > tr > [data-colname] > select {
+		min-height: 40px;
+		max-width: none;
+		margin: 0;
+	}
+}
 
-	.perflocale-str-edit-table .perflocale-str-col-original {
-			width: 168px;
-		}
-
-	.perflocale-str-edit-table .perflocale-str-col-domain {
-			width: 88px;
-		}
-
-	.perflocale-str-edit-table > tbody > tr,
-		.perflocale-str-edit-table > thead > tr {
-			background-color: #fff;
-		}
-
-	.perflocale-table-responsive .perflocale-str-edit-table > thead > tr > .check-column,
-		.perflocale-table-responsive .perflocale-str-edit-table > tbody > tr > .check-column {
-			position: sticky !important;
-			right: 0;
-			z-index: 3;
-			background-color: inherit;
-		}
-
-	.perflocale-table-responsive .perflocale-str-edit-table > thead > tr > .perflocale-str-col-original,
-		.perflocale-table-responsive .perflocale-str-edit-table > tbody > tr > .perflocale-str-col-original {
-			position: sticky !important;
-			right: 32px;
-			z-index: 2;
-			background-color: inherit;
-			box-shadow: -1px 0 0 rgba(0, 0, 0, .08);
-		}
-
-	.perflocale-table-responsive .perflocale-str-edit-table > thead > tr > .perflocale-str-col-original:first-child,
-		.perflocale-table-responsive .perflocale-str-edit-table > tbody > tr > .perflocale-str-col-original:first-child {
-			right: 0;
-		}
-
-	/* The pinned columns cover the start edge of the scrollport, and the
-	   browser parks a newly focused control exactly there when it scrolls it
-	   into view - so tabbing back into a status badge or a translation input
-	   that is off to the left lands it completely underneath the pinned band,
-	   focused but invisible. WCAG 2.2 SC 2.4.11. 208px clears the widest band
-	   (32 checkbox + 168 identity) with a little air; scroll-margin sits on the
-	   target rather than scroll-padding on the wrapper because that wrapper is
-	   shared with the jobs and dashboard tables, which pin nothing or pin less. */
-	.perflocale-table-responsive .perflocale-translations-table a.perflocale-status-badge {
-			scroll-margin-right: 208px;
-		}
-
-	.perflocale-table-responsive .perflocale-str-edit-table .perflocale-str-input,
-		.perflocale-table-responsive .perflocale-str-edit-table .perflocale-str-expand-btn {
-			scroll-margin-right: 208px;
-		}
-
+@media screen and (max-width: 782px) {
 	.perflocale-table-responsive .perflocale-jobs-table th,
 		.perflocale-table-responsive .perflocale-jobs-table td {
 			min-width: 80px;

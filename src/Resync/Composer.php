@@ -48,6 +48,9 @@ final class Composer {
 	/** The attributes of a tag: name, then a double-quoted, single-quoted or bare value. */
 	private const ATTRIBUTE_PATTERN = '/([^\s"\'>\/=]+)(?:\s*=\s*(?:"([^"]*)"|\'([^\']*)\'|([^\s"\'=<>`]+)))?/';
 
+	/** The tag attributes that hold text a reader gets. */
+	private const TEXT_ATTRIBUTES = [ 'title', 'alt', 'aria-label', 'placeholder' ];
+
 	/** JSON path key core writes on Site Editor saves and canon_json() leaves out: metadata > ignoredHookedBlocks. */
 	private const VOLATILE_PATH = 'o8:metadatao19:ignoredHookedBlocks';
 
@@ -130,11 +133,18 @@ final class Composer {
 	private array $origins = [];
 
 	/**
-	 * The translation block each source block carried T-only text from, by source path key.
+	 * The translation block each output block took text from that no source unit reuses, by source path key.
 	 *
 	 * @var array<string, BlockNode>
 	 */
 	private array $carried = [];
+
+	/**
+	 * {@see self::freeform_hash()} of each emitted freeform run, by its source path key.
+	 *
+	 * @var array<string, string>
+	 */
+	private array $freeform = [];
 
 	/**
 	 * Depth of the blocks being emitted.
@@ -173,6 +183,30 @@ final class Composer {
 		'machine_translated'                   => 0,
 	];
 
+	/** Blocks whose `url` and `id` leaves a translation write maps (ContentLinks::NAV_BLOCKS). */
+	private const LINK_BLOCKS = [ 'core/navigation-link', 'core/navigation-submenu' ];
+
+	/**
+	 * Mapped `<a href>` values: merge_key( source href ) => merge_key( the translation's href ), decoded.
+	 *
+	 * @var array<string, string>
+	 */
+	private array $link_href = [];
+
+	/**
+	 * Mapped navigation `url` / `id` leaves: merge_key( canonical source value ) => merge_key( canonical translation value ).
+	 *
+	 * @var array<string, string>
+	 */
+	private array $link_json = [];
+
+	/**
+	 * The last three_way()'s decisions: [ link-rule decisions, other values taken from the translation ].
+	 *
+	 * @var array{int, int}
+	 */
+	private array $took = [ 0, 0 ];
+
 	/**
 	 * Constructor.
 	 *
@@ -183,6 +217,8 @@ final class Composer {
 	 * @param Matching           $matching  Source-to-base matching.
 	 * @param array<int, string> $texts     Machine outputs per index in {@see Matching::$units}.
 	 * @param bool               $keep      `resync_keep_exceptions`.
+	 * @param \Closure|null      $used      Called with each unit index whose text the composition places.
+	 * @phpstan-param (\Closure(int): void)|null $used
 	 */
 	private function __construct(
 		private readonly Segmentation $n,
@@ -191,7 +227,8 @@ final class Composer {
 		private readonly Alignment $alignment,
 		private readonly Matching $matching,
 		private readonly array $texts,
-		private readonly bool $keep
+		private readonly bool $keep,
+		private readonly ?\Closure $used = null
 	) {
 		foreach ( $matching->units as $i => $match ) {
 			$this->unit_index[ spl_object_id( $match->unit ) ] = $i;
@@ -218,16 +255,33 @@ final class Composer {
 	 * @param Matching           $matching    {@see Matcher::match()} of source and base.
 	 * @param array<int, string> $texts       Machine outputs per index in {@see Matching::$units}; a `changed` or `new` unit without one keeps the source's text.
 	 * @param bool               $keep        `resync_keep_exceptions`.
+	 * @param \Closure|null      $used        Called with each `changed` or `new` unit index whose text the composition places (the request plan).
+	 * @phpstan-param (\Closure(int): void)|null $used
+	 * @param array<string, mixed> $links     Links a translation write mapped ({@see \PerfLocale\Translation\ContentLinks::table()}); empty: no link rule.
 	 * @return Composition
 	 * @throws ComposeError When two edits overlap.
+	 * @phpstan-param array{href?: array<string, string>, url?: array<string, string>, id?: array<int, int>} $links
 	 */
-	public static function compose( Segmentation $source, Segmentation $base, Segmentation $translation, Alignment $alignment, Matching $matching, array $texts = [], bool $keep = true ): Composition {
-		$run     = new self( $source, $base, $translation, $alignment, $matching, $texts, $keep );
+	public static function compose( Segmentation $source, Segmentation $base, Segmentation $translation, Alignment $alignment, Matching $matching, array $texts = [], bool $keep = true, ?\Closure $used = null, array $links = [] ): Composition {
+		$run = new self( $source, $base, $translation, $alignment, $matching, $texts, $keep, $used );
+
+		foreach ( $links['href'] ?? [] as $from => $to ) {
+			$run->link_href[ self::merge_key( true, (string) $from ) ] = self::merge_key( true, $to );
+		}
+
+		foreach ( $links['url'] ?? [] as $from => $to ) {
+			$run->link_json[ self::merge_key( true, self::canonical( (string) $from ) ) ] = self::merge_key( true, self::canonical( $to ) );
+		}
+
+		foreach ( $links['id'] ?? [] as $from => $to ) {
+			$run->link_json[ self::merge_key( true, self::canonical( (int) $from ) ) ] = self::merge_key( true, self::canonical( $to ) );
+		}
+
 		$content = $run->children( null, null, null, true );
 
 		$run->unplaced();
 
-		return new Composition( $content, $run->flags, $run->blocks, $run->units, $run->origins, $run->counts, $run->carried );
+		return new Composition( $content, $run->flags, $run->blocks, $run->units, $run->origins, $run->counts, $run->carried, $run->freeform );
 	}
 
 	/**
@@ -554,7 +608,14 @@ final class Composer {
 				$out .= $this->separator( $prev, $n, '' );
 			}
 
-			$out .= $this->block( $n );
+			$emitted = $this->block( $n );
+
+			// A freeform run has no own-part hash: its emitted bytes are what least trust compares.
+			if ( $n->is_freeform() ) {
+				$this->freeform[ Segmentation::path_key( $n ) ] = self::freeform_hash( $emitted );
+			}
+
+			$out .= $emitted;
 			$prev = [
 				'n' => $n,
 				'b' => $this->matching->base_of( $n ),
@@ -842,7 +903,7 @@ final class Composer {
 		if ( $b_gap !== null && $t_gap !== null && $bp !== null && $tp !== null ) {
 			if ( $this->b->tree->slice( $b_gap ) === $n_bytes ) {
 				foreach ( $n_units as $unit ) {
-					$this->text_for( $unit );
+					$this->text_for( $unit, false );
 				}
 
 				foreach ( $this->units_in( $this->t, $tp, $t_gap ) as $unit ) {
@@ -1209,20 +1270,32 @@ final class Composer {
 		$carrier = $n;
 
 		if ( ! $this->keep ) {
-			if ( self::shell( $t, $this->t ) !== self::shell( $b, $this->b ) ) {
+			$linked = self::shell( $t, $this->t ) !== self::shell( $b, $this->b ) ? $this->linked_edits( $n, $b, $t ) : [];
+
+			if ( null === $linked ) {
 				$this->flag( $n, self::FLAG_EXCEPTIONS );
+			} elseif ( [] !== $linked ) {
+				$edits = $linked;
 			}
 		} else {
 			$shell_b = self::shell( $b, $this->b );
 			$shell_n = self::shell( $n, $this->n );
 			$shell_t = self::shell( $t, $this->t );
 
-			if ( $shell_t !== $shell_b ) {
+			$linked = $shell_t !== $shell_b ? $this->linked_edits( $n, $b, $t ) : [];
+
+			if ( null !== $linked && [] !== $linked ) {
+				$edits = $linked;
+			} elseif ( $shell_t !== $shell_b ) {
 				if ( $shell_n === $shell_b ) {
 					[ $fit, $ambiguous ] = ( count( $n->chunks ) > 1 ) === ( count( $t->chunks ) > 1 ) ? $this->slots_fit( $n, $t ) : [ false, false ];
 
 					if ( $fit ) {
 						$carrier = $t;
+
+						if ( $this->holds_own_attribute( $b, $t ) || $this->drops_own_text( $n, $t, [ 'carry_json' => [], 'carry_range' => [] ] ) ) {
+							$this->carried[ Segmentation::path_key( $n ) ] = $t;
+						}
 
 						if ( $ambiguous ) {
 							$this->flag( $n, Aligner::FLAG_AMBIGUOUS );
@@ -1240,7 +1313,7 @@ final class Composer {
 						$this->flag( $n, self::FLAG_EXCEPTIONS );
 					}
 
-					if ( ( $edits['carry_json'] ?? [] ) !== [] || ( $edits['carry_range'] ?? [] ) !== [] ) {
+					if ( ( $edits['carry_json'] ?? [] ) !== [] || ( $edits['carry_range'] ?? [] ) !== [] || ( ! $conflict && $this->holds_own_attribute( $b, $t ) ) ) {
 						$this->carried[ Segmentation::path_key( $n ) ] = $t;
 					}
 				}
@@ -1367,6 +1440,17 @@ final class Composer {
 	}
 
 	/**
+	 * A freeform run's bytes, hashed with whitespace normalized as core's normalize_whitespace() does for a revision's
+	 * change check (a source's CRLF re-save or edge gaps change no text).
+	 *
+	 * @param string $bytes The run's bytes.
+	 * @return string
+	 */
+	public static function freeform_hash( string $bytes ): string {
+		return md5( (string) preg_replace( [ '/\n+/', '/[ \t]+/' ], [ "\n", ' ' ], str_replace( "\r", "\n", trim( $bytes ) ) ) );
+	}
+
+	/**
 	 * A freeform run's translation bytes with each edge's whitespace as edge_gap() picks it: the translation's where the
 	 * source kept the base's, else the source's. An identical match trims edges, so it says nothing about them.
 	 *
@@ -1415,10 +1499,15 @@ final class Composer {
 		}
 
 		foreach ( self::subtree_nodes( $node ) as $sub ) {
-			$this->origins[] = $this->origin_of( $sub, $side, $sub === $node ? $n : null );
+			$origin          = $this->origin_of( $sub, $side, $sub === $node ? $n : null );
+			$this->origins[] = $origin;
 
 			if ( $side === self::SIDE_T ) {
 				$this->copied[ spl_object_id( $sub ) ] = true;
+
+				if ( $origin !== null ) {
+					$this->carried[ $origin ] = $sub;
+				}
 			}
 		}
 
@@ -1808,10 +1897,11 @@ final class Composer {
 	 * The text a source unit's match gives, counted: the translation's for `reused` and `fuzzy`, an accepted machine
 	 * output for `changed` and `new`, else the source's (`left_source`); null for a unit the translation removed.
 	 *
-	 * @param Unit $unit Source unit.
+	 * @param Unit $unit   Source unit.
+	 * @param bool $placed Whether the caller places the text (false: counted only, the translation's bytes stay).
 	 * @return array{string|null, Unit|null} Text and the unit it comes from (null for a machine output).
 	 */
-	private function text_for( Unit $unit ): array {
+	private function text_for( Unit $unit, bool $placed = true ): array {
 		$match = $this->matching->match_of( $unit );
 
 		if ( $match === null ) {
@@ -1838,6 +1928,10 @@ final class Composer {
 
 			default:
 				$index = $this->unit_index[ spl_object_id( $unit ) ] ?? -1;
+
+				if ( $placed && $index >= 0 && null !== $this->used ) {
+					( $this->used )( $index );
+				}
 
 				if ( isset( $this->texts[ $index ] ) ) {
 					if ( Verifier::accepts_for( $unit, $this->texts[ $index ] ) ) {
@@ -1979,7 +2073,9 @@ final class Composer {
 	 * @return array{array{json: list<array{list<int|string>, mixed, bool}>, attrs: list<Edit>, carry_json: list<array{Unit, string, Unit|null}>, carry_range: list<array{Unit, string, int}>}, bool} The edits on the source's bytes, the carried T units (JSON: the N unit they follow; range: their offset in N), and whether a conflict stops them.
 	 */
 	private function three_way( BlockNode $n, BlockNode $b, BlockNode $t ): array {
-		$edits = [
+		$this->took = [ 0, 0 ];
+		$nav        = [] !== $this->link_json && in_array( (string) $n->name, self::LINK_BLOCKS, true );
+		$edits      = [
 			'json'        => [],
 			'attrs'       => [],
 			'carry_json'  => [],
@@ -2046,18 +2142,24 @@ final class Composer {
 				continue;
 			}
 
-			$merged = self::merge_value(
-				self::merge_key( isset( $ln[ $key ] ), isset( $ln[ $key ] ) ? self::canonical( $ln[ $key ][1] ) : '' ),
-				self::merge_key( isset( $lb[ $key ] ), isset( $lb[ $key ] ) ? self::canonical( $lb[ $key ][1] ) : '' ),
-				self::merge_key( isset( $lt[ $key ] ), isset( $lt[ $key ] ) ? self::canonical( $lt[ $key ][1] ) : '' )
-			);
+			$path   = $ln[ $key ][0] ?? $lb[ $key ][0] ?? $lt[ $key ][0] ?? [];
+			$vn     = self::merge_key( isset( $ln[ $key ] ), isset( $ln[ $key ] ) ? self::canonical( $ln[ $key ][1] ) : '' );
+			$vb     = self::merge_key( isset( $lb[ $key ] ), isset( $lb[ $key ] ) ? self::canonical( $lb[ $key ][1] ) : '' );
+			$vt     = self::merge_key( isset( $lt[ $key ] ), isset( $lt[ $key ] ) ? self::canonical( $lt[ $key ][1] ) : '' );
+			$linked = $nav && 1 === count( $path ) && in_array( $path[0], [ 'url', 'id' ], true ) ? self::linked_value( $vn, $vb, $vt, $this->link_json ) : null;
+			$merged = $linked ?? self::merge_value( $vn, $vb, $vt );
 
 			if ( $merged === null ) {
 				return [ $edits, true ];
 			}
 
+			// A link-rule decision counts as mapped whether the translation's or the source's value stands.
+			if ( null !== $linked ) {
+				++$this->took[0];
+			}
+
 			if ( $merged === 't' ) {
-				$path = $ln[ $key ][0] ?? $lb[ $key ][0] ?? $lt[ $key ][0] ?? [];
+				$this->took[1] += null === $linked ? 1 : 0;
 
 				// A T-only text unit is carried only at the top level, where its place among N's JSON units is known.
 				if ( isset( $skip[ $key ] ) ) {
@@ -2080,6 +2182,7 @@ final class Composer {
 			}
 
 			$edits['carry_json'] = $carry;
+			++$this->took[1];
 		}
 
 		// A carried unit's mirror must be written by the tag merge below, else the block's JSON and HTML disagree.
@@ -2129,24 +2232,31 @@ final class Composer {
 
 					if ( $value !== $an['value'] ) {
 						$edits['attrs'][] = [ $an['value_start'] - $an['pad'], $an['value_end'] + $an['pad'], '"' . esc_attr( $value ) . '"' ];
+						++$this->took[1];
 					}
 
 					continue;
 				}
 
-				$merged = self::merge_value(
-					self::merge_key( $an !== null, $an['value'] ?? '' ),
-					self::merge_key( $ab !== null, $ab['value'] ?? '' ),
-					self::merge_key( $at !== null, $at['value'] ?? '' )
-				);
+				$vn     = self::merge_key( $an !== null, $an['value'] ?? '' );
+				$vb     = self::merge_key( $ab !== null, $ab['value'] ?? '' );
+				$vt     = self::merge_key( $at !== null, $at['value'] ?? '' );
+				$linked = [] !== $this->link_href && 'href' === $name && 'a' === $tag_n['name'] ? self::linked_value( $vn, $vb, $vt, $this->link_href ) : null;
+				$merged = $linked ?? self::merge_value( $vn, $vb, $vt );
 
 				if ( $merged === null ) {
 					return [ $edits, true ];
 				}
 
+				if ( null !== $linked ) {
+					++$this->took[0];
+				}
+
 				if ( $merged !== 't' ) {
 					continue;
 				}
+
+				$this->took[1] += null === $linked ? 1 : 0;
 
 				if ( $at !== null ) {
 					unset( $mirrors[ $at['value_start'] . ':' . $at['value_end'] ] );
@@ -2267,6 +2377,58 @@ final class Composer {
 	}
 
 	/**
+	 * Whether a text attribute that is no unit (a button link's title) has another value in the translation block than in
+	 * its base. A link or a class of its own is no text; a tag inside a text unit is that unit's.
+	 *
+	 * @param BlockNode $b Base block.
+	 * @param BlockNode $t Translation block.
+	 * @return bool
+	 */
+	private function holds_own_attribute( BlockNode $b, BlockNode $t ): bool {
+		$own = self::shell_attributes( $t, $this->t );
+
+		return [] !== $own && [] !== array_diff_assoc( $own, self::shell_attributes( $b, $this->b ) );
+	}
+
+	/**
+	 * The text attributes of a node's shell tags, "tag:name" => decoded value; those of a unit or inside one left out.
+	 * One pass over the bytes: tags() compares every attribute with every unit.
+	 *
+	 * @param BlockNode    $node         Node.
+	 * @param Segmentation $segmentation Its segmentation.
+	 * @return array<string, string>
+	 */
+	private static function shell_attributes( BlockNode $node, Segmentation $segmentation ): array {
+		$units = self::shell_units( $node, $segmentation );
+		$out   = [];
+		$k     = 0;
+
+		foreach ( self::shell_chunks( $node ) as $chunk ) {
+			preg_match_all( self::TAG_PATTERN, self::blank( $segmentation->tree, $chunk, $units, self::PLACEHOLDER ), $tags, PREG_SET_ORDER | PREG_UNMATCHED_AS_NULL );
+
+			foreach ( $tags as $tag ) {
+				if ( null === ( $tag[2] ?? null ) ) {
+					continue;
+				}
+
+				++$k;
+				preg_match_all( self::ATTRIBUTE_PATTERN, $tag[3] ?? '', $found, PREG_SET_ORDER | PREG_UNMATCHED_AS_NULL );
+
+				foreach ( $found as $attr ) {
+					$name  = strtolower( $attr[1] );
+					$value = $attr[2] ?? $attr[3] ?? $attr[4] ?? '';
+
+					if ( in_array( $name, self::TEXT_ATTRIBUTES, true ) && '' !== trim( $value ) && ! str_contains( $value, self::PLACEHOLDER ) ) {
+						$out[ $k . ':' . $name ] ??= html_entity_decode( $value, ENT_QUOTES | ENT_HTML5, 'UTF-8' );
+					}
+				}
+			}
+		}
+
+		return $out;
+	}
+
+	/**
 	 * The names of a tag list, closers prefixed with a slash.
 	 *
 	 * @param array<int, array<string, mixed>> $tags Tags.
@@ -2280,6 +2442,43 @@ final class Composer {
 		}
 
 		return $out;
+	}
+
+	/**
+	 * A translation write's link rule before merge_value(): 't' when the translation holds the mapped source value, 'n'
+	 * when it holds the mapped base value and the source changed it; null: merge_value() decides.
+	 *
+	 * @param string                $vn  Source value ({@see self::merge_key()}).
+	 * @param string                $vb  Base value.
+	 * @param string                $vt  Translation value.
+	 * @param array<string, string> $map Source value => mapped value.
+	 * @return string|null
+	 */
+	private static function linked_value( string $vn, string $vb, string $vt, array $map ): ?string {
+		if ( isset( $map[ $vn ] ) && $vt === $map[ $vn ] ) {
+			return 't';
+		}
+
+		return $vn !== $vb && isset( $map[ $vb ] ) && $vt === $map[ $vb ] ? 'n' : null;
+	}
+
+	/**
+	 * three_way()'s edits when a translation block differs from its base only by links a translation write mapped (the
+	 * source block then takes them, unflagged); null when it differs otherwise. Caller: shells differ.
+	 *
+	 * @param BlockNode $n Source block.
+	 * @param BlockNode $b Base block.
+	 * @param BlockNode $t Translation block.
+	 * @return array{json: list<array{list<int|string>, mixed, bool}>, attrs: list<Edit>, carry_json: list<array{Unit, string, Unit|null}>, carry_range: list<array{Unit, string, int}>}|null
+	 */
+	private function linked_edits( BlockNode $n, BlockNode $b, BlockNode $t ): ?array {
+		if ( [] === $this->link_href && [] === $this->link_json ) {
+			return null;
+		}
+
+		[ $merged, $conflict ] = $this->three_way( $n, $b, $t );
+
+		return $conflict || 0 === $this->took[0] || 0 !== $this->took[1] || [] !== $merged['carry_json'] || [] !== $merged['carry_range'] ? null : $merged;
 	}
 
 	/**

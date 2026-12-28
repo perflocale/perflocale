@@ -14,6 +14,7 @@ use PerfLocale\Database\Repository\StringRepository;
 use PerfLocale\Plugin;
 use PerfLocale\Settings;
 use PerfLocale\Strings\StringScanner;
+use PerfLocale\Util\Scalar;
 
 if ( ! defined( 'ABSPATH' ) ) {
 	exit;
@@ -130,13 +131,14 @@ final class StringScanJob extends AbstractJob {
 			$dirs[] = $child_theme;
 		}
 
-		$dirs = array_merge( $dirs, $this->plugin_target_dirs() );
+		[ $plugin_dirs, $files ] = $this->plugin_targets();
+		$dirs                    = array_merge( $dirs, $plugin_dirs );
 
 		if ( defined( 'WPMU_PLUGIN_DIR' ) ) {
 			$dirs[] = WPMU_PLUGIN_DIR;
 		}
 
-		$total = 0;
+		$total = count( $files );
 
 		foreach ( $dirs as $dir ) {
 			if ( $total >= $budget ) {
@@ -173,13 +175,13 @@ final class StringScanJob extends AbstractJob {
 	}
 
 	/**
-	 * Plugin directories this scan must cover: site-active plus network-active (`active_sitewide_plugins`). A missed
-	 * plugin would still arm the full-scan marker, and the 90-day GC would delete its strings and translations.
-	 * Shared with estimate_all_targets_size(), so the estimate measures the set the run walks.
+	 * Plugin targets this scan covers: site-active plus network-active (`active_sitewide_plugins`). Shared with
+	 * estimate_all_targets_size(), so the estimate measures the set the run walks.
 	 *
-	 * @return list<string> Absolute plugin directories, deduped.
+	 * @return array{0: list<string>, 1: list<string>} Absolute plugin directories, and the main files of active
+	 *                                                   single-file plugins; deduped.
 	 */
-	private function plugin_target_dirs(): array {
+	private function plugin_targets(): array {
 		$plugins_root = trailingslashit( WP_PLUGIN_DIR );
 		$plugin_files = (array) get_option( 'active_plugins', [] );
 
@@ -190,7 +192,8 @@ final class StringScanJob extends AbstractJob {
 			);
 		}
 
-		$dirs = [];
+		$dirs  = [];
+		$files = [];
 
 		foreach ( $plugin_files as $plugin_file ) {
 			// Skip PerfLocale itself so its strings stay out of the catalogue.
@@ -200,9 +203,19 @@ final class StringScanJob extends AbstractJob {
 
 			$relative = dirname( (string) $plugin_file );
 
-			// A single-file plugin's dirname is '.', the plugins root, and the recursive scan would walk every plugin:
-			// skip it (it has no directory of its own), as an empty or root dirname from a malformed entry.
-			if ( $relative === '.' || $relative === '' || $relative === DIRECTORY_SEPARATOR ) {
+			// A single-file plugin's dirname is '.', the plugins root, which must not be walked: its own file is scanned.
+			if ( $relative === '.' ) {
+				$file = $plugins_root . basename( Scalar::str( $plugin_file ) );
+
+				if ( str_ends_with( strtolower( $file ), '.php' ) && is_file( $file ) ) {
+					$files[] = $file;
+				}
+
+				continue;
+			}
+
+			// An empty or root dirname is a malformed entry.
+			if ( $relative === '' || $relative === DIRECTORY_SEPARATOR ) {
 				continue;
 			}
 
@@ -214,7 +227,7 @@ final class StringScanJob extends AbstractJob {
 		}
 
 		// A plugin can be both site- and network-active, and symlinks can resolve the same.
-		return array_values( array_unique( $dirs ) );
+		return [ array_values( array_unique( $dirs ) ), array_values( array_unique( $files ) ) ];
 	}
 
 	/**
@@ -251,7 +264,7 @@ final class StringScanJob extends AbstractJob {
 	}
 
 	/**
-	 * Scans parent theme, child theme (if different), active plugins, then mu-plugins.
+	 * Scans parent theme, child theme (if different), active plugins (single-file ones by their file), then mu-plugins.
 	 *
 	 * @param string   $domain     Domain filter (empty = all).
 	 * @param int      $batch_size StringScanner batch size.
@@ -274,8 +287,10 @@ final class StringScanJob extends AbstractJob {
 			$targets[] = $child_theme;
 		}
 
-		foreach ( $this->plugin_target_dirs() as $plugin_dir ) {
-			$targets[] = $plugin_dir;
+		[ $plugin_dirs, $plugin_files ] = $this->plugin_targets();
+
+		foreach ( array_merge( $plugin_dirs, $plugin_files ) as $plugin_target ) {
+			$targets[] = $plugin_target;
 		}
 
 		if ( defined( 'WPMU_PLUGIN_DIR' ) && is_dir( WPMU_PLUGIN_DIR ) ) {
@@ -294,6 +309,7 @@ final class StringScanJob extends AbstractJob {
 		$progress( 0, max( 1, $total ) );
 
 		$skipped = [];
+		$unread  = '';
 
 		foreach ( $targets as $dir ) {
 			if ( ! self::is_safe_content_path( $dir ) ) {
@@ -313,6 +329,8 @@ final class StringScanJob extends AbstractJob {
 			// coverage as a path-guard skip does.
 			if ( ! $scanner->last_scan_complete() ) {
 				$skipped[] = $dir;
+			} elseif ( '' === $unread ) {
+				$unread = $scanner->last_scan_unread();
 			}
 
 			++$processed;
@@ -323,8 +341,9 @@ final class StringScanJob extends AbstractJob {
 		do_action( 'perflocale/strings/after_scan' );
 
 		// Arm the full-scan marker gc_stale_strings() depends on only when every target was scanned in full and every
-		// batch re-marked as seen; otherwise the 90-day GC could delete strings and translations still in use. An
-		// earlier marker still applies. Why: docs-ai/11-code-rationale.md, "StringScanJob: coverage and the GC marker".
+		// batch re-marked as seen; it lists the targets (none after a file left unread), the only sources the GC may
+		// delete from, and the folders the scan skipped. An earlier marker still applies. Why: docs-ai/11-code-rationale.md,
+		// "StringScanJob: coverage and the GC marker".
 		if ( $total_unmarked > 0 ) {
 			// phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log -- Operator-facing diagnostic for a partial scan.
 			error_log(
@@ -336,7 +355,25 @@ final class StringScanJob extends AbstractJob {
 		}
 
 		if ( $skipped === [] && $total_unmarked === 0 && $domain === '' ) {
-			update_option( 'perflocale_strings_last_full_scan', time(), false );
+			if ( '' !== $unread ) {
+				// phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log -- Operator-facing diagnostic for a paused GC.
+				error_log(
+					sprintf(
+						'[PerfLocale] String scan left %s unread (over the size cap or skipped through a link), so the stale-string GC deletes nothing until a scan reads every file.',
+						$unread
+					)
+				);
+			}
+
+			update_option(
+				'perflocale_strings_last_full_scan',
+				[
+					'at'       => time(),
+					'sources'  => '' !== $unread ? [] : array_map( static fn( string $target ): string => sanitize_text_field( StringScanner::stored_path( $target, $target ) ), $targets ),
+					'excluded' => $scanner->exclusion_list(),
+				],
+				false
+			);
 		} elseif ( $skipped === [] && $domain !== '' ) {
 			// A run filtered to one text domain re-stamped only that domain's rows, so arming the global marker would
 			// let the GC delete every other domain's strings. No shipped surface sends mode='all' with a domain; this

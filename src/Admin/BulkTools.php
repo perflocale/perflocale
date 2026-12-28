@@ -19,6 +19,7 @@ use PerfLocale\Migration\MigrationState;
 use PerfLocale\Plugin;
 use PerfLocale\Translation\PostTranslationManager;
 use PerfLocale\Translation\TermNames;
+use PerfLocale\Translation\TermWrite;
 use PerfLocale\Translation\TermTranslationManager;
 
 if ( ! defined( 'ABSPATH' ) ) {
@@ -94,11 +95,7 @@ final class BulkTools {
 	 * @return void
 	 */
 	public static function ajax_create_wc_page_translations(): void {
-		check_ajax_referer( 'perflocale_create_wc_pages', '_nonce' );
-
-		if ( ! current_user_can( 'manage_options' ) ) {
-			wp_send_json_error( [ 'message' => __( 'Permission denied.', 'perflocale' ) ], 403 );
-		}
+		PostGate::require_ajax( 'perflocale_create_wc_pages', current_user_can( 'manage_options' ) );
 
 		if ( ! self::guard_bulk_tool() ) {
 			return;
@@ -183,7 +180,15 @@ final class BulkTools {
 
 			// The title written when neither a local translation nor MT gives one, as the source verdict leaves it.
 			require_once __DIR__ . '/../Translation/SourceTrust.php';
-			$kept_title = \PerfLocale\Translation\SourceTrust::read( (int) $source_post->ID )->title();
+
+			try {
+				$kept_title = \PerfLocale\Translation\SourceTrust::read( (int) $source_post->ID )->title();
+			} catch ( \PerfLocale\Translation\KsesFailed ) {
+				$skipped  += count( $languages ) - 1;
+				/* translators: %s: page name (Shop, Cart, ...) */
+				$details[] = sprintf( __( '%s: skipped, its title could not be cleaned', 'perflocale' ), ucfirst( $key ) );
+				continue;
+			}
 
 			// A created translation is published only when its source is and the user may publish.
 			$source_type = get_post_type_object( $source_post->post_type );
@@ -255,11 +260,11 @@ final class BulkTools {
 						try {
 							// Least trust: an untrusted page's title is sent as such a user may store it.
 							// The page's own policy (a protected page keeps its title) and cleaning by the send gate.
-							$mt_titles = \PerfLocale\MachineTranslation\SendGate::within( \PerfLocale\MachineTranslation\SendOrigin::post( (int) $source_post->ID, 'tool' ), fn() => $mt_service->translate_batch_texts( [ $original_title ], (string) $default->slug, (string) $lang->slug, '', false, 'text' ) );
+							$mt_titles = \PerfLocale\MachineTranslation\SendGate::within( \PerfLocale\MachineTranslation\SendOrigin::post( (int) $source_post->ID, 'tool' ), fn() => $mt_service->translate_batch_texts( [ $original_title ], (string) $default->slug, \PerfLocale\Util\Scalar::str( $lang->slug ), '', false, 'text' ) );
 							$mt_title  = sanitize_text_field( (string) ( $mt_titles[0] ?? '' ) );
 
 							if ( $mt_title !== '' ) {
-								update_post_meta( $new_id, self::WC_PAGE_MT_ATTEMPT_META, $title_hash );
+								\PerfLocale\Database\MetaRows::put( $new_id, self::WC_PAGE_MT_ATTEMPT_META, $title_hash );
 								$translated_title   = $mt_title;
 								$mt_translated_this = true;
 							}
@@ -270,7 +275,10 @@ final class BulkTools {
 					}
 				}
 
-				$update = $translated_title !== $new_post->post_title ? [ 'post_title' => $translated_title ] : [];
+				// The stored page, not the copy from before the provider call: a title typed meanwhile stays, as the rest does.
+				wp_cache_delete( (int) $new_id, 'posts' );
+				$unchanged = ( get_post( $new_id )->post_title ?? null ) === $new_post->post_title;
+				$update    = $unchanged && $translated_title !== $new_post->post_title ? [ 'post_title' => $translated_title ] : [];
 
 				// Published as its source is, through wp_update_post(): WordPress keeps the slug unique in its language.
 				if ( $inserted && $may_publish && 'publish' !== $new_post->post_status ) {
@@ -278,19 +286,37 @@ final class BulkTools {
 				}
 
 				if ( $update !== [] ) {
+					$unkeep = null;
+					$sent   = [ 'ID' => $new_id ] + $update;
+
 					// A title update keeps a published page's slug (a same-language draft holding it would rename it).
 					require_once __DIR__ . '/../MachineTranslation/SlugPin.php';
 					$unpin = \PerfLocale\MachineTranslation\SlugPin::keep( (int) $new_id );
 
 					try {
-						$saved = wp_update_post( wp_slash( [ 'ID' => $new_id ] + $update ), true );
+						// Columns not sent keep their stored bytes: core's merge would run the saver's kses on them again.
+						require_once __DIR__ . '/../Translation/UnwrittenPin.php';
+						$unkeep = \PerfLocale\Translation\UnwrittenPin::keep( (int) $new_id, $sent );
+
+						$saved = wp_update_post( wp_slash( $sent ), true );
 					} finally {
 						$unpin();
+
+						if ( null !== $unkeep ) {
+							$unkeep();
+						}
 					}
 
 					if ( is_wp_error( $saved ) ) {
 						$details[] = $label . ': failed (ID ' . $new_id . ')';
 						continue;
+					}
+
+					// PerfLocale's own title: a later machine translation may replace it (TranslationService). Compared as the
+					// save stores it (title_save_pre KSES turns & into &amp;), so only another save since is unrecorded.
+					if ( isset( $update['post_title'] ) ) {
+						require_once __DIR__ . '/../MachineTranslation/WrittenRecord.php';
+						\PerfLocale\MachineTranslation\WrittenRecord::record( (int) $new_id, [ 'post_title' ], [ 'post_title' => \PerfLocale\Util\Scalar::str( wp_unslash( sanitize_post_field( 'post_title', wp_slash( $translated_title ), (int) $new_id, 'db' ) ) ) ] );
 					}
 
 					// The MT note reflects titles actually written, not discarded provider answers.
@@ -361,6 +387,24 @@ final class BulkTools {
 		}
 
 		return '' === $gate;
+	}
+
+	/**
+	 * This request's counts plus those the script sent back from the run's earlier requests. They word the answer, nothing else.
+	 *
+	 * @param array<string, int> $counts This request's counts.
+	 * @return array<string, int>
+	 */
+	private static function so_far( array $counts ): array {
+		// phpcs:ignore WordPress.Security.NonceVerification.Missing, WordPress.Security.ValidatedSanitizedInput -- The calling handler verified the nonce; only digits are read.
+		$sent = isset( $_POST['so_far'] ) && is_array( $_POST['so_far'] ) ? $_POST['so_far'] : [];
+
+		foreach ( $counts as $name => $count ) {
+			$before          = $sent[ $name ] ?? '';
+			$counts[ $name ] = $count + ( is_string( $before ) && 1 === preg_match( '/^\d{1,12}\z/', $before ) ? (int) $before : 0 );
+		}
+
+		return $counts;
 	}
 
 	/**
@@ -450,11 +494,7 @@ final class BulkTools {
 	 */
 	public static function ajax_create_taxonomy_translations(): void {
 		// Verify the caller before any side effect.
-		check_ajax_referer( 'perflocale_create_taxonomy_translations', '_nonce' );
-
-		if ( ! current_user_can( 'manage_options' ) ) {
-			wp_send_json_error( [ 'message' => __( 'Permission denied.', 'perflocale' ) ], 403 );
-		}
+		PostGate::require_ajax( 'perflocale_create_taxonomy_translations', current_user_can( 'manage_options' ) );
 
 		if ( ! self::guard_bulk_tool() ) {
 			return;
@@ -613,6 +653,9 @@ final class BulkTools {
 		// MT rename jobs (lang slug to taxonomy to new term_id => source name), translated in a
 		// batched second pass of 50 per call instead of one blocking call per term.
 		$mt_pending = [];
+		$mt_seen    = [];
+		$mt_kept    = 0;
+		$mt_lost    = 0;
 
 		// Defer term counting until all inserts are done.
 		wp_defer_term_counting( true );
@@ -757,15 +800,19 @@ final class BulkTools {
 
 					$translated_name = $local_cache[ $lang->locale ][ $term->name ];
 
-					if ( $translated_name !== '' ) {
-						$name_result = wp_update_term( $new_id, $taxonomy, [ 'name' => wp_slash( $translated_name ) ] );
+					// What the term holds as made: a name saved from here on stays. Unread: it keeps its source name.
+					$term_row = TermWrite::read( (int) $new_id, (string) $taxonomy );
+
+					if ( null !== $term_row && $translated_name !== '' ) {
+						$name_result = TermWrite::apply( (int) $new_id, (string) $taxonomy, [ 'name' => $translated_name ], $term_row );
 						if ( is_wp_error( $name_result ) && defined( 'WP_DEBUG' ) && WP_DEBUG ) {
 							// phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log -- Diagnostic; term keeps its source name when localization fails.
 							error_log( sprintf( 'PerfLocale migration: wp_update_term name localization failed for term %d: %s', (int) $new_id, $name_result->get_error_message() ) );
 						}
-					} elseif ( $mt_service !== null ) {
+					} elseif ( null !== $term_row && $mt_service !== null ) {
 						// Deferred to the batched MT pass (see $mt_pending).
 						$mt_pending[ $lang->slug ][ $taxonomy ][ (int) $new_id ] = $term->name;
+						$mt_seen[ (int) $new_id ]                                = $term_row;
 					}
 
 					++$tax_created;
@@ -826,38 +873,50 @@ final class BulkTools {
 			return self::mt_admitted( $mt_gate );
 		};
 
-		if ( $mt_service !== null && ! empty( $mt_pending ) && TermNames::machine( $mt_pending, $mt_service, (string) $default->slug, $admit ) ) {
+		if ( $mt_service !== null && ! empty( $mt_pending ) && TermNames::machine( $mt_pending, $mt_service, (string) $default->slug, $admit, $mt_seen, $mt_kept, $mt_lost ) ) {
 			$mt_used = true;
 		}
 
-		$message = $more
+		$so_far  = self::so_far(
+			[
+				'created'    => $created,
+				'skipped'    => $skipped,
+				'lost'       => $mt_lost,
+				'permission' => $skipped_permission,
+			]
+		);
+		$summary = $more
 			? sprintf(
 				/* translators: %1$d: created so far, %2$d: already existed */
 				__( '%1$d created, %2$d already existed - still working...', 'perflocale' ),
-				$created,
-				$skipped
+				$so_far['created'],
+				$so_far['skipped']
 			)
 			: sprintf(
 				/* translators: %1$d: number of translations created, %2$d: number already existing */
 				__( 'Done - %1$d translation(s) created, %2$d already existed.', 'perflocale' ),
-				$created,
-				$skipped
+				$so_far['created'],
+				$so_far['skipped']
 			);
-
-		if ( $mt_used ) {
-			$message .= ' ' . __( 'Term names were machine-translated.', 'perflocale' );
-		}
-
-		$message .= null === $mt_gate || '' === $mt_gate ? '' : ' ' . $mt_gate;
-
-		$message .= self::permission_note( $skipped_permission );
+		$notes   = array_filter(
+			[
+				'names'      => $mt_used ? __( 'Term names were machine-translated.', 'perflocale' ) : '',
+				'lost'       => $so_far['lost'] > 0 ? $so_far['lost'] . ' x ' . __( 'A row could not be saved because of a database error.', 'perflocale' ) : '',
+				'kept'       => $mt_kept > 0 ? __( 'Not saved: someone edited the translation while the provider was translating it, so their edit was kept. Review it, then translate again if you still want machine text.', 'perflocale' ) : '',
+				'gate'       => (string) $mt_gate,
+				'permission' => trim( self::permission_note( $so_far['permission'] ) ),
+			]
+		);
 
 		// Release before the response: wp_send_json_success() dies.
 		Lock::release( $lock_name );
 
 		wp_send_json_success(
 			[
-				'message'            => $message,
+				'message'            => implode( ' ', [ $summary, ...array_values( $notes ) ] ),
+				'summary'            => $summary,
+				'notes'              => $notes,
+				'so_far'             => $so_far,
 				'created'            => $created,
 				'skipped'            => $skipped,
 				'skipped_permission' => $skipped_permission,
@@ -881,11 +940,7 @@ final class BulkTools {
 	 * @return void
 	 */
 	public static function ajax_generate_missing_translations(): void {
-		check_ajax_referer( 'perflocale_generate_missing_translations', '_nonce' );
-
-		if ( ! current_user_can( 'perflocale_manage_translations' ) ) {
-			wp_send_json_error( [ 'message' => __( 'Insufficient permissions.', 'perflocale' ) ], 403 );
-		}
+		PostGate::require_ajax( 'perflocale_generate_missing_translations', current_user_can( 'perflocale_manage_translations' ) );
 
 		if ( ! self::guard_bulk_tool() ) {
 			return;
@@ -937,7 +992,7 @@ final class BulkTools {
 		// Optional scoping to some post types (also lets a test confine it to a fixture type).
 		// phpcs:ignore WordPress.Security.NonceVerification.Missing -- verified above.
 		$requested = isset( $_POST['post_types'] ) && is_array( $_POST['post_types'] )
-			? array_values( array_filter( array_map( 'sanitize_key', wp_unslash( $_POST['post_types'] ) ) ) )
+			? array_values( array_filter( array_map( 'sanitize_key', wp_unslash( $_POST['post_types'] ) ) ) ) // phpcs:ignore WordPress.Security.NonceVerification.Missing -- verified above.
 			: [];
 
 		if ( $requested !== [] ) {
@@ -970,6 +1025,11 @@ final class BulkTools {
 					)
 				);
 				// phpcs:enable
+
+				if ( ! $wpdb instanceof \wpdb || '' !== $wpdb->last_error ) {
+					Lock::release( $lock_name );
+					wp_send_json_error( [ 'message' => __( 'The size of the selection could not be read. Try again.', 'perflocale' ) ] );
+				}
 
 				if ( $n > 0 ) {
 					$counts[] = [
@@ -1056,6 +1116,19 @@ final class BulkTools {
 			);
 			// phpcs:enable
 
+			// A failed read is not the end of the type: this request's work is answered first, the next one starts at this read.
+			if ( ! $wpdb instanceof \wpdb || '' !== $wpdb->last_error ) {
+				if ( [] === $per_type ) {
+					Lock::release( $lock_name );
+					wp_send_json_error( [ 'message' => __( 'The source text could not be read. Try again in a minute.', 'perflocale' ) ] );
+				}
+
+				$more        = true;
+				$next_index  = $ti;
+				$next_offset = $base;
+				break;
+			}
+
 			foreach ( (array) $source_ids as $source_id ) {
 				$source_id = (int) $source_id;
 
@@ -1067,7 +1140,7 @@ final class BulkTools {
 
 					// The checks of every other create path: edit on the source, edit and read on the
 					// copy-from post, and the create capability of its type.
-					$copy_from = $manager->get_copy_source_id( $source_id, (string) $lang->slug );
+					$copy_from = $manager->get_copy_source_id( $source_id, \PerfLocale\Util\Scalar::str( $lang->slug ) );
 
 					if ( ! Helper::user_can_edit_object( $source_id )
 						|| ( $copy_from > 0 && ( ! Helper::user_can_copy_translation_source( $copy_from ) || ! Helper::user_can_create_like( $copy_from ) ) )
@@ -1126,28 +1199,38 @@ final class BulkTools {
 			}
 		}
 
-		$message = $more
+		$so_far  = self::so_far(
+			[
+				'created'    => $created,
+				'skipped'    => $skipped,
+				'failed'     => $failed,
+				'permission' => $skipped_permission,
+			]
+		);
+		$summary = $more
 			? sprintf(
 				/* translators: %1$d: created so far, %2$d: already existed */
 				__( '%1$d created, %2$d already existed - still working...', 'perflocale' ),
-				$created,
-				$skipped
+				$so_far['created'],
+				$so_far['skipped']
 			)
 			: sprintf(
 				/* translators: 1: created, 2: already existing, 3: failed */
 				__( 'Done - %1$d draft translation(s) created, %2$d already existed, %3$d failed.', 'perflocale' ),
-				$created,
-				$skipped,
-				$failed
+				$so_far['created'],
+				$so_far['skipped'],
+				$so_far['failed']
 			);
-
-		$message .= self::permission_note( $skipped_permission );
+		$notes   = array_filter( [ 'permission' => trim( self::permission_note( $so_far['permission'] ) ) ] );
 
 		Lock::release( $lock_name );
 
 		wp_send_json_success(
 			[
-				'message'            => $message,
+				'message'            => implode( ' ', [ $summary, ...array_values( $notes ) ] ),
+				'summary'            => $summary,
+				'notes'              => $notes,
+				'so_far'             => $so_far,
 				'created'            => $created,
 				'skipped'            => $skipped,
 				'skipped_permission' => $skipped_permission,
@@ -1171,11 +1254,7 @@ final class BulkTools {
 	 */
 	public static function ajax_assign_post_languages(): void {
 		// Verify the caller before any side effect.
-		check_ajax_referer( 'perflocale_assign_post_languages', '_nonce' );
-
-		if ( ! current_user_can( 'manage_options' ) ) {
-			wp_send_json_error( [ 'message' => __( 'Permission denied.', 'perflocale' ) ], 403 );
-		}
+		PostGate::require_ajax( 'perflocale_assign_post_languages', current_user_can( 'manage_options' ) );
 
 		if ( ! self::guard_bulk_tool() ) {
 			return;
@@ -1216,7 +1295,7 @@ final class BulkTools {
 		// a fixture type).
 		// phpcs:ignore WordPress.Security.NonceVerification.Missing -- verified above.
 		$requested = isset( $_POST['post_types'] ) && is_array( $_POST['post_types'] )
-			? array_values( array_filter( array_map( 'sanitize_key', wp_unslash( $_POST['post_types'] ) ) ) )
+			? array_values( array_filter( array_map( 'sanitize_key', wp_unslash( $_POST['post_types'] ) ) ) ) // phpcs:ignore WordPress.Security.NonceVerification.Missing -- verified above.
 			: [];
 
 		if ( $requested !== [] ) {
@@ -1354,32 +1433,42 @@ final class BulkTools {
 			}
 		}
 
-		$message = $remaining > 0
+		$so_far  = self::so_far(
+			[
+				'assigned'   => $total_assigned,
+				'permission' => $denied,
+			]
+		);
+		$summary = $remaining > 0
 			? sprintf(
 				/* translators: 1: number assigned so far, 2: language, 3: number still to do */
 				__( '%1$d assigned to %2$s - %3$d still to go, continuing...', 'perflocale' ),
-				$total_assigned,
+				$so_far['assigned'],
 				Helper::format_locale_as_bcp47( (string) $default->slug ),
 				$remaining
 			)
 			: sprintf(
 				/* translators: 1: number of items assigned, 2: default language slug */
 				__( 'Done - %1$d item(s) assigned to %2$s.', 'perflocale' ),
-				$total_assigned,
+				$so_far['assigned'],
 				Helper::format_locale_as_bcp47( (string) $default->slug )
 			);
+		$notes   = [];
 
-		if ( $denied > 0 ) {
-			$message .= ' ' . sprintf(
+		if ( $so_far['permission'] > 0 ) {
+			$notes['permission'] = sprintf(
 				/* translators: %d: number of posts left without a language. */
-				_n( '%d item was not assigned because you cannot edit it.', '%d items were not assigned because you cannot edit them.', $denied, 'perflocale' ),
-				$denied
+				_n( '%d item was not assigned because you cannot edit it.', '%d items were not assigned because you cannot edit them.', $so_far['permission'], 'perflocale' ),
+				$so_far['permission']
 			);
 		}
 
 		wp_send_json_success(
 			[
-				'message'            => $message,
+				'message'            => implode( ' ', [ $summary, ...array_values( $notes ) ] ),
+				'summary'            => $summary,
+				'notes'              => $notes,
+				'so_far'             => $so_far,
 				'assigned'           => $total_assigned,
 				'skipped_permission' => $denied,
 				'post_type_details'  => $per_type,

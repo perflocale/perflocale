@@ -15,10 +15,15 @@ window.perflocaleBulkFetch = function ( data, state ) {
 	if ( state.go ) { data.append( 'continue_unimported', '1' ); }
 	return send().then( function ( resp ) {
 		if ( resp && ! resp.success && resp.data && resp.data.code === 'perflocale_unimported_source' && ! state.go
-			&& window.confirm( resp.data.message + '\n\n' + ( resp.data.confirm || '' ) ) ) {
-			state.go = true;
-			data.append( 'continue_unimported', '1' );
-			return send();
+			&& typeof window.perflocaleConfirm === 'function' ) {
+			return window.perflocaleConfirm( resp.data.message + '\n\n' + ( resp.data.confirm || '' ) ).then( function ( yes ) {
+				if ( ! yes ) {
+					return resp;
+				}
+				state.go = true;
+				data.append( 'continue_unimported', '1' );
+				return send();
+			} );
 		}
 		return resp;
 	} );

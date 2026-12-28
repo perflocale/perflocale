@@ -64,6 +64,8 @@ final class Settings {
 		'sync_fields'                    => [ 'featured_image', 'menu_order' ],
 		'sync_term_hierarchy'            => true,
 		'translate_slugs'                => true,
+		// Translation writes point links at the linked post's published translation (ContentLinks).
+		'content_link_mapping'           => false,
 		// Content ReSync (ResyncSettings): on/off (Util\ResyncSwitch), types left out (empty = all), who fills changed
 		// parts, near-match threshold, keep a translation's own blocks, hold a change to a person's block always or once.
 		'resync_enabled'                 => false,
@@ -88,7 +90,7 @@ final class Settings {
 		'mt_agency_api_key'              => '',
 		'mt_agency_batch'                => false,
 		'mt_agency_max_chars'            => 0,
-		// Multisite: provider id => mark of an address a super admin or WP-CLI saved (MtAddressMark).
+		// Multisite: provider id => mark of an address a super admin approved on the settings screen (MtAddressMark).
 		'mt_address_auth'                => [],
 		'mt_auto_translate_on_publish'   => false,
 		// Both auto-translate flows; empty = every active language, including later ones.
@@ -257,8 +259,18 @@ final class Settings {
 		}
 
 		$this->settings = wp_parse_args( $stored, self::DEFAULTS );
+		$this->resolve_overrides();
 
-		// Resolved once so get() stays an array lookup. Priority: env, constant, Connectors, database.
+		return $this->settings;
+	}
+
+	/**
+	 * Resolve the env, constant and Connectors overrides of the memo, so get() stays an array lookup.
+	 *
+	 * @return void
+	 */
+	private function resolve_overrides(): void {
+		// Priority: env, constant, Connectors, database.
 		$this->constant_overrides = [];
 		$this->override_sources   = [];
 
@@ -283,8 +295,6 @@ final class Settings {
 		}
 
 		$this->maybe_apply_connectors_overrides();
-
-		return $this->settings;
 	}
 
 	/**
@@ -484,12 +494,6 @@ final class Settings {
 	}
 
 	/**
-	 * Update settings: sanitize, merge onto the stored row and save.
-	 *
-	 * @param array<string, mixed> $values Key-value pairs to update.
-	 * @return bool True on success.
-	 */
-	/**
 	 * Set by {@see update()}; read by {@see last_update_was_noop()}.
 	 *
 	 * @var bool
@@ -510,12 +514,18 @@ final class Settings {
 	 */
 	private static array $last_update_refused = [];
 
+	/**
+	 * Update settings: sanitize, merge onto the stored row and save.
+	 *
+	 * @param array<string, mixed> $values Key-value pairs to update (a \Closure value: Util\SettingsWriter::save()).
+	 * @return bool True on success.
+	 */
 	public function update( array $values ): bool {
 		self::$last_update_refused  = [];
 		self::$last_update_was_noop = false;
 		\PerfLocale\Util\OutboundUrl::forget_refusal();
 
-		$result = $this->writer()->update( $this->sanitize( $values ) );
+		$result = $this->writer()->save( $values );
 
 		self::$last_update_was_busy = null === $result;
 
@@ -524,20 +534,34 @@ final class Settings {
 			return false;
 		}
 
-		self::$last_update_refused  = $result['refused'];
-		self::$last_update_was_noop = $result['noop'];
+		// Unread stored settings: nothing was merged or saved, as core fires updated_option only after a write.
+		if ( Util\SettingsWriter::last_update_unread() ) {
+			return false;
+		}
+
+		$answer = static function () use ( $result ): void {
+			self::$last_update_was_busy = false;
+			self::$last_update_refused  = $result['refused'];
+			self::$last_update_was_noop = $result['noop'];
+		};
+		$answer();
 
 		/**
 		 * @hook perflocale/settings/updated Fires after settings are saved: after every update() that took the settings
-		 * lock (a stored change, a no-op, a refused or failed write); not when another save held it nor on a direct write.
+		 * lock and read the stored settings (a stored change, a no-op, a refused or failed write); not when another save
+		 * held it, when the stored settings could not be read, nor on a direct write.
 		 */
-		do_action( 'perflocale/settings/updated', $result['merged'], $result['current'] );
+		try {
+			Util\SettingsWriter::around( static fn() => do_action( 'perflocale/settings/updated', $result['merged'], $result['current'] ) );
+		} finally {
+			$answer(); // A listener's own save left its answers here, also one that throws.
+		}
 
 		return $result['ok'];
 	}
 
 	/**
-	 * The writer behind update() and sanitize(), loaded on first use.
+	 * The writer behind update(), loaded on first use.
 	 *
 	 * @return Util\SettingsWriter
 	 */
@@ -547,6 +571,7 @@ final class Settings {
 			fn( array $stored ): array => $this->load( $stored ),
 			function ( array $merged ): void {
 				$this->settings = $merged;
+				$this->resolve_overrides();
 			}
 		);
 	}
@@ -577,13 +602,19 @@ final class Settings {
 	}
 
 	/**
-	 * Sanitize setting values (Util\SettingsWriter::sanitize()).
+	 * Whether the autoloaded version rows differ from the code's; a row that is not autoloaded is unknown, not behind.
 	 *
-	 * @param array<string, mixed> $values Raw values.
-	 * @return array<string, mixed> Sanitized values.
+	 * Here, not in UpgradeEvent: Bootstrap asks on every request, and that class loads only when the answer is yes.
+	 *
+	 * @internal
+	 * @param mixed $options The autoloaded options; a filter can make them anything, then nothing is known.
+	 * @return bool
 	 */
-	private function sanitize( array $values ): array {
-		return $this->writer()->sanitize( $values );
+	public static function code_changed( mixed $options ): bool {
+		$version = constant( 'PERFLOCALE_VERSION' );
+		$schema  = constant( 'PERFLOCALE_DB_VERSION' );
+
+		return is_array( $options ) && ( $version !== ( $options['perflocale_version'] ?? $version ) || $schema > ( $options['perflocale_db_version'] ?? $schema ) );
 	}
 
 	/**
@@ -821,6 +852,11 @@ final class Settings {
 				continue;
 			}
 
+			// A variation is translated with its product, never on its own; a stored selection naming it is ignored.
+			if ( \PerfLocale\BootstrapWrites::inherits_parent_language( $type ) ) {
+				continue;
+			}
+
 			$types[] = $type;
 		}
 
@@ -910,6 +946,16 @@ final class Settings {
 		}
 
 		return $result;
+	}
+
+	/**
+	 * Whether translation writes update links to the linked posts' translations.
+	 *
+	 * @since 1.0.8.3
+	 * @return bool
+	 */
+	public function content_links_enabled(): bool {
+		return true === (bool) $this->get( 'content_link_mapping', false );
 	}
 
 	/**

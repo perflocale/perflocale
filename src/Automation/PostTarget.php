@@ -1212,14 +1212,28 @@ final class PostTarget {
 		add_filter( 'wp_insert_post_data', $put_back, PHP_INT_MAX, 2 );
 		$unpin = $saving ? self::pin( $post_id ) : null;
 
+		$unkeep = null;
+		$sent   = $data + [ 'page_template' => '' ];
+
+		// A text column not sent keeps its stored bytes: core's merge would run the saver's kses on it again.
+		if ( $saving ) {
+			require_once __DIR__ . '/../Translation/UnwrittenPin.php';
+			$unkeep = \PerfLocale\Translation\UnwrittenPin::keep( $post_id, $sent );
+		}
+
 		try {
 			// An empty page_template keeps the stored one: a template the theme lost would stop the save.
-			$result = $saving ? wp_update_post( wp_slash( $data + [ 'page_template' => '' ] ), true ) : $post_id;
+			$result = $saving ? wp_update_post( wp_slash( $sent ), true ) : $post_id;
 		} finally {
 			remove_filter( 'wp_insert_post_data', $put_back, PHP_INT_MAX );
 
 			if ( null !== $unpin ) {
 				$unpin();
+			}
+
+			// A keep that refused the UPDATE wrote nothing: a failed read, so ReSync answers busy.
+			if ( null !== $unkeep && $unkeep() && '' === $refused ) {
+				$refused = self::ROW_UNREADABLE;
 			}
 
 			if ( null !== $writing ) {

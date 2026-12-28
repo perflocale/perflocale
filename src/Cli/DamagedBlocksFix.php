@@ -77,7 +77,8 @@ final class DamagedBlocksFix {
 			return;
 		}
 
-		$chars = ( new CostEstimator( $settings ) )->chars_by_post( array_values( array_unique( array_column( $plan, 'source_id' ) ) ) );
+		$estimator = new CostEstimator( $settings, sanitize_key( (string) ( $assoc_args['provider'] ?? '' ) ) );
+		$chars     = $estimator->chars_by_post( array_values( array_unique( array_column( $plan, 'source_id' ) ) ) );
 
 		if ( null === $chars ) {
 			\WP_CLI::error( 'The size of the listed sources could not be read, so nothing was changed. Try again.' );
@@ -92,12 +93,12 @@ final class DamagedBlocksFix {
 			$sent += self::FIX === $p['plan'] ? ( $chars[ $p['source_id'] ] ?? 0 ) : 0;
 		}
 
-		$unknown = count( array_filter( $todo, static fn ( array $p ): bool => 'unknown' === $p['edited'] ) );
+		\WP_CLI::log( sprintf( 'To translate again from the source: %d. Skipped: %d. Characters sent to machine translation: %s%d.', count( $todo ), count( $plan ) - count( $todo ), $sent > 0 && $estimator->counts_calls() ? 'at least ' : '', $sent ) );
 
-		\WP_CLI::log( sprintf( 'To translate again from the source: %d. Skipped: %d. Characters sent to machine translation: %d.', count( $todo ), count( $plan ) - count( $todo ), $sent ) );
+		$warning = self::whole_text_warning( $todo, isset( $assoc_args['include-edited'] ) );
 
-		if ( $unknown > 0 ) {
-			\WP_CLI::warning( sprintf( '%d of them have no record of their last automatic write, so a change a person made in them cannot be told apart: their whole text is replaced.', $unknown ) );
+		if ( '' !== $warning ) {
+			\WP_CLI::warning( $warning );
 		}
 
 		if ( $dry ) {
@@ -190,9 +191,14 @@ final class DamagedBlocksFix {
 			// The send scope of `translate <source> --to=<lang>`.
 			$result = \PerfLocale\MachineTranslation\SendGate::within(
 				\PerfLocale\MachineTranslation\SendOrigin::post( $row['source_id'], 'cli_ids' ),
-				fn() => $service->translate_post( $row['source_id'], $row['language'], $provider, false, TranslationService::include_meta( false, 'cli', $row['source_id'], $row['language'] ), target_id: $row['post_id'] )
+				fn() => $service->translate_post( $row['source_id'], $row['language'], $provider, false, TranslationService::include_meta( false, 'cli', $row['source_id'], $row['language'] ), target_id: $row['post_id'], include_edited: $edited )
 			);
 		} catch ( \Throwable $e ) {
+			// Kept by translate_post(): edits since its last machine write, or no record of one.
+			if ( $e instanceof \PerfLocale\MachineTranslation\NotSavedException && TranslationService::KEPT_EDITED === $e->getCode() ) {
+				return self::not_fixed( 'edited' );
+			}
+
 			$why = $e->getMessage();
 
 			return str_starts_with( $why, self::GUARD ) ? self::not_fixed( substr( $why, strlen( self::GUARD ) ) ) : [ 'failed', wp_specialchars_decode( $why, ENT_QUOTES ) ];
@@ -324,7 +330,7 @@ final class DamagedBlocksFix {
 
 	/**
 	 * Each row's plan: fix, `waiting` (an update waits for review), `protected` (password-protected source) or `edited`
-	 * (a person's edit, without --include-edited), whether a person edited it (yes, no, unknown) and its hash. Null when a
+	 * (without --include-edited: a person's edit, or what translate_post() keeps), whether a person edited it (yes, no, unknown) and its hash. Null when a
 	 * read failed.
 	 *
 	 * @param array<int, array{post_id: int, language: string, source_id: int, issue: string}> $rows   Rows (more keys are ignored).
@@ -393,6 +399,23 @@ final class DamagedBlocksFix {
 				'yes' === $person && ! $edited => 'edited',
 				default => self::FIX,
 			};
+
+			// A plain run keeps what translate_post() keeps: edits since its last machine write, or no record of one.
+			if ( self::FIX === $plan && ! $edited ) {
+				$kept = TranslationService::kept_for_edits( $row['source_id'], $row['post_id'] );
+
+				if ( null === $kept ) {
+					return null;
+				}
+
+				$plan = '' === $kept ? $plan : 'edited';
+				// The record answers who changed it last: '' proves no edit.
+				$person = match ( $kept ) {
+					'edited'  => 'yes',
+					'unknown' => 'unknown',
+					default   => 'no',
+				};
+			}
 
 			$out[] = [
 				'post_id'     => $row['post_id'],
@@ -483,6 +506,19 @@ final class DamagedBlocksFix {
 	}
 
 	/**
+	 * The warning for planned rows whose edits cannot be told apart, '' for none. Only --include-edited replaces them.
+	 *
+	 * @param list<array{edited: string}> $todo   Planned rows.
+	 * @param bool                        $edited --include-edited.
+	 * @return string
+	 */
+	private static function whole_text_warning( array $todo, bool $edited ): string {
+		$unknown = $edited ? count( array_filter( $todo, static fn ( array $p ): bool => 'unknown' === $p['edited'] ) ) : 0;
+
+		return $unknown > 0 ? sprintf( '%d of them have no record of their last automatic write, so a change a person made in them cannot be told apart: their whole text is replaced.', $unknown ) : '';
+	}
+
+	/**
 	 * What happens to a row, as a sentence end.
 	 *
 	 * @param string $plan   fix, waiting, protected, unpublished, source_gone, relinked, no_rights, edited, changed or gone.
@@ -492,7 +528,7 @@ final class DamagedBlocksFix {
 	private static function plan_text( string $plan, string $edited ): string {
 		return match ( $plan ) {
 			'waiting'   => 'skipped: an update waits for review (wp perflocale review list).',
-			'edited'    => 'skipped: a person edited it since the last automatic write; --include-edited replaces it too.',
+			'edited'    => 'unknown' === $edited ? 'skipped: it has no record of its last automatic write, so a person\'s edit cannot be ruled out; --include-edited replaces it too.' : 'skipped: a person edited it since the last automatic write; --include-edited replaces it too.',
 			'gone'      => 'skipped: it no longer exists.',
 			'changed'   => 'skipped: it changed after the plan was printed; run the command again.',
 			'protected' => 'skipped: its source is password-protected; repair it with wp perflocale translate <source> --to=<lang>.',

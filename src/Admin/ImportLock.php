@@ -28,7 +28,7 @@ final class ImportLock {
 	/**
 	 * Option lock name (Concurrency\Lock rows are per site).
 	 */
-	private const OPTION_LOCK = 'import';
+	public const OPTION_LOCK = 'import';
 
 	/**
 	 * Seconds the option lock lives without a heartbeat.
@@ -51,6 +51,13 @@ final class ImportLock {
 	 * @var bool
 	 */
 	private static bool $slug_open = false;
+
+	/**
+	 * Cache clears made inside the open URL-slug transaction, run again when it ends.
+	 *
+	 * @var list<callable(): void>
+	 */
+	private static array $after_slug = [];
 
 	/**
 	 * Option counting the imports that took the lock: a writer that read data before an import refuses after it.
@@ -286,6 +293,43 @@ final class ImportLock {
 			self::$slug_open = false;
 			$guard->end();
 			self::release();
+			self::replay_clears();
+		}
+	}
+
+	/**
+	 * Whether a URL-slug transaction (with_slug_write()) is open in this request.
+	 *
+	 * @return bool
+	 */
+	public static function in_slug_write(): bool {
+		return self::$slug_open;
+	}
+
+	/**
+	 * Inside an open URL-slug transaction: run $clear again after its COMMIT or ROLLBACK, as a concurrent request may
+	 * cache the old committed rows meanwhile. Outside one: nothing (the caller has cleared).
+	 *
+	 * @param callable(): void $clear Cache clear.
+	 * @return void
+	 */
+	public static function after_slug_write( callable $clear ): void {
+		if ( self::$slug_open ) {
+			self::$after_slug[] = $clear;
+		}
+	}
+
+	/**
+	 * The clears recorded by after_slug_write(), once, after the transaction ended.
+	 *
+	 * @return void
+	 */
+	private static function replay_clears(): void {
+		$clears           = self::$after_slug;
+		self::$after_slug = [];
+
+		foreach ( $clears as $clear ) {
+			$clear();
 		}
 	}
 
@@ -300,6 +344,7 @@ final class ImportLock {
 			self::$slug_open = false;
 			Typed::wpdb()->query( 'ROLLBACK' ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
 			self::release();
+			self::replay_clears();
 		}
 	}
 

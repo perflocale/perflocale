@@ -271,7 +271,7 @@ final class SchemaWrites {
 
 		// Table 14: Content ReSync bases, one row per source state some translation was synced to (shared by languages).
 		// Snapshots are LONGBLOB so bytes round-trip whatever the charset (utf8mb3 would refuse 4-byte characters and
-		// wpdb would drop the INSERT). A `live` row matching its newest revision keeps `revision_id` and empty text.
+		// wpdb would drop the INSERT). 1.0.8 to 1.0.8.2 kept only `revision_id` of a `live` row (fill_base()).
 		// object_type: what the ids name ('post' only so far; term and string ids reuse post id numbers): last in both UNIQUE
 		// keys so prefix reads stay indexed. KEY last_used_at ends with id and object_type: a type's retention read stays
 		// covering and ordered; a key led by object_type misleads SQLite's planner.

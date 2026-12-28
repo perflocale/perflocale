@@ -40,7 +40,8 @@ if ( ! defined( 'ABSPATH' ) ) {
  * @phpstan-type Document array{title: string, content: string, excerpt: string, keys: list<string>, values: array<string, string|null>}
  * @phpstan-type Live array{post_hash: string, fields_digest: string, fields?: array<string, string|null>, status?: string, missed_schedule?: bool}
  * @phpstan-type BaseDraft array{source_id: int, source_hash: string, fields_hash: string, origin: string, revision_id: int, title: string, content: string, excerpt: string, fields: string}
- * @phpstan-type Capture array{blog: int, translation_id: int, source_id: int, language_id: int, base_id: int, row: BaseDraft, created: bool, values: array<string, mixed>}
+ * @phpstan-type Capture array{blog: int, translation_id: int, source_id: int, language_id: int, base_id: int, row: BaseDraft, created: bool, written?: Written|null, values: array<string, mixed>}
+ * @phpstan-type Written array{post_title: string, post_content: string, post_excerpt: string, post_modified_gmt: string}
  */
 final class SyncRecorder {
 
@@ -57,6 +58,18 @@ final class SyncRecorder {
 
 	/** A draft's post_date_gmt until it is first saved. */
 	private const NO_DATE = '0000-00-00 00:00:00';
+
+	/** A state value (never a column): seal the map with the writer seal ({@see OwnershipProof::seal()}). */
+	public const WRITER = 'writer';
+
+	/** fields_owned's provenance key (WordPress stores no empty meta key): each hash is of a value PerfLocale wrote. */
+	public const OWNED_MARK = '';
+
+	/** In place of the hash of an older map that the field's value no longer had: a person's value, equal to no sha256. */
+	private const OWNED_PERSON = 'person';
+
+	/** OWNED_MARK's value; a map without it is an older version's, which also recorded values it only read. */
+	public const OWNED_VERSION = '2';
 
 	/** Base quality. */
 	public const QUALITY_EXACT    = 'exact';
@@ -126,6 +139,13 @@ final class SyncRecorder {
 	 * @var array<int, array<int, array{int, list<string>}>>
 	 */
 	private static array $mt_keys = [];
+
+	/**
+	 * The sha256 of each custom-field value a started machine translation wrote, keyed by blog then source id.
+	 *
+	 * @var array<int, array<int, array{int, array<string, string>}>>
+	 */
+	private static array $mt_values = [];
 
 	/** Most area-1 captures an open batch holds before it writes them. */
 	private const BATCH_MAX = 25;
@@ -361,17 +381,17 @@ final class SyncRecorder {
 	}
 
 	/**
-	 * The keys with no row or one empty row on a post, read after a checked meta load; none when the load failed.
+	 * The keys with no row or one empty row on a post, read after a checked meta load; false when the load failed.
 	 *
 	 * @param int                $post_id Post id.
 	 * @param array<int, string> $keys    Meta keys.
-	 * @return list<string>
+	 * @return list<string>|false
 	 */
-	private static function valueless_keys( int $post_id, array $keys ): array {
+	public static function valueless_keys( int $post_id, array $keys ): array|false {
 		$out = PostTarget::rowless_keys( $post_id, $keys );
 
 		if ( false === $out ) {
-			return [];
+			return false;
 		}
 
 		foreach ( PostTarget::field_values( $post_id, $keys ) as $key => $value ) {
@@ -802,7 +822,7 @@ final class SyncRecorder {
 
 		$keys = ( new \PerfLocale\MachineTranslation\MetaTranslator( $settings, $service ) )->get_mt_meta_keys( $source->post_type, $source->ID, $translation_id );
 
-		return array_values( array_map( 'strval', $keys ) );
+		return array_map( 'strval', $keys );
 	}
 
 	// ------------------------------------------------------------------
@@ -810,8 +830,7 @@ final class SyncRecorder {
 	// ------------------------------------------------------------------
 
 	/**
-	 * The base row of a live source state, found by its unique key or inserted (as a revision pointer when the
-	 * newest non-autosave revision holds the same bytes).
+	 * The base row of a live source state, found by its unique key or inserted with its text: a revision may be deleted at any time.
 	 *
 	 * @param \WP_Post                   $source Source, as it is now.
 	 * @param array<string, string|null> $values Field values of the source for the keys in scope.
@@ -873,8 +892,14 @@ final class SyncRecorder {
 			];
 		}
 
-		$id    = $repo->find_base( $source->ID, $source_hash, $fields_hash );
+		$empty = false;
+		$id    = $repo->find_base( $source->ID, $source_hash, $fields_hash, false, $empty );
 		$claim = $id > 0 ? $repo->claim_base( $id ) : false;
+
+		// A base that only names a revision (1.0.8.2) gets the text it stands for: the source has the same hash.
+		if ( true === $claim && $empty && ! $repo->fill_base( $id, $source ) ) {
+			$claim = null;
+		}
 
 		// A reused base is claimed, so the retention prune cannot delete it under the state or payload that names it.
 		// A failed claim names nothing: the insert would answer the unclaimed row by its unique key.
@@ -886,24 +911,52 @@ final class SyncRecorder {
 			];
 		}
 
-		$revision = self::newest_revision( $source->ID );
-
-		if ( null !== $revision ) {
-			$post = get_post( $revision['id'] );
-
-			if ( $post instanceof \WP_Post && Store::content_hash( $post->post_title, $post->post_content, $post->post_excerpt ) === $source_hash ) {
-				$row['revision_id'] = $revision['id'];
-				$row['title']       = '';
-				$row['content']     = '';
-				$row['excerpt']     = '';
-			}
-		}
-
 		return [
 			'id'     => 0,
 			'row'    => $row,
 			'queued' => false,
 		];
+	}
+
+	/**
+	 * Fill a source's bases that only name a revision, from the source or the revision, whichever has the base's hash.
+	 *
+	 * @param \WP_Post          $source The source.
+	 * @param int               $bound  Most text bytes a revision may hold to be read.
+	 * @param array<mixed>|null $bases  Its rows of ResyncRepository::empty_bases(); null reads them.
+	 * @return int|null Bases whose write failed; null when a read failed.
+	 */
+	public static function fill_bases( \WP_Post $source, int $bound = PHP_INT_MAX, ?array $bases = null ): ?int {
+		global $wpdb;
+
+		$repo   = new ResyncRepository();
+		$bases ??= $repo->empty_bases( [ $source->ID ] );
+		$failed = 0;
+		$is     = static fn ( ?\WP_Post $p, string $hash ): bool => null !== $p && Store::content_hash( $p->post_title, $p->post_content, $p->post_excerpt ) === $hash;
+
+		foreach ( $bases ?? [] as $base ) {
+			$base = (array) $base;
+			$hash = Scalar::str( $base['source_hash'] ?? '' );
+			$post = $source;
+
+			if ( ! $is( $post, $hash ) ) {
+				$revision = Scalar::int( $base['revision_id'] ?? 0 );
+				$bytes    = self::post_bytes( $revision );
+				$post     = null === $bytes || PostReads::too_large( [ $revision => $bytes ], $revision, $bound ) ? null : get_post( $revision );
+				wp_cache_delete( $revision, 'posts' );
+
+				// Of whichever read ran last: the size, else the revision.
+				if ( null === $post && $wpdb instanceof \wpdb && '' !== $wpdb->last_error ) {
+					return null;
+				}
+			}
+
+			if ( null !== $post && $is( $post, $hash ) && ! $repo->fill_base( Scalar::int( $base['id'] ?? 0 ), $post ) ) {
+				++$failed;
+			}
+		}
+
+		return null === $bases ? null : $failed;
 	}
 
 	/**
@@ -1020,6 +1073,9 @@ final class SyncRecorder {
 			]
 		);
 
+		$writer = true === ( $values[ self::WRITER ] ?? false );
+		unset( $row[ self::WRITER ] );
+
 		if ( $finish ) {
 			$row['intent']    = '';
 			$row['intent_at'] = null;
@@ -1027,7 +1083,7 @@ final class SyncRecorder {
 
 		// Every writer passes here: a map given as an array is sealed for this row's hash; a string is written verbatim.
 		if ( is_array( $row['block_map'] ) ) {
-			$row['block_map'] = OwnershipProof::seal( $row['block_map'], Scalar::str( $row['translation_hash'] ) );
+			$row['block_map'] = OwnershipProof::seal( $row['block_map'], Scalar::str( $row['translation_hash'] ), $writer );
 		}
 
 		// ASCII-only JSON (\uXXXX): a utf8mb3 table refuses 4-byte characters and wpdb would drop the whole write.
@@ -1071,10 +1127,12 @@ final class SyncRecorder {
 	 * @param array<int, array<int, string>> $marks       The person marks the state keeps.
 	 * @phpstan-param list<list<string>> $marks
 	 * @param array<mixed>|null              $donor       See confirm().
+	 * @param array<string, mixed>|null      $prior       The row observed: what it proves of the fields is kept ({@see self::carried_owned()}).
+	 * @param array<string, string|null>     $older       Source values recorded instead of today's, for keys nobody compared.
 	 * @return array<string, mixed>|int|null Every state column but the intent; null when nothing would be recorded, READ_FAILED when a read failed.
 	 */
-	public static function confirm_plan( \WP_Post $translation, \WP_Post $source, int $language_id, array $marks = [], ?array $donor = null ): array|int|null {
-		$plan = self::current_values( $translation, $source, $language_id, $marks, self::HOW_CONFIRMED, self::QUALITY_CONFIRM, $donor );
+	public static function confirm_plan( \WP_Post $translation, \WP_Post $source, int $language_id, array $marks = [], ?array $donor = null, ?array $prior = null, array $older = [] ): array|int|null {
+		$plan = self::current_values( $translation, $source, $language_id, $marks, self::HOW_CONFIRMED, self::QUALITY_CONFIRM, $donor, $prior, $older );
 
 		if ( ! is_array( $plan ) ) {
 			return $plan;
@@ -1155,7 +1213,7 @@ final class SyncRecorder {
 	 * @return CasResult `refused` when nothing was recorded (by `read` when a read failed).
 	 */
 	public static function start_from_now_cas( CasOwner $owner, ?CasSeen $seen, \WP_Post $translation, \WP_Post $source, int $language_id, array $marks = [] ): CasResult {
-		return self::planned_cas( $owner, $seen, $translation->ID, $source->ID, $language_id, self::current_values( $translation, $source, $language_id, $marks, self::HOW_BOOTSTRAP, self::QUALITY_START ) );
+		return self::planned_cas( $owner, $seen, $translation->ID, $source->ID, $language_id, self::current_values( $translation, $source, $language_id, $marks, self::HOW_BOOTSTRAP, self::QUALITY_START, null, null === $seen ? null : ResyncRepository::seen_state( $seen ) ) );
 	}
 
 	/**
@@ -1168,10 +1226,14 @@ final class SyncRecorder {
 	 * @param int                            $language_id The translation's language.
 	 * @param array<int, array<int, string>> $marks       The person marks the state keeps.
 	 * @phpstan-param list<list<string>> $marks
+	 * @param string                         $quality     QUALITY_CONFIRM; QUALITY_REVISION for a source the detector never hashed.
+	 * @param int                            $prev_base   The base whose field values nobody compared with today's; 0 for none.
 	 * @return CasResult See start_from_now_cas().
 	 */
-	public static function confirm_cas( CasOwner $owner, ?CasSeen $seen, \WP_Post $translation, \WP_Post $source, int $language_id, array $marks = [] ): CasResult {
-		return self::planned_cas( $owner, $seen, $translation->ID, $source->ID, $language_id, self::current_values( $translation, $source, $language_id, $marks, self::HOW_CONFIRMED, self::QUALITY_CONFIRM ) );
+	public static function confirm_cas( CasOwner $owner, ?CasSeen $seen, \WP_Post $translation, \WP_Post $source, int $language_id, array $marks = [], string $quality = self::QUALITY_CONFIRM, int $prev_base = 0 ): CasResult {
+		$plan = self::current_values( $translation, $source, $language_id, $marks, self::HOW_CONFIRMED, $quality, null, null === $seen ? null : ResyncRepository::seen_state( $seen ) );
+
+		return self::planned_cas( $owner, $seen, $translation->ID, $source->ID, $language_id, is_array( $plan ) ? [ 'prev_base_id' => $prev_base ] + $plan : $plan );
 	}
 
 	/**
@@ -1188,7 +1250,7 @@ final class SyncRecorder {
 	 * @return CasResult See start_from_now_cas().
 	 */
 	public static function bootstrap_cas( CasOwner $owner, ?CasSeen $seen, \WP_Post $translation, \WP_Post $source, int $language_id, array $revision, array $marks = [] ): CasResult {
-		return self::planned_cas( $owner, $seen, $translation->ID, $source->ID, $language_id, self::bootstrap_plan( $translation, $source, $language_id, $revision, $marks ) );
+		return self::planned_cas( $owner, $seen, $translation->ID, $source->ID, $language_id, self::bootstrap_plan( $translation, $source, $language_id, $revision, $marks, null === $seen ? null : ResyncRepository::seen_state( $seen ) ) );
 	}
 
 	/**
@@ -1249,9 +1311,11 @@ final class SyncRecorder {
 	 * @param string                         $how         The state's `how`.
 	 * @param string                         $quality     The state's base quality.
 	 * @param array<mixed>|null              $donor       See confirm().
+	 * @param array<string, mixed>|null      $prior       The row observed: what it proves of the fields is kept ({@see self::carried_owned()}).
+	 * @param array<string, string|null>     $older       See confirm_plan().
 	 * @return array<string, mixed>|int|null Null when nothing can be recorded, READ_FAILED when the state or history read failed.
 	 */
-	private static function current_values( \WP_Post $translation, \WP_Post $source, int $language_id, array $marks, string $how, string $quality, ?array $donor = null ): array|int|null {
+	private static function current_values( \WP_Post $translation, \WP_Post $source, int $language_id, array $marks, string $how, string $quality, ?array $donor = null, ?array $prior = null, array $older = [] ): array|int|null {
 		if ( ! Store::available() || '' === $translation->post_content ) {
 			return null;
 		}
@@ -1263,13 +1327,19 @@ final class SyncRecorder {
 		}
 
 		$keys          = self::field_keys( $source, $translation->ID );
-		$source_values = PostTarget::field_values( $source->ID, $keys );
-		$empty         = self::valueless_keys( $translation->ID, $keys );
+		$source_values = array_intersect_key( $older, array_flip( $keys ) ) + PostTarget::field_values( $source->ID, $keys );
+		$empty         = self::valueless_keys( $translation->ID, $keys ) ?: [];
 		$target_values = PostTarget::field_values( $translation->ID, $keys );
 		$base_id       = self::capture_base( $source, $source_values );
 
 		if ( $base_id <= 0 ) {
 			return null;
+		}
+
+		$owned = self::carried_owned( $prior, $language_id, $translation->ID );
+
+		if ( null === $owned ) {
+			return self::READ_FAILED;
 		}
 
 		return [
@@ -1280,10 +1350,162 @@ final class SyncRecorder {
 			'fields_hash'             => Store::fields_digest( $source_values ),
 			'translation_hash'        => Store::content_hash( $translation->post_title, $translation->post_content, $translation->post_excerpt ),
 			'translation_fields_hash' => Store::digest_for_keys( $keys, $target_values ),
-			'fields_unknown'          => self::unknown_fields( $source_values, $target_values, $empty ),
+			'fields_owned'            => $owned,
+			'fields_unknown'          => array_values( array_diff( self::unknown_fields( $source_values, $target_values, $empty ), array_map( 'strval', array_keys( $owned ) ) ) ),
 			'block_map'               => $marks,
 			'synced_at'               => ResyncRepository::now(),
 		];
+	}
+
+	/**
+	 * What a Keep records of the source's fields its update did not compare: the pair's recorded values, and '' for a field
+	 * the record does not hold that is new or changed since, so that the next run holds it for a decision (null would only keep
+	 * the pair Outdated). Null when a read failed.
+	 *
+	 * @param array<string, mixed>|null $state          The state row.
+	 * @param array<int, string>        $keys           The keys the update compared.
+	 * @param array<int, string>        $shown          The open fields the update named.
+	 * @param \WP_Post                  $source         The source.
+	 * @param int                       $translation_id The translation.
+	 * @return array<string, string|null>|null
+	 */
+	public static function recorded_values( ?array $state, array $keys, array $shown, \WP_Post $source, int $translation_id ): ?array {
+		global $wpdb;
+
+		$left = array_diff( FieldDrift::source_keys( $source, $translation_id ), $keys, $shown );
+
+		if ( [] === $left ) {
+			return [];
+		}
+
+		$id   = '' === Scalar::str( $state['fields_hash'] ?? '' ) ? 0 : Scalar::int( $state['base_id'] ?? 0 );
+		$base = ( new ResyncRepository() )->base( $id );
+
+		if ( null === $base && $id > 0 && $wpdb instanceof \wpdb && '' !== $wpdb->last_error ) {
+			return null;
+		}
+
+		$json  = Scalar::str( $base['fields'] ?? '' );
+		$known = Store::base_keys( $json );
+		$out   = [] === $keys ? array_intersect_key( Store::decode_fields( $json )['values'], array_flip( $left ) ) : [];
+
+		foreach ( array_diff( $left, $known['keys'] ) as $key ) {
+			$added = FieldDrift::keys_added( $known['keys'], [ $key ], $source->ID, $known['seen'] );
+
+			if ( null === $added ) {
+				return null;
+			}
+
+			if ( $added ) {
+				$out[ $key ] = '';
+			}
+		}
+
+		return $out;
+	}
+
+	/**
+	 * The owned field hashes a new recording keeps from the row before it, with their mark. As they are: a hash its value
+	 * no longer matches is a person's edit and must stay one (FieldMerge). Of an older version's map a match proves
+	 * nothing (it also recorded values it only read) and is left out; a mismatch does, and stays one for good.
+	 *
+	 * @param array<string, mixed>|null $row            The row before; null for none.
+	 * @param int                       $language_id    The pair's language.
+	 * @param int                       $translation_id Its translation.
+	 * @return array<string, string>|null Null when the field values an older map needs could not be read.
+	 */
+	public static function carried_owned( ?array $row, int $language_id, int $translation_id ): ?array {
+		$map = self::recorded_owned( $row, $language_id );
+
+		if ( [] === $map || isset( $map[ self::OWNED_MARK ] ) ) {
+			return $map;
+		}
+
+		if ( ! PostTarget::meta_primed( [ $translation_id ] ) ) {
+			return null;
+		}
+
+		$live = Store::owned_hashes( PostTarget::field_values( $translation_id, array_map( 'strval', array_keys( $map ) ) ) );
+
+		return self::owned_map( [], array_fill_keys( array_keys( array_diff_assoc( array_intersect_key( $map, $live ), $live ) ), self::OWNED_PERSON ) );
+	}
+
+	/**
+	 * The owned field hashes a state row of this language holds; [] for none, and for a mark this version cannot read.
+	 *
+	 * @param array<string, mixed>|null $row         The row; null for none.
+	 * @param int                       $language_id The pair's language.
+	 * @return array<string, string>
+	 */
+	private static function recorded_owned( ?array $row, int $language_id ): array {
+		/** @var array<string, mixed> $map */
+		$map = null === $row || Scalar::int( $row['language_id'] ?? 0 ) !== $language_id ? [] : PendingChangeRepository::decode( Scalar::str( $row['fields_owned'] ?? '' ) );
+
+		return self::OWNED_VERSION === ( $map[ self::OWNED_MARK ] ?? self::OWNED_VERSION ) ? array_filter( $map, 'is_string' ) : [];
+	}
+
+	/**
+	 * The fields of a translation a person changed since PerfLocale wrote them: those whose recorded hash the live value
+	 * no longer has.
+	 *
+	 * @param int $translation_id Translation post.
+	 * @return array<string, true>|null Null when the state or the fields could not be read.
+	 */
+	public static function person_fields( int $translation_id ): ?array {
+		$read = ( new ResyncRepository() )->state_read( $translation_id );
+
+		if ( null === $read ) {
+			return [];
+		}
+
+		if ( false === $read || ! PostTarget::meta_primed( [ $translation_id ] ) ) {
+			return null;
+		}
+
+		$owned = array_diff_key( self::recorded_owned( $read[0], Scalar::int( $read[0]['language_id'] ) ), [ self::OWNED_MARK => true ] );
+		$live  = Store::owned_hashes( PostTarget::field_values( $translation_id, array_map( 'strval', array_keys( $owned ) ) ) );
+
+		return array_fill_keys( array_keys( array_diff_assoc( array_intersect_key( $owned, $live ), $live ) ), true );
+	}
+
+	/**
+	 * A marked map of owned field hashes: the carried ones, then the values PerfLocale wrote now; [] for none.
+	 *
+	 * @param array<string, string> $carried {@see self::carried_owned()}.
+	 * @param array<string, string> $wrote   sha256 per key.
+	 * @return array<string, string>
+	 */
+	public static function owned_map( array $carried, array $wrote ): array {
+		$map = [ self::OWNED_MARK => self::OWNED_VERSION ];
+
+		// Not array_merge(): a numeric meta key would be renumbered.
+		foreach ( [ $carried, $wrote ] as $hashes ) {
+			foreach ( $hashes as $key => $hash ) {
+				$map[ $key ] = $hash;
+			}
+		}
+
+		return 1 === count( $map ) ? [] : $map;
+	}
+
+	/**
+	 * The owned field hashes after a ReSync write: the written values, and of the other fields what the old state proves.
+	 * An older version's map stays unmarked and whole: what its values no longer match stays a person's.
+	 *
+	 * @param array<string, mixed>|null  $state       The state row before the write; null for none.
+	 * @param int                        $language_id The pair's language.
+	 * @param array<string, string|null> $wrote       sha256 per written key; null for a key written without a text value.
+	 * @return array<string, string>
+	 */
+	public static function owned_after_write( ?array $state, int $language_id, array $wrote ): array {
+		$before = self::recorded_owned( $state, $language_id );
+		$owned  = self::owned_map( array_diff_key( $before, $wrote ), array_filter( $wrote, 'is_string' ) );
+
+		if ( [] !== $before && ! isset( $before[ self::OWNED_MARK ] ) ) {
+			unset( $owned[ self::OWNED_MARK ] );
+		}
+
+		return $owned;
 	}
 
 	/**
@@ -1315,7 +1537,8 @@ final class SyncRecorder {
 	}
 
 	/**
-	 * Engine fill: base = the source at fill time, the written keys owned; area-1 capture then skips it this request.
+	 * Engine fill: base = the source at fill time, the written keys owned; area-1 capture then skips it this request. The
+	 * writer seal only for a row nobody saved since; a title or excerpt is the fill's only in a copy it created.
 	 *
 	 * @param \WP_Post                   $translation Translation, read back after the fill.
 	 * @param \WP_Post                   $source      Source at fill time.
@@ -1323,9 +1546,12 @@ final class SyncRecorder {
 	 * @param array<string, string|null> $written     Field values the fill wrote.
 	 * @param bool                       $complete    Whether every part was translated.
 	 * @param array<mixed>               $block_map   The block map of the composition.
+	 * @param bool                       $created     Whether the fill created the copy and nobody saved it before the write.
+	 * @param array<string, string>|null $saved       The row the fill's save wrote ({@see self::watch_write()}); null: no writer seal.
+	 * @phpstan-param Written|null $saved
 	 * @return int State row id, 0 when nothing was recorded.
 	 */
-	public static function after_fill( \WP_Post $translation, \WP_Post $source, int $language_id, array $written, bool $complete, array $block_map ): int {
+	public static function after_fill( \WP_Post $translation, \WP_Post $source, int $language_id, array $written, bool $complete, array $block_map, bool $created = false, ?array $saved = null ): int {
 		if ( ! Store::available() ) {
 			return 0;
 		}
@@ -1341,6 +1567,18 @@ final class SyncRecorder {
 			return 0;
 		}
 
+		$hash = Store::content_hash( $translation->post_title, $translation->post_content, $translation->post_excerpt );
+		$map  = OwnershipProof::restamp( $block_map, $translation->post_title, $translation->post_content, $translation->post_excerpt );
+
+		// The composition's map names blocks only.
+		if ( null !== $saved ) {
+			foreach ( [ PersonBlocks::PART_TITLE => $translation->post_title, PersonBlocks::PART_EXCERPT => $translation->post_excerpt ] as $kind => $text ) {
+				if ( '' !== $text ) {
+					$map[] = [ $created ? $kind : PersonBlocks::MARK, PersonBlocks::part_own( $kind, $text ) ];
+				}
+			}
+		}
+
 		return self::record_state(
 			$translation->ID,
 			$source->ID,
@@ -1351,11 +1589,12 @@ final class SyncRecorder {
 				'base_quality'            => self::QUALITY_EXACT,
 				'source_hash'             => Store::content_hash( $source->post_title, $source->post_content, $source->post_excerpt ),
 				'fields_hash'             => Store::fields_digest( $source_values ),
-				'translation_hash'        => Store::content_hash( $translation->post_title, $translation->post_content, $translation->post_excerpt ),
+				'translation_hash'        => $hash,
 				'translation_fields_hash' => Store::digest_for_keys( $keys, $target_values ),
 				'complete'                => $complete ? 1 : 0,
 				'fields_owned'            => Store::owned_hashes( $written ),
-				'block_map'               => OwnershipProof::restamp( $block_map, $translation->post_title, $translation->post_content, $translation->post_excerpt ),
+				'block_map'               => $map,
+				self::WRITER              => null !== $saved && Store::content_hash( $saved['post_title'], $saved['post_content'], $saved['post_excerpt'] ) === $hash && self::still_written( $translation->ID, $saved ),
 			]
 		);
 	}
@@ -1564,9 +1803,10 @@ final class SyncRecorder {
 	 * @param array{revision_id: int, hash: string, title: string, content: string, excerpt: string} $revision    As bootstrap().
 	 * @param array<int, array<int, string>>                                                         $marks       The person marks the state keeps.
 	 * @phpstan-param list<list<string>> $marks
+	 * @param array<string, mixed>|null                                                              $prior       The row observed ({@see self::carried_owned()}).
 	 * @return array<string, mixed>|int|null Null when nothing can be recorded, READ_FAILED when the state or history read failed.
 	 */
-	private static function bootstrap_plan( \WP_Post $translation, \WP_Post $source, int $language_id, array $revision, array $marks ): array|int|null {
+	private static function bootstrap_plan( \WP_Post $translation, \WP_Post $source, int $language_id, array $revision, array $marks, ?array $prior = null ): array|int|null {
 		if ( ! Store::available() || '' === $translation->post_content ) {
 			return null;
 		}
@@ -1574,6 +1814,12 @@ final class SyncRecorder {
 		$marks = self::proven_map( $translation, $source, $language_id, $marks );
 
 		if ( null === $marks ) {
+			return self::READ_FAILED;
+		}
+
+		$owned = self::carried_owned( $prior, $language_id, $translation->ID );
+
+		if ( null === $owned ) {
 			return self::READ_FAILED;
 		}
 
@@ -1590,6 +1836,7 @@ final class SyncRecorder {
 			'source_hash'      => $revision['hash'],
 			'fields_hash'      => '',
 			'translation_hash' => Store::content_hash( $translation->post_title, $translation->post_content, $translation->post_excerpt ),
+			'fields_owned'     => $owned,
 			'block_map'        => $marks,
 		];
 	}
@@ -1716,7 +1963,8 @@ final class SyncRecorder {
 	 * @return void
 	 */
 	public static function failed_mt( int $source_id ): void {
-		unset( self::$started[ get_current_blog_id() ][ $source_id ], self::$mt_keys[ get_current_blog_id() ][ $source_id ] );
+		$blog = get_current_blog_id();
+		unset( self::$started[ $blog ][ $source_id ], self::$mt_keys[ $blog ][ $source_id ], self::$mt_values[ $blog ][ $source_id ] );
 	}
 
 	/**
@@ -1736,18 +1984,94 @@ final class SyncRecorder {
 	}
 
 	/**
+	 * Keep the hashes of the values a started machine translation's meta step wrote, for the same call's capture.
+	 *
+	 * @param int                   $source_id      Source post id.
+	 * @param int                   $translation_id Translation post id.
+	 * @param array<string, string> $values         Meta key => the value handed to the write (unslashed).
+	 * @return void
+	 */
+	public static function note_mt_values( int $source_id, int $translation_id, array $values ): void {
+		$blog = get_current_blog_id();
+
+		if ( isset( self::$started[ $blog ][ $source_id ] ) && $translation_id > 0 ) {
+			self::$mt_values[ $blog ][ $source_id ] = [ $translation_id, Store::owned_hashes( $values ) ];
+		}
+	}
+
+	/**
+	 * Watch the next save of a post: $bytes receives the unslashed text and the modified time core's UPDATE carries (the
+	 * first pre_post_update's data), never a read-back. Returns the remover.
+	 *
+	 * @param int                        $post_id Post id.
+	 * @param array<string, string>|null $bytes   Set to the row's text and post_modified_gmt; null when not seen.
+	 * @phpstan-param-out Written|null $bytes
+	 * @return \Closure(): void
+	 */
+	public static function watch_write( int $post_id, ?array &$bytes ): \Closure {
+		$bytes = null;
+		$seen  = false;
+		$watch = static function ( $id, $data = null ) use ( $post_id, &$bytes, &$seen ): void {
+			if ( $seen || ! is_numeric( $id ) || (int) $id !== $post_id ) {
+				return;
+			}
+
+			$seen = true;
+
+			if ( is_array( $data ) && is_string( $data['post_title'] ?? null ) && is_string( $data['post_content'] ?? null ) && is_string( $data['post_excerpt'] ?? null ) && is_string( $data['post_modified_gmt'] ?? null ) ) {
+				$bytes = [
+					'post_title'        => $data['post_title'],
+					'post_content'      => $data['post_content'],
+					'post_excerpt'      => $data['post_excerpt'],
+					'post_modified_gmt' => $data['post_modified_gmt'],
+				];
+			}
+		};
+
+		add_action( 'pre_post_update', $watch, PHP_INT_MAX, 2 );
+
+		return static function () use ( $watch ): void {
+			remove_action( 'pre_post_update', $watch, PHP_INT_MAX );
+		};
+	}
+
+	/**
+	 * Whether the stored row still is the one a call's save wrote: same text, and no save since (its modified time). Read
+	 * past every cache; a failed read is no.
+	 *
+	 * @param int                   $translation_id Translation id.
+	 * @param array<string, string> $written        {@see self::watch_write()}.
+	 * @phpstan-param Written $written
+	 * @return bool
+	 */
+	private static function still_written( int $translation_id, array $written ): bool {
+		global $wpdb;
+
+		if ( ! $wpdb instanceof \wpdb ) {
+			return false;
+		}
+
+		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- Another request may have saved it.
+		$row = $wpdb->get_row( $wpdb->prepare( 'SELECT post_title, post_content, post_excerpt, post_modified_gmt FROM %i WHERE ID = %d', $wpdb->posts, $translation_id ), ARRAY_A );
+
+		return '' === $wpdb->last_error && $row === $written;
+	}
+
+	/**
 	 * `perflocale/machine_translation/after`: capture the translated source as the base, when the call started
 	 * through `before` and the source still has the bytes it read. Owned fields only for a translation the call
-	 * created: a filled stub may hold a person's values, and core moves a draft's floating date on every update.
+	 * created (a filled stub may hold a person's values), and only the values the call wrote or the source's own.
 	 *
 	 * @param int           $source_id   Source post id.
 	 * @param array<mixed>  $result      The call's result (`post_id` = the translation, `created` whether the call inserted it).
 	 * @param string        $target_lang Target language slug.
 	 * @param \WP_Post|null $source      The source as the call read it.
+	 * @param array<string, string>|null $written The row the call's save wrote ({@see self::watch_write()}); null: no writer seal.
+	 * @phpstan-param Written|null $written
 	 * @return int State row id; 0 when nothing was captured, it waits in an open batch, or its commit failed.
 	 */
-	public static function after_mt( int $source_id, array $result, string $target_lang, ?\WP_Post $source ): int {
-		$capture = self::mt_capture( $source_id, $result, $target_lang, $source );
+	public static function after_mt( int $source_id, array $result, string $target_lang, ?\WP_Post $source, ?array $written = null ): int {
+		$capture = self::mt_capture( $source_id, $result, $target_lang, $source, $written );
 
 		if ( null === $capture ) {
 			return 0;
@@ -1803,14 +2127,17 @@ final class SyncRecorder {
 	 * @param array<mixed>  $result      The call's result.
 	 * @param string        $target_lang Target language slug.
 	 * @param \WP_Post|null $source      The source as the call read it.
+	 * @param array<string, string>|null $written See after_mt().
+	 * @phpstan-param Written|null $written
 	 * @return array<string, mixed>|null
 	 * @phpstan-return Capture|null
 	 */
-	private static function mt_capture( int $source_id, array $result, string $target_lang, ?\WP_Post $source ): ?array {
+	private static function mt_capture( int $source_id, array $result, string $target_lang, ?\WP_Post $source, ?array $written ): ?array {
 		$blog  = get_current_blog_id();
 		$start = self::$started[ $blog ][ $source_id ] ?? 0;
 		$noted = self::$mt_keys[ $blog ][ $source_id ] ?? null;
-		unset( self::$started[ $blog ][ $source_id ], self::$mt_keys[ $blog ][ $source_id ] );
+		$wrote = self::$mt_values[ $blog ][ $source_id ] ?? null;
+		unset( self::$started[ $blog ][ $source_id ], self::$mt_keys[ $blog ][ $source_id ], self::$mt_values[ $blog ][ $source_id ] );
 
 		if ( 0 === $start || ! Store::available() ) {
 			return null;
@@ -1854,6 +2181,23 @@ final class SyncRecorder {
 		$target_values = PostTarget::field_values( $translation_id, $keys );
 		$created       = ! empty( $result['created'] );
 		$queued        = [];
+		$wrote         = null !== $wrote && $wrote[0] === $translation_id ? $wrote[1] : [];
+
+		// Owned: the values this call wrote, as written (a person may have saved over one since: then the hash proves it), in a
+		// created translation also the source's own where the call wrote none. An existing one keeps what its state proved.
+		$state   = $created ? null : ( new ResyncRepository() )->state_read( $translation_id );
+		$carried = false === $state ? null : self::carried_owned( $state[0] ?? null, $language_id, $translation_id );
+
+		if ( null === $carried ) {
+			return null;
+		}
+
+		$copied = array_filter(
+			$created ? Store::owned_hashes( $target_values ) : [],
+			static fn( string|int $key ): bool => ( $source_values[ $key ] ?? null ) === $target_values[ $key ],
+			ARRAY_FILTER_USE_KEY
+		);
+		$owned  = self::owned_map( $carried, $wrote + $copied );
 
 		// `kept` lists the slots the call did not write; a kept content records a confirmation.
 		$slots = array_values( array_intersect( [ 'title', 'content', 'excerpt' ], Scalar::strings( (array) ( $result['kept'] ?? [] ) ) ) );
@@ -1880,6 +2224,8 @@ final class SyncRecorder {
 			'base_id'        => $base['id'],
 			'row'            => $base['row'],
 			'created'        => $created,
+			// A slot the call kept may hold a person's text: no writer seal.
+			'written'        => [] === $slots ? $written : null,
 			'values'         => [
 				'how'                     => $kept ? self::HOW_CONFIRMED : self::HOW_CAPTURED,
 				'base_quality'            => self::QUALITY_EXACT,
@@ -1887,7 +2233,7 @@ final class SyncRecorder {
 				'fields_hash'             => Store::fields_digest( $source_values ),
 				'translation_hash'        => Store::content_hash( $translation->post_title, $translation->post_content, $translation->post_excerpt ),
 				'translation_fields_hash' => Store::digest_for_keys( $keys, $target_values ),
-				'fields_owned'            => $created ? Store::owned_hashes( $target_values ) : [],
+				'fields_owned'            => $owned,
 				'block_map'               => $marks,
 			],
 		];
@@ -1910,6 +2256,15 @@ final class SyncRecorder {
 		// Queued while on, written only while still on: read past every cache; unreadable writes nothing.
 		if ( true !== \PerfLocale\Util\ResyncSwitch::fresh() ) {
 			return $ids;
+		}
+
+		// The writer seal only for the row the call wrote, checked now: a capture may have waited in a batch.
+		foreach ( $captures as $i => $capture ) {
+			$written = $capture['written'] ?? null;
+
+			if ( null !== $written && self::still_written( $capture['translation_id'], $written ) ) {
+				$captures[ $i ]['values'][ self::WRITER ] = Store::content_hash( $written['post_title'], $written['post_content'], $written['post_excerpt'] ) === $capture['values']['translation_hash'];
+			}
 		}
 
 		$repo   = new ResyncRepository();
@@ -3102,6 +3457,9 @@ final class SyncRecorder {
 				array_flip( [ 'prev_base_id', 'source_hash', 'fields_hash', 'translation_hash', 'translation_fields_hash', 'how', 'base_quality', 'complete', 'fields_owned', 'fields_unknown', 'block_map' ] )
 			);
 
+			// An undo is a person's decision: the text it put back is not proven a machine write's any more.
+			$values['block_map'] = OwnershipProof::plain_map( $previous_state ) ?? ( $values['block_map'] ?? '' );
+
 			$restored = self::record_state(
 				$translation_id,
 				Scalar::int( $previous_state['source_id'] ?? ( $current['source_id'] ?? 0 ) ),
@@ -3309,12 +3667,12 @@ final class SyncRecorder {
 	}
 
 	/**
-	 * Delete one page of run options of jobs that no longer run and are older than RUN_OPTION_DAYS.
-	 * The cursor moves past every name read, so options that stay never hold the sweep up.
+	 * Delete one page of run options and charge rows whose job is proven complete or gone (a run option also of a job
+	 * failed or canceled more than RUN_OPTION_DAYS ago). The cursor moves past every name read.
 	 *
 	 * @param int $batch Maximum options.
 	 * @param int $after The option_id the page starts after; set to the last one read.
-	 * @return int Options read.
+	 * @return int Options read; -1 when the page could not be read.
 	 */
 	private static function sweep_run_options( int $batch, int &$after ): int {
 		global $wpdb;
@@ -3323,53 +3681,72 @@ final class SyncRecorder {
 			return 0;
 		}
 
-		// phpcs:disable WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
-		$rows = $wpdb->get_results(
-			$wpdb->prepare(
-				'SELECT option_id, option_name FROM %i WHERE option_name LIKE %s AND option_id > %d ORDER BY option_id LIMIT %d',
-				$wpdb->options,
-				$wpdb->esc_like( 'perflocale_resync_run_' ) . '%',
-				$after,
-				max( 1, $batch )
-			),
-			ARRAY_A
+		$sql  = $wpdb->prepare(
+			'SELECT option_id, option_name FROM %i WHERE option_name LIKE %s AND option_id > %d ORDER BY option_id LIMIT %d',
+			$wpdb->options,
+			$wpdb->esc_like( 'perflocale_resync_run_' ) . '%',
+			$after,
+			max( 1, $batch )
 		);
-		// phpcs:enable WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
+		$rows = \PerfLocale\Database\Readback::select( $wpdb, is_string( $sql ) ? $sql : null );
 
-		$rows   = is_array( $rows ) ? $rows : [];
+		if ( null === $rows ) {
+			return -1;
+		}
+
 		$cutoff = time() - self::RUN_OPTION_DAYS * DAY_IN_SECONDS;
 
 		foreach ( $rows as $row ) {
 			$id    = Scalar::int( $row['option_id'] ?? 0 );
 			$after = max( $after, $id );
 			$name  = Scalar::str( $row['option_name'] ?? '' );
-			$job   = \PerfLocale\Background\JobState::get( substr( $name, strlen( 'perflocale_resync_run_' ) ) );
+			// The job id ends at the first '.': `<id>.mt` is the run's charge row (RunBudget).
+			$parts = explode( '.', substr( $name, strlen( 'perflocale_resync_run_' ) ), 2 );
+			$job   = \PerfLocale\Resync\RunBudget::sweepable( $parts[0] );
 
-			// Null is no row or a failed read (last_error tells which); an unreadable job keeps its run option.
-			if ( null === $job && '' !== $wpdb->last_error ) {
+			// One proof for both rows; an unread job keeps them.
+			if ( null === $job ) {
 				continue;
 			}
 
-			if ( null !== $job ) {
-				$status  = Scalar::str( $job['status'] ?? '' );
-				$updated = Scalar::int( $job['updated_at'] ?? 0 );
+			$status = $job['status'];
 
-				if ( in_array( $status, [ 'queued', 'running' ], true ) || $updated > $cutoff ) {
-					continue;
-				}
+			// A charge row outlives its run record: a failed or canceled job's Retry continues on it.
+			if ( isset( $parts[1] ) ) {
+				$gone = '.' . $parts[1] === \PerfLocale\Resync\RunBudget::SUFFIX && in_array( $status, [ '', 'complete' ], true );
+			} else {
+				$gone = in_array( $status, [ '', 'complete' ], true ) || ( in_array( $status, [ 'failed', 'canceled' ], true ) && $job['updated'] <= $cutoff );
 			}
 
-			// By id: an option stored again under the same name since the read is another row and stays.
-			$sql = $wpdb->prepare( 'DELETE FROM %i WHERE option_id = %d AND option_name = %s', $wpdb->options, $id, $name );
-
-			if ( is_string( $sql ) ) {
-				// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.NotPrepared -- Prepared above; the options cache entry is dropped below.
-				$wpdb->query( $sql );
-				wp_cache_delete( $name, 'options' );
+			if ( $gone ) {
+				self::delete_run_option( $id, $name );
 			}
 		}
 
 		return count( $rows );
+	}
+
+	/**
+	 * Delete one run option by id: an option stored again under the same name since the read is another row and stays.
+	 *
+	 * @param int    $id   option_id.
+	 * @param string $name option_name.
+	 * @return void
+	 */
+	private static function delete_run_option( int $id, string $name ): void {
+		global $wpdb;
+
+		if ( ! $wpdb instanceof \wpdb ) {
+			return;
+		}
+
+		$sql = $wpdb->prepare( 'DELETE FROM %i WHERE option_id = %d AND option_name = %s', $wpdb->options, $id, $name );
+
+		if ( is_string( $sql ) ) {
+			// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.NotPrepared -- Prepared above; the options cache entry is dropped below.
+			$wpdb->query( $sql );
+			wp_cache_delete( $name, 'options' );
+		}
 	}
 
 	// ------------------------------------------------------------------
@@ -3498,6 +3875,7 @@ final class SyncRecorder {
 		self::$started     = [];
 		self::$filled      = [];
 		self::$mt_keys     = [];
+		self::$mt_values   = [];
 		self::$batch_depth = 0;
 		self::$batch       = [];
 		self::$batch_since = 0.0;

@@ -9,6 +9,7 @@ declare( strict_types=1 );
 
 namespace PerfLocale\Translation;
 
+use PerfLocale\BootstrapWrites;
 use PerfLocale\Cache\CacheManager;
 use PerfLocale\Database\Repository\LanguageRepository;
 use PerfLocale\Database\Repository\SlugTranslationWrites;
@@ -17,6 +18,7 @@ use PerfLocale\Enum\ObjectType;
 use PerfLocale\Helper;
 use PerfLocale\Enum\SourceType;
 use PerfLocale\Enum\TranslationStatus;
+use PerfLocale\Util\Scalar;
 
 if ( ! defined( 'ABSPATH' ) ) {
 	exit;
@@ -294,7 +296,25 @@ final class TermTranslationManager {
 			unset( $slashed_args['description'] );
 		}
 
-		$result = wp_insert_term( wp_slash( $name ), $taxonomy, $slashed_args );
+		// The mark keeps the automatic default language off this term only, and tells its create_term from another term's.
+		$mark = get_current_blog_id() . '/' . $taxonomy . '/' . $source_id . '/' . $target_slug;
+		/** @var array<int, true> $made */
+		$made = [];
+		$note = static function ( mixed $term_id, mixed $tt_id = 0, mixed $tax = '', mixed $term_args = [] ) use ( $mark, $taxonomy, &$made ): void {
+			if ( is_array( $term_args ) && $mark === ( $term_args[ BootstrapWrites::TERM_TRANSLATION ] ?? null ) && $tax === $taxonomy && str_starts_with( $mark, get_current_blog_id() . '/' ) ) {
+				$made[ Scalar::int( $term_id ) ] = true;
+			}
+		};
+
+		$slashed_args[ BootstrapWrites::TERM_TRANSLATION ] = $mark;
+
+		add_action( 'create_term', $note, PHP_INT_MIN, 4 );
+
+		try {
+			$result = wp_insert_term( wp_slash( $name ), $taxonomy, $slashed_args );
+		} finally {
+			remove_action( 'create_term', $note, PHP_INT_MIN );
+		}
 
 		if ( is_wp_error( $result ) ) {
 			$code = (string) $result->get_error_code();
@@ -329,12 +349,26 @@ final class TermTranslationManager {
 			}
 		} else {
 			$new_term_id = $result['term_id'];
+
+			// Core answers with an older term when another request inserted the same slug meanwhile, and fires no hook for
+			// it: not this call's to link or delete.
+			if ( ! isset( $made[ $new_term_id ] ) ) {
+				return false;
+			}
 		}
 
-		// A failed link would leave an orphan term reported as created: roll it back and fail.
+		// A failed link would leave an orphan term reported as created. One that landed with its reply lost answers false
+		// too: this call's own term is deleted only when the tables show no link.
 		if ( ! $this->link_terms( $source_id, $new_term_id, $target_slug, $source ) ) {
-			wp_delete_term( $new_term_id, $taxonomy );
-			return false;
+			$landed = $this->groups->adopt_landed_link( ObjectType::Term, $new_term_id, $source_id, $language_id );
+
+			if ( false === $landed ) {
+				wp_delete_term( $new_term_id, $taxonomy );
+			}
+
+			if ( true !== $landed ) {
+				return false;
+			}
 		}
 
 		$inserted = true;
@@ -373,8 +407,9 @@ final class TermTranslationManager {
 		 * @param string $type Object type ('post' or 'term').
 		 * @param string $target_slug Target language slug.
 		 * @param int $source_id Source term ID the translation was created from.
+		 * @param int $copied_from Term ID the content came from: the default-language term, when $source_id is a translation (since 1.0.8.3).
 		 */
-		do_action( 'perflocale/translation/created', $new_term_id, 'term', $target_slug, $source_id );
+		do_action( 'perflocale/translation/created', $new_term_id, 'term', $target_slug, $source_id, $content_source->term_id );
 
 		// Last: a request killed during a long adoption still leaves a complete translation.
 		$this->adopt_child_translations( $new_term_id, $taxonomy, $language_id, $content_source );
@@ -581,6 +616,11 @@ final class TermTranslationManager {
 			return false;
 		}
 
+		// A person's create moves only the translations they may edit, as sync_on_term_edit(); set_parent() asks again.
+		if ( ! \PerfLocale\Util\ObjectPermission::term_sync_write( $translation_id ) ) {
+			return false;
+		}
+
 		// Served before the write: edited_term listeners read the hierarchy with this move in it.
 		$blog   = get_current_blog_id();
 		$served = isset( $this->hierarchy[ $blog ][ $taxonomy ] );
@@ -590,7 +630,7 @@ final class TermTranslationManager {
 		}
 
 		// Not batched: wp_update_term() cleans the caches before edited_term, so listeners read the new parent.
-		if ( $this->set_parent( $translation_id, $taxonomy, $new_term_id ) ) {
+		if ( $this->set_parent( $translation_id, $taxonomy, $new_term_id, true ) ) {
 			// Core just rebuilt and stored the hierarchy: serve that copy from the next move on.
 			if ( ! $served ) {
 				$this->take_hierarchy( $taxonomy );
@@ -797,9 +837,10 @@ final class TermTranslationManager {
 	 * @param int    $term_id   Term to move.
 	 * @param string $taxonomy  Taxonomy slug.
 	 * @param int    $parent_id New parent.
+	 * @param bool   $gated     Whether the acting person must be allowed to edit the term (adoption).
 	 * @return bool Whether it was set.
 	 */
-	private function set_parent( int $term_id, string $taxonomy, int $parent_id ): bool {
+	private function set_parent( int $term_id, string $taxonomy, int $parent_id, bool $gated = false ): bool {
 		// wp_update_term() writes back every field it reads: read the stored term, not this request's copy.
 		wp_cache_delete( $term_id, 'terms' );
 		$term = get_term( $term_id, $taxonomy );
@@ -818,6 +859,11 @@ final class TermTranslationManager {
 			// phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log -- Diagnostic on a move no caller reports.
 			error_log( sprintf( '[perflocale] create_translation: did not set parent %d of term %d in taxonomy %s (hierarchy loop)', $parent_id, $term_id, $taxonomy ) );
 
+			return false;
+		}
+
+		// After the last read, right before the write; no lock, as core's term update (edit_term, then wp_update_term()).
+		if ( $gated && ! \PerfLocale\Util\ObjectPermission::term_sync_write( $term_id ) ) {
 			return false;
 		}
 
@@ -1251,6 +1297,15 @@ final class TermTranslationManager {
 
 				$this->groups->invalidate_group_cache( $group_id );
 
+				// In the URL-slug transaction: again after its COMMIT or ROLLBACK. Loaded whenever one is open.
+				if ( class_exists( \PerfLocale\Admin\ImportLock::class, false ) ) {
+					\PerfLocale\Admin\ImportLock::after_slug_write(
+						function () use ( $group_id ): void {
+							$this->groups->invalidate_group_cache( $group_id );
+						}
+					);
+				}
+
 				return true;
 			};
 
@@ -1263,13 +1318,8 @@ final class TermTranslationManager {
 
 			// With URL slug rows, the link and their repair commit together: a lost repair would leave two terms at one address.
 			if ( ( new \PerfLocale\Database\Repository\SlugTranslationRepository( \PerfLocale\Plugin::get_instance()->cache() ) )->has_any_slugs() ) {
-				$moved = TermSlugFollow::move_atomically( $term_id, $old_lang, $lang, $link );
-
-				if ( ! $moved ) {
-					$this->groups->invalidate_group_cache( $group_id );
-				}
-
-				return $moved;
+				// $link's clears run again when the transaction ends; a busy lock wrote and clears nothing.
+				return TermSlugFollow::move_atomically( $term_id, $old_lang, $lang, $link );
 			}
 
 			if ( ! $link() ) {
@@ -1293,7 +1343,7 @@ final class TermTranslationManager {
 		}
 
 		// A first language: a DB slug another term of it shows as its URL slug gets "-N" (cold class, out of the classmap).
-		if ( '1' === get_option( 'perflocale_has_any_slugs', '' ) ) {
+		if ( ( new \PerfLocale\Database\Repository\SlugTranslationRepository( \PerfLocale\Plugin::get_instance()->cache() ) )->has_any_slugs() ) {
 			require_once __DIR__ . '/TermSlugFollow.php';
 			TermSlugFollow::moved( $term_id, 0, $lang );
 		}

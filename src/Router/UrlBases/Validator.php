@@ -321,7 +321,7 @@ final class Validator {
 	/**
 	 * Words of a clash: content that claims the address of a base that keeps it (W23 F1), with what each side keeps.
 	 *
-	 * @param string $reason Clash reason (page, root_post, category, term, author, site_path).
+	 * @param string $reason Clash reason (page, root_post, shop_post, category, term, author, site_path).
 	 * @param string $detail The content's path or slug in norm form, or the other site's path.
 	 * @param bool   $bare   The key routes its bare base itself (its own address opens the base too).
 	 * @return string
@@ -332,7 +332,13 @@ final class Validator {
 			return sprintf( __( 'The site at %s uses the same path. This base keeps its addresses in this language; the addresses without a language prefix stay with that site.', 'perflocale' ), $detail );
 		}
 
-		$name     = rawurldecode( $detail );
+		$name = rawurldecode( $detail );
+
+		if ( 'shop_post' === $reason ) {
+			/* translators: %s: post slug */
+			return sprintf( __( 'The post "%s" has the same address as the Shop page or a page above it. WordPress opens the page there, so visitors cannot open the post. Change the slug of the post to give it its own address.', 'perflocale' ), $name );
+		}
+
 		$subjects = [
 			/* translators: %s: page path */
 			'page'      => __( 'The page "%s"', 'perflocale' ),

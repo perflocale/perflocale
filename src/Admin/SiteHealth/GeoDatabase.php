@@ -48,28 +48,26 @@ final class GeoDatabase {
 	private static array $passed = [ '', '' ];
 
 	/**
-	 * The geo_database_path value to save: the posted path (relative to wp-content when inside it), or the stored one
-	 * when the path or an existing file fails GeoFileCheck, or the user may not set it (multisite: super admins only).
+	 * The geo_database_path value to save: the posted path (relative to wp-content when inside it), or null (the
+	 * locked write keeps the stored one) when the path or an existing file fails GeoFileCheck, or the user may not set
+	 * it (multisite: super admins only).
 	 *
-	 * @param Settings $settings Plugin settings.
-	 * @param string   $typed    The field as typed: unslashed, not sanitized.
-	 * @return string
+	 * @param string $typed The field as typed: unslashed, not sanitized.
+	 * @return string|null
 	 */
-	public static function to_store( Settings $settings, string $typed ): string {
-		$stored        = $settings->get( 'geo_database_path', '' );
-		$stored        = is_string( $stored ) ? $stored : '';
+	public static function to_store( string $typed ): ?string {
 		self::$refusal = [ '', '' ];
 		self::$passed  = [ '', '' ];
 
 		if ( ! self::may_set_path() ) {
-			return $stored;
+			return null;
 		}
 
 		// Over 1,024 bytes as typed is refused (the import's rule): sanitizing and trim would get it under.
 		if ( strlen( $typed ) > 1024 ) {
 			self::$refused = true;
 			self::$refusal = [ 'refused', trim( sanitize_text_field( $typed ) ) ];
-			return $stored;
+			return null;
 		}
 
 		$posted = trim( sanitize_text_field( $typed ) );
@@ -84,7 +82,7 @@ final class GeoDatabase {
 		if ( '' !== $code ) {
 			self::$refused = true;
 			self::$refusal = [ $code, $posted ];
-			return $stored;
+			return null;
 		}
 
 		self::$passed = [ $value, $posted ];
@@ -344,7 +342,27 @@ final class GeoDatabase {
 	 * @return bool
 	 */
 	public static function may_set_path(): bool {
-		return ! is_multisite() || is_super_admin();
+		return ! is_multisite() || true === self::super_admin_read();
+	}
+
+	/**
+	 * Whether the current user is in the network's super admin list; null when the list cannot be read.
+	 *
+	 * @internal For may_set_path() and JobAccess::may_download().
+	 *
+	 * @return bool|null
+	 */
+	public static function super_admin_read(): ?bool {
+		// Not is_super_admin(): a failed read there gives core's ['admin'] (capabilities.php:1166); here it is unknown.
+		$admins = isset( $GLOBALS['super_admins'] ) ? $GLOBALS['super_admins'] : get_site_option( 'site_admins', null );
+
+		if ( ! is_array( $admins ) ) {
+			return null;
+		}
+
+		$user = wp_get_current_user();
+
+		return $user->exists() && in_array( $user->user_login, $admins, true );
 	}
 
 	/**

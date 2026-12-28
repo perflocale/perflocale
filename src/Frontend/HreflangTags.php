@@ -142,52 +142,14 @@ final class HreflangTags {
 			return $canonical_url;
 		}
 
-		$current = $this->router->get_current_language();
-
-		if ( ! $current ) {
-			return $canonical_url;
-		}
-
-		$cache_manager = $this->cache();
-
-		if ( ! $cache_manager instanceof CacheManager ) {
-			return $canonical_url;
-		}
-
-		$repo  = new TranslationGroupRepository( $cache_manager );
-		$links = $repo->get_translations( (int) $post->ID, ObjectType::Post );
-
-		$own         = '';
-		$has_current = false;
-
-		foreach ( $links as $link ) {
-			if ( empty( $link->language_slug ) ) {
-				continue;
-			}
-
-			if ( (int) $link->object_id === (int) $post->ID ) {
-				$own = (string) $link->language_slug;
-			}
-
-			if ( (string) $link->language_slug === (string) $current->slug ) {
-				$has_current = true;
-			}
-		}
-
-		if ( $own === '' ) {
-			// Unlinked object = default-language content by definition.
-			$default = $this->router->get_default_language();
-			$own     = $default ? (string) $default->slug : '';
-		}
+		$own = $this->address_language( (int) $post->ID, ObjectType::Post );
 
 		// Not a fallback render: own language, or a current-language translation owns this URL.
-		if ( $own === '' || $own === (string) $current->slug || $has_current ) {
+		if ( $own === '' || $own === $this->router->get_current_slug() ) {
 			return $canonical_url;
 		}
 
-		$pinned = (string) $this->url_converter->convert( $canonical_url, $own );
-
-		return $pinned !== '' ? $pinned : $canonical_url;
+		return $this->url_converter->convert( $canonical_url, $own ) ?: $canonical_url;
 	}
 
 	/**
@@ -207,7 +169,7 @@ final class HreflangTags {
 
 		// Core prints no archive canonical, so archives are pinned only here.
 		if ( ! is_singular() ) {
-			return $this->pin_archive_fallback_canonical( $canonical_url );
+			return $this->archive_canonical( $canonical_url );
 		}
 
 		$post = get_queried_object();
@@ -249,77 +211,94 @@ final class HreflangTags {
 	}
 
 	/**
-	 * Pin an SEO plugin's canonical on a term archive or the posts page shown as a fallback.
+	 * The language an object's page is named in: its own, else the default (an unlinked object is default-language content).
 	 *
-	 * Only the plugin's own default value (term link, posts page permalink) is touched; terms of
-	 * untranslatable taxonomies are shared by every language and left alone.
-	 *
-	 * @param string $canonical_url Canonical URL the SEO plugin computed.
-	 * @return string Pinned canonical, or the input unchanged.
+	 * @param int        $id   Post or term ID.
+	 * @param ObjectType $type Object type.
+	 * @return string Language slug; '' without a current language, or when a translation in it owns the page.
 	 */
-	private function pin_archive_fallback_canonical( string $canonical_url ): string {
-		$offered = urldecode( untrailingslashit( $canonical_url ) );
-
-		if ( is_home() && ! is_front_page() ) {
-			$page = get_post( (int) get_option( 'page_for_posts' ) );
-			$link = $page instanceof \WP_Post ? get_permalink( $page ) : false;
-
-			if ( ! is_string( $link ) || $offered !== urldecode( untrailingslashit( $link ) ) ) {
-				return $canonical_url;
-			}
-
-			$pinned = $this->filter_fallback_canonical( $canonical_url, $page );
-
-			return is_string( $pinned ) ? $pinned : $canonical_url;
-		}
-
-		if ( ! ( is_category() || is_tag() || is_tax() ) ) {
-			return $canonical_url;
-		}
-
-		$term = get_queried_object();
-
-		if ( ! $term instanceof \WP_Term || ! in_array( $term->taxonomy, $this->settings->get_translatable_taxonomies(), true ) ) {
-			return $canonical_url;
-		}
-
-		$link          = get_term_link( $term );
-		$current       = $this->router->get_current_language();
+	private function address_language( int $id, ObjectType $type ): string {
+		$current       = $this->router->get_current_slug();
 		$cache_manager = $this->cache();
 
-		if ( ! is_string( $link ) || $offered !== urldecode( untrailingslashit( $link ) ) || ! $current || ! $cache_manager instanceof CacheManager ) {
-			return $canonical_url;
+		if ( $current === '' || ! $cache_manager instanceof CacheManager ) {
+			return '';
 		}
 
 		$own         = '';
 		$has_current = false;
 
-		foreach ( ( new TranslationGroupRepository( $cache_manager ) )->get_translations( (int) $term->term_id, ObjectType::Term ) as $link_row ) {
-			if ( empty( $link_row->language_slug ) ) {
+		foreach ( ( new TranslationGroupRepository( $cache_manager ) )->get_translations( $id, $type ) as $link ) {
+			if ( empty( $link->language_slug ) ) {
 				continue;
 			}
 
-			if ( (int) $link_row->object_id === (int) $term->term_id ) {
-				$own = (string) $link_row->language_slug;
+			if ( (int) $link->object_id === $id ) {
+				$own = (string) $link->language_slug;
 			}
 
-			if ( (string) $link_row->language_slug === (string) $current->slug ) {
-				$has_current = true;
-			}
+			$has_current = $has_current || (string) $link->language_slug === $current;
 		}
 
-		if ( $own === '' ) {
-			$default = $this->router->get_default_language();
-			$own     = $default ? (string) $default->slug : '';
-		}
+		$own = $own !== '' ? $own : (string) ( $this->router->get_default_language()->slug ?? '' );
 
-		if ( $own === '' || $own === (string) $current->slug || $has_current ) {
+		return $has_current && $own !== $current ? '' : $own;
+	}
+
+	/**
+	 * Name an archive's own language in the canonical an SEO plugin computed for it.
+	 *
+	 * Touched: the plugin's own default for a translated term or the posts page, and in query mode (home_url() is clean
+	 * there) any canonical that names the requested page. Terms of untranslatable taxonomies are shared: left alone.
+	 *
+	 * @param string $canonical_url Canonical URL the SEO plugin computed.
+	 * @return string
+	 */
+	private function archive_canonical( string $canonical_url ): string {
+		if ( is_404() || is_search() ) {
 			return $canonical_url;
 		}
 
-		$pinned = (string) $this->url_converter->convert( $canonical_url, $own );
+		// "/x/?lang=fr" plus "/page/2/": the page number belongs before the query string.
+		$url      = $this->url_converter->repair_query_lang_url( $canonical_url );
+		$query    = $this->settings->get_url_mode() === 'query';
+		$language = $this->router->get_current_slug();
+		$object   = null;
+		$link     = '';
 
-		return $pinned !== '' ? $pinned : $canonical_url;
+		if ( is_home() && ! is_front_page() ) {
+			$object = get_post( (int) get_option( 'page_for_posts' ) );
+			$link   = $object instanceof \WP_Post ? get_permalink( $object ) : false;
+		} elseif ( is_category() || is_tag() || is_tax() ) {
+			$object = get_queried_object();
+			$link   = $object instanceof \WP_Term && in_array( $object->taxonomy, $this->settings->get_translatable_taxonomies(), true ) ? get_term_link( $object ) : false;
+		}
+
+		if ( ! is_string( $link ) ) {
+			return $url;
+		}
+
+		// Decoded, without scheme and query string: plugins re-slash or decode the address, a proxy hides https.
+		$plain = static fn( string $address ): string => urldecode( untrailingslashit( (string) preg_replace( '#^https?:|[?\#].*$#', '', $address ) ) );
+		$here  = $query ? $plain( $this->current_request_url() ) : '';
+
+		// With plain permalinks every page has the home path: only the home page is known by it.
+		if ( ( ! $query || $plain( $url ) !== $here || ( $here === $plain( home_url() ) && ! is_front_page() ) ) && urldecode( untrailingslashit( $url ) ) !== urldecode( untrailingslashit( $link ) ) ) {
+			return $url;
+		}
+
+		if ( $object instanceof \WP_Post ) {
+			$language = $this->address_language( $object->ID, ObjectType::Post );
+		} elseif ( $object instanceof \WP_Term ) {
+			$language = $this->address_language( $object->term_id, ObjectType::Term );
+		}
+
+		// Named already: a clean address is the default language's in query mode, the current one's in the others.
+		if ( $language === '' || ( $query ? str_contains( $url, UrlConverter::query_var() . '=' ) !== ( $language === ( $this->router->get_default_language()->slug ?? '' ) ) : $language === $this->router->get_current_slug() ) ) {
+			return $url;
+		}
+
+		return $this->url_converter->convert( $url, $language ) ?: $url;
 	}
 
 	/**
@@ -454,11 +433,6 @@ final class HreflangTags {
 			return null;
 		}
 
-		// A filtered page N shares the plain page N's bucket but skips the page-existence check.
-		if ( $this->is_filtered_listing_page() ) {
-			return null;
-		}
-
 		$lang_id = $this->router->get_current_language_id();
 		$paged   = max( 1, (int) get_query_var( 'paged', 1 ) );
 
@@ -473,21 +447,22 @@ final class HreflangTags {
 			return 'perflocale_hreflang_s_' . $post_id . '_' . $lang_id;
 		}
 
+		// Never page 2 and later, but of a term archive: which languages have that page follows their number of posts and the
+		// page size, and the cached listing counts answer it on each view.
+		if ( $paged > 1 && ! get_queried_object() instanceof \WP_Term ) {
+			return null;
+		}
+
 		if ( is_home() && ! is_front_page() ) {
 			// The posts page lists only languages with a published sibling: not the front page's set.
-			return 'perflocale_hreflang_hp_' . $lang_id . '_' . $paged;
+			return 'perflocale_hreflang_hp_' . $lang_id . '_1';
 		}
 
 		if ( is_front_page() || is_home() ) {
-			return 'perflocale_hreflang_h_' . $lang_id . '_' . $paged;
+			return 'perflocale_hreflang_h_' . $lang_id . '_1';
 		}
 
-		if ( is_post_type_archive() ) {
-			$pt = (string) get_query_var( 'post_type', 'post' );
-
-			return 'perflocale_hreflang_pta_' . sanitize_key( $pt ) . '_' . $lang_id . '_' . $paged;
-		}
-
+		// Before the post type: a term filter on its archive (/shop/?product_cat=) gets the term's alternates.
 		if ( is_tax() || is_category() || is_tag() ) {
 			$term = get_queried_object();
 
@@ -498,18 +473,24 @@ final class HreflangTags {
 			return null;
 		}
 
+		if ( is_post_type_archive() ) {
+			$pt = (string) get_query_var( 'post_type', 'post' );
+
+			return 'perflocale_hreflang_pta_' . sanitize_key( $pt ) . '_' . $lang_id . '_' . $paged;
+		}
+
 		if ( is_date() ) {
 			$year  = (int) get_query_var( 'year' );
 			$month = (int) get_query_var( 'monthnum' );
 			$day   = (int) get_query_var( 'day' );
 
-			return 'perflocale_hreflang_d_' . $year . '_' . $month . '_' . $day . '_' . $lang_id . '_' . $paged;
+			return 'perflocale_hreflang_d_' . $year . '_' . $month . '_' . $day . '_' . $lang_id . '_1';
 		}
 
 		if ( is_author() ) {
 			$author_id = (int) get_queried_object_id();
 
-			return 'perflocale_hreflang_a_' . $author_id . '_' . $lang_id . '_' . $paged;
+			return 'perflocale_hreflang_a_' . $author_id . '_' . $lang_id . '_1';
 		}
 
 		// Unknown context: not cached.
@@ -572,8 +553,8 @@ final class HreflangTags {
 			return $cached_by_blog[ $blog_key ];
 		}
 
-		// Same key, TTL and group as the HTML cache, so the two invalidate together.
-		$cache_key     = $this->build_cache_key();
+		// Same key, TTL and group as the HTML cache, so the two invalidate together. Head only: the HTML copy is enough.
+		$cache_key     = 'head' === $this->settings->get( 'seo_hreflang_placement', 'head' ) ? null : $this->build_cache_key();
 		$cache_manager = $this->cache();
 
 		if ( $cache_key !== null && $cache_manager instanceof CacheManager ) {
@@ -684,7 +665,7 @@ final class HreflangTags {
 		// Opted-out and password-protected siblings are dropped; such a page itself emits nothing (reciprocity).
 		$excluded_slugs = [];
 
-		if ( is_singular() ) {
+		if ( is_singular() || is_post_type_archive( 'product' ) ) {
 			$urls = \PerfLocale\Seo\IndexableSibling::page_alternates( $urls, (int) get_queried_object_id(), $this->cache(), $excluded_slugs );
 
 			if ( $urls === null ) {
@@ -911,7 +892,7 @@ final class HreflangTags {
 	}
 
 	/**
-	 * True on page 2 or later of a listing with query vars that build_cache_key() does not hold.
+	 * True on page 2 or later of a listing with query vars of its own.
 	 *
 	 * Such vars narrow the main query, so its page probes would not describe the plain page N.
 	 *

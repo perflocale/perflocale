@@ -22,6 +22,8 @@ $perflocale_includes = [
 	__DIR__ . '/src/Database/SchemaWrites.php',
 	// CacheManager::GROUPS: the object-cache groups SiteCleanup retires.
 	__DIR__ . '/src/Cache/CacheManager.php',
+	// CacheDiagnostics (CacheManager's refused-write branch) takes its map size key prefix from it.
+	__DIR__ . '/src/Strings/StringTranslation.php',
 	// CacheManager's generation writes take their option out of notoptions through it.
 	__DIR__ . '/src/Database/NotOptions.php',
 	// The uninstall lists SiteCleanup reads.
@@ -55,6 +57,8 @@ $perflocale_includes = [
 	__DIR__ . '/src/Helper.php',
 	__DIR__ . '/src/Concurrency/Lock.php',
 	__DIR__ . '/src/Addon/AddonUninstaller.php',
+	// With data kept, SiteCleanup clears the rules and autoload through its option steps.
+	__DIR__ . '/src/Deactivator.php',
 ];
 
 foreach ( $perflocale_includes as $perflocale_include ) {

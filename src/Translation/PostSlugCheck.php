@@ -174,7 +174,7 @@ final class PostSlugCheck {
 			return '';
 		}
 
-		if ( ( is_multisite() && ms_is_switched() ) || ! current_user_can( 'edit_post', $post_id ) ) {
+		if ( ( is_multisite() && ms_is_switched() ) || ! \PerfLocale\Util\ObjectPermission::edit_narrowed( $post_id ) ) {
 			return '';
 		}
 

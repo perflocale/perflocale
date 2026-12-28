@@ -26,6 +26,29 @@ final class MtOnCreate {
 	private const CLAIM_TTL = 120;
 
 	/**
+	 * The settings with a slug renamed or dropped in the auto-translate languages; an entry already under the new name is a
+	 * dead one and goes. A list emptied here becomes the "none" mark: [] means every language, each one paid for.
+	 *
+	 * @param array<mixed> $settings Settings as stored.
+	 * @param string       $slug     Slug to replace.
+	 * @param string|null  $new_slug Its new name; null drops it.
+	 * @return array<mixed>
+	 */
+	public static function settings_scope_after( array $settings, string $slug, ?string $new_slug ): array {
+		/** @var array<int|string, string>|null $scope As SettingsWriter stores a list. */
+		$scope = $settings['mt_auto_translate_languages'] ?? null;
+
+		if ( is_array( $scope ) && [] !== array_intersect( $scope, [ $slug, $new_slug ] ) ) {
+			$rest  = array_diff( $scope, [ $slug, $new_slug ] );
+			$scope = array_values( null !== $new_slug && in_array( $slug, $scope, true ) ? [ ...$rest, $new_slug ] : $rest );
+
+			$settings['mt_auto_translate_languages'] = [] === $scope ? [ Settings::MT_SCOPE_NONE ] : $scope;
+		}
+
+		return $settings;
+	}
+
+	/**
 	 * Whether machine translation may fill a language (mt_auto_translate_languages; empty: all).
 	 *
 	 * @param Settings $settings Plugin settings.
@@ -195,6 +218,14 @@ final class MtOnCreate {
 				// translated here, a stopped one fails named.
 				$queued = '' === $e->queue( 'auto_create' ) ? '' : $e->notice();
 
+				// A job may be making this translation: no copy takes its place, and what was paid for is kept.
+				if ( '' === $queued && $e->refused() ) {
+					$out['unread']  = true;
+					$out['warning'] = $e->unqueued();
+
+					return $out;
+				}
+
 				if ( '' === $queued && '' !== $e->unqueued() ) {
 					$out['reason'] = esc_html( $e->unqueued() );
 
@@ -222,7 +253,7 @@ final class MtOnCreate {
 			// Save guard refusal or provider error: the caller makes the stub and shows the reason.
 			$out['id']     = 0;
 			$out['reason'] = $e->getMessage();
-			$out['own']    = $e instanceof NotSavedException;
+			$out['own']    = $e instanceof NotSavedException || $e instanceof \PerfLocale\Translation\KsesFailed;
 		}
 
 		return $out;

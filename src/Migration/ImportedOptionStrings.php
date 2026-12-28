@@ -66,7 +66,7 @@ final class ImportedOptionStrings {
 	public static function save( string $option, string $raw, int $language_id, string $value, SourceType $source ): ?bool {
 		$value = sanitize_textarea_field( $value );
 		// Without unfiltered_html no raw `"` the original lacks (L-9224 stopgap; remove with MUST #10, L-9225).
-		$value = \PerfLocale\Strings\UntrustedTranslation::trusted() ? $value : \PerfLocale\Strings\UntrustedTranslation::quotes( $value, $raw );
+		$value = \PerfLocale\Strings\UntrustedTranslation::trusted() ? $value : \PerfLocale\Strings\UntrustedTranslation::quotes( $value, $raw, $language_id );
 
 		if ( $value === '' || $language_id <= 0 ) {
 			return false;
@@ -90,7 +90,7 @@ final class ImportedOptionStrings {
 			// Last, on the value as stored (L-8970): one the theme's sprintf() would throw on is left out, unlinked.
 			require_once __DIR__ . '/../Strings/Placeholders.php';
 
-			if ( '' !== \PerfLocale\Strings\Placeholders::refusal( $raw, $value, $language_id ) ) {
+			if ( '' !== \PerfLocale\Strings\Placeholders::row_refusal( OptionStrings::DOMAIN, \PerfLocale\Util\Scalar::str( $row->context ?? '' ), $raw, [ $value ], $language_id, $string_id ) ) {
 				return false;
 			}
 

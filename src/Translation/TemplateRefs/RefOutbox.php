@@ -190,7 +190,7 @@ final class RefOutbox {
 				'task'  => $entry['task'],
 				'after' => 0,
 			];
-			$result = null !== $enqueue ? $enqueue( $job, $args ) : \PerfLocale\Background\Dispatcher::enqueue( $job, $args );
+			$result = null !== $enqueue ? $enqueue( $job, $args ) : \PerfLocale\Background\Dispatcher::enqueue( $job, $args, unattended: true );
 
 			if ( '' !== ( $result['job_id'] ?? '' ) ) {
 				$queued[ $key ] = $entry;

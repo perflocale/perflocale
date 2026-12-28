@@ -127,6 +127,8 @@ final class UrlConverter {
 		self::$front_page_translation_primed = false;
 		self::$primed_nav_refs               = [];
 		self::$query_var_memo                = null;
+		self::$endpoints                     = null;
+		self::$rest_prefix                   = null;
 	}
 
 	/**
@@ -310,6 +312,35 @@ final class UrlConverter {
 	private static ?string $query_var_memo = null;
 
 	/**
+	 * Memo for endpoint_url(): 1 endpoint URLs follow the page's language, 0 the opt-out, -1 no page (released URLs).
+	 *
+	 * @var int|null
+	 */
+	private static ?int $endpoints = null;
+
+	/**
+	 * Admin-ajax addresses given the page's language => as core built them (OwnCall). Kept over switch_blog, as the addresses are.
+	 *
+	 * @internal
+	 * @var array<string, string>
+	 */
+	public static array $ajax_calls = [];
+
+	/**
+	 * Memo for rest_route(): the REST base pattern, kept from init on.
+	 *
+	 * @var string|null
+	 */
+	private static ?string $rest_prefix = null;
+
+	/**
+	 * True while rest_route() reads the REST prefix.
+	 *
+	 * @var bool
+	 */
+	private static bool $reading_rest_prefix = false;
+
+	/**
 	 * Home URL path for convert(); per blog, so cleared on switch_blog.
 	 *
 	 * @var string|null
@@ -455,8 +486,8 @@ final class UrlConverter {
 		add_filter( 'render_block_core/navigation-submenu', [ $this, 'localize_navigation_link_block' ], 10, 2 );
 		add_filter( 'block_core_navigation_render_inner_blocks', [ $this, 'localize_navigation_labels' ] );
 
-		// REST Link headers use the unprefixed rest_url() base: re-insert the entry prefix, keyed on how the
-		// request came in. The third arg (blog id) leaves a sibling blog's REST base alone on multisite.
+		// rest_url() on the page's language (REST Link headers: the entry prefix). The third arg (blog id) leaves a
+		// sibling blog's REST base alone on multisite.
 		add_filter( 'rest_url', [ $this, 'preserve_rest_language_prefix' ], 10, 3 );
 
 		// Term analog of the the_posts prime: every rendered term list fires filter_term_link per term.
@@ -498,6 +529,12 @@ final class UrlConverter {
 		add_filter( 'attachment_link', [ $this, 'filter_attachment_link' ], 10, 2 );
 		add_filter( 'term_link', [ $this, 'filter_term_link' ], 10, 3 );
 		add_filter( 'home_url', [ $this, 'filter_home_url' ], 10, 4 );
+
+		// Front-end admin-ajax calls carry the page's language (read back in LanguageRouter::detect_locale_early()). Last: OwnCall
+		// knows the address as it is called, also when another plugin renames it.
+		if ( ! is_admin() ) {
+			add_filter( 'admin_url', [ $this, 'filter_admin_url' ], PHP_INT_MAX, 3 );
+		}
 
 		// Filter author and date archive links.
 		add_filter( 'author_link', [ $this, 'add_language_prefix' ] );
@@ -934,7 +971,8 @@ final class UrlConverter {
 			return $url;
 		}
 
-		if ( $this->filtering ) {
+		// Also a rest_url_prefix callback's home URL while rest_route() reads the prefix: plain, never memoized.
+		if ( $this->filtering || self::$reading_rest_prefix ) {
 			return $url;
 		}
 
@@ -946,14 +984,14 @@ final class UrlConverter {
 		// Another blog's home URL is not ours: get_home_url() restores the calling blog before this filter
 		// fires, so every memo, language and home host here belongs to the caller. is_numeric() rejects null
 		// ("current blog") and arrays; single-site core ignores $blog_id.
-		if ( is_numeric( $blog_id ) && (int) $blog_id > 0 && (int) $blog_id !== get_current_blog_id() && is_multisite() ) {
+		if ( self::other_blog( $blog_id ) ) {
 			return $url;
 		}
 
 		// Non-string paths become '', as get_home_url() treated them, so the excluded-path check matches.
 		$path = is_string( $path ) ? $path : '';
 
-		// Universal skip on requests that cannot produce a rewritten URL.
+		// Universal skip on requests that cannot produce a rewritten URL (preserve_rest_language_prefix() covers REST URLs).
 		if ( $this->should_skip_url_modification() ) {
 			return $url;
 		}
@@ -977,6 +1015,18 @@ final class UrlConverter {
 		$memo_key = $url . '|' . $path;
 		if ( isset( self::$home_url_memo[ $memo_key ] ) ) {
 			return self::$home_url_memo[ $memo_key ];
+		}
+
+		// REST URLs, ahead of the excluded-path rule: the base alone is plain (get_rest_url() appends the route, and
+		// preserve_rest_language_prefix() knows it); a language route follows the page's prefix.
+		$rest = '' !== $path && 'subdirectory' === $this->url_config()['url_mode'] ? self::rest_route( $path ) : null;
+
+		if ( null !== $rest ) {
+			$rest = '' === $rest ? $url : ( 0 === $this->endpoints() || LanguageRouter::language_route( $rest ) ? $this->endpoint_url( $url ) : null );
+		}
+
+		if ( null !== $rest ) {
+			return $rest;
 		}
 
 		// Don't prefix wp-admin, wp-json or other excluded paths; the normalized needles are cached per request.
@@ -1007,80 +1057,253 @@ final class UrlConverter {
 	}
 
 	/**
-	 * Keep rest_url() output on the language-prefixed REST base the request entered through.
+	 * Whether a URL filter's blog argument names another blog: empty is the current one and single site ignores it, as core.
 	 *
-	 * Only during a REST request that entered via /<lang>/wp-json; wp-admin's unprefixed base passes through.
-	 * Host modes outside a REST request: the page's language host (RestHost).
+	 * @param mixed $blog_id Blog id argument.
+	 * @return bool
+	 */
+	private static function other_blog( mixed $blog_id ): bool {
+		return is_numeric( $blog_id ) && (int) $blog_id > 0 && (int) $blog_id !== get_current_blog_id() && is_multisite();
+	}
+
+	/**
+	 * The route in a home_url() path below the REST base (also under index.php/), '' for the base alone; null: another path.
+	 *
+	 * @param string $path Path relative to home.
+	 * @return string|null
+	 */
+	private static function rest_route( string $path ): ?string {
+		// Memoized from init on: a theme or plugin may filter the prefix while loading.
+		if ( null === self::$rest_prefix ) {
+			self::$reading_rest_prefix = true;
+
+			try {
+				$p = trim( (string) rest_get_url_prefix(), '/' );
+			} finally {
+				self::$reading_rest_prefix = false;
+			}
+
+			if ( did_action( 'init' ) ) {
+				self::$rest_prefix = $p;
+			}
+		} else {
+			$p = self::$rest_prefix;
+		}
+
+		return str_contains( $path, $p ) && 1 === preg_match( '#^/?(?:index\.php/)?' . preg_quote( $p, '#' ) . '((?:[/?].*)?)$#s', $path, $m ) ? $m[1] : null;
+	}
+
+	/**
+	 * A front-end REST or admin-ajax URL on the page's language (prefix, default included, or host); null: the released URL.
+	 *
+	 * During a REST request a subdirectory REST URL is left to preserve_rest_language_prefix().
+	 *
+	 * @param string $url  URL core built.
+	 * @param bool   $ajax admin-ajax.php: the language goes in the query var.
+	 * @return string|null
+	 */
+	private function endpoint_url( string $url, bool $ajax = false ): ?string {
+		$mode = $this->url_config()['url_mode'];
+
+		// -1: no page behind the URL (admin, cron, CLI, install): the released URL; query mode tags in query_tag(). 0: the
+		// opt-out: as core built it, without the page prefix either.
+		$state = $this->endpoints();
+
+		if ( 1 !== $state || 'query' === $mode ) {
+			return 0 === $state && 'query' !== $mode ? $url : null;
+		}
+
+		$current = $this->router->get_current_language();
+
+		if ( null === $current ) {
+			return null;
+		}
+
+		if ( 'subdirectory' !== $mode ) {
+			// Host modes: RestHost puts REST URLs (in rest_url) and admin-ajax on the host this page is served on.
+			if ( ! $ajax ) {
+				return null;
+			}
+
+			require_once __DIR__ . '/RestHost.php';
+			$moved = RestHost::url( $this, $url, null );
+			$url   = is_string( $moved ) ? $moved : $url;
+		} elseif ( ! $ajax ) {
+			// After the install path, whatever scheme or host form the URL has (relative, http on an https home); not twice
+			// when an earlier filter already put it there; no trailing slash, as get_rest_url() appends the route with its own.
+			$home   = preg_quote( (string) wp_parse_url( $this->home_trimmed(), PHP_URL_PATH ), '#' );
+			$prefix = $this->settings->get_url_prefix( $current );
+
+			return \PerfLocale\Bootstrap::$rest || ( defined( 'REST_REQUEST' ) && REST_REQUEST ) ? $url
+				: (string) preg_replace( '#^((?:[a-z][a-z0-9+.-]*:)?+(?://[^/?\#]*)?+' . $home . ')(?=/)(?!/' . preg_quote( $prefix, '#' ) . '(?:[/?\#]|$))#i', '$1/' . addcslashes( $prefix, '\\$' ), $url, 1 );
+		}
+
+		return add_query_arg( self::query_var(), $this->settings->get_url_prefix( $current ), $url );
+	}
+
+	/**
+	 * A plain-permalink REST URL on the page's language prefix (the hidden default too); null: not that form or no tag goes.
+	 *
+	 * @param string $url REST URL core built.
+	 * @return string|null
+	 */
+	private function plain_rest_url( string $url ): ?string {
+		$current = $this->router->get_current_language();
+
+		if ( 1 !== $this->endpoints() || null === $current || \PerfLocale\Bootstrap::$rest ) {
+			return null;
+		}
+
+		$prefix = preg_quote( $this->settings->get_url_prefix( $current ), '#' );
+		$home   = preg_quote( (string) wp_parse_url( $this->home_trimmed(), PHP_URL_PATH ), '#' );
+		$out    = preg_replace( '#^((?:[a-z][a-z0-9+.-]*:)?+(?://[^/?\#]*)?+' . $home . ')(?:/' . $prefix . ')?/(?:index\.php)?(?=\?(?:[^\#]*&)?rest_route=)#i', '$1/' . addcslashes( $this->settings->get_url_prefix( $current ), '\\$' ) . '/', $url, 1, $count );
+
+		return 1 === $count ? (string) $out : null;
+	}
+
+	/**
+	 * The admin-ajax.php URL on front-end pages carries the page's language (registered on non-admin requests).
+	 *
+	 * @param mixed $url     Admin URL.
+	 * @param mixed $path    Path relative to the admin URL.
+	 * @param mixed $blog_id Blog the URL was requested for, or null for the current blog.
+	 * @return mixed
+	 */
+	public function filter_admin_url( $url, $path = '', $blog_id = null ) {
+		// Every spelling admin_url() accepts: leading slashes (it strips them), a query (core's nonce endpoint), a fragment.
+		if ( ! is_string( $path ) || 1 !== preg_match( '#^/*admin-ajax\.php(?:[?\#]|$)#', $path ) || ! is_string( $url ) || self::other_blog( $blog_id ) ) {
+			return $url;
+		}
+
+		$tag = 'query' === $this->url_config()['url_mode'] && ! self::has_query_var( $url ) ? $this->query_tag() : null;
+
+		$out = null !== $tag ? add_query_arg( self::query_var(), explode( '=', $tag )[1], $url ) : $this->endpoint_url( $url, true ) ?? $url;
+
+		if ( $out !== $url ) {
+			// A plugin may have the server call it for a background job, which belongs to no page.
+			self::$ajax_calls[ $out ] = $url;
+			add_filter( 'http_request_args', [ OwnCall::class, 'ask' ], PHP_INT_MIN, 2 );
+		}
+
+		return $out;
+	}
+
+	/**
+	 * Query mode: `<var>=<prefix>` of the page's language for an endpoint URL; null where none goes (admin, cron, CLI,
+	 * install, no language, or a REST request that did not name its language itself).
+	 *
+	 * @return string|null
+	 */
+	private function query_tag(): ?string {
+		$var = self::query_var();
+
+		$rest    = \PerfLocale\Bootstrap::$rest || ( defined( 'REST_REQUEST' ) && REST_REQUEST );
+		// phpcs:ignore WordPress.Security.NonceVerification.Recommended -- Presence check only.
+		$current = 1 !== $this->endpoints() || ( $rest && ! isset( $_GET[ $var ] ) ) ? null : $this->router->get_current_language();
+
+		return null === $current ? null : $var . '=' . rawurlencode( $this->settings->get_url_prefix( $current ) );
+	}
+
+	/**
+	 * Whether background-call URLs follow the page's language: -1 no page (admin, cron, CLI, install), 0 opted out, 1 yes.
+	 *
+	 * @return int
+	 */
+	private function endpoints(): int {
+		if ( null === self::$endpoints ) {
+			/**
+			 * Whether the URLs of background calls on front-end pages (LanguageRouter::language_route() REST addresses,
+			 * admin-ajax) carry the page's language: the prefix in subdirectory mode, `?lang=` in query mode.
+			 *
+			 * Return false for a server rule anchored on `^/wp-json/` or a cache keyed on clean endpoint URLs: those URLs
+			 * stay as core builds them, admin-ajax runs in the default language, and the block cart, block checkout and
+			 * express payment buttons depend on the language cookie again: without that cookie, a shopper is charged in the
+			 * default language's currency although the page shows another one. With per-language currency, an admin-ajax handler
+			 * that reads saved cart totals then gets the amount of the shopper's language under the default language's
+			 * currency: call WC()->cart->calculate_totals() first. Language hosts (subdomain, domain mode) are followed
+			 * either way: the host is the language.
+			 *
+			 * @hook perflocale/url/language_prefix_on_endpoints
+			 * @since 1.0.8.3
+			 * @param bool $prefix Whether the endpoints carry the language. Default true.
+			 */
+			self::$endpoints = is_admin() || wp_doing_cron() || wp_installing() || ( defined( 'WP_CLI' ) && WP_CLI ) ? -1
+				: (int) ( in_array( $this->url_config()['url_mode'], [ 'subdomain', 'domain' ], true ) || (bool) apply_filters( 'perflocale/url/language_prefix_on_endpoints', true ) );
+		}
+
+		return self::$endpoints;
+	}
+
+	/**
+	 * Whether the URL's query has the language var as a key of its own.
+	 *
+	 * @param string $url URL.
+	 * @return bool
+	 */
+	private static function has_query_var( string $url ): bool {
+		parse_str( (string) wp_parse_url( $url, PHP_URL_QUERY ), $q );
+
+		return isset( $q[ self::query_var() ] );
+	}
+
+	/**
+	 * Put the page's language on rest_url() for LanguageRouter::language_route()s; any other route stays as released:
+	 * plain, on the page's host in host modes (RestHost), and during a REST request into the same API on the prefixed
+	 * base it entered through. wp-admin's base passes through.
 	 *
 	 * @param mixed $url     REST URL being built.
-	 * @param mixed $path    REST route being built. Unused.
+	 * @param mixed $path    REST route being built.
 	 * @param mixed $blog_id Blog the REST URL was requested for, or null for the current blog.
 	 * @return mixed
 	 */
 	public function preserve_rest_language_prefix( $url, $path = '', $blog_id = null ) {
-		if ( ! defined( 'REST_REQUEST' ) || ! REST_REQUEST || ! is_string( $url ) ) {
-			if ( ! in_array( $this->url_config()['url_mode'], [ 'subdomain', 'domain' ], true ) ) {
+		if ( ! is_string( $url ) ) {
+			return $url;
+		}
+
+		$ours = LanguageRouter::language_route( $path );
+
+		// Query mode: the language goes in the query, in the rest_route form so a route appended to the root keeps it.
+		if ( 'query' === $this->url_config()['url_mode'] ) {
+			$tag = ! $ours || self::other_blog( $blog_id ) || self::has_query_var( $url ) ? null : $this->query_tag();
+
+			if ( null === $tag ) {
 				return $url;
 			}
 
-			// Host modes: a page's REST base goes on its language host.
+			// The REST prefix right after the install path; the route encoded per segment so it decodes to the path as given.
+			$re = '#^((?:[a-z][a-z0-9+.-]*:)?+(?://[^/?\#]*)?+' . preg_quote( (string) wp_parse_url( $this->home_trimmed(), PHP_URL_PATH ), '#' ) . ')/(?:index\.php/)?'
+				. preg_quote( trim( (string) rest_get_url_prefix(), '/' ), '#' ) . '(/[^?\#]*)?(?:\?([^\#]*))?$#i';
+
+			if ( 1 === preg_match( $re, $url, $m ) ) {
+				return $m[1] . '/index.php?' . $tag . '&rest_route=' . ( '' !== ( $m[2] ?? '' ) ? implode( '/', array_map( 'rawurlencode', explode( '/', $m[2] ) ) ) : '/' ) . ( '' !== ( $m[3] ?? '' ) ? '&' . $m[3] : '' );
+			}
+
+			return (string) preg_replace( '#^([^?\#]*/index\.php)\?(?=(?:[^\#]*&)?rest_route=)#', '$1?' . $tag . '&', $url, 1 );
+		}
+
+		if ( in_array( $this->url_config()['url_mode'], [ 'subdomain', 'domain' ], true ) ) {
 			require_once __DIR__ . '/RestHost.php';
 
-			return RestHost::url( $this, $url, $blog_id );
+			// The root stays as built in a REST request, as the links WP_REST_Request::from_url() compares with it.
+			return RestHost::url( $this, $url, $blog_id, $ours && '/' !== $path );
 		}
 
-		// A sibling blog's REST base carries no language of ours: on a subdomain network every home path is
-		// empty, so the pattern below would match a sibling's base too. Same guard as filter_home_url().
-		if ( is_numeric( $blog_id ) && (int) $blog_id > 0 && (int) $blog_id !== get_current_blog_id() && is_multisite() ) {
-			return $url;
-		}
-
-		static $entry_prefix     = null;
-		static $reinsert_pattern = '';
-
-		if ( $entry_prefix === null ) {
-			$entry_prefix = '';
-			$request_uri  = isset( $_SERVER['REQUEST_URI'] ) ? (string) wp_unslash( $_SERVER['REQUEST_URI'] ) : ''; // phpcs:ignore WordPress.Security.ValidatedSanitizedInput.InputNotSanitized -- Prefix-matched against the active-language slug set only.
-
-			// Strip a WP-in-subfolder home path so the prefix is compared at the site root. Reads the raw
-			// option to bypass our own home_url filter.
-			$home_path = rtrim( (string) ( wp_parse_url( (string) get_option( 'home' ), PHP_URL_PATH ) ?: '' ), '/' );
-			$to_match  = $request_uri;
-
-			if ( $home_path !== '' && str_starts_with( $request_uri, $home_path . '/' ) ) {
-				$to_match = substr( $request_uri, strlen( $home_path ) );
+		if ( ! defined( 'REST_REQUEST' ) || ! REST_REQUEST ) {
+			if ( ! $ours || self::other_blog( $blog_id ) ) {
+				return $url;
 			}
 
-			if ( preg_match( '#^/([a-z0-9_-]+)/wp-json(?:/|\?|$)#i', $to_match, $m ) ) {
-				$segment = strtolower( $m[1] );
+			// Plain permalinks: `<home>/<prefix>/?rest_route=`, which needs only the routing /<prefix>/ pages need (core's
+			// index.php avoids a redirect on `/` alone).
+			$plain = str_contains( $url, 'rest_route=' ) ? $this->plain_rest_url( $url ) : null;
 
-				// Match the slug and the configured prefix (locale form 'de-de'); store the form that appeared.
-				foreach ( $this->router->get_active_languages() as $lang ) {
-					$prefix = strtolower( $this->settings->get_url_prefix( $lang ) );
-
-					if ( ( isset( $lang->slug ) && strtolower( (string) $lang->slug ) === $segment )
-						|| ( $prefix !== '' && $prefix === $segment ) ) {
-						$entry_prefix = $segment;
-						break;
-					}
-				}
-			}
-
-			if ( $entry_prefix !== '' ) {
-				$reinsert_pattern = '#^(https?://[^/]+' . preg_quote( $home_path, '#' ) . ')/wp-json(/|\?|$)#';
-			}
+			return $plain ?? $this->endpoint_url( $url ) ?? $url;
 		}
 
-		if ( $entry_prefix === '' ) {
-			return $url;
-		}
+		require_once __DIR__ . '/EndpointLanguage.php';
 
-		return (string) preg_replace(
-			$reinsert_pattern,
-			'$1/' . $entry_prefix . '/wp-json$2',
-			$url,
-			1
-		);
+		return $ours || EndpointLanguage::same_api( $path ) ? EndpointLanguage::rest_entry( $url, $blog_id, $this->router ) : $url;
 	}
 
 	/**
@@ -1275,22 +1498,8 @@ final class UrlConverter {
 
 		$path = $parsed['path'] ?? '/';
 
-		// Read home_url() with $this->filtering set, or our own filter adds the prefix and it doubles below.
-		if ( self::$home_path === null ) {
-			$this->filtering = true;
-			try {
-				self::$home_path = wp_parse_url( home_url(), PHP_URL_PATH ) ?: '/';
-			} finally {
-				$this->filtering = false;
-			}
-		}
-
-		$home = self::$home_path;
-
-		// Strip the home path.
-		if ( str_starts_with( $path, $home ) ) {
-			$path = substr( $path, strlen( rtrim( $home, '/' ) ) );
-		}
+		// The folder convert() puts back, another plugin's home_url folder included.
+		$path = LanguageRouter::below_home( $path, self::$home_path ??= rtrim( (string) wp_parse_url( $this->home_trimmed(), PHP_URL_PATH ), '/' ) );
 
 		// Strip any active-language prefix (callers may pass another language's URL), in subdirectory mode
 		// only: in the other modes a first segment like "de" is a real page slug.
@@ -1552,7 +1761,12 @@ final class UrlConverter {
 			}
 		}
 
-		foreach ( $languages as $lang ) {
+		// WooCommerce's shop sits at its page's address, another one in each language.
+		if ( is_post_type_archive( 'product' ) ) {
+			$urls = \PerfLocale\WooCommerce\ShopPage::alternates( $languages, $this, $current );
+		}
+
+		foreach ( $urls ? [] : $languages as $lang ) {
 			$urls[ $lang->slug ] = $this->convert( $current, $lang->slug );
 		}
 
@@ -1626,7 +1840,7 @@ final class UrlConverter {
 	 * @param array{var: string, name: string, value: string} $endpoint From current_endpoint().
 	 * @return string
 	 */
-	private function append_endpoint( string $url, array $endpoint ): string {
+	public function append_endpoint( string $url, array $endpoint ): string {
 		if ( (string) get_option( 'permalink_structure' ) === '' ) {
 			return add_query_arg( $endpoint['var'], $endpoint['value'], $url );
 		}
@@ -1645,14 +1859,12 @@ final class UrlConverter {
 	}
 
 	/**
-	 * Inject a language prefix into a URL.
+	 * The home URL without our filter and without a trailing slash, cached per request.
 	 *
-	 * @param string $url URL.
-	 * @param string $prefix Language slug to inject.
-	 * @return string URL with language prefix.
+	 * @return string
 	 */
-	private function inject_prefix( string $url, string $prefix ): string {
-		// Unfiltered home URL, cached per request: other plugins' home_url hooks still run on every call.
+	private function home_trimmed(): string {
+		// Other plugins' home_url hooks still run on every call.
 		if ( self::$home_trimmed === null ) {
 			$this->filtering = true;
 			try {
@@ -1661,7 +1873,19 @@ final class UrlConverter {
 				$this->filtering = false;
 			}
 		}
-		$home_url_trimmed = self::$home_trimmed;
+
+		return self::$home_trimmed;
+	}
+
+	/**
+	 * Inject a language prefix into a URL.
+	 *
+	 * @param string $url URL.
+	 * @param string $prefix Language slug to inject.
+	 * @return string URL with language prefix.
+	 */
+	private function inject_prefix( string $url, string $prefix ): string {
+		$home_url_trimmed = $this->home_trimmed();
 
 		// Return a URL that already carries this prefix unchanged.
 		$already_prefixed = $home_url_trimmed . '/' . $prefix;
@@ -1797,7 +2021,10 @@ final class UrlConverter {
 	 * @return string URL with language domain.
 	 */
 	private function apply_domain( string $url, object $language ): string {
-		$target_domain = $this->settings->get_language_domain( $language->slug );
+		// Host and port together, as released: wp_parse_url()'s host and integer port; the target may carry its own port.
+		require_once __DIR__ . '/HostSwap.php';
+
+		$target_domain = HostSwap::target( $this->settings->get_language_domain( $language->slug ) );
 
 		if ( empty( $target_domain ) ) {
 			$target_domain = self::$home_authority ?? $this->home_authority();
@@ -1818,9 +2045,6 @@ final class UrlConverter {
 				return $url;
 			}
 		}
-
-		// Host and port together, as released: wp_parse_url()'s host and integer port; the target may carry its own port.
-		require_once __DIR__ . '/HostSwap.php';
 
 		return HostSwap::swap( $url, $target_domain, true );
 	}
@@ -2031,7 +2255,7 @@ final class UrlConverter {
 	}
 
 	/**
-	 * Prime caches for a classic menu's linked posts before wp_setup_nav_menu_item builds their permalinks.
+	 * Prime caches for a classic menu's linked posts and terms before wp_setup_nav_menu_item builds their links.
 	 *
 	 * Hooked to `pre_wp_nav_menu`, which fires before the items are fetched; never short-circuits.
 	 *
@@ -2069,36 +2293,52 @@ final class UrlConverter {
 
 		$primed_menus[ $primed_blog ][ (int) $menu->term_id ] = true;
 
-		// Only the post IDs the menu references, not the full menu items.
+		// Only the objects the menu references, not the full menu items; a custom link's object is its own item.
+		/** @var \wpdb $wpdb */
 		global $wpdb;
 
 		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, PluginCheck.Security.DirectDB.UnescapedDBParameter
-		$post_ids_raw = $wpdb->get_col(
+		$rows = $wpdb->get_results(
 			$wpdb->prepare(
-				"SELECT DISTINCT pm.meta_value
-			 FROM {$wpdb->postmeta} pm
-			 INNER JOIN {$wpdb->term_relationships} tr ON tr.object_id = pm.post_id
+				'SELECT DISTINCT pm.meta_value AS object_id, pt.meta_value AS object_type
+			 FROM %i pm
+			 INNER JOIN %i pt ON pt.post_id = pm.post_id AND pt.meta_key = %s
+			 INNER JOIN %i tr ON tr.object_id = pm.post_id
 			 WHERE tr.term_taxonomy_id = %d
-			 AND pm.meta_key = %s",
+			 AND pm.meta_key = %s',
+				$wpdb->postmeta,
+				$wpdb->postmeta,
+				'_menu_item_type',
+				$wpdb->term_relationships,
 				(int) $menu->term_taxonomy_id,
 				'_menu_item_object_id'
 			)
 		);
 
-		// DISTINCT already dedupes and the prime handles duplicates: no array_unique().
-		$post_ids = array_values( array_filter( array_map( 'intval', (array) $post_ids_raw ), static fn( int $id ): bool => $id > 0 ) );
+		$ids = [
+			'post_type' => [],
+			'taxonomy'  => [],
+		];
 
-		if ( $post_ids === [] ) {
-			return $output;
+		/** @var \stdClass&object{object_id: string|null, object_type: string|null} $row Two meta values. */
+		foreach ( (array) $rows as $row ) {
+			if ( (int) $row->object_id > 0 && isset( $ids[ $row->object_type ] ) ) {
+				$ids[ $row->object_type ][] = (int) $row->object_id;
+			}
 		}
 
-		$this->prime_menu_post_ids( $post_ids );
+		$this->prime_menu_post_ids( $ids['post_type'] );
+
+		foreach ( array_chunk( $ids['taxonomy'], self::MAX_PENDING_TERM_SLUG_IDS ) as $term_ids ) {
+			$this->preload_term_languages( $term_ids );
+			$this->preload_term_languages( $this->menu_siblings( ObjectType::Term, $term_ids ) );
+		}
 
 		return $output;
 	}
 
 	/**
-	 * Batch-prime the post IDs a Navigation block references, before its link blocks render.
+	 * Batch-prime the posts and terms a Navigation block references, before its link blocks render.
 	 *
 	 * Walks the inner blocks and the `ref` wp_navigation post; never short-circuits rendering.
 	 *
@@ -2149,23 +2389,28 @@ final class UrlConverter {
 		}
 
 		$post_ids = [];
-		$this->collect_navigation_post_ids( $blocks, $post_ids );
+		$term_ids = [];
+		$this->collect_navigation_ids( $blocks, $post_ids, $term_ids );
 
-		if ( $post_ids !== [] ) {
-			$this->prime_menu_post_ids( array_values( array_unique( $post_ids ) ) );
+		$this->prime_menu_post_ids( $post_ids );
+
+		// A block link shows its saved URL or its sibling's: only the siblings' addresses are built.
+		foreach ( array_chunk( $term_ids, self::MAX_PENDING_TERM_SLUG_IDS ) as $chunk ) {
+			$this->preload_term_languages( $this->menu_siblings( ObjectType::Term, $chunk ) );
 		}
 
 		return $pre_render;
 	}
 
 	/**
-	 * Recursively collect post-type object IDs from navigation-link and navigation-submenu blocks.
+	 * Recursively collect post and term IDs from navigation-link and navigation-submenu blocks.
 	 *
 	 * @param array<mixed>   $blocks   Parsed block list.
-	 * @param array<int,int> $post_ids Collector (by reference).
+	 * @param array<int,int> $post_ids Post collector (by reference).
+	 * @param array<int,int> $term_ids Term collector (by reference).
 	 * @return void
 	 */
-	private function collect_navigation_post_ids( array $blocks, array &$post_ids ): void {
+	private function collect_navigation_ids( array $blocks, array &$post_ids, array &$term_ids ): void {
 		foreach ( $blocks as $block ) {
 			if ( ! is_array( $block ) ) {
 				continue;
@@ -2177,32 +2422,50 @@ final class UrlConverter {
 				$attrs = isset( $block['attrs'] ) && is_array( $block['attrs'] ) ? $block['attrs'] : [];
 				$id    = isset( $attrs['id'] ) && is_numeric( $attrs['id'] ) ? (int) $attrs['id'] : 0;
 
-				if ( $id > 0 && ( $attrs['kind'] ?? 'post-type' ) !== 'taxonomy' ) {
-					$post_ids[] = $id;
+				if ( $id > 0 && ( $attrs['kind'] ?? 'post-type' ) === 'taxonomy' ) {
+					$term_ids[ $id ] = $id;
+				} elseif ( $id > 0 ) {
+					$post_ids[ $id ] = $id;
 				}
 			}
 
 			if ( isset( $block['innerBlocks'] ) && is_array( $block['innerBlocks'] ) && $block['innerBlocks'] !== [] ) {
-				$this->collect_navigation_post_ids( $block['innerBlocks'], $post_ids );
+				$this->collect_navigation_ids( $block['innerBlocks'], $post_ids, $term_ids );
 			}
 		}
 	}
 
 	/**
-	 * Prime translation-link + slug caches for a set of post IDs.
+	 * Prime translation-link + slug caches for a set of post IDs and the siblings a shared menu links instead (also ContentLinkResolver's,
+	 * before its get_permalink() calls).
 	 *
 	 * @param array<int, int> $post_ids Post IDs to prime.
 	 * @return void
 	 */
-	private function prime_menu_post_ids( array $post_ids ): void {
-		$plugin = \PerfLocale\Plugin::get_instance();
+	public function prime_menu_post_ids( array $post_ids ): void {
+		if ( $post_ids !== [] ) {
+			$this->prime_slug_translations_multilang( [ ...$post_ids, ...$this->menu_siblings( ObjectType::Post, $post_ids ) ] );
+		}
+	}
 
-		if ( $plugin->has( 'cache' ) ) {
-			$repo = $plugin->get( 'group_repo' );
-			$repo->prime_translations( \PerfLocale\Enum\ObjectType::Post, $post_ids );
+	/**
+	 * Prime the links of a menu's objects and return their siblings in the current language, which a shared menu links.
+	 *
+	 * @param ObjectType      $type Object type.
+	 * @param array<int, int> $ids  Object IDs.
+	 * @return array<int, int> Siblings that are not among $ids.
+	 */
+	private function menu_siblings( ObjectType $type, array $ids ): array {
+		$repo     = \PerfLocale\Plugin::get_instance()->group_repo();
+		$siblings = [];
+
+		$repo->prime_translations( $type, $ids );
+
+		foreach ( $ids as $id ) {
+			$siblings[] = (int) ( array_column( $repo->get_translations( $id, $type ), 'object_id', 'language_slug' )[ $this->router->get_current_slug() ] ?? $id );
 		}
 
-		$this->prime_slug_translations_multilang( $post_ids );
+		return array_diff( $siblings, $ids );
 	}
 
 	/**
@@ -2307,10 +2570,7 @@ final class UrlConverter {
 	}
 
 	/**
-	 * Resolve a URL WordPress could not resolve to its post ID for oEmbed.
-	 *
-	 * url_to_postid() is scoped to the request language, so retry with scoping suspended (removed in finally,
-	 * or a caught exception leaves the request unscoped), then try a language root.
+	 * Resolve a URL WordPress could not resolve to its post ID for oEmbed (OembedTarget, loaded on first use).
 	 *
 	 * @param int    $post_id Post ID WP resolved (0 when it could not).
 	 * @param string $url     The requested URL.
@@ -2321,209 +2581,16 @@ final class UrlConverter {
 			return (int) $post_id;
 		}
 
-		$suspend = static fn(): bool => true;
-		add_filter( 'perflocale/query/include_all_languages', $suspend, 99 );
+		require_once __DIR__ . '/OembedTarget.php';
 
-		try {
-			$resolved = url_to_postid( $url );
-		} finally {
-			remove_filter( 'perflocale/query/include_all_languages', $suspend, 99 );
-		}
-
-		if ( $resolved > 0 ) {
-			return (int) $resolved;
-		}
-
-		$front = $this->front_page_for_language_root( $url );
-
-		return $front > 0 ? $front : (int) $post_id;
-	}
-
-	/**
-	 * Static front page shown at the language root a URL addresses.
-	 *
-	 * The default language gives page_on_front; another gives its published, publicly viewable group member
-	 * (the stored link status is not read). Anything else gives 0.
-	 *
-	 * @param string $url URL to resolve.
-	 * @return int Post ID, or 0.
-	 */
-	private function front_page_for_language_root( string $url ): int {
-		if ( get_option( 'show_on_front' ) !== 'page' ) {
-			return 0;
-		}
-
-		$front_id = get_option( 'page_on_front' );
-		$front_id = is_numeric( $front_id ) ? (int) $front_id : 0;
-
-		if ( $front_id <= 0 ) {
-			return 0;
-		}
-
-		$languages = [];
-
-		foreach ( $this->router->get_active_languages() as $language ) {
-			if ( isset( $language->slug, $language->id ) && is_string( $language->slug ) && is_numeric( $language->id ) ) {
-				$languages[ $language->slug ] = (int) $language->id;
-			}
-		}
-
-		$slug = $this->language_of_root_url( $url, $languages );
-
-		if ( $slug === null ) {
-			return 0;
-		}
-
-		$default = $this->url_config()['default'];
-
-		if ( $default !== null && isset( $default->slug ) && $slug === $default->slug ) {
-			return get_post( $front_id ) instanceof \WP_Post ? $front_id : 0;
-		}
-
-		$repo = \PerfLocale\Plugin::get_instance()->get( 'group_repo' );
-
-		if ( ! $repo instanceof TranslationGroupRepository ) {
-			return 0;
-		}
-
-		foreach ( $repo->get_translations( $front_id, ObjectType::Post ) as $link ) {
-			if ( ! is_object( $link ) || ! isset( $link->language_id, $link->object_id ) || ! is_numeric( $link->language_id ) || (int) $link->language_id !== ( $languages[ $slug ] ?? 0 ) ) {
-				continue;
-			}
-
-			$target_id = is_numeric( $link->object_id ) ? (int) $link->object_id : 0;
-
-			if ( $target_id > 0 && get_post_status( $target_id ) === 'publish' && is_post_publicly_viewable( $target_id ) ) {
-				return $target_id;
-			}
-
-			return 0;
-		}
-
-		return 0;
-	}
-
-	/**
-	 * Slug of the active language whose root a URL is, by the URL mode's routing rules.
-	 *
-	 * Query mode has none: url_to_postid() already resolves the bare home URL. Another host or port is
-	 * rejected here, independently of url_to_postid()'s own checks.
-	 *
-	 * @param string             $url       URL to check.
-	 * @param array<string, int> $languages Active languages, slug => id.
-	 * @return string|null Language slug, or null when the URL is no language root.
-	 */
-	private function language_of_root_url( string $url, array $languages ): ?string {
-		$parts = wp_parse_url( $url );
-
-		if ( ! is_array( $parts ) || isset( $parts['query'] ) || isset( $parts['user'] ) || isset( $parts['pass'] ) ) {
-			return null;
-		}
-
-		$scheme = strtolower( $parts['scheme'] ?? '' );
-		$host   = LanguageRouter::normalize_host( $parts['host'] ?? '' );
-
-		if ( ( $scheme !== 'http' && $scheme !== 'https' ) || $host === '' ) {
-			return null;
-		}
-
-		$port = $parts['port'] ?? null;
-		$path = $parts['path'] ?? '';
-
-		$this->filtering = true;
-		try {
-			$home = wp_parse_url( home_url() );
-		} finally {
-			$this->filtering = false;
-		}
-
-		if ( ! is_array( $home ) ) {
-			return null;
-		}
-
-		$home_host = LanguageRouter::normalize_host( $home['host'] ?? '' );
-
-		if ( $home_host === '' ) {
-			return null;
-		}
-
-		$home_port = $home['port'] ?? null;
-		$home_path = trailingslashit( $home['path'] ?? '' );
-
-		// The home path without its trailing slash is the same root.
-		if ( $path === rtrim( $home_path, '/' ) ) {
-			$path = $home_path;
-		}
-
-		$cfg     = $this->url_config();
-		$default = $cfg['default'] !== null && isset( $cfg['default']->slug ) && is_string( $cfg['default']->slug ) ? $cfg['default']->slug : null;
-
-		if ( $cfg['url_mode'] === 'subdirectory' ) {
-			if ( $host !== $home_host || $port !== $home_port || ! str_starts_with( $path, $home_path ) ) {
-				return null;
-			}
-
-			$segment = substr( $path, strlen( $home_path ) );
-
-			if ( $segment === '' ) {
-				return $cfg['hide_default'] ? $default : null;
-			}
-
-			if ( str_ends_with( $segment, '/' ) ) {
-				$segment = substr( $segment, 0, -1 );
-			}
-
-			if ( $segment === '' || str_contains( $segment, '/' ) ) {
-				return null;
-			}
-
-			$slug = $this->router->slug_for_path_prefix( $segment );
-
-			return $slug !== null && isset( $languages[ $slug ] ) ? $slug : null;
-		}
-
-		if ( $path !== $home_path ) {
-			return null;
-		}
-
-		if ( $cfg['url_mode'] === 'subdomain' ) {
-			if ( $port !== $home_port ) {
-				return null;
-			}
-
-			if ( $host === $home_host ) {
-				return $default;
-			}
-
-			if ( ! str_ends_with( $host, '.' . $home_host ) ) {
-				return null;
-			}
-
-			$slug = substr( $host, 0, -strlen( '.' . $home_host ) );
-
-			return isset( $languages[ $slug ] ) ? $slug : null;
-		}
-
-		if ( $cfg['url_mode'] === 'domain' ) {
-			// The host map request detection reads picks the language; the port must be the one it is served on.
-			require_once __DIR__ . '/HostMap.php';
-			$slug = HostMap::hosts()[ $host ] ?? '';
-
-			if ( ! isset( $languages[ $slug ] ) ) {
-				return null;
-			}
-
-			$domain = $this->settings->get_language_domain( $slug );
-			$want   = LanguageRouter::normalize_host( $domain ) === $host ? ( preg_match( '/:(\d+)$/', $domain, $m ) ? (int) $m[1] : null ) : $home_port;
-
-			return $port === $want ? $slug : null;
-		}
-
-		return null;
+		return OembedTarget::resolve( $url, $this->router, $this->settings, $this->home_trimmed() );
 	}
 
 	/**
 	 * Prime slug translations for object IDs across every active language, with null sentinels for gaps.
+	 *
+	 * An object whose link is in memory gets its own and the current language only: its address asks for no other, and a
+	 * large menu's entries would push the links out.
 	 *
 	 * The term leg runs the queue preload_term_languages() fills (prime_pending_term_slugs()).
 	 *
@@ -2532,39 +2599,18 @@ final class UrlConverter {
 	 * @return void
 	 */
 	private function prime_slug_translations_multilang( array $object_ids, string $object_type = 'post' ): void {
-		if ( $object_ids === [] ) {
+		$lang_ids = $this->settings->translate_slugs_enabled() ? array_keys( $this->active_by_id() ) : [];
+
+		if ( $object_ids === [] || $lang_ids === [] || ! $this->slug_manager->has_any_slugs( $object_type ) ) {
 			return;
 		}
 
-		$active_langs = $this->router->get_active_languages();
-
-		if ( $active_langs === [] ) {
-			return;
-		}
-
-		$lang_ids = [];
-
-		foreach ( $active_langs as $lang ) {
-			$lid = (int) ( $lang->id ?? 0 );
-
-			if ( $lid > 0 ) {
-				$lang_ids[] = $lid;
-			}
-		}
-
-		if ( $lang_ids === [] ) {
-			return;
-		}
-
+		/** @var \wpdb $wpdb */
 		global $wpdb;
-
-		$slug_table = \PerfLocale\Database\Schema::table( 'slug_translations' );
 
 		// phpcs:disable WordPress.DB.PreparedSQL.NotPrepared, WordPress.DB.PreparedSQL.InterpolatedNotPrepared, WordPress.DB.PreparedSQLPlaceholders, PluginCheck.Security.DirectDB.UnescapedDBParameter, WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
 		$pid_ph  = implode( ',', array_fill( 0, count( $object_ids ), '%d' ) );
 		$lang_ph = implode( ',', array_fill( 0, count( $lang_ids ), '%d' ) );
-		// Order matches the placeholders: %i, %s, then the two %d lists.
-		$args = array_merge( [ $slug_table, $object_type ], $object_ids, $lang_ids );
 
 		$rows = $wpdb->get_results(
 			$wpdb->prepare(
@@ -2572,7 +2618,8 @@ final class UrlConverter {
 				 WHERE object_type = %s
 				 AND object_id IN ({$pid_ph})
 				 AND language_id IN ({$lang_ph})",
-				...$args
+				// Order matches the placeholders: %i, %s, then the two %d lists.
+				...array_merge( [ \PerfLocale\Database\Schema::table( 'slug_translations' ), $object_type ], $object_ids, $lang_ids )
 			)
 		);
 		// phpcs:enable
@@ -2589,13 +2636,35 @@ final class UrlConverter {
 		}
 
 		foreach ( $object_ids as $pid ) {
-			foreach ( $lang_ids as $lid ) {
+			/** @var int|string $own Language id of the link in memory, 0 for none. */
+			$own = array_column( (array) $this->cache->get_static( "translations_{$object_type}_{$pid}", 'perflocale_trans' ), 'language_id', 'object_id' )[ $pid ] ?? 0;
+
+			// Only languages the SELECT asked for: a hidden one's missing row proves nothing.
+			foreach ( $own ? array_intersect( [ $own, $this->router->get_current_language_id() ], $lang_ids ) : $lang_ids as $lid ) {
 				// Must match SlugTranslationRepository::get_slug()'s read key ("slug_{type}_{id}_{lang}").
 				$cache_key = "slug_{$object_type}_{$pid}_{$lid}";
-				$value     = $found[ $pid . ':' . $lid ] ?? null;
-				$this->cache->set_static( $cache_key, $value, 'perflocale_slugs' );
+				$this->cache->set_static( $cache_key, $found[ $pid . ':' . $lid ] ?? null, 'perflocale_slugs' );
 			}
 		}
+	}
+
+	/**
+	 * Language ID => language, active languages only, without a query.
+	 *
+	 * @return array<int, object>
+	 */
+	private function active_by_id(): array {
+		if ( self::$lang_id_map === null ) {
+			self::$lang_id_map = [];
+
+			foreach ( $this->router->get_active_languages() as $lang ) {
+				self::$lang_id_map[ (int) ( $lang->id ?? 0 ) ] = $lang;
+			}
+
+			unset( self::$lang_id_map[0] );
+		}
+
+		return self::$lang_id_map;
 	}
 
 	/**
@@ -2634,22 +2703,7 @@ final class UrlConverter {
 
 		$repo = self::$lazy_group_repo;
 
-		// lang_id => language map from the router's active languages, instead of a find_many() query.
-		if ( self::$lang_id_map === null ) {
-			$map = [];
-
-			foreach ( $this->router->get_active_languages() as $lang ) {
-				$lid = (int) ( $lang->id ?? 0 );
-
-				if ( $lid > 0 ) {
-					$map[ $lid ] = $lang;
-				}
-			}
-
-			self::$lang_id_map = $map;
-		}
-
-		$lang_map = self::$lang_id_map;
+		$lang_map = $this->active_by_id();
 
 		// Prime only the missing IDs.
 		$repo->prime_translations( ObjectType::Post, $missing_ids );
@@ -2720,21 +2774,7 @@ final class UrlConverter {
 
 		$repo = self::$lazy_group_repo;
 
-		if ( self::$lang_id_map === null ) {
-			$map = [];
-
-			foreach ( $this->router->get_active_languages() as $lang ) {
-				$lid = (int) ( $lang->id ?? 0 );
-
-				if ( $lid > 0 ) {
-					$map[ $lid ] = $lang;
-				}
-			}
-
-			self::$lang_id_map = $map;
-		}
-
-		$lang_map = self::$lang_id_map;
+		$lang_map = $this->active_by_id();
 
 		$repo->prime_translations( ObjectType::Term, $missing );
 
@@ -2882,7 +2922,7 @@ final class UrlConverter {
 	}
 
 	/**
-	 * Resolve the language of an object from its translation links.
+	 * The active language an object's link gives it, else the current one.
 	 *
 	 * @param int    $object_id Object ID.
 	 * @param string $object_type Object type (post, term).
@@ -2896,32 +2936,11 @@ final class UrlConverter {
 			return self::$object_language_cache[ $cache_key ];
 		}
 
-		// Fallback: single lookup for objects outside a preloaded batch. These statics need no blog reset: the
-		// container returns the same instances on every blog; the blog-affine state is $object_language_cache.
-		static $repo      = null;
-		static $lang_repo = null;
+		// Fallback: single lookup for objects outside a preloaded batch.
+		$link = \PerfLocale\Plugin::get_instance()->group_repo()->find_link_for_object( $object_id, $object_type === 'post' ? ObjectType::Post : ObjectType::Term );
 
-		if ( $repo === null ) {
-			$repo = \PerfLocale\Plugin::get_instance()->get( 'group_repo' );
-		}
-
-		$type  = $object_type === 'post' ? ObjectType::Post : ObjectType::Term;
-		$links = $repo->get_translations( $object_id, $type );
-
-		foreach ( $links as $link ) {
-			if ( (int) $link->object_id === $object_id && ! empty( $link->language_slug ) ) {
-				if ( $lang_repo === null ) {
-					$lang_repo = \PerfLocale\Plugin::get_instance()->get( 'lang_repo' );
-				}
-
-				$result = $lang_repo->find_by_slug( $link->language_slug );
-				self::cap_cache( self::$object_language_cache );
-				self::$object_language_cache[ $cache_key ] = $result;
-				return $result;
-			}
-		}
-
-		$result = $this->router->get_current_language();
+		// As the preloads: no URL is served in a language that is not active.
+		$result = $this->active_by_id()[ (int) ( $link->language_id ?? 0 ) ] ?? $this->router->get_current_language();
 		self::cap_cache( self::$object_language_cache );
 		self::$object_language_cache[ $cache_key ] = $result;
 		return $result;

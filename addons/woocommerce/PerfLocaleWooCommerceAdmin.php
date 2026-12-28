@@ -18,13 +18,6 @@ if ( ! defined( 'ABSPATH' ) ) {
 final class PerfLocaleWooCommerceAdmin {
 
 	/**
-	 * Rows the last sanitize_currencies_post() refused, as "slug (CODE)", for the settings notice.
-	 *
-	 * @var array<int, string>
-	 */
-	public static array $refused_rates = [];
-
-	/**
 	 * WC email settings registered as translatable strings, one context per field and email id.
 	 */
 	private const EMAIL_STRING_FIELDS = [ 'subject', 'heading', 'additional_content' ];
@@ -88,70 +81,52 @@ final class PerfLocaleWooCommerceAdmin {
 	}
 
 	/**
-	 * Sanitize the per-language WC currency rows of the settings form POST into `wc_currencies`.
+	 * The settings form's currency table as one edit, judged row by row inside the settings lock (CurrencyRows).
 	 *
-	 * @return array<string, array{currency_code: string, exchange_rate: float, display: string, position: string}>
+	 * @since 1.0.8.3
+	 * @return \PerfLocale\WooCommerce\CurrencyRows|null Null when the form posted no table.
 	 */
-	public static function sanitize_currencies_post(): array {
-		// Merge onto the saved map: only ACTIVE languages render inputs, so a replace would drop the rows
-		// of deactivated languages (LanguageRepository::delete prunes the key).
-		$plugin    = \PerfLocale\Plugin::get_instance();
-		$existing  = $plugin->has( 'settings' ) ? (array) $plugin->get( 'settings' )->get( 'wc_currencies', [] ) : [];
+	public static function currencies_post(): ?\PerfLocale\WooCommerce\CurrencyRows {
+		// phpcs:disable WordPress.Security.NonceVerification.Missing, WordPress.Security.ValidatedSanitizedInput -- Nonce verified by AdminController; CurrencyRows validates each field.
+		require_once dirname( __DIR__, 2 ) . '/src/WooCommerce/CurrencyRows.php';
 
-		// phpcs:disable WordPress.Security.NonceVerification.Missing -- Nonce verified by AdminController.
-		if ( empty( $_POST['wc_currencies'] ) || ! is_array( $_POST['wc_currencies'] ) ) {
-			return $existing;
+		if ( ! \PerfLocale\WooCommerce\CurrencyRows::form_edits( $_POST ) ) {
+			return null;
 		}
 
-		$out                 = [];
-		self::$refused_rates = [];
-		$auto_sync           = isset( $_POST['wc_exchange_rate_auto'] );
-		$base                = strtoupper( \PerfLocale\Util\Scalar::str( get_option( 'woocommerce_currency', '' ) ) );
+		return \PerfLocale\WooCommerce\CurrencyRows::form( wp_unslash( $_POST['wc_currencies'] ), \PerfLocale\Util\Scalar::str( wp_unslash( $_POST['wc_currencies_for'] ?? '' ) ), isset( $_POST['wc_exchange_rate_auto'] ), null === \PerfLocale\Admin\Pages\SettingsPage::box( 'wc_exchange_rate_auto' ) );
+		// phpcs:enable WordPress.Security.NonceVerification.Missing, WordPress.Security.ValidatedSanitizedInput
+	}
 
-		foreach ( wp_unslash( $_POST['wc_currencies'] ) as $slug => $data ) { // phpcs:ignore WordPress.Security.ValidatedSanitizedInput
-			$slug = sanitize_key( (string) $slug );
+	/**
+	 * Why a WooCommerce tab that edits the currency table must not be saved at all: 'store-currency' (the table was
+	 * rendered for another store currency, or a row lacks the page's fields); '' to save.
+	 *
+	 * @since 1.0.8.3
+	 * @return string
+	 */
+	public static function form_refusal(): string {
+		// phpcs:disable WordPress.Security.NonceVerification.Missing, WordPress.Security.ValidatedSanitizedInput -- Nonce verified by AdminController; values are only compared.
+		require_once dirname( __DIR__, 2 ) . '/src/WooCommerce/CurrencyRows.php';
 
-			if ( $slug === '' || ! is_array( $data ) ) {
-				continue;
-			}
-
-			// Validated, never byte-truncated: a broken UTF-8 sequence corrupts the serialized settings
-			// option and every plugin setting is lost. ISO 4217 codes are three ASCII letters.
-			$raw_code = sanitize_text_field( \PerfLocale\Util\Scalar::str( $data['currency_code'] ?? '' ) );
-			$code     = preg_match( '/^[A-Za-z]{3}$/', $raw_code ) === 1 ? strtoupper( $raw_code ) : '';
-
-			// An empty or malformed code is no edit: the stored row stays.
-			if ( $code === '' ) {
-				continue;
-			}
-
-			$display  = sanitize_key( (string) ( $data['display'] ?? 'symbol' ) );
-			$position = sanitize_key( (string) ( $data['position'] ?? 'default' ) );
-			$manual   = ! empty( $data['manual_rate'] );
-			$rate     = \PerfLocale\WooCommerce\MultiCurrency::rate_to_store( $data['exchange_rate'] ?? 1.0, $existing[ $slug ] ?? null, $code );
-			// The store currency needs no rate.
-			$rate = null === $rate && $code === $base ? 1.0 : $rate;
-
-			// No usable rate, and none will come (manual, or auto-sync off), or another currency at 1 without Manual
-			// (\PerfLocale\WooCommerce\MultiCurrency::meant_rate()): refused; the merge below keeps the stored row.
-			if ( ( null === $rate && ( $manual || ! $auto_sync ) ) || ! \PerfLocale\WooCommerce\MultiCurrency::meant_rate( $rate, $manual, $auto_sync, $code, $base ) ) {
-				self::$refused_rates[] = $slug . ' (' . $code . ')';
-				continue;
-			}
-
-			$out[ $slug ] = [
-				'currency_code' => $code,
-				// The 1.0 placeholder is never priced without Manual (MultiCurrency::load_currencies()).
-				'exchange_rate' => $rate ?? 1.0,
-				// Carry the manual-rate pin, or auto-sync overwrites a user-entered rate.
-				'manual_rate'   => $manual,
-				'display'       => in_array( $display, [ 'symbol', 'code' ], true ) ? $display : 'symbol',
-				'position'      => in_array( $position, [ 'default', 'left', 'left_space', 'right', 'right_space' ], true ) ? $position : 'default',
-			];
+		if ( ! \PerfLocale\WooCommerce\CurrencyRows::form_edits( $_POST ) ) {
+			return '';
 		}
-		// phpcs:enable WordPress.Security.NonceVerification.Missing
 
-		return array_merge( $existing, $out );
+		$base = \PerfLocale\WooCommerce\MultiCurrency::base_code( get_option( 'woocommerce_currency', '' ) );
+
+		if ( '' === $base || ! isset( $_POST['wc_currencies_for'] ) || wp_unslash( $_POST['wc_currencies_for'] ) !== $base ) {
+			return 'store-currency';
+		}
+
+		foreach ( wp_unslash( $_POST['wc_currencies'] ) as $data ) {
+			if ( ! is_array( $data ) || null === \PerfLocale\WooCommerce\CurrencyRows::shown( $data['shown'] ?? null ) ) {
+				return 'store-currency';
+			}
+		}
+		// phpcs:enable WordPress.Security.NonceVerification.Missing, WordPress.Security.ValidatedSanitizedInput
+
+		return '';
 	}
 
 	/**
@@ -241,6 +216,11 @@ final class PerfLocaleWooCommerceAdmin {
 		// WooCommerce verifies its meta-box nonce before firing woocommerce_process_product_meta.
 		// phpcs:disable WordPress.Security.NonceVerification.Missing -- WC's save_meta_boxes nonce verified upstream.
 		if ( ! isset( $_POST['_perflocale_sync_optout_present'] ) ) {
+			return;
+		}
+
+		// WooCommerce checked edit_post; the host may still refuse.
+		if ( \PerfLocale\Util\ObjectPermission::saver( $product_id ) < 0 ) {
 			return;
 		}
 

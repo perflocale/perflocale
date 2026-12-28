@@ -186,7 +186,7 @@ final class XliffController extends RestController {
 
 		$data = [
 			'xliff'    => $xliff,
-			'filename' => sprintf( 'perflocale_%s_%s_%s.xliff', $source_lang, $target_lang, gmdate( 'Ymd' ) ),
+			'filename' => XliffExporter::file_name( $source_lang, $target_lang ),
 		];
 
 		// Content left out for a page builder: one sentence per builder, the posts listed.

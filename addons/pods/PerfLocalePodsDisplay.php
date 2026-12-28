@@ -86,6 +86,11 @@ final class PerfLocalePodsDisplay {
 			return $value;
 		}
 
+		// "rel.price" arrives with the name cut to "rel": the value is the related item's own field, not an id of "rel".
+		if ( isset( $params->full_name ) && is_string( $params->full_name ) && str_contains( $params->full_name, '.' ) ) {
+			return $value;
+		}
+
 		// Language first: the default language maps nothing, so skip the costlier field-config lookup.
 		$lang_slug = $this->get_target_slug();
 

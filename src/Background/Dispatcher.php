@@ -45,9 +45,10 @@ final class Dispatcher {
 	 * @param AbstractJob          $job  Job descriptor.
 	 * @param array<string, mixed> $args Worker args.
 	 * @param bool                 $async_only The caller already chose the queue and owns the synchronous response.
-	 * @return array{mode: string, job_id?: string, duplicate?: bool, status?: string, updated_at?: int, replaced?: string, result?: array<string,mixed>, error?: string, busy?: bool, elsewhere?: bool, unconfirmed?: bool}
+	 * @param bool                 $unattended No person waits for the answer ({@see enqueue()}).
+	 * @return array{mode: string, job_id?: string, duplicate?: bool, status?: string, updated_at?: int, replaced?: string, result?: array<string,mixed>, error?: string, busy?: bool, retry?: bool, elsewhere?: bool, unconfirmed?: bool}
 	 */
-	public static function dispatch( AbstractJob $job, array $args, bool $async_only = false ): array {
+	public static function dispatch( AbstractJob $job, array $args, bool $async_only = false, bool $unattended = false ): array {
 		// The worker re-checks as the stored `created_by`; failing here returns a clean error without enqueueing.
 		if ( ! current_user_can( $job->required_capability_for( $args ) ) || ! $job->holds_also_required() ) {
 			return [
@@ -55,6 +56,8 @@ final class Dispatcher {
 				'error' => __( 'You do not have permission to run this job.', 'perflocale' ),
 			];
 		}
+
+		$args = $job->stamp_payload( $args );
 
 		// Fixed steps, not on the filter: a later callback returning true cannot clear a cost refusal.
 		$budget = \PerfLocale\BootstrapMaintenance::mt_budget_gate( true, $job, $args );
@@ -93,7 +96,7 @@ final class Dispatcher {
 		}
 
 		if ( $async_only ) {
-			return self::enqueue( $job, $args );
+			return self::enqueue( $job, $args, unattended: $unattended );
 		}
 
 		$settings = self::settings();
@@ -102,7 +105,64 @@ final class Dispatcher {
 			return self::execute_inline( $job, $args );
 		}
 
-		return self::enqueue( $job, $args );
+		return self::enqueue( $job, $args, unattended: $unattended );
+	}
+
+	/**
+	 * A person's retry of a bulk machine translation job is a new start: asked for the limits a dispatch is, before the
+	 * row is reset. A run part-way done skips the monthly estimate (of the whole selection); each send asks that limit.
+	 *
+	 * @since 1.0.8.3
+	 * @param array<string, mixed> $state The job row.
+	 * @return \WP_Error|null The refusal (403, 429 or 503; `retry_after` when known), null when admitted.
+	 */
+	public static function retry_admission( array $state ): ?\WP_Error {
+		/** @var array<string, mixed> $args */
+		$args = is_array( $state['args'] ?? null ) ? $state['args'] : [];
+		$job  = match ( $state['type'] ?? '' ) {
+			'bulk_translate' => new Jobs\BulkTranslateJob(),
+			'bulk_string_translate' => new Jobs\BulkStringTranslateJob(),
+			'site_translate' => new Jobs\SiteTranslateJob(),
+			default => null,
+		};
+
+		if ( null === $job ) {
+			return null;
+		}
+
+		$budget = empty( $state['result'] ) ? \PerfLocale\BootstrapMaintenance::mt_budget_gate( true, $job, $args ) : true;
+
+		if ( true !== $budget ) {
+			$error = self::denied( $budget )['error'];
+
+			return new \WP_Error( 'perflocale_job_retry_refused', $error, [ 'status' => \PerfLocale\MachineTranslation\CostEstimator::chars_unread_text() === $error ? 503 : 403 ] );
+		}
+
+		return \PerfLocale\Translation\MtRateLimiter::admit( get_current_user_id() );
+	}
+
+	/**
+	 * A person retries a job: a breaker opened because the provider account had no credit is closed, so credit added
+	 * since is used at once (one unpaid call if not).
+	 *
+	 * @since 1.0.8.3
+	 * @param string               $type Job type.
+	 * @param array<string, mixed> $args Job args.
+	 * @return void
+	 */
+	public static function before_retry( string $type, array $args ): void {
+		if ( ! in_array( $type, JobSite::TYPES, true ) ) {
+			return;
+		}
+
+		$provider = sanitize_key( \PerfLocale\Util\Scalar::str( $args['provider_id'] ?? '' ) );
+		$settings = self::settings();
+		$provider = '' !== $provider ? $provider : ( $settings?->get_mt_provider() ?? '' );
+		$key      = 'wp_ai_client' === $provider && null !== $settings ? ( new \PerfLocale\MachineTranslation\Provider\WpAiClientProvider( $settings ) )->breaker_key() : 'mt_' . $provider;
+
+		if ( \PerfLocale\MachineTranslation\AbstractProvider::out_of_credit( $key ) ) {
+			\PerfLocale\Concurrency\Breaker::reset( $key );
+		}
 	}
 
 	/**
@@ -130,18 +190,30 @@ final class Dispatcher {
 	 *
 	 * An identical job still queued or running on this blog is returned instead (`duplicate`), unless its worker is gone
 	 * ({@see JobState::fail_if_worker_gone()}): then that job is marked failed and the result names it in `replaced`.
-	 * Another user's twin the caller may not handle is never named: `busy`, or `elsewhere` (joins_hidden_twin()).
+	 * Another user's twin the caller may not handle is never named: `busy`, or `elsewhere` (joins_hidden_twin()); beside
+	 * a data export they may not join (may_join()) the caller gets their own job. No admission lock, an unread twin lookup,
+	 * a lost admission or a database error is `retry`: nothing is dispatched.
 	 *
-	 * @param AbstractJob          $job  Job descriptor.
-	 * @param array<string, mixed> $args Worker args.
-	 * @return array{mode: string, job_id: string, duplicate?: bool, status?: string, updated_at?: int, replaced?: string, elsewhere?: bool}|array{mode: string, error: string, busy?: bool, unconfirmed?: bool}
+	 * @param AbstractJob          $job    Job descriptor.
+	 * @param array<string, mixed> $args   Worker args.
+	 * @param array<string, mixed> $result A new job's first checkpoint, in its row from the INSERT (a joined twin keeps its own).
+	 * @param bool                 $unattended No person waits for the answer: a refused schedule keeps the job for the watchdog.
+	 * @return array{mode: string, job_id: string, duplicate?: bool, status?: string, updated_at?: int, replaced?: string, elsewhere?: bool}|array{mode: string, error: string, busy?: bool, retry?: bool, unconfirmed?: bool}
 	 */
-	public static function enqueue( AbstractJob $job, array $args ): array {
+	public static function enqueue( AbstractJob $job, array $args, array $result = [], bool $unattended = false ): array {
 		if ( ! current_user_can( $job->required_capability_for( $args ) ) || ! $job->holds_also_required() ) {
 			return [
 				'mode'  => 'denied',
 				'error' => __( 'You do not have permission to run this job.', 'perflocale' ),
 			];
+		}
+
+		$args = $job->stamp_payload( $args );
+		$site = JobSite::can_pay( $job->get_type(), $args ) ? JobSite::stamp() : null;
+
+		// Unread, the job could not say where it may run.
+		if ( '' === $site ) {
+			return self::db_failed();
 		}
 
 		// The args are stored in the job row, which must not grow by megabytes per call.
@@ -187,21 +259,44 @@ final class Dispatcher {
 		$dedupe = (bool) apply_filters( 'perflocale/jobs/deduplicate_admission', true, $job->get_type(), $args );
 
 		// Check-then-insert under a short lock, so two identical dispatches in the same second cannot miss each other.
-		$admission = $dedupe ? self::acquire_admission( $job->get_type(), $args ) : '';
+		$identity  = $job->admission_args( $args );
+		$match     = $identity === $args ? null : $job->admission_args( ... );
+		$match     = null === $match || null === $site ? $match : static fn( array $stored ): array => $job->admission_args( JobSite::without( $stored, $site ) );
+		$admission = $dedupe ? self::acquire_admission( $job->get_type(), $identity ) : '';
 		$replaced  = '';
+
+		if ( $dedupe && '' === $admission ) {
+			return match ( JobLock::last_refusal() ) {
+				'holder' => self::still_starting(),
+				'gone'   => self::not_started(),
+				default  => self::db_failed(),
+			};
+		}
 
 		try {
 			if ( $dedupe ) {
 				// A job narrowed to its requester's rights (an MT hand-off) joins only that user's twin.
 				$owner     = $job->required_capability_for( $args ) === $job->get_required_capability() ? -1 : (int) get_current_user_id();
-				$in_flight = JobState::find_active_duplicate( $job->get_type(), $args, $owner );
+				$in_flight = JobState::find_active_duplicate( $job->get_type(), $args, $owner, $match, $site ?? '' );
+
+				if ( false === $in_flight ) {
+					return self::twin_unread();
+				}
 
 				// A twin the caller may not handle is never joined, named or changed (a dead one is the watchdog's,
 				// JobState::watchdog()): the caller's own twin is joined, else the dispatch is refused.
-				if ( null !== $in_flight && $owner < 0 && ! self::may_join( $in_flight ) ) {
-					$in_flight = JobState::find_active_duplicate( $job->get_type(), $args, (int) get_current_user_id() );
+				$twin = null !== $in_flight && $owner < 0 ? JobState::get( $in_flight ) : null;
 
-					if ( null === $in_flight ) {
+				if ( null !== $in_flight && $owner < 0 && ! self::may_join( $twin ) ) {
+					// A data export the caller may not join is not refused either: they get their own.
+					$own_export = is_array( $twin ) && 'data_export' === ( $twin['type'] ?? '' );
+					$in_flight  = JobState::find_active_duplicate( $job->get_type(), $args, (int) get_current_user_id(), $match, $site ?? '' );
+
+					if ( false === $in_flight ) {
+						return self::twin_unread();
+					}
+
+					if ( null === $in_flight && ! $own_export ) {
 						// A job whose twin does the same work for the caller (translate on save) reads as queued.
 						if ( $job->joins_hidden_twin() ) {
 							return [
@@ -246,9 +341,16 @@ final class Dispatcher {
 
 			$runner = JobRunnerFactory::pick();
 			$hook   = self::worker_hook( $job->get_type() );
+			$fence  = '' === $admission ? null : JobLock::type_fence( $admission );
+
+			// The lock was lost since it was taken: nothing may be admitted under it.
+			if ( '' !== $admission && null === $fence ) {
+				return self::still_starting();
+			}
 
 			// INSERT IGNORE on the UNIQUE uuid fails on a collision: three fresh UUIDs, then a hard error, never a reused row.
-			// An unread outcome stops: a fresh uuid could leave this one's row queued with no worker.
+			// An unread outcome stops: a fresh uuid could leave this one's row queued with no worker. Fenced on the
+			// admission lock: a lock taken over meanwhile ('lost') inserts nothing.
 			$job_id  = '';
 			$created = false;
 			$outcome = 'taken';
@@ -257,12 +359,22 @@ final class Dispatcher {
 				$outcome = JobState::insert(
 					$job_id,
 					$job->get_type(),
-					$args,
+					null === $site ? $args : array_merge( $args, [ JobSite::KEY => $site ] ),
 					(int) get_current_user_id(),
 					$hook,
-					$runner->get_engine_name()
+					$runner->get_engine_name(),
+					$result,
+					$fence
 				);
 				$created = 'created' === $outcome;
+			}
+
+			if ( 'lost' === $outcome ) {
+				return self::still_starting();
+			}
+
+			if ( 'failed' === $outcome ) {
+				return self::db_failed();
 			}
 		} finally {
 			if ( $admission !== '' ) {
@@ -272,25 +384,53 @@ final class Dispatcher {
 
 		// `unconfirmed`: a row may exist (its INSERT ran, the read back failed), so the caller deletes nothing it names.
 		if ( ! $created ) {
+			return 'unknown' === $outcome ? self::unconfirmed() : [
+				'mode'  => 'error',
+				'error' => __( 'Could not allocate a unique job id after 3 attempts; please retry the operation.', 'perflocale' ),
+			];
+		}
+
+		// The job's own state before any worker can run; unconfirmed, the job fails and nothing runs. A row not proven
+		// failed may still be scheduled (watchdog), so that reply is `unconfirmed`, not retry.
+		if ( ! $job->admitted( $job_id, $args ) ) {
+			if ( ! JobState::mark_failed( $job_id, \PerfLocale\Resync\RunBudget::unread_text() ) ) {
+				return self::unconfirmed();
+			}
+
 			return [
 				'mode'  => 'error',
-				'error' => 'unknown' === $outcome
-					? __( 'The background job could not be confirmed in the database; please check the Jobs list before you retry.', 'perflocale' )
-					: __( 'Could not allocate a unique job id after 3 attempts; please retry the operation.', 'perflocale' ),
-			] + ( 'unknown' === $outcome ? [ 'unconfirmed' => true ] : [] );
+				'retry' => true,
+				'error' => \PerfLocale\Resync\RunBudget::unread_text(),
+			];
 		}
 
 		// The worker switches to this blog before reading its job row; single site adds no sentinel.
 		$blog_id     = function_exists( 'get_current_blog_id' ) ? (int) get_current_blog_id() : 0;
 		$worker_args = WorkerRegistry::with_blog_sentinel( $args, $blog_id );
 
-		// A runner error can follow a stored event (a lost reply) that WP-Cron may already have run, so an empty store
-		// proves nothing: the row always stays (the watchdog schedules a queued row that has no event).
+		// A runner error can follow a stored event (a lost reply) that WP-Cron may already have run: only a row still queued
+		// without an event is failed, which also stops a late event. The row stays for Retry; `unconfirmed` tells the caller to
+		// keep the file it names.
 		try {
 			$runner->enqueue( $hook, $worker_args, $job_id );
 		} catch ( \Throwable $e ) {
-			unset( $e );
-			JobState::append_log( $job_id, __( 'The scheduler reported an error while this job was queued, but its event may be stored, so the job was kept. If it has no event, the hourly watchdog schedules it again.', 'perflocale' ) );
+			$message = sprintf(
+				/* translators: %s is the runner's error message. */
+				__( 'Failed to enqueue background job: %s', 'perflocale' ),
+				\PerfLocale\Util\PathRedactor::redact( $e->getMessage() )
+			);
+
+			if ( $unattended ) {
+				JobState::append_log( $job_id, __( 'The scheduler reported an error while this job was queued, but its event may be stored, so the job was kept. If it has no event, the hourly watchdog schedules it again.', 'perflocale' ) );
+			} elseif ( JobState::fail_queued_unless_stored( $job_id, $message, [ 'hook' => $hook, 'args' => $args, 'blog_id' => $blog_id ] ) ) {
+				JobState::fire_failed( $job_id, $message );
+
+				return [
+					'mode'        => 'error',
+					'error'       => $message,
+					'unconfirmed' => true,
+				];
+			}
 		}
 
 		// With DISABLE_WP_CRON the WP-Cron runner needs an external cron, which cannot be probed: say so in the job log.
@@ -339,28 +479,98 @@ final class Dispatcher {
 
 	/**
 	 * Whether the current user may join this in-flight job: their own (also a system job for a system dispatch) or one
-	 * JobAccess lets them handle. A failed read joins nothing.
+	 * JobAccess lets them handle; another user's data export also needs JobAccess::may_download(). A failed read joins
+	 * nothing.
 	 *
-	 * @param string $job_id Twin's UUID.
+	 * @param array<string, mixed>|null $twin Twin's row (null: the read failed).
 	 * @return bool
 	 */
-	private static function may_join( string $job_id ): bool {
-		$twin = JobState::get( $job_id );
-
+	private static function may_join( ?array $twin ): bool {
 		if ( ! is_array( $twin ) ) {
 			return false;
 		}
 
 		$created_by = $twin['created_by'] ?? null;
 
-		return ( is_int( $created_by ) && $created_by === (int) get_current_user_id() ) || JobAccess::may_handle( $twin );
+		// Not may_download() for their own: an in-flight export has no result yet, and its file will be theirs.
+		if ( is_int( $created_by ) && $created_by === (int) get_current_user_id() ) {
+			return true;
+		}
+
+		return JobAccess::may_handle( $twin ) && ( 'data_export' !== ( $twin['type'] ?? '' ) || JobAccess::may_download( $twin ) );
+	}
+
+	/**
+	 * The refusal when the twin lookup could not be read: an unread lookup is never "no twin".
+	 *
+	 * @return array{mode: string, error: string, retry: bool}
+	 */
+	private static function twin_unread(): array {
+		return [
+			'mode'  => 'error',
+			'retry' => true,
+			'error' => __( 'The job list could not be read to check for an identical job, so this job was not started. Try again.', 'perflocale' ),
+		];
+	}
+
+	/**
+	 * The refusal when the admission lock was released by another request between this one's write and read-back:
+	 * nothing was queued, no cause is proven.
+	 *
+	 * @return array{mode: string, error: string, retry: bool}
+	 */
+	private static function not_started(): array {
+		return [
+			'mode'  => 'error',
+			'retry' => true,
+			'error' => __( 'This job was not started. Try again in a moment.', 'perflocale' ),
+		];
+	}
+
+	/**
+	 * The refusal when the admission lock or the job row could not be written for a database error: nothing was queued.
+	 *
+	 * @return array{mode: string, error: string, retry: bool}
+	 */
+	private static function db_failed(): array {
+		return [
+			'mode'  => 'error',
+			'retry' => true,
+			'error' => __( 'This job was not started because of a database error. Try again, and check the database if this repeats.', 'perflocale' ),
+		];
+	}
+
+	/**
+	 * The reply for a job row that may exist but could not be confirmed: the caller deletes nothing it names.
+	 *
+	 * @return array{mode: string, error: string, unconfirmed: true}
+	 */
+	private static function unconfirmed(): array {
+		return [
+			'mode'        => 'error',
+			'error'       => __( 'The background job could not be confirmed in the database; please check the Jobs list before you retry.', 'perflocale' ),
+			'unconfirmed' => true,
+		];
+	}
+
+	/**
+	 * The refusal when the admission lock was not taken or was lost before the insert: nothing was queued.
+	 *
+	 * @return array{mode: string, error: string, retry: bool}
+	 */
+	private static function still_starting(): array {
+		return [
+			'mode'  => 'error',
+			'retry' => true,
+			'error' => __( 'This job was not started because an identical request is still starting. Try again in a moment.', 'perflocale' ),
+		];
 	}
 
 	/**
 	 * Take the short lock that makes admission of one operation atomic.
 	 *
 	 * Keyed by type, args and blog. Waits up to five seconds; a dead holder's lock expires after 30 seconds; without
-	 * the lock the dispatch goes ahead unserialised.
+	 * the lock the caller refuses.
 	 *
 	 * @param string       $type Job type slug.
 	 * @param array<mixed> $args Worker args.

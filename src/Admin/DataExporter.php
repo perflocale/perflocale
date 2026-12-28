@@ -42,8 +42,8 @@ final class DataExporter {
 	 */
 	public const FORMAT_VERSION = 1;
 
-	/** Highest format DataImporter reads; 2: a 1.0.8 pre-release file ("\x04" hashes, re-hashed on import). */
-	public const READ_VERSION = 2;
+	/** Highest format DataImporter reads; 2: "\x04" string hashes, re-hashed on import; 3: as 2, with add-on values left out. */
+	public const READ_VERSION = 3;
 
 	/**
 	 * The importer's default limit for one value, in bytes (DataImporter::find_data_quality_issues()).
@@ -64,6 +64,8 @@ final class DataExporter {
 		'sections',
 		'settings',
 		'addon_settings',
+		'addon_settings_left_out',
+		'addon_settings_proof',
 		'disabled_addons',
 		'roles',
 		'data',
@@ -79,11 +81,15 @@ final class DataExporter {
 	public const CREDENTIAL_KEY_PATTERN = '/_api_?key|_secret|_password|_credentials?|_encrypted|_token(?:_|$)|_auth(?:_|$)|_key$/i';
 
 	/**
-	 * A credential URL query parameter name: a whole name, optionally after a prefix ending in `_` or `-`.
-	 *
-	 * A camelCase name is matched in its snake_case form (`accessToken` as `access_Token`).
+	 * Credential words, for a URL's query and for add-on setting names (word_name() form); any other word is a known limit.
 	 */
-	private const CREDENTIAL_QUERY_PATTERN = '/^(?:[a-z0-9]+[_-])*(?:api[_-]?key|apikey|key|token|auth|authorization|secret|password|passwd|pass|pwd|sig|signature|code|credentials?)$/i';
+	private const CREDENTIAL_WORDS = '(?:api|auth|access|client|license|private|refresh|secret|session)_?(?:keys?|secrets?|tokens?)|key|token|auth|authorization|bearer|jwt|secrets?|[a-z0-9]*passwords?|passwd|passphrase|passcode|pass|pwd|credentials?|licen[cs]e';
+
+	/** A credential URL query parameter name: a whole name, optionally after other words. */
+	private const CREDENTIAL_QUERY_PATTERN = '/^(?:[a-z0-9]+_)*(?:' . self::CREDENTIAL_WORDS . '|sig|signature|code)$/i';
+
+	/** A setting name: without `code` and `signature`, which name ordinary values there; also `tokens` and `..._live`, `..._2`. */
+	private const CREDENTIAL_WORD_PATTERN = '/^(?:[a-z0-9]+_)*(?:' . self::CREDENTIAL_WORDS . '|tokens)(?:_?(?:live|test|header|\d+))?$/i';
 
 	/**
 	 * Export sections with their labels and tables (DataRegistry::sections(), in export screen order).
@@ -233,6 +239,8 @@ final class DataExporter {
 		'resync_base'                        => 'Table. Copies of post content keyed by post ids, rebuilt by the next resync; cleared with the translation links on a Replace (DataImporter).',
 		'resync_state'                       => 'Table. Per-translation sync state keyed by post ids, rebuilt by the next resync; cleared with the translation links on a Replace (DataImporter).',
 		'_perflocale_stub_title'             => 'Post meta of a translation PerfLocale created empty. The export carries no posts or post meta: it travels with its post (a WXR export or a database copy).',
+		'_perflocale_mt_written'             => 'Post meta of a translation (hashes of the text PerfLocale last wrote to it). The export carries no posts or post meta: it travels with its post (a WXR export or a database copy).',
+		'_perflocale_meta_written'           => 'Post meta of a translation (hashes of the meta fields PerfLocale last wrote to it). The export carries no posts or post meta: it travels with its post (a WXR export or a database copy).',
 		'_perflocale_field_override'         => 'Post meta of a translation (the field keys it keeps apart from its source). The export carries no posts or post meta: it travels with its post (a WXR export or a database copy).',
 		'perflocale_scope_removals_*'        => 'Option. A string scope\'s deferred removals and pending copies, naming this site\'s string ids; a Replace of the strings deletes them and the next sync of the scope derives them again.',
 		'perflocale_resync_run_*'            => 'Option. A running ReSync job\'s cursor, bound to a job row of this site (jobs are not exported).',
@@ -267,8 +275,19 @@ final class DataExporter {
 	 */
 	public const REFUSED_NEXT_STEP_NETWORK = 'Choose a folder on a disk that keeps file permissions, then run network-export again.';
 
-	/** owner_only_file()'s refusal when umask() is disabled; it names its own next step. */
-	private const NO_UMASK = 'PHP\'s umask() is disabled, so no file can be made that only this account can read. Remove umask from PHP\'s disable_functions.';
+	/**
+	 * Add-ons whose settings the last export left out (left_out()).
+	 *
+	 * @var list<string>
+	 */
+	private array $left_out = [];
+
+	/**
+	 * Single add-on settings the last export left out (redact_addon_credentials()).
+	 *
+	 * @var array{undeclared?: list<string>, cut?: list<string>}
+	 */
+	private array $named = [];
 
 	/**
 	 * Temp files write_to_file() created but has not published, by absolute path (so no per-blog state).
@@ -285,21 +304,6 @@ final class DataExporter {
 	 * @var bool
 	 */
 	private static bool $shutdown_registered = false;
-
-	/**
-	 * Why the last owner_only_file() call refused, for the caller's message; '' when it did not refuse.
-	 *
-	 * @var string
-	 */
-	private static string $refusal = '';
-
-	/**
-	 * Mode of the last file owner_only_file() kept with $shared_ok although it is not owner-only; null when none, -1
-	 * when fstat() failed.
-	 *
-	 * @var int|null
-	 */
-	private static ?int $shared_mode = null;
 
 	/**
 	 * Blog whose state begin_site() refreshed for this export; 0 before it ran.
@@ -323,7 +327,8 @@ final class DataExporter {
 	private array $counted = [];
 
 	/**
-	 * The format the running export writes: FORMAT_VERSION, or 2 when two of its strings share 1.0.7.5's hash.
+	 * The format the running export writes: FORMAT_VERSION, 2 when two of its strings share 1.0.7.5's hash, or 3 when it leaves
+	 * add-on values out.
 	 *
 	 * @var int
 	 */
@@ -454,106 +459,34 @@ final class DataExporter {
 	}
 
 	/**
-	 * The one place an export handle is made: owner-only, proven on its handle before its first byte; a named file is
+	 * An export handle from OwnerOnlyFile (owner-only, proven on its handle before its first byte); a named file is
 	 * tracked until unlinked or published.
 	 *
 	 * @internal Also network-export's (its outer file) and `wp perflocale export`'s.
 	 *
-	 * @param string|null $path      New file; an existing node is never opened ('x'). Null: PHP's tmpfile().
-	 * @param bool        $shared_ok Keep a named file others can read (shared_mode() says so); only for a folder the
-	 *                               operator named.
-	 * @return resource|false Read-write handle; false when none was made or it was refused (logged).
+	 * @param string|null $path      New file; an existing file is never opened ('x'), a link is refused. Null: PHP's tmpfile().
+	 * @param bool        $shared_ok Keep a named file others can read (OwnerOnlyFile::shared_mode() says so); only for a
+	 *                               folder the operator named.
+	 * @param string      $name      File name a refusal shows ('': $path's).
+	 * @return resource|false Read-write handle; false when none was made or it was refused (OwnerOnlyFile::refusal()).
 	 */
-	public static function owner_only_file( ?string $path = null, bool $shared_ok = false ) {
-		self::$refusal     = '';
-		self::$shared_mode = null;
-
+	public static function owner_only_file( ?string $path = null, bool $shared_ok = false, string $name = '' ) {
 		if ( null === $path ) {
-			// PHP 8 removes a disabled function, so it is asked for first; PHP removes the file at fclose() or shutdown.
-			// phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged -- No usable temp dir: the caller tries the exports folder.
-			$handle = function_exists( 'tmpfile' ) ? @tmpfile() : false;
-		} else {
-			if ( self::no_umask() ) {
-				self::$refusal = self::NO_UMASK;
-
-				return false;
-			}
-
-			// umask(), not chmod(): no other account can open it even before its first byte; restored also after a throw.
-			$umask = umask( 0077 );
-
-			try {
-				// phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fopen, WordPress.PHP.NoSilencedErrors.Discouraged -- A kept read-write handle; the result is checked.
-				$handle = @fopen( $path, 'x+b' );
-			} finally {
-				umask( $umask );
-			}
-
-			if ( false !== $handle ) {
-				self::track_temp_file( $path );
-			}
+			return \PerfLocale\Util\OwnerOnlyFile::temp();
 		}
 
-		if ( false === $handle ) {
-			return false;
+		error_clear_last();
+		$handle = \PerfLocale\Util\OwnerOnlyFile::create( $path, $shared_ok, $name );
+
+		if ( false !== $handle ) {
+			self::track_temp_file( $path );
+		} elseif ( '' === \PerfLocale\Util\OwnerOnlyFile::refusal() ) {
+			// A refusal is logged by create(); a failed open is not.
+			// phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log
+			error_log( 'PerfLocale DataExporter: could not create the export file (' . self::failure_reason() . '). Nothing was published.' );
 		}
 
-		$stat = fstat( $handle );
-
-		if ( self::owner_only( $stat ) ) {
-			return $handle;
-		}
-
-		$mode = is_array( $stat ) ? $stat['mode'] & 07777 : 0;
-
-		if ( $shared_ok && null !== $path ) {
-			self::$shared_mode = is_array( $stat ) ? $mode : -1;
-
-			return $handle;
-		}
-
-		// A default ACL or a fixed-mode mount gave the file to others; an account that opened it would read every byte.
-		// phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fclose -- Paired with fopen() / tmpfile().
-		fclose( $handle );
-
-		if ( null !== $path ) {
-			self::discard_temp_file( $path );
-		}
-
-		// No folder in the shared text: the job's stored error reaches supervisors and REST; the log names it.
-		self::$refusal = sprintf( 'New files in this export\'s folder can be read by other accounts (mode %o). Either the folder has a default ACL, or its disk sets one mode for every file (for example a CIFS, WSL or Docker Desktop mount).', $mode );
-		// phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log
-		error_log( 'PerfLocale DataExporter: no export file was made in ' . ( null === $path ? sys_get_temp_dir() : dirname( $path ) ) . '. ' . self::$refusal );
-
-		return false;
-	}
-
-	/**
-	 * Mode of the file the last owner_only_file() call kept although it is not owner-only; null when none, -1 when
-	 * fstat() failed.
-	 *
-	 * @internal For `wp perflocale export`'s warning.
-	 *
-	 * @return int|null
-	 */
-	public static function shared_mode(): ?int {
-		return self::$shared_mode;
-	}
-
-	/**
-	 * Why the last owner_only_file() call refused (plain text, names no folder); '' when it did not.
-	 *
-	 * @internal For DataExportJob's and network-export's messages.
-	 *
-	 * @param string $next_step Added only when the folder or its disk is the cause (not a disabled umask()).
-	 * @return string
-	 */
-	public static function refusal( string $next_step = '' ): string {
-		if ( '' === self::$refusal || self::NO_UMASK === self::$refusal || '' === $next_step ) {
-			return self::$refusal;
-		}
-
-		return self::$refusal . ' ' . $next_step;
+		return $handle;
 	}
 
 	/**
@@ -598,24 +531,6 @@ final class DataExporter {
 	}
 
 	/**
-	 * Whether fstat() shows a regular file only its owner can read and write (with an ACL, the group bits are its mask).
-	 *
-	 * On Windows PHP reports 0666 for every file (no modes; NTFS ACLs as for core's files): a regular file is enough.
-	 *
-	 * @internal Also `wp perflocale export`'s.
-	 *
-	 * @param array<int|string, mixed>|false $stat fstat()'s answer.
-	 * @param string                         $os   PHP_OS_FAMILY.
-	 * @return bool
-	 */
-	public static function owner_only( array|false $stat, string $os = PHP_OS_FAMILY ): bool {
-		$mode = is_array( $stat ) ? ( $stat['mode'] ?? null ) : null;
-
-		// The owner can read and write it (it is reopened); no one else can do anything.
-		return is_int( $mode ) && 0100000 === ( $mode & 0170000 ) && ( 'Windows' === $os || 0600 === ( $mode & 0677 ) );
-	}
-
-	/**
 	 * Stream the export to a file on disk, for WP-CLI and code callers.
 	 *
 	 * Atomic: a sibling temp is checked (flush, size, closing brace) and then rename()d onto $path; a failed read gives false.
@@ -645,10 +560,10 @@ final class DataExporter {
 		}
 
 		// Sibling temp, so rename() never crosses devices; both halves stay native to share a UID.
-		// 'x' (O_EXCL) never opens an existing node, so no symlink is followed; rename() replaces a symlink at $path.
+		// 'x' (O_EXCL) never opens an existing file and create() refuses a link at the path; rename() replaces a symlink at $path.
 		$tmp = $path . '.' . bin2hex( random_bytes( 6 ) ) . '.tmp';
 
-		$out = self::owner_only_file( $tmp, $shared_ok );
+		$out = self::owner_only_file( $tmp, $shared_ok, basename( $path ) );
 
 		if ( false === $out ) {
 			return false;
@@ -670,7 +585,7 @@ final class DataExporter {
 		if ( false === $size || false === $closed ) {
 			if ( false !== $size ) {
 				// phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log
-				error_log( 'PerfLocale DataExporter: flush/close failed on ' . $path . ' - disk full or quota exhausted?' );
+				error_log( 'PerfLocale DataExporter: flush/close failed - disk full or quota exhausted? Nothing was published.' );
 			}
 
 			self::discard_temp_file( $tmp );
@@ -679,10 +594,11 @@ final class DataExporter {
 
 		// Native rename() is atomic on one filesystem, so a reader never sees a partial export.
 		// Not WP_Filesystem::move(): it can degrade to copy-then-delete, as another UID than the fopen() that wrote the temp.
-		// phpcs:ignore WordPress.WP.AlternativeFunctions.rename_rename -- See above.
-		if ( ! rename( $tmp, $path ) ) {
+		error_clear_last();
+		// phpcs:ignore WordPress.WP.AlternativeFunctions.rename_rename, WordPress.PHP.NoSilencedErrors.Discouraged -- See above; @: PHP's warning names the file, a job export's download secret.
+		if ( ! @rename( $tmp, $path ) ) {
 			// phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log
-			error_log( 'PerfLocale DataExporter: could not publish the export to ' . $path . ' - leaving it unwritten.' );
+			error_log( 'PerfLocale DataExporter: could not publish the export (rename failed: ' . self::failure_reason() . '). Nothing was published.' );
 			self::discard_temp_file( $tmp );
 			return false;
 		}
@@ -849,11 +765,25 @@ final class DataExporter {
 		$trimmed = is_string( $tail ) ? rtrim( $tail ) : '';
 
 		if ( '' === $trimmed || ! str_ends_with( $trimmed, '}' ) ) {
-			error_log( 'PerfLocale DataExporter: produced truncated JSON (tail: ' . var_export( $tail, true ) . ') - dropping it.' ); // phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log, WordPress.PHP.DevelopmentFunctions.error_log_var_export
+			// The byte count only: the file's last bytes can be a stored secret.
+			error_log( 'PerfLocale DataExporter: truncated export dropped (' . $size . ' bytes).' ); // phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log
 			return false;
 		}
 
 		return $size;
+	}
+
+	/**
+	 * Why the last silenced file call failed: PHP's text after `func(paths): `, only when it holds no digit, dot or slash.
+	 *
+	 * @return string
+	 */
+	private static function failure_reason(): string {
+		$msg    = error_get_last()['message'] ?? '';
+		$at     = strrpos( $msg, '): ' );
+		$reason = false === $at ? '' : substr( $msg, $at + 3 );
+
+		return 1 === preg_match( "/^[A-Za-z][A-Za-z ,:'-]{0,120}\z/", $reason ) ? $reason : 'reason unknown';
 	}
 
 	/**
@@ -923,34 +853,101 @@ final class DataExporter {
 	 * See docs-ai/11-code-rationale.md, "DataExporter: credential redaction".
 	 *
 	 * @param array<string, mixed> $settings Raw settings array.
-	 * @param int                  $depth    Recursion depth; callers pass nothing (see REDACT_MAX_DEPTH).
+	 * @param int                  $depth    Depth of $settings in the stored value (see REDACT_MAX_DEPTH).
+	 * @param bool                 $wide     Also names that are only a credential word (CREDENTIAL_WORD_PATTERN); false for the
+	 *                                       main settings, which the registry classifies, and for an import file.
 	 * @return array<string, mixed>
 	 */
-	public static function redact_credentials( array $settings, int $depth = 0 ): array {
+	public static function redact_credentials( array $settings, int $depth = 0, bool $wide = true ): array {
+		$cut = [];
+
+		return self::redact( $settings, $depth, $wide, '', $cut );
+	}
+
+	/**
+	 * redact_credentials(), naming what it leaves out.
+	 *
+	 * @template K of array-key
+	 * @param array<K, mixed> $settings Settings.
+	 * @param int             $depth    Depth.
+	 * @param bool            $wide     See redact_credentials().
+	 * @param string          $path     Path of $settings, with a trailing dot.
+	 * @param list<string>    $cut      Path of each value left out, unless empty (added to).
+	 * @return array<K, mixed>
+	 */
+	private static function redact( array $settings, int $depth, bool $wide, string $path, array &$cut ): array {
+		// A key/value or name/value row: `key` is a name there, and it says whether `value` is a secret.
+		$row    = array_key_exists( 'value', $settings );
+		$secret = $row && ( self::names_secret( $settings['key'] ?? null, $settings['value'] ) || self::names_secret( $settings['name'] ?? null, $settings['value'] ) );
+
 		foreach ( $settings as $key => $value ) {
-			if ( preg_match( self::CREDENTIAL_KEY_PATTERN, (string) $key ) ) {
-				unset( $settings[ $key ] );
-				continue;
-			}
+			$named = 1 === preg_match( self::CREDENTIAL_KEY_PATTERN, (string) $key );
+			$word  = ! $named && $wide && ( $row && 'key' === $key ? false : self::is_credential_word( (string) $key, $value ) || ( $secret && 'value' === $key ) );
 
-			if ( is_array( $value ) ) {
-				if ( $depth >= self::REDACT_MAX_DEPTH ) {
-					unset( $settings[ $key ] );
-					continue;
+			if ( $named || $word || self::redacted_value( $value, $depth ) ) {
+				unset( $settings[ $key ] );
+
+				if ( ! in_array( $value, [ null, '', [] ], true ) ) {
+					$cut[] = $path . $key;
 				}
-
-				// phpcs:ignore Generic.Commenting.DocComment.MissingShort -- Inline type hint for static analysis; a short description would be noise.
-				/** @var array<string, mixed> $value */
-				$settings[ $key ] = self::redact_credentials( $value, $depth + 1 );
-				continue;
-			}
-
-			if ( is_string( $value ) && ( self::has_url_userinfo( $value ) || self::has_url_query_credential( $value ) ) ) {
-				unset( $settings[ $key ] );
+			} elseif ( is_array( $value ) ) {
+				$settings[ $key ] = self::redact( $value, $depth + 1, $wide, $path . $key . '.', $cut );
 			}
 		}
 
 		return $settings;
+	}
+
+	/**
+	 * Whether a row's own name (a header, an option) says that its value is a secret.
+	 *
+	 * @param mixed $name  The row's `key` or `name`.
+	 * @param mixed $value The row's `value`.
+	 * @return bool
+	 */
+	private static function names_secret( mixed $name, mixed $value ): bool {
+		return is_string( $name ) && ( self::is_credential_word( $name, $value ) || 1 === preg_match( self::CREDENTIAL_KEY_PATTERN, $name ) );
+	}
+
+	/**
+	 * Whether a name is a credential word, alone or as its last part (`password`, `apiKey`), and its value can hold a secret.
+	 *
+	 * @param string $key   Setting name.
+	 * @param mixed  $value Its value.
+	 * @return bool
+	 */
+	private static function is_credential_word( string $key, mixed $value ): bool {
+		return ! is_bool( $value ) && ! in_array( $value, [ null, '', [] ], true )
+			&& ! ( is_numeric( $value ) && 1 === preg_match( '/tokens$/i', $key ) )
+			&& 1 === preg_match( self::CREDENTIAL_WORD_PATTERN, self::word_name( $key ) );
+	}
+
+	/**
+	 * A name with `_` between its words: `accessToken`, `APIToken` and `api.key` as `access_Token`, `API_Token`, `api_key`.
+	 *
+	 * @param string $name Name.
+	 * @return string
+	 */
+	private static function word_name( string $name ): string {
+		return (string) preg_replace( [ '/(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])/', '/[^A-Za-z0-9]+/' ], '_', $name );
+	}
+
+	/**
+	 * Whether redact_credentials() leaves this value out whatever its key: a credential URL, an object, or an array past the depth limit.
+	 *
+	 * DataImporter keeps a stored value this is true for when an import file lacks it.
+	 *
+	 * @param mixed $value Setting value.
+	 * @param int   $depth Depth of the array holding it, as redact_credentials() counts it.
+	 * @return bool
+	 */
+	public static function redacted_value( mixed $value, int $depth = 0 ): bool {
+		if ( is_array( $value ) ) {
+			return $depth >= self::REDACT_MAX_DEPTH;
+		}
+
+		// JSON would write an object's properties unchecked.
+		return is_object( $value ) || ( is_string( $value ) && ( self::has_url_userinfo( $value ) || self::has_url_query_credential( $value ) ) );
 	}
 
 	/**
@@ -964,13 +961,13 @@ final class DataExporter {
 	private static function has_url_userinfo( string $value ): bool {
 		$value = trim( $value );
 
-		if ( $value === '' || ! str_contains( $value, '@' ) || ! str_contains( $value, '://' ) ) {
+		if ( $value === '' || ! str_contains( $value, '@' ) || ! str_contains( $value, '//' ) ) {
 			return false;
 		}
 
 		$parts = wp_parse_url( $value );
 
-		if ( ! is_array( $parts ) ) {
+		if ( ! is_array( $parts ) || ! ( isset( $parts['scheme'] ) || self::is_address( $parts ) ) ) {
 			return false;
 		}
 
@@ -987,26 +984,44 @@ final class DataExporter {
 	private static function has_url_query_credential( string $value ): bool {
 		$value = trim( $value );
 
-		if ( $value === '' || ! str_contains( $value, '?' ) || ! str_contains( $value, '://' ) ) {
+		if ( $value === '' || ! str_contains( $value, '?' ) ) {
 			return false;
 		}
 
 		$parts = wp_parse_url( $value );
 
-		if ( ! is_array( $parts ) || ! isset( $parts['scheme'], $parts['host'], $parts['query'] ) ) {
+		// A host as wp_parse_url() reads `scheme://`, `//` and `host:port/`; prose parses without one.
+		if ( ! is_array( $parts ) || ! isset( $parts['host'], $parts['query'] ) || ! ( isset( $parts['scheme'] ) || self::is_address( $parts ) ) ) {
 			return false;
 		}
 
 		foreach ( explode( '&', (string) $parts['query'] ) as $pair ) {
 			$name = rawurldecode( (string) strstr( $pair . '=', '=', true ) );
-			$name = (string) preg_replace( '/(?<=[a-z0-9])(?=[A-Z])/', '_', $name );
 
-			if ( '' !== $name && 1 === preg_match( self::CREDENTIAL_QUERY_PATTERN, $name ) ) {
+			if ( '' !== $name && 1 === preg_match( self::CREDENTIAL_QUERY_PATTERN, self::word_name( $name ) ) ) {
 				return true;
 			}
 		}
 
 		return false;
+	}
+
+	/**
+	 * Whether parsed URL parts have no whitespace in host or user: `// TODO ask bob@x` is prose.
+	 *
+	 * Not for a URL with a scheme: a browser percent-encodes a space in its user part, so that URL works.
+	 *
+	 * @param array<mixed> $parts wp_parse_url() result.
+	 * @return bool
+	 */
+	private static function is_address( array $parts ): bool {
+		foreach ( [ 'host', 'user' ] as $part ) {
+			if ( isset( $parts[ $part ] ) && is_string( $parts[ $part ] ) && 1 === preg_match( '/\s/', $parts[ $part ] ) ) {
+				return false;
+			}
+		}
+
+		return true;
 	}
 
 	/**
@@ -1113,6 +1128,10 @@ final class DataExporter {
 			$lines[] = sprintf( __( 'A Replace import keeps this site\'s own %s.', 'perflocale' ), $named( 'site_specific' ) );
 		}
 
+		if ( in_array( 'secret', $setting_classes, true ) ) {
+			$lines[] = __( 'If a Replace import keeps an add-on\'s own passwords or keys, it can also keep this site\'s other settings for that add-on.', 'perflocale' );
+		}
+
 		return implode( ' ', $lines );
 	}
 
@@ -1137,66 +1156,299 @@ final class DataExporter {
 	/**
 	 * Strip password fields and credential-shaped keys out of every add-on's settings entry (`addon_id => fields`).
 	 *
-	 * The add-on id level is not key-matched; a nested credential is lost on restore, as the importer restores top-level keys only.
+	 * The add-on id level is not key-matched. An entry whose field list is unread is left out whole (left_out_note() says
+	 * so), or with $by_name (an import) only its credential-shaped keys and URLs are. An export also leaves out undeclared keys.
 	 *
-	 * @param array<string, mixed> $addon_settings
-	 * @return array<string, mixed>
+	 * @template K of array-key
+	 * @param array<K, mixed> $addon_settings
+	 * @param bool            $by_name        Keep an unread add-on's entry and undeclared keys, redacted by name and value.
+	 * @param array{undeclared?: list<string>, cut?: list<string>} $named Set to the settings left out, as `add-on: key`: undeclared
+	 *                                             ones, and ones only their name or type speaks against.
+	 * @return array<K, mixed>
 	 */
-	public static function redact_addon_credentials( array $addon_settings ): array {
+	public static function redact_addon_credentials( array $addon_settings, bool $by_name = false, array &$named = [] ): array {
+		$named = [
+			'undeclared' => [],
+			'cut'        => [],
+		];
+
 		foreach ( $addon_settings as $addon_id => $entry ) {
-			if ( ! is_array( $entry ) ) {
+			if ( ! is_array( $entry ) || [] === $entry ) {
 				continue;
 			}
-			foreach ( self::password_setting_keys( (string) $addon_id ) as $password_key ) {
-				unset( $entry[ $password_key ] );
+
+			$fields = self::setting_fields( (string) $addon_id );
+
+			if ( null === $fields && ! $by_name ) {
+				unset( $addon_settings[ $addon_id ] );
+				continue;
 			}
-			$addon_settings[ $addon_id ] = self::redact_credentials( $entry );
+
+			$addon_settings[ $addon_id ] = self::redact_entry( (string) $addon_id, $entry, $fields, $by_name, $named );
 		}
 		return $addon_settings;
 	}
 
 	/**
-	 * The keys of an add-on's settings fields whose type is password, from its registered schema (none when unavailable).
+	 * One add-on's entry as redact_addon_credentials() writes it.
 	 *
-	 * DataImporter keeps the target's value for such a key when an import leaves it out.
+	 * @param string                                               $addon_id Add-on ID.
+	 * @param array<array-key, mixed>                              $entry    Settings.
+	 * @param array<array-key, mixed>|null                         $fields   setting_fields().
+	 * @param bool                                                 $by_name  See redact_addon_credentials().
+	 * @param array{undeclared?: list<string>, cut?: list<string>} $named    Added to.
+	 * @return array<array-key, mixed>
+	 */
+	public static function redact_entry( string $addon_id, array $entry, ?array $fields, bool $by_name = false, array &$named = [] ): array {
+		foreach ( array_map( 'strval', array_keys( $entry ) ) as $key ) {
+			if ( null !== $fields && self::is_password_field( $fields, $key ) ) {
+				unset( $entry[ $key ] );
+			}
+		}
+
+		$cut   = [];
+		$entry = self::redact( $entry, 0, ! $by_name, '', $cut );
+
+		foreach ( $cut as $path ) {
+			$named['cut'][] = $addon_id . ': ' . $path;
+		}
+
+		foreach ( array_map( 'strval', array_keys( $entry ) ) as $key ) {
+			if ( null !== $fields && ! $by_name && self::is_undeclared( $addon_id, $fields, $key ) ) {
+				unset( $entry[ $key ] );
+				$named['undeclared'][] = $addon_id . ': ' . $key;
+			}
+		}
+
+		return $entry;
+	}
+
+	/**
+	 * What an exported entry leaves out: each value with its path.
+	 *
+	 * @param array<array-key, mixed> $stored   Stored values.
+	 * @param array<array-key, mixed> $exported redact_entry() of them; its depth bounds this walk.
+	 * @param list<int|string>        $path     Path of $stored.
+	 * @return list<array{0: list<int|string>, 1: mixed}>
+	 */
+	public static function left_values( array $stored, array $exported, array $path = [] ): array {
+		$out = [];
+
+		foreach ( $stored as $key => $value ) {
+			if ( ! array_key_exists( $key, $exported ) ) {
+				$out[] = [ [ ...$path, $key ], $value ];
+			} elseif ( is_array( $value ) && is_array( $exported[ $key ] ) && $value !== $exported[ $key ] ) {
+				array_push( $out, ...self::left_values( $value, $exported[ $key ], [ ...$path, $key ] ) );
+			}
+		}
+
+		return $out;
+	}
+
+	/**
+	 * A keyed hash that ties an exported entry to the secrets it leaves out: an import that finds it matching knows that this
+	 * site's secrets and the entry's addresses belong together. '' when none can be made.
+	 *
+	 * @param string                                     $addon_id Add-on ID.
+	 * @param array<array-key, mixed>                    $entry    The entry as in the file.
+	 * @param list<array{0: list<int|string>, 1: mixed}> $left     left_values().
+	 * @return string
+	 */
+	public static function entry_proof( string $addon_id, array $entry, array $left ): string {
+		try {
+			$secrets = array_map( static fn( array $one ): array => [ $one[0], serialize( $one[1] ) ], $left ); // phpcs:ignore WordPress.PHP.DiscouragedPHPFunctions.serialize_serialize -- Hash input only: keeps types, never unserialized.
+			usort( $secrets, static fn( array $a, array $b ): int => strcmp( self::encode_or_fail( $a[0], 'a setting name' ), self::encode_or_fail( $b[0], 'a setting name' ) ) );
+			$salt = wp_salt( 'auth' );
+
+			return '' !== $salt
+				? \PerfLocale\Util\StateHash::keyed( $salt, 'perflocale-addon-settings-proof', '1', (string) get_current_blog_id(), $addon_id, self::encode_or_fail( $entry, 'an add-on entry' ), self::encode_or_fail( $secrets, 'an add-on entry' ) )
+				: '';
+		} catch ( \Throwable $e ) {
+			return '';
+		}
+	}
+
+	/**
+	 * The proof of each exported entry that leaves something out.
+	 *
+	 * @param array<array-key, mixed> $stored   Stored entries.
+	 * @param array<array-key, mixed> $exported redact_addon_credentials() of them.
+	 * @return array<array-key, string> Add-on ID => entry_proof().
+	 */
+	public static function entry_proofs( array $stored, array $exported ): array {
+		$out = [];
+
+		foreach ( $exported as $addon_id => $entry ) {
+			$own = $stored[ $addon_id ] ?? null;
+
+			if ( is_array( $entry ) && is_array( $own ) && $entry !== $own ) {
+				$out[ $addon_id ] = self::entry_proof( (string) $addon_id, $entry, self::left_values( $own, $entry ) );
+			}
+		}
+
+		return array_filter( $out );
+	}
+
+	/**
+	 * The add-ons whose entry redact_addon_credentials() left out.
+	 *
+	 * @param array<array-key, mixed> $stored   Stored entries.
+	 * @param array<array-key, mixed> $exported The redacted ones.
+	 * @return list<string> Add-on ids.
+	 */
+	private static function left_out( array $stored, array $exported ): array {
+		return array_map( 'strval', array_keys( array_diff_key( $stored, $exported ) ) );
+	}
+
+	/**
+	 * What an export of the Settings section leaves out because an add-on's fields are unread; '' when nothing.
+	 *
+	 * @param mixed $stored Stored add-on settings.
+	 * @return string Plain text.
+	 */
+	public static function left_out_note( mixed $stored ): string {
+		$stored   = is_array( $stored ) ? $stored : [];
+		$named    = [];
+		$exported = self::redact_addon_credentials( $stored, false, $named );
+
+		return self::left_out_text( self::left_out( $stored, $exported ), $named );
+	}
+
+	/**
+	 * left_out_note() of the last export this instance wrote, from what it left out.
+	 *
+	 * @return string Plain text.
+	 */
+	public function last_left_out_note(): string {
+		return self::left_out_text( $this->left_out, $this->named );
+	}
+
+	/**
+	 * The sentences naming left-out add-ons and settings; '' for none.
+	 *
+	 * @param array<int, string>                                   $ids   Add-on ids.
+	 * @param array{undeclared?: list<string>, cut?: list<string>} $named Settings, as redact_addon_credentials() names them.
+	 * @return string
+	 */
+	private static function left_out_text( array $ids, array $named ): string {
+		$lines = [];
+
+		if ( [] !== $ids ) {
+			/* translators: %s: add-on IDs, as a list (wp_sprintf %l). */
+			$lines[] = sprintf( __( 'The settings of add-on %s were not exported, because it is off or its settings fields could not be read, and they may hold passwords. To include them, activate or update that add-on first.', 'perflocale' ), wp_sprintf( '%l', $ids ) );
+		}
+
+		if ( [] !== ( $named['undeclared'] ?? [] ) ) {
+			/* translators: %s: add-on IDs with a setting name each, for example "my-addon: license", as a list (wp_sprintf %l). */
+			$lines[] = sprintf( __( 'These stored add-on settings were not exported, because their add-on does not list them as its settings, and they may hold old passwords: %s.', 'perflocale' ), wp_sprintf( '%l', self::shown_names( $named['undeclared'] ) ) );
+		}
+
+		if ( [] !== ( $named['cut'] ?? [] ) ) {
+			/* translators: %s: add-on IDs with a setting name each, for example "my-addon: server.password", as a list (wp_sprintf %l). */
+			$lines[] = sprintf( __( 'These add-on settings were not exported, because they look like passwords or keys, or could not be checked for them: %s.', 'perflocale' ), wp_sprintf( '%l', self::shown_names( $named['cut'] ) ) );
+		}
+
+		return implode( ' ', $lines );
+	}
+
+	/**
+	 * The names that can be shown (first_ten()): a name an add-on built from a key or with control characters is only counted.
+	 *
+	 * @param array<int, string> $names Settings, as `add-on: key`.
+	 * @return list<string>
+	 */
+	private static function shown_names( array $names ): array {
+		$plain = array_filter( $names, static fn( string $n ): bool => 1 === preg_match( '/^[a-z0-9_-]{1,16}: [A-Za-z0-9_.-]{1,64}\z/', $n ) && \PerfLocale\Util\SecretMasker::mask( $n ) === $n );
+
+		return self::first_ten( $plain, count( $names ) );
+	}
+
+	/**
+	 * The first ten names, then how many more there are.
+	 *
+	 * @param array<int, string> $names Names that can be shown.
+	 * @param int                $total How many there are in all.
+	 * @return list<string>
+	 */
+	public static function first_ten( array $names, int $total ): array {
+		$shown = array_slice( array_values( $names ), 0, 10 );
+		$more  = $total - count( $shown );
+
+		if ( $more > 0 ) {
+			/* translators: %s: how many more, at the end of a list of names. */
+			$shown[] = sprintf( __( '%s more', 'perflocale' ), number_format_i18n( $more ) );
+		}
+
+		return $shown;
+	}
+
+	/**
+	 * An add-on's settings fields by key; null when unknown (not registered, or its list throws).
 	 *
 	 * @param string $addon_id Add-on ID.
-	 * @return array<int, string>
+	 * @return array<array-key, mixed>|null
 	 */
-	public static function password_setting_keys( string $addon_id ): array {
+	public static function setting_fields( string $addon_id ): ?array {
 		$plugin   = \PerfLocale\Plugin::get_instance();
 		$registry = $plugin->has( 'addon_registry' ) ? $plugin->get( 'addon_registry' ) : null;
 		$addon    = $registry instanceof \PerfLocale\Addon\AddonRegistry ? ( $registry->get_addons()[ $addon_id ] ?? null ) : null;
 
 		if ( ! $addon instanceof \PerfLocale\Addon\AddonInterface ) {
-			return [];
+			// A bundled add-on is not registered while its host plugin is off; none declares a password field.
+			return self::is_bundled( $addon_id ) ? [] : null;
 		}
 
 		try {
-			$fields = $addon->get_settings_fields();
+			return $addon->get_settings_fields();
 		} catch ( \Throwable $e ) {
-			return [];
+			return null;
 		}
-
-		$keys = [];
-
-		foreach ( $fields as $key => $field ) {
-			if ( 'password' === ( $field['type'] ?? '' ) ) {
-				$keys[] = $key;
-			}
-		}
-
-		return $keys;
 	}
 
 	/**
-	 * Snapshot the PerfLocale role and capability state: the full Translator role, caps_version, grant_roles() grants.
+	 * Whether a field is declared with the type password.
+	 *
+	 * @param array<array-key, mixed> $fields setting_fields().
+	 * @param string                  $key    Stored key.
+	 * @return bool
+	 */
+	private static function is_password_field( array $fields, string $key ): bool {
+		return is_array( $fields[ $key ] ?? null ) && 'password' === ( $fields[ $key ]['type'] ?? '' );
+	}
+
+	/**
+	 * Whether a stored key is no declared field: it may be the password of a field the add-on dropped. An add-on's own state
+	 * is declared too (type `hidden`). Never for a bundled add-on: none has had a password field.
+	 *
+	 * @param string                  $addon_id Add-on ID.
+	 * @param array<array-key, mixed> $fields   setting_fields().
+	 * @param string                  $key      Stored key.
+	 * @return bool
+	 */
+	private static function is_undeclared( string $addon_id, array $fields, string $key ): bool {
+		return ! array_key_exists( $key, $fields ) && ! self::is_bundled( $addon_id );
+	}
+
+	/**
+	 * Whether PerfLocale ships this add-on.
+	 *
+	 * @param string $addon_id Add-on ID.
+	 * @return bool
+	 */
+	private static function is_bundled( string $addon_id ): bool {
+		return \PerfLocale\Addon\AddonId::validate_addon_id( $addon_id ) && is_dir( dirname( __DIR__, 2 ) . '/addons/' . $addon_id );
+	}
+
+	/**
+	 * Snapshot the PerfLocale role and capability state: the full Translator role, caps_version, grant_roles() grants, and
+	 * per role the known PerfLocale capabilities it has no entry for (`role_missing`: a Replace import removes only those; left out
+	 * below CAPS_VERSION, where a right may be missing because it was never granted).
 	 *
 	 * Other roles' caps are filtered to `perflocale_*`, so no unrelated plugin's capabilities leak into the export.
 	 *
 	 * The stored row, never a cache: core reads it unchecked on every blog switch.
 	 *
-	 * @return array{caps_version:int, translator:array<string,bool>, role_grants:array<string, array<string,bool>>}
+	 * @return array{caps_version:int, translator:array<string,bool>, role_grants:array<string, array<string,bool>>, role_missing?:array<string, array<int,string>>}
 	 * @throws \RuntimeException When an option could not be read.
 	 */
 	public static function snapshot_roles(): array {
@@ -1220,6 +1472,16 @@ final class DataExporter {
 			$translator_caps[ (string) $cap ] = (bool) $grant;
 		}
 
+		$role_missing = [];
+		foreach ( array_unique( [ TranslatorRole::ROLE_SLUG, ...self::grant_roles() ] ) as $role_slug ) {
+			$role = $caps( $role_slug );
+
+			if ( null !== $role ) {
+				$unproven                   = 'shop_manager' === $role_slug ? TranslatorRole::unproven_shop_manager_caps( ExportItems::option( 'perflocale_shop_manager_caps', false ) ) : [];
+				$role_missing[ $role_slug ] = array_values( array_diff( TranslatorRole::CAPABILITIES, array_map( 'strval', array_keys( $role ) ), $unproven ) );
+			}
+		}
+
 		$role_grants = [];
 		foreach ( self::grant_roles() as $role_slug ) {
 			$role = $caps( $role_slug );
@@ -1240,11 +1502,13 @@ final class DataExporter {
 			}
 		}
 
+		$version = \PerfLocale\Util\Scalar::int( ExportItems::option( 'perflocale_caps_version', 0 ) );
+
 		return [
-			'caps_version' => \PerfLocale\Util\Scalar::int( ExportItems::option( 'perflocale_caps_version', 0 ) ),
+			'caps_version' => $version,
 			'translator'   => $translator_caps,
 			'role_grants'  => $role_grants,
-		];
+		] + ( $version >= TranslatorRole::CAPS_VERSION ? [ 'role_missing' => $role_missing ] : [] );
 	}
 
 	/**
@@ -1521,8 +1785,16 @@ final class DataExporter {
 			$sections = array_values( array_diff( $sections, [ 'automation' ] ) );
 		}
 
-		// 1.0.7.5 would keep one of two strings sharing its hash: such a file is format 2, which 1.0.7.5 refuses before any write.
-		$this->format        = in_array( 'strings', self::tables_for( $sections )[0], true ) && ( $this->legacy_twin || self::legacy_collision() ) ? 2 : self::FORMAT_VERSION;
+		$this->named = [];
+
+		// Add-on settings travel with 'settings', redacted the same way, so a staging to prod clone keeps add-on config.
+		$stored         = in_array( 'settings', $sections, true ) ? ExportItems::option( 'perflocale_addon_settings', [] ) : [];
+		$addon_settings = is_array( $stored ) ? self::redact_addon_credentials( $stored, false, $this->named ) : $stored;
+		$this->left_out = is_array( $stored ) && is_array( $addon_settings ) ? self::left_out( $stored, $addon_settings ) : [];
+
+		// Read first, for the header: versions before 1.0.8.3 would replace what such a file lacks, and refuse format 3 before
+		// any write. 1.0.7.5 would keep one of two strings sharing its hash, and refuses format 2.
+		$this->format        = $addon_settings !== $stored ? 3 : ( in_array( 'strings', self::tables_for( $sections )[0], true ) && ( $this->legacy_twin || self::legacy_collision() ) ? 2 : self::FORMAT_VERSION );
 		$this->legacy_parts  = [];
 		$this->legacy_counts = [];
 
@@ -1547,19 +1819,23 @@ final class DataExporter {
 			$settings = ExportItems::option( 'perflocale_settings', [] );
 
 			if ( is_array( $settings ) ) {
-				$settings = self::without_hidden_paths( self::redact_credentials( $settings ) );
+				$settings = self::without_hidden_paths( self::redact_credentials( $settings, 0, false ) );
 			}
 
 			self::write_chunk( $out, '"settings": ' . self::encode_or_fail( $settings, 'settings' ) . ',' . "\n" );
 
-			// Add-on settings travel with 'settings', redacted the same way, so a staging to prod clone keeps add-on config.
-			$addon_settings = ExportItems::option( 'perflocale_addon_settings', [] );
-
-			if ( is_array( $addon_settings ) ) {
-				$addon_settings = self::redact_addon_credentials( $addon_settings );
-			}
+			$proofs = is_array( $stored ) && is_array( $addon_settings ) ? self::entry_proofs( $stored, $addon_settings ) : [];
 
 			self::write_chunk( $out, '"addon_settings": ' . self::encode_or_fail( $addon_settings, 'addon_settings' ) . ',' . "\n" );
+
+			if ( [] !== $proofs ) {
+				self::write_chunk( $out, '"addon_settings_proof": ' . self::encode_or_fail( $proofs, 'addon_settings_proof' ) . ',' . "\n" );
+			}
+
+			// The import names them: the file does not hold their settings.
+			if ( [] !== $this->left_out ) {
+				self::write_chunk( $out, '"addon_settings_left_out": ' . self::encode_or_fail( $this->left_out, 'addon_settings_left_out' ) . ',' . "\n" );
+			}
 
 			// The disabled add-ons travel too, else a clone is "configured but disabled"; an empty list means none disabled.
 			$disabled_addons = (array) ExportItems::option( 'perflocale_disabled_addons', [] );

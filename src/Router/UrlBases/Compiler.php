@@ -1187,11 +1187,15 @@ final class Compiler {
 		}
 
 		if ( [] !== $hits ) {
-			if ( ! $this->yields( $live ) ) {
+			if ( $derived && 'root_post' === $hits[0][0] && $this->slug_only() && $this->content->core_page( $this->unrooted( trim( $w['front'] . '/' . $hits[0][1], '/' ) ) ) ) {
+				// Core opens a page before a post at the same address (WP_Rewrite's page rules come first): the post is hidden
+				// anyway. A category's or author's posts below the page are not, so those keep the address.
+				$clash = [ 'shop_post', $hits[0][1] ];
+			} elseif ( ! $this->yields( $live ) ) {
 				return [ $hits[0][0], $hits[0][1], [] ];
+			} else {
+				$clash = $hits[0];
 			}
-
-			$clash = $hits[0];
 		}
 
 		// Rule 3: routes by literal-prefix overlap; a shared namespace counts only under this key's own base.
@@ -1230,6 +1234,15 @@ final class Compiler {
 		}
 
 		return null === $clash ? [ '', '', $overlap['unv'] ] : [ '', '', $overlap['unv'], $clash ];
+	}
+
+	/**
+	 * Whether a post's address is its slug alone (`/%postname%/`): with more after it, a post named like a page has its own.
+	 *
+	 * @return bool
+	 */
+	private function slug_only(): bool {
+		return 1 === preg_match( '#^[^%]*%postname%/*$#', Typed::str( $this->in->option( 'permalink_structure' ) ) );
 	}
 
 	/**

@@ -18,7 +18,10 @@ if ( ! defined( 'ABSPATH' ) ) {
  */
 final class XliffExporter {
 
-	/** Namespace of the export's own attributes; `pfl:target` on `<xliff>` holds the target language slug. */
+	/**
+	 * Namespace of the export's own attributes: `pfl:target` on `<xliff>` holds the target language slug, `pfl:type` and
+	 * `pfl:date` on `<file>` the post's type and post_date, once set (SamePost reads them).
+	 */
 	public const STAMP_NS = 'urn:perflocale:xliff';
 
 	/**
@@ -92,6 +95,7 @@ final class XliffExporter {
 		// Each post once: a repeated id would repeat its whole <file>.
 		$post_ids = array_values( array_unique( array_map( 'intval', $post_ids ) ) );
 		$release  = count( $post_ids ) > self::CHUNK;
+		$site     = \PerfLocale\Background\JobSite::stamp();
 
 		foreach ( array_chunk( $post_ids, self::CHUNK ) as $chunk ) {
 			// One query per chunk; no meta cache, only post columns are read.
@@ -112,6 +116,18 @@ final class XliffExporter {
 				$writer->startElement( 'file' );
 				$writer->writeAttribute( 'id', 'post-' . $post_id );
 				$writer->writeAttribute( 'original', 'post-' . $post_id );
+				$writer->writeAttribute( 'pfl:type', self::clean( $post->post_type ) );
+
+				// No identity yet: core moves a draft's date at every save, and a scheduled date is a plan.
+				if ( '0000-00-00 00:00:00' !== $post->post_date_gmt && 'future' !== $post->post_status ) {
+					$writer->writeAttribute( 'pfl:date', self::clean( $post->post_date ) );
+				}
+
+				$mark = '' === $site ? '' : SamePost::stamp( $post, $site );
+
+				if ( '' !== $mark ) {
+					$writer->writeAttribute( 'pfl:post', $mark );
+				}
 
 				if ( isset( $owners[ $post_id ] ) ) {
 					$this->builder_skipped[ $post_id ] = $owners[ $post_id ];
@@ -125,18 +141,8 @@ final class XliffExporter {
 
 				$this->write_unit( $writer, "post-{$post_id}-title", $post->post_title );
 
-				// A host document's content and excerpt are the host plugin's data, not text: the title only.
-				if ( \PerfLocale\MachineTranslation\HostDocuments::covers( $post->post_type ) ) {
-					$writer->endElement(); // file
-					continue;
-				}
-
-				if ( $post->post_content !== '' && ! isset( $owners[ $post_id ] ) ) {
-					$this->write_unit( $writer, "post-{$post_id}-content", $post->post_content );
-				}
-
-				if ( $post->post_excerpt !== '' ) {
-					$this->write_unit( $writer, "post-{$post_id}-excerpt", $post->post_excerpt );
+				foreach ( self::texts( $post->post_type, $post->post_content, $post->post_excerpt, isset( $owners[ $post_id ] ) ) as $field => $text ) {
+					$this->write_unit( $writer, "post-{$post_id}-{$field}", $text );
 				}
 
 				$writer->endElement(); // file
@@ -149,6 +155,47 @@ final class XliffExporter {
 
 		$writer->endElement(); // xliff
 		$writer->endDocument();
+	}
+
+	/**
+	 * The texts besides the title an export of a post holds, by field; also SamePost's rule for what a file leaves out.
+	 *
+	 * @param string $type    Post type.
+	 * @param string $content Stored content.
+	 * @param string $excerpt Stored excerpt.
+	 * @param bool   $owned   Whether a page builder owns the content.
+	 * @return array<string, string>
+	 */
+	public static function texts( string $type, string $content, string $excerpt, bool $owned ): array {
+		// A host document's content and excerpt are the host plugin's data, not text: the title only.
+		if ( \PerfLocale\MachineTranslation\HostDocuments::covers( $type ) ) {
+			return [];
+		}
+
+		return array_filter(
+			[
+				'content' => $owned ? '' : $content,
+				'excerpt' => $excerpt,
+			],
+			static fn( string $text ): bool => '' !== $text
+		);
+	}
+
+	/**
+	 * The export's suggested file name, with the site's host, so that two sites' files of one day are told apart; without
+	 * it when the site's address has none.
+	 *
+	 * @param string $source_lang Source language slug.
+	 * @param string $target_lang Target language slug.
+	 * @return string
+	 */
+	public static function file_name( string $source_lang, string $target_lang ): string {
+		$home = get_option( 'home' );
+		$host = is_string( $home ) ? wp_parse_url( $home, PHP_URL_HOST ) : '';
+		$host = (string) preg_replace( [ '/^www\./', '/[^a-z0-9.-]+/' ], [ '', '-' ], is_string( $host ) ? strtolower( $host ) : '' );
+		$host = trim( substr( $host, 0, 60 ), '.-' );
+
+		return sprintf( 'perflocale_%s%s_%s_%s.xliff', '' === $host ? '' : $host . '_', $source_lang, $target_lang, gmdate( 'Ymd' ) );
 	}
 
 	/**
@@ -208,23 +255,35 @@ final class XliffExporter {
 	 * @return void
 	 */
 	private function write_cdata( \XMLWriter $writer, string $text ): void {
+		$writer->writeRaw( '<![CDATA[' . str_replace( ']]>', ']]]]><![CDATA[>', self::clean( $text ) ) . ']]>' );
+	}
+
+	/**
+	 * A stored text as the export writes it: without the bytes XML 1.0 cannot hold.
+	 *
+	 * @param string $text Raw text.
+	 * @return string
+	 */
+	public static function clean( string $text ): string {
 		// Drop invalid UTF-8 bytes (no /u: it cannot run on invalid input), then chars outside XML 1.0 Char.
 		// Not wp_check_invalid_utf8(): it empties the whole field on one bad byte; its $strip mode can return false.
 		// See docs-ai/11-code-rationale.md, "XliffExporter: CDATA byte cleaning".
-		$text = (string) preg_replace(
-			'/([\x00-\x7F]'
-			. '|[\xC2-\xDF][\x80-\xBF]'
-			. '|\xE0[\xA0-\xBF][\x80-\xBF]'
-			. '|[\xE1-\xEC\xEE\xEF][\x80-\xBF]{2}'
-			. '|\xED[\x80-\x9F][\x80-\xBF]'
-			. '|\xF0[\x90-\xBF][\x80-\xBF]{2}'
-			. '|[\xF1-\xF3][\x80-\xBF]{3}'
-			. '|\xF4[\x80-\x8F][\x80-\xBF]{2})|./s',
-			'$1',
-			$text
-		);
-		$text = (string) preg_replace( '/[^\x{09}\x{0A}\x{0D}\x{20}-\x{D7FF}\x{E000}-\x{FFFD}\x{10000}-\x{10FFFF}]/u', '', $text );
+		// The slow byte pass only for a text that needs it.
+		if ( 1 !== preg_match( '//u', $text ) ) {
+			$text = (string) preg_replace(
+				'/([\x00-\x7F]'
+				. '|[\xC2-\xDF][\x80-\xBF]'
+				. '|\xE0[\xA0-\xBF][\x80-\xBF]'
+				. '|[\xE1-\xEC\xEE\xEF][\x80-\xBF]{2}'
+				. '|\xED[\x80-\x9F][\x80-\xBF]'
+				. '|\xF0[\x90-\xBF][\x80-\xBF]{2}'
+				. '|[\xF1-\xF3][\x80-\xBF]{3}'
+				. '|\xF4[\x80-\x8F][\x80-\xBF]{2})|./s',
+				'$1',
+				$text
+			);
+		}
 
-		$writer->writeRaw( '<![CDATA[' . str_replace( ']]>', ']]]]><![CDATA[>', $text ) . ']]>' );
+		return (string) preg_replace( '/[^\x{09}\x{0A}\x{0D}\x{20}-\x{D7FF}\x{E000}-\x{FFFD}\x{10000}-\x{10FFFF}]/u', '', $text );
 	}
 }

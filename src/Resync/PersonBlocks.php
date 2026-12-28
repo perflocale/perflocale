@@ -649,10 +649,12 @@ final class PersonBlocks {
 	 *
 	 * @param array<string, string> $own_by_origin The own part's hash of each output block, by its source block path key.
 	 * @param bool                  $guessed       Count only blocks the Aligner paired by a guess or by position (guarded: nothing may land on them).
+	 * @param bool                  $any_owner     Count every translation block, a person's or not (least trust: only proof places).
+	 * @param array<string, string> $freeform      With $any_owner: {@see Composition::$freeform}; a freeform pair counts when its run's bytes change.
 	 * @return int
 	 */
-	public function changed( array $own_by_origin, bool $guessed = false ): int {
-		if ( $this->none() ) {
+	public function changed( array $own_by_origin, bool $guessed = false, bool $any_owner = false, array $freeform = [] ): int {
+		if ( ! $any_owner && $this->none() ) {
 			return 0;
 		}
 
@@ -660,7 +662,7 @@ final class PersonBlocks {
 		$tree  = $this->prepared->seg_t->tree;
 
 		foreach ( $this->prepared->alignment->pairs as [ $b, $t ] ) {
-			if ( ! $this->has( $t ) || ( $guessed && ! $this->flagged( $b, $t ) && ! isset( $this->prepared->alignment->positional[ Segmentation::path_key( $t ) ] ) ) ) {
+			if ( ( ! $any_owner && ! $this->has( $t ) ) || ( $guessed && ! $this->flagged( $b, $t ) && ! isset( $this->prepared->alignment->positional[ Segmentation::path_key( $t ) ] ) ) ) {
 				continue;
 			}
 
@@ -668,7 +670,9 @@ final class PersonBlocks {
 			$own = self::own( $t, $tree );
 
 			if ( null !== $n ) {
-				if ( ( $own_by_origin[ Segmentation::path_key( $n ) ] ?? null ) !== $own ) {
+				// Freeform has no own-part hash: under least trust it counts when the output run's bytes differ from the
+				// translation's (a run with no record counts).
+				if ( $any_owner && null === $t->name ? ( $freeform[ Segmentation::path_key( $n ) ] ?? null ) !== Composer::freeform_hash( $tree->slice( $t->range() ) ) : ( $own_by_origin[ Segmentation::path_key( $n ) ] ?? null ) !== $own ) {
 					++$count;
 				}
 

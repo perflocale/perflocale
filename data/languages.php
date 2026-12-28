@@ -481,7 +481,7 @@ $perflocale_languages = array(
 		'locale'         => 'cy',
 		'name'           => 'Welsh',
 		'native_name'    => 'Cymraeg',
-		'flag'           => 'gb-wls',
+		'flag'           => 'gb',
 		'text_direction' => 'ltr',
 	),
 
@@ -491,7 +491,7 @@ $perflocale_languages = array(
 		'locale'         => 'gd',
 		'name'           => 'Scottish Gaelic',
 		'native_name'    => 'Gàidhlig',
-		'flag'           => 'gb-sct',
+		'flag'           => 'gb',
 		'text_direction' => 'ltr',
 	),
 
@@ -511,7 +511,7 @@ $perflocale_languages = array(
 		'locale'         => 'ca',
 		'name'           => 'Catalan',
 		'native_name'    => 'Català',
-		'flag'           => 'es-ct',
+		'flag'           => 'es',
 		'text_direction' => 'ltr',
 	),
 
@@ -1926,11 +1926,11 @@ $perflocale_languages = array(
 // - Date formats: WordPress accepts any PHP date() format string. Common
 //   regional conventions: US uses "F j, Y" (Month D, YYYY); most of Europe
 //   uses "j F Y" or "j. F Y." day-month-year; ISO-style locales use "Y-m-d".
-// - Time formats: 12-hour with am/pm in en_US, en_AU, en_NZ, en_CA; everywhere
-//   else defaults to 24-hour "H:i".
+// - Time formats: 12-hour with am/pm in en_US, en_AU, en_NZ, en_CA; the other
+//   listed locales use 24-hour "H:i".
 //
 // Locales not listed fall through to the language-family default at the
-// bottom, then to a global "F j, Y" / "g:i a" default.
+// bottom, else empty: the site's own format.
 $perflocale_locale_formats = array(
 	// English variants.
 	'en_US' => array( 'F j, Y', 'g:i a' ),
@@ -1976,7 +1976,7 @@ $perflocale_locale_formats = array(
 	'sk_SK' => array( 'j. F Y', 'H:i' ),
 	'ru_RU' => array( 'j F Y \г\.', 'H:i' ),
 	'uk'    => array( 'j F Y \р\.', 'H:i' ),
-	'be_BY' => array( 'j F Y', 'H:i' ),
+	'bel'   => array( 'j F Y', 'H:i' ),
 	'bg_BG' => array( 'j F Y \г\.', 'H:i' ),
 	'sr_RS' => array( 'j. F Y.', 'H:i' ),
 	'hr'    => array( 'j. F Y.', 'H:i' ),
@@ -2050,8 +2050,8 @@ foreach ( $perflocale_languages as &$perflocale_lang_entry ) {
 		if ( $perflocale_family && isset( $perflocale_family_formats[ $perflocale_family ] ) ) {
 			[ $perflocale_df, $perflocale_tf ] = $perflocale_family_formats[ $perflocale_family ];
 		} else {
-			$perflocale_df = 'F j, Y';
-			$perflocale_tf = 'g:i a';
+			$perflocale_df = '';
+			$perflocale_tf = '';
 		}
 	}
 

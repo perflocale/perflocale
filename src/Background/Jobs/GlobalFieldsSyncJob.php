@@ -80,7 +80,8 @@ final class GlobalFieldsSyncJob extends AbstractJob {
 						'prefix' => $context_prefix,
 					],
 				],
-			]
+			],
+			unattended: true
 		);
 
 		return 'async' === $dispatched['mode'] || ( 'sync' === $dispatched['mode'] && ! isset( $dispatched['error'] ) && empty( $dispatched['result']['run_failed'] ) );

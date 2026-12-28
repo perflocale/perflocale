@@ -44,6 +44,58 @@ final class PostQueryFilter {
 	private array $never_scoped_memo = [];
 
 	/**
+	 * Memo of query_child_types(), keyed by blog (every front-end query reads it).
+	 *
+	 * @var array<int, list<string>>
+	 */
+	private static array $child_types_memo = [];
+
+	/**
+	 * Post types that take their parent's language: never scoped, never a source, never created as a translation.
+	 * Add-only: product_variation always stays, so a filter cannot re-open paid variation sends.
+	 *
+	 * @since 1.0.8.3
+	 *
+	 * @return list<string>
+	 */
+	public static function child_post_types(): array {
+		/**
+		 * Post types that take their parent's language. Add-only: product_variation is always kept.
+		 *
+		 * @hook  perflocale/query/child_post_types
+		 * @since 1.0.0
+		 *
+		 * @param string[] $types Child post types. Default ['product_variation'].
+		 */
+		/**
+		 * A filter may return anything; only non-empty strings are taken.
+		 *
+		 * @var mixed $types
+		 */
+		$types = apply_filters( 'perflocale/query/child_post_types', [ 'product_variation' ] );
+		$types = is_array( $types ) ? array_filter( $types, static fn( $type ): bool => is_string( $type ) && '' !== $type ) : [];
+
+		return array_values( array_unique( array_merge( [ 'product_variation' ], $types ) ) );
+	}
+
+	/**
+	 * child_post_types() for the query filter: kept per blog once every plugin is loaded. Sends and writes never use the
+	 * kept answer: a type added after it would be sent, and paid for.
+	 *
+	 * @return list<string>
+	 */
+	private static function query_child_types(): array {
+		$blog_id = get_current_blog_id();
+		$types   = self::$child_types_memo[ $blog_id ] ?? self::child_post_types();
+
+		if ( did_action( 'wp_loaded' ) ) {
+			self::$child_types_memo[ $blog_id ] = $types;
+		}
+
+		return $types;
+	}
+
+	/**
 	 * @return array<int, string>
 	 */
 	private function never_scoped_post_types(): array {
@@ -329,6 +381,7 @@ final class PostQueryFilter {
 		self::$translations_map_cache  = [];
 		self::$page_for_posts_cache    = [];
 		self::$adjacent_clauses_memo   = [];
+		self::$child_types_memo        = [];
 		// Not $found_rows_data or $main_listing: query-object scoped, and a third-party
 		// switch_to_blog() pair between stash and the_posts would zero pagination.
 	}
@@ -490,19 +543,9 @@ final class PostQueryFilter {
 			$is_front_page = true;
 		} elseif ( $queried_page_id === 0 ) {
 			// Bare language homepage. Core parses any unknown /x/y/ as `attachment=y`: leave that to core.
-			$is_front_page = (
-				! $query->is_archive
-				&& ! $query->is_singular
-				&& ! $query->get( 'attachment' )
-				&& ! $query->get( 'attachment_id' )
-				&& ! $query->get( 'pagename' )
-				&& ! $query->get( 'name' )
-				&& ! $query->get( 'p' )
-				&& ! $query->get( 'post_type' )
-				&& ! $query->get( 'category_name' )
-				&& ! $query->get( 'tag' )
-				&& ! $query->get( 's' )
-			);
+			$is_front_page = ! $query->is_archive && ! $query->is_singular && array_filter(
+				array_map( [ $query, 'get' ], [ 'attachment', 'attachment_id', 'pagename', 'name', 'p', 'post_type', 'category_name', 'tag', 's' ] )
+			) === [];
 		}
 
 		if ( ! $is_front_page ) {
@@ -511,6 +554,16 @@ final class PostQueryFilter {
 
 		// page_on_front may already be in the current language (after a default-language change).
 		$front_page_lang = $this->get_post_language_id( $front_page_id );
+
+		// /random/, or a variable the path set (an endpoint): perhaps not the front page.
+		// phpcs:ignore WordPress.Security.NonceVerification.Recommended -- Key names only.
+		if ( $queried_page_id === 0 && ( ! empty( $query->is_random ) || array_diff_key( $query->query, $_GET ) !== [] ) ) {
+			require_once __DIR__ . '/FrontPageEndpoint.php';
+
+			if ( FrontPageEndpoint::left_to_core( $query, in_array( $front_page_lang, [ 0, $language_id ], true ) ) ) {
+				return;
+			}
+		}
 
 		if ( $front_page_lang === $language_id ) {
 			// Use it directly.
@@ -604,7 +657,8 @@ final class PostQueryFilter {
 		$request_path = ( isset( $_SERVER['REQUEST_URI'] ) ? esc_url_raw( wp_unslash( (string) $_SERVER['REQUEST_URI'] ) ) : '' );
 		$qs_break     = strpos( $request_path, '?' );
 		$request_path = $qs_break !== false ? substr( $request_path, 0, $qs_break ) : $request_path;
-		$request_path = trim( (string) wp_unslash( $request_path ), '/' );
+		// Below the site's folder: a folder named as the front page's slug is no segment of ours.
+		$request_path = trim( LanguageRouter::below_home( $request_path ), '/' );
 		$segments     = $request_path === '' ? [] : explode( '/', $request_path );
 		$front_slugs  = [];
 
@@ -1375,11 +1429,6 @@ final class PostQueryFilter {
 			unset( self::$unscoped_main_listing[ get_current_blog_id() ] );
 		}
 
-		// Skip in admin (handled by admin list column instead).
-		if ( is_admin() && ! wp_doing_ajax() ) {
-			return;
-		}
-
 		// Skip if explicitly asked to include all languages.
 		if ( $query->get( 'perflocale_all_languages' ) ) {
 			return;
@@ -1390,13 +1439,19 @@ final class PostQueryFilter {
 			return;
 		}
 
+		// wp-admin has its language column; editor REST reads show all languages, as admin lists do. A REST base that names
+		// another language (/de/wp-json/, its host, ?lang=de) is scoped to it, for editors too. The cache keys ask the same.
+		if ( $this->router->edits() ) {
+			return;
+		}
+
 		/**
 		 * Filter whether to include all languages in this query.
 		 *
 		 * @param bool $include Whether to include all languages.
 		 * @param \WP_Query $query The query object.
 		 */
-		if ( apply_filters( 'perflocale/query/include_all_languages', false, $query ) ) {
+		if ( apply_filters( 'perflocale/query/include_all_languages', LanguageRouter::assumed(), $query ) ) {
 			$this->remember_unscoped_main_listing( $query );
 
 			return;
@@ -1404,12 +1459,6 @@ final class PostQueryFilter {
 
 		// Keep an explicit language stamp (filter_rest_search_query()).
 		if ( (int) $query->get( 'perflocale_language_id' ) > 0 ) {
-			return;
-		}
-
-		// Editor REST reads on the default language's base show all languages, as in admin lists. A base that names
-		// another language (/de/wp-json/, its host, ?lang=de) is scoped to it, for editors too.
-		if ( defined( 'REST_REQUEST' ) && REST_REQUEST && ( 'url' !== LanguageRouter::detection() || $this->router->is_default_language() ) && current_user_can( 'edit_posts' ) ) {
 			return;
 		}
 
@@ -1435,15 +1484,10 @@ final class PostQueryFilter {
 			$post_type = 'post';
 		}
 
-		if ( is_string( $post_type ) ) {
-			$post_type = [ $post_type ];
-		}
-
 		// Child types (product_variation) inherit their parent's language.
-		$child_types = apply_filters( 'perflocale/query/child_post_types', [ 'product_variation' ] );
-		$post_type   = array_diff( (array) $post_type, $child_types );
+		$post_type = array_diff( (array) $post_type, self::query_child_types() );
 
-		// Never-scoped types: not folded into $child_types, which means "inherits from a parent".
+		// Never-scoped types: not folded into child_post_types(), which means "inherits from a parent".
 		$post_type = array_diff( $post_type, $this->never_scoped_post_types() );
 
 		$translatable = $this->settings->get_translatable_post_types();
@@ -2033,7 +2077,7 @@ final class PostQueryFilter {
 			$rows = $wpdb->get_var( self::bounded_count_sql( $target['clauses'], $cap ) );
 
 			if ( ! is_numeric( $rows ) ) {
-				self::store_found_rows_entries( $cache, $store );
+				self::store_counts( $query, $cache, $store );
 
 				return null;
 			}
@@ -2049,9 +2093,36 @@ final class PostQueryFilter {
 			}
 		}
 
-		self::store_found_rows_entries( $cache, $store );
+		self::store_counts( $query, $cache, $store );
 
 		return $exists;
+	}
+
+	/**
+	 * Store found-rows entries if this request may (FoundRowsStore, loaded on a cache miss only).
+	 *
+	 * @param \WP_Query                      $query   This request's main query.
+	 * @param \PerfLocale\Cache\CacheManager $cache   Cache manager.
+	 * @param array<string, int>             $entries Value by key in the found-rows group.
+	 * @return void
+	 */
+	private static function store_counts( \WP_Query $query, \PerfLocale\Cache\CacheManager $cache, array $entries ): void {
+		if ( [] !== $entries ) {
+			require_once __DIR__ . '/FoundRowsStore.php';
+			FoundRowsStore::store( $query, $cache, $entries );
+		}
+	}
+
+	/**
+	 * Whether this request may store found-rows entries (FoundRowsStore::may_store()).
+	 *
+	 * @param \WP_Query $query This request's main query.
+	 * @return bool
+	 */
+	private static function may_store_found_rows( \WP_Query $query ): bool {
+		require_once __DIR__ . '/FoundRowsStore.php';
+
+		return FoundRowsStore::may_store( $query );
 	}
 
 	/**
@@ -2185,69 +2256,9 @@ final class PostQueryFilter {
 			$entries[ self::found_rows_key( self::count_sql( $counted ) ) ] = ( $by_language[ $id ] ?? 0 ) + $unlinked;
 		}
 
-		self::store_found_rows_entries( $cache, $entries );
+		self::store_counts( $query, $cache, $entries );
 
 		return ( $by_language[ $language_id ] ?? 0 ) + $unlinked;
-	}
-
-	/**
-	 * Store found-rows entries for an hour.
-	 * Without an object cache: one upsert of the exact rows set_transient() writes (value + timeout, not autoloaded).
-	 *
-	 * @param \PerfLocale\Cache\CacheManager $cache   Cache manager.
-	 * @param array<string, int>             $entries Value by key in the found-rows group.
-	 * @return void
-	 */
-	private static function store_found_rows_entries( \PerfLocale\Cache\CacheManager $cache, array $entries ): void {
-		global $wpdb;
-
-		if ( [] === $entries ) {
-			return;
-		}
-
-		if ( wp_using_ext_object_cache() ) {
-			foreach ( $entries as $key => $value ) {
-				$cache->set( (string) $key, $value, HOUR_IN_SECONDS, self::FOUND_ROWS_GROUP );
-			}
-
-			return;
-		}
-
-		$expires   = (string) ( time() + HOUR_IN_SECONDS );
-		$row_count = 0;
-		$args      = [ $wpdb->options ];
-		$written   = [];
-
-		foreach ( $entries as $key => $value ) {
-			$name = $cache->derive_transient_key( (string) $key, self::FOUND_ROWS_GROUP );
-			$rows = [
-				'_transient_' . $name         => (string) maybe_serialize( [ 'v' => $value ] ),
-				'_transient_timeout_' . $name => $expires,
-			];
-
-			$cache->set_static( (string) $key, $value, self::FOUND_ROWS_GROUP );
-
-			foreach ( $rows as $option => $option_value ) {
-				++$row_count;
-				$written[ $option ] = $option_value;
-				array_push( $args, $option, $option_value );
-			}
-		}
-
-		// phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared, WordPress.DB.PreparedSQLPlaceholders, WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- One (%s, %s, 'no') tuple per row, all values bound; the table name through %i.
-		$wpdb->query( $wpdb->prepare( 'INSERT INTO %i (option_name, option_value, autoload) VALUES ' . implode( ', ', array_fill( 0, $row_count, "(%s, %s, 'no')" ) ) . ' ON DUPLICATE KEY UPDATE option_value = VALUES(option_value), autoload = VALUES(autoload)', ...$args ) );
-
-		// Written without update_option(): sync the options cache and its negative cache.
-		foreach ( $written as $option => $option_value ) {
-			wp_cache_set( $option, $option_value, 'options' );
-		}
-
-		// Read-only gate: NotOptions loads only when a written row is listed.
-		$listed = wp_cache_get( 'notoptions', 'options' );
-
-		if ( is_array( $listed ) && [] !== array_intersect_key( $listed, $written ) ) {
-			\PerfLocale\Database\NotOptions::unlist( array_keys( $written ) );
-		}
 	}
 
 	/**
@@ -2459,20 +2470,22 @@ final class PostQueryFilter {
 			$cached = $cache->get_cached( $key, self::FOUND_ROWS_GROUP );
 			$count  = is_numeric( $cached ) ? (int) $cached : null;
 
-			// Page 2+: every language's count in one statement.
 			if ( $count === null ) {
-				$count = $this->count_listing_in_languages( $query, $data['sql'], $cache );
-			}
+				$store = self::may_store_found_rows( $query );
 
-			if ( $count === null ) {
-				global $wpdb;
-				// phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared, WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, PluginCheck.Security.DirectDB.UnescapedDBParameter -- Count SQL assembled from WP core's own clauses + the language WHERE that modify_query_clauses() already $wpdb->prepare()'d (no raw user input reaches it); a successful result is cached generationally below.
-				$raw   = $wpdb->get_var( $data['sql'] );
-				$count = is_numeric( $raw ) ? (int) $raw : 0;
+				// Page 2+: every language's count in one statement.
+				$count = $store ? $this->count_listing_in_languages( $query, $data['sql'], $cache ) : null;
 
-				// A failed COUNT gives 0 and is not cached: alternates read this entry as an exact count.
-				if ( is_numeric( $raw ) ) {
-					$cache->set( $key, $count, HOUR_IN_SECONDS, self::FOUND_ROWS_GROUP );
+				if ( $count === null ) {
+					global $wpdb;
+					// phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared, WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, PluginCheck.Security.DirectDB.UnescapedDBParameter -- Count SQL assembled from WP core's own clauses + the language WHERE that modify_query_clauses() already $wpdb->prepare()'d (no raw user input reaches it); a successful result is cached generationally below.
+					$raw   = $wpdb->get_var( $data['sql'] );
+					$count = is_numeric( $raw ) ? (int) $raw : 0;
+
+					// A failed COUNT gives 0 and is not cached: alternates read this entry as an exact count.
+					if ( $store && is_numeric( $raw ) ) {
+						$cache->set( $key, $count, HOUR_IN_SECONDS, self::FOUND_ROWS_GROUP );
+					}
 				}
 			}
 		} else {
@@ -2648,7 +2661,7 @@ final class PostQueryFilter {
 		// Class static so reset_static_caches() clears it on switch_blog.
 		if ( self::$get_pages_cfg_cache === null ) {
 			self::$get_pages_cfg_cache = [
-				'lang_id' => $this->router->get_current_language_id(),
+				'lang_id' => $this->router->get_list_language_id(),
 				'tt'      => $this->settings->get_translatable_post_types(),
 			];
 		}
@@ -2743,20 +2756,16 @@ final class PostQueryFilter {
 			return;
 		}
 
-		// Eager link map (null above the size caps).
-		$eager_map = $groups_repo->get_eager_link_map( \PerfLocale\Enum\ObjectType::Post );
+		// Eager link map (null above the size caps): the caller needs these lists next.
+		if ( null !== $groups_repo->eager_links( \PerfLocale\Enum\ObjectType::Post, 0 ) ) {
+			$groups_repo->prime_translations( \PerfLocale\Enum\ObjectType::Post, $post_ids );
 
-		if ( is_array( $eager_map ) ) {
 			foreach ( $post_ids as $pid ) {
-				$links = $eager_map[ $pid ] ?? null;
-
-				if ( is_array( $links ) ) {
-					// The post's own link is the row whose object_id matches.
-					foreach ( $links as $link ) {
-						if ( (int) ( $link->object_id ?? 0 ) === $pid ) {
-							self::$page_language_map_cache[ $pid ] = (int) $link->language_id;
-							continue 2;
-						}
+				// The post's own link is the row whose object_id matches.
+				foreach ( $groups_repo->get_translations( $pid, \PerfLocale\Enum\ObjectType::Post ) as $link ) {
+					if ( (int) ( $link->object_id ?? 0 ) === $pid ) {
+						self::$page_language_map_cache[ $pid ] = (int) $link->language_id;
+						continue 2;
 					}
 				}
 
@@ -3199,7 +3208,8 @@ final class PostQueryFilter {
 				}
 
 				if ( $passthrough !== [] ) {
-					$url = add_query_arg( $passthrough, $url );
+					// add_query_arg() writes new values as given, and parse_str() decoded them.
+					$url = add_query_arg( urlencode_deep( $passthrough ), $url );
 				}
 			}
 		}
@@ -3270,6 +3280,7 @@ final class PostQueryFilter {
 		$map   = [];
 		$ids   = [];
 
+		/** @var \stdClass $link */
 		foreach ( $links as $link ) {
 			if ( ! isset( $link->language_id, $link->object_id ) ) {
 				continue;

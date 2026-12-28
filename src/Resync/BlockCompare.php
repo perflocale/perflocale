@@ -15,10 +15,11 @@ if ( ! defined( 'ABSPATH' ) ) {
 
 /**
  * Lines up the blocks of two contents (same bytes first, then by name, order and text similarity) and marks each
- * added, removed, changed or same; a changed block with inner blocks compares those too. Rows keep each block's bytes.
+ * added, removed, changed or same; a changed block with inner blocks compares those too. Rows keep each block's bytes
+ * and its path key ({@see Segmentation::path_key()}: later side, earlier side for a removed row).
  * Work is bounded: over a limit the result says so and holds no rows.
  *
- * @phpstan-type Row array{status: string, name: string|null, before: string|null, now: string|null, own: array{string, string}|null, children: list<array<string, mixed>>}
+ * @phpstan-type Row array{status: string, name: string|null, before: string|null, now: string|null, own: array{string, string}|null, children: list<array<string, mixed>>, path: string}
  * @phpstan-type Result array{mode: string, rows: list<Row>}
  * @phpstan-import-type Prepared from \PerfLocale\Strings\TextSimilarity as ScoreText
  */
@@ -198,7 +199,7 @@ final class BlockCompare {
 			array_push( $rows, ...$gap );
 
 			if ( $pi < $na ) {
-				$rows[] = self::row( self::SAME, $a[ $pi ]->name, $ka[ $pi ], $kb[ $pj ] );
+				$rows[] = self::row( self::SAME, $a[ $pi ]->name, $ka[ $pi ], $kb[ $pj ], $b[ $pj ] );
 			}
 
 			$i = $pi + 1;
@@ -233,14 +234,14 @@ final class BlockCompare {
 			}
 
 			if ( $k === $nb ) {
-				$rows[] = self::row( self::REMOVED, $old->name, $ta->slice( $old->range() ), null );
+				$rows[] = self::row( self::REMOVED, $old->name, $ta->slice( $old->range() ), null, $old );
 				continue;
 			}
 
 			$k = self::closer( $ta, $old, $tb, $b, $k, $texts );
 
 			for ( ; $j < $k; $j++ ) {
-				$rows[] = self::row( self::ADDED, $b[ $j ]->name, null, $tb->slice( $b[ $j ]->range() ) );
+				$rows[] = self::row( self::ADDED, $b[ $j ]->name, null, $tb->slice( $b[ $j ]->range() ), $b[ $j ] );
 			}
 
 			$row = self::changed( $ta, $old, $tb, $b[ $k ] );
@@ -254,7 +255,7 @@ final class BlockCompare {
 		}
 
 		for ( ; $j < $nb; $j++ ) {
-			$rows[] = self::row( self::ADDED, $b[ $j ]->name, null, $tb->slice( $b[ $j ]->range() ) );
+			$rows[] = self::row( self::ADDED, $b[ $j ]->name, null, $tb->slice( $b[ $j ]->range() ), $b[ $j ] );
 		}
 
 		return $rows;
@@ -338,7 +339,7 @@ final class BlockCompare {
 	 * @return Row|null
 	 */
 	private static function changed( BlockTree $ta, BlockNode $old, BlockTree $tb, BlockNode $new ): ?array {
-		$row = self::row( self::CHANGED, $old->name, $ta->slice( $old->range() ), $tb->slice( $new->range() ) );
+		$row = self::row( self::CHANGED, $old->name, $ta->slice( $old->range() ), $tb->slice( $new->range() ), $new );
 
 		if ( $old->is_freeform() || ( [] === $old->children && [] === $new->children ) ) {
 			return $row;
@@ -383,9 +384,10 @@ final class BlockCompare {
 	 * @param string|null $name   Block name; null for HTML outside blocks.
 	 * @param string|null $before Earlier bytes; null when added.
 	 * @param string|null $now    Later bytes; null when removed.
+	 * @param BlockNode   $node   The node the row's path names.
 	 * @return Row
 	 */
-	private static function row( string $status, ?string $name, ?string $before, ?string $now ): array {
+	private static function row( string $status, ?string $name, ?string $before, ?string $now, BlockNode $node ): array {
 		return [
 			'status'   => $status,
 			'name'     => $name,
@@ -393,6 +395,7 @@ final class BlockCompare {
 			'now'      => $now,
 			'own'      => null,
 			'children' => [],
+			'path'     => Segmentation::path_key( $node ),
 		];
 	}
 }

@@ -23,6 +23,44 @@
 	min-width: 240px;
 }
 
+/* Firefox ignores that min-width in a fixed table, so where the language columns leave less than 240px the title gets a
+   real width. Counted from the row's end: n+6 = 4 languages, up to n+11 = 9; the window widths are where each one fits. */
+@media screen and (min-width: 783px) {
+	.perflocale-translations-table > colgroup > col.perflocale-col-title:nth-last-child(n+11) {
+		width: 240px;
+	}
+}
+
+@media screen and (min-width: 961px) and (max-width: 1153px) {
+	.perflocale-translations-table > colgroup > col.perflocale-col-title:nth-last-child(n+6) {
+		width: 240px;
+	}
+}
+
+@media screen and (min-width: 783px) and (max-width: 1293px) {
+	.perflocale-translations-table > colgroup > col.perflocale-col-title:nth-last-child(n+7) {
+		width: 240px;
+	}
+}
+
+@media screen and (min-width: 783px) and (max-width: 1433px) {
+	.perflocale-translations-table > colgroup > col.perflocale-col-title:nth-last-child(n+8) {
+		width: 240px;
+	}
+}
+
+@media screen and (min-width: 783px) and (max-width: 1573px) {
+	.perflocale-translations-table > colgroup > col.perflocale-col-title:nth-last-child(n+9) {
+		width: 240px;
+	}
+}
+
+@media screen and (min-width: 783px) and (max-width: 1713px) {
+	.perflocale-translations-table > colgroup > col.perflocale-col-title:nth-last-child(n+10) {
+		width: 240px;
+	}
+}
+
 /* Title link: native WP-list-table styling - `.row-title` is the same
    class used by Posts, Pages, etc., so global admin CSS picks it up. */
 .perflocale-translations-table .perflocale-col-title .row-title {
@@ -48,6 +86,11 @@
 	white-space: nowrap;
 }
 
+/* The filter row's checkbox keeps clear of the button behind it. */
+.perflocale-str-filter label {
+	margin-inline-end: 8px;
+}
+
 /* Post-type column - plain text. The `Page` / `Post` / `Movie` label
    is metadata, not a UI affordance, so dropping the chip styling makes
    it visually quieter and lets the status badges + titles dominate. */
@@ -65,7 +108,6 @@
 	display: inline-flex;
 	align-items: center;
 	gap: 4px;
-	min-width: 68px;
 	padding: 3px 10px;
 	font-size: 12px;
 	font-weight: 500;
@@ -77,11 +119,11 @@
 	transition: background-color 0.12s ease, box-shadow 0.12s ease, color 0.12s ease;
 }
 
-/* A status badge with an "Update waiting" pill under it: one column as wide
-   as the wider of the two, inside the fixed-width language cell; a label
-   wraps when the cell is narrower than the label. */
+/* A status badge with an "Update waiting" pill under it, each as wide as its
+   text; a label wraps when the cell is narrower than the label. */
 .perflocale-translations-table .perflocale-status-stack {
 	display: inline-grid;
+	justify-items: center;
 	gap: 4px;
 	max-width: 100%;
 	vertical-align: middle;
@@ -143,40 +185,65 @@ a.perflocale-status-badge--linked:focus .perflocale-status-badge__icon {
 		}
 
 	.perflocale-translations-table .perflocale-status-badge {
-			min-width: 0;
 			padding: 2px 8px;
 		}
 }
 
-/* Phone - the table scrolls sideways with the checkbox and title pinned (see
-   admin-core.css). Two overrides are needed for that to work at all:
-
-   - the 240px min-width above is a desktop comfort floor, but under
-     `table-layout: fixed` a cell min-width overrides the colgroup, so it held
-     the title at ~314px inside a 368px viewport: pinned, it covered the whole
-     matrix it exists to label.
-   - the language columns must go back to auto so they absorb the leftover
-     width; with every column sized, fixed layout spreads the surplus over all
-     of them and re-inflates the title. The min-width is their floor, which is
-     what actually sets the table's scroll width once the surplus is gone. */
+/* Phone: title and type in the first line, then one line per language (admin-core.css) with its status and Update waiting. */
 @media screen and (max-width: 782px) {
 	.perflocale-translations-table .perflocale-col-title {
-			min-width: 0;
-		}
+		min-width: 0;
+	}
 
-	/* ⚠️ EXPLICIT width, not auto+min-width: under `table-layout: fixed` a
-	   cell min-width is ignored, so `auto` rendered these 18px wide at 360px
-	   and the status badges spilled out of them. Mirrors the LTR sheet. */
-	.perflocale-translations-table .perflocale-col-lang {
-			/* Sized from the LONGEST status badge, not the most common one:
-			   "Needs Update" measures 106px and needs 118px once the 6px
-			   padding on each side is counted. "Published" fitted in 108px,
-			   which is how the first attempt still clipped one badge by 8px. */
-			width: 118px;
-			padding-left: 6px;
-			padding-right: 6px;
-		}
+	/* The box on the title's first line. */
+	.perflocale-translations-table > tbody .check-column {
+		margin-top: 3px;
+	}
 
+	.perflocale-translations-table > thead .perflocale-col-title {
+		grid-column: 2;
+	}
+
+	.perflocale-translations-table > thead .perflocale-col-type {
+		grid-column: 3;
+		width: auto;
+	}
+
+	.perflocale-translations-table > thead .perflocale-col-lang {
+		display: none;
+	}
+
+	.perflocale-table-responsive > .wp-list-table > tbody > tr:not(.inline-edit-row):not(.no-items) > td.column-primary ~ td.perflocale-col-type {
+		display: block;
+		grid-row: 1;
+		grid-column: 3;
+		padding-block: 12px 0;
+	}
+
+	.perflocale-table-responsive > .wp-list-table > tbody > tr:not(.inline-edit-row):not(.no-items) > td.column-primary ~ td.perflocale-col-lang {
+		justify-items: start;
+	}
+
+	.perflocale-translations-table .perflocale-status-stack {
+		display: inline-flex;
+		flex-wrap: wrap;
+	}
+
+	.perflocale-translations-table .row-title {
+		display: inline-block;
+		padding-block: 4px;
+	}
+
+	.perflocale-translations-table .perflocale-status-badge {
+		white-space: normal;
+	}
+
+	.perflocale-translations-table a.perflocale-status-badge {
+		box-sizing: border-box;
+		min-height: 32px;
+		padding-inline: 12px;
+		border-radius: 16px;
+	}
 }
 
 /* ---- "Translate the entire site" panel ---- */
@@ -274,6 +341,21 @@ a.perflocale-status-badge--linked:focus .perflocale-status-badge__icon {
 	margin: 2px 0 2px 16px;
 }
 
+/* Phones: a long label wraps beside its box, not under it. */
+@media screen and (max-width: 782px) {
+	.perflocale-update-translations__group label {
+		display: inline-flex;
+		align-items: flex-start;
+		gap: 4px;
+		line-height: 25px;
+	}
+
+	.perflocale-update-translations__group label input {
+		flex: none;
+		margin-top: 0;
+	}
+}
+
 .perflocale-update-translations__fill {
 	margin: 0 24px 4px 0;
 	padding: 0;
@@ -289,4 +371,32 @@ a.perflocale-status-badge--linked:focus .perflocale-status-badge__icon {
 
 .perflocale-bulk-fill {
 	margin-right: 8px;
+}
+
+/* Bulk "Mark as up to date" confirm box: a plain card on its own line under the bulk actions. */
+.perflocale-bulkactions {
+	flex-wrap: wrap;
+}
+
+.perflocale-bulk-confirm {
+	flex-basis: 100%;
+	display: flex;
+	align-items: center;
+	flex-wrap: wrap;
+	gap: 8px;
+	margin: 8px 0;
+	padding: 12px 16px;
+	background: #fff;
+	border: 1px solid #c3c4c7;
+	border-radius: 4px;
+	box-shadow: 0 1px 1px rgba(0, 0, 0, 0.04);
+}
+
+.perflocale-bulk-confirm[hidden] {
+	display: none;
+}
+
+.perflocale-bulk-confirm__question {
+	flex-basis: 100%;
+	margin: 0 0 4px;
 }

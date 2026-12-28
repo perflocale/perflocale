@@ -10,6 +10,7 @@ declare( strict_types=1 );
 namespace PerfLocale\Admin;
 
 use PerfLocale\Resync\BlockCompare;
+use PerfLocale\Resync\WriteTripwire;
 use PerfLocale\Util\Scalar;
 
 if ( ! defined( 'ABSPATH' ) ) {
@@ -30,12 +31,6 @@ final class ReviewBlocks {
 
 	/** Script handle of the Visual tab. */
 	public const SCRIPT = 'perflocale-review-visual';
-
-	/** Ids of the tabs and panels (one section per screen). */
-	private const TAB_VISUAL   = 'perflocale-review-tab-visual';
-	private const TAB_CODE     = 'perflocale-review-tab-code';
-	private const PANEL_VISUAL = 'perflocale-review-panel-visual';
-	private const PANEL_CODE   = 'perflocale-review-panel-code';
 
 	/** The block editor context name of the preview's settings. */
 	private const EDITOR_CONTEXT = 'perflocale/review-update';
@@ -58,14 +53,15 @@ final class ReviewBlocks {
 	private $texts;
 
 	/**
-	 * A proposal's parts the views label: proposed text, the original's plain text, whether machine translation wrote it.
+	 * A proposal's parts the views label: proposed text, the original's plain text, whether machine translation wrote it,
+	 * whether it is still the source text.
 	 *
-	 * @var list<array{proposed: string, original: string, machine: bool}>
+	 * @var list<array{proposed: string, original: string, machine: bool, left: bool}>
 	 */
 	private array $parts = [];
 
 	/**
-	 * The original's language name for "Original (English): ..."; '' shows no original.
+	 * The original's language name for "Original in English: ..."; '' shows no original and no "Not translated yet".
 	 *
 	 * @var string
 	 */
@@ -81,10 +77,11 @@ final class ReviewBlocks {
 	/**
 	 * Constructor.
 	 *
-	 * @param callable $texts Draws a text diff within the screen's diff budget.
+	 * @param callable                               $texts Draws a text diff within the screen's diff budget.
+	 * @param \PerfLocale\Admin\Review\WordDiff|null $words The screen's word diff: the Preview lists what changed under each side.
 	 * @phpstan-param callable(string, string, string, string): void $texts
 	 */
-	public function __construct( callable $texts ) {
+	public function __construct( callable $texts, private ?Review\WordDiff $words = null ) {
 		$this->texts = $texts;
 	}
 
@@ -106,8 +103,10 @@ final class ReviewBlocks {
 
 			$this->parts[] = [
 				'proposed' => Scalar::str( $part['proposed'] ?? '' ),
-				'original' => trim( (string) preg_replace( '/\s+/u', ' ', html_entity_decode( wp_strip_all_tags( Scalar::str( $part['source'] ?? '' ) ), ENT_QUOTES | ENT_HTML5, 'UTF-8' ) ) ),
+				'original' => self::plain_text( Scalar::str( $part['source'] ?? '' ) ),
 				'machine'  => true === ( $part['machine'] ?? null ),
+				// As ContentView's "Left in" badge: the proposal kept the source text as it is.
+				'left'     => Scalar::str( $part['source'] ?? '' ) === Scalar::str( $part['proposed'] ?? '' ),
 			];
 		}
 
@@ -115,15 +114,27 @@ final class ReviewBlocks {
 	}
 
 	/**
-	 * The unlabelled parts whose proposed text a block's markup holds, in order: their "Original" lines and whether
-	 * machine translation wrote any of them.
+	 * Markup or text as one line of plain text, as the parts' originals are compared.
+	 *
+	 * @param string $html Markup or text.
+	 * @return string
+	 */
+	private static function plain_text( string $html ): string {
+		return trim( (string) preg_replace( '/\s+/u', ' ', html_entity_decode( wp_strip_all_tags( $html ), ENT_QUOTES | ENT_HTML5, 'UTF-8' ) ) );
+	}
+
+	/**
+	 * The unlabelled parts whose proposed text a block's markup holds, in order: their "Original" lines, whether machine
+	 * translation wrote any of them, and the plain text of those still in the source language ("Not translated yet":
+	 * their original would only repeat them).
 	 *
 	 * @param string $markup The block's proposed markup.
-	 * @return array{0: list<string>, 1: bool}
+	 * @return array{0: list<string>, 1: bool, 2: list<string>}
 	 */
 	private function notes_for( string $markup ): array {
 		$lines   = [];
 		$machine = false;
+		$left    = [];
 
 		foreach ( $this->parts as $i => $part ) {
 			if ( isset( $this->used[ $i ] ) || ( ! str_contains( $markup, $part['proposed'] ) && ! str_contains( $markup, esc_attr( $part['proposed'] ) ) ) ) {
@@ -133,37 +144,110 @@ final class ReviewBlocks {
 			$this->used[ $i ] = true;
 			$machine          = $machine || $part['machine'];
 
-			if ( '' !== $this->source_lang && '' !== $part['original'] ) {
-				/* translators: 1: the original's language name, 2: the original's text. */
-				$lines[] = sprintf( __( 'Original (%1$s): %2$s', 'perflocale' ), $this->source_lang, $part['original'] );
+			if ( '' === $this->source_lang || '' === $part['original'] ) {
+				continue;
 			}
+
+			if ( $part['left'] ) {
+				$left[] = $part['original'];
+				continue;
+			}
+
+			/* translators: 1: the original's language name, 2: the original's text. */
+			$lines[] = sprintf( __( 'Original in %1$s: %2$s', 'perflocale' ), $this->source_lang, $part['original'] );
 		}
 
-		return [ $lines, $machine ];
+		return [ $lines, $machine, $left ];
 	}
 
 	/**
-	 * The section: heading, then the comparison (or the text diff with a note when blocks cannot be compared).
-	 * Prints nothing when both contents are the same. Without $visual the Code list shows alone and no editor asset loads.
+	 * The Preview's list of what changed per side: added, removed and changed segments as text runs from core's diff
+	 * engine (WordDiff::runs()); 'u' on one still in the source language. Null without a word diff or over budget.
+	 *
+	 * @param string|null        $before Earlier markup, null when the block is new.
+	 * @param string|null        $now    Later markup, null when it was removed.
+	 * @param array<int, string> $left   Plain texts of the parts still in the source language.
+	 * @phpstan-param list<string> $left
+	 * @return array{0: list<array<string, mixed>>, 1: list<array<string, mixed>>}|null
+	 */
+	private function changes( ?string $before, ?string $now, array $left ): ?array {
+		if ( null === $this->words ) {
+			return null;
+		}
+
+		$b = null === $before ? [] : Review\BlockTexts::segments( $before );
+		$n = null === $now ? [] : Review\BlockTexts::segments( $now );
+
+		if ( null === $before || null === $now ) {
+			$pair = [ Review\WordDiff::lines( $b, 'removed' ), Review\WordDiff::lines( $n, 'added' ) ];
+		} else {
+			$pair = $this->words->segments( $b, $n );
+		}
+
+		if ( null === $pair ) {
+			return null;
+		}
+
+		$out = [ [], [] ];
+
+		foreach ( $pair as $side => $shown ) {
+			foreach ( $shown as $seg ) {
+				if ( '' === $seg['line'] ) {
+					continue;
+				}
+
+				$item = [
+					'k' => $seg['kind'],
+					'l' => $seg['line'],
+					'w' => Review\WordDiff::runs( $seg['html'] ),
+				];
+
+				if ( 1 === $side && in_array( self::plain_text( implode( '', array_column( $item['w'], 1 ) ) ), $left, true ) ) {
+					$item['u'] = true;
+				}
+
+				$out[ $side ][] = $item;
+			}
+		}
+
+		return $out;
+	}
+
+	/**
+	 * The comparison: 'alone' (the editor preview, which the script fills) or 'code' (the list of blocks as code).
 	 *
 	 * @param string $before   Earlier content.
 	 * @param string $now      Later content.
 	 * @param string $before_t Title of the earlier side ('' = "Before").
 	 * @param string $now_t    Title of the later side ('' = "Now").
-	 * @param bool   $visual   Whether the Visual tab may show the blocks.
+	 * @param string $view     'alone' or 'code'.
+	 * @param bool   $classic  Whether classic content (no blocks) previews too, as one row; else it keeps the line diff.
 	 * @return void
 	 */
-	public function render( string $before, string $now, string $before_t = '', string $now_t = '', bool $visual = true ): void {
-		if ( $before === $now ) {
-			return;
-		}
-
-		echo '<h2>' . esc_html__( 'Content', 'perflocale' ) . '</h2>';
-
+	public function body( string $before, string $now, string $before_t, string $now_t, string $view, bool $classic = false ): void {
 		$before_t = '' === $before_t ? __( 'Before', 'perflocale' ) : $before_t;
 		$now_t    = '' === $now_t ? __( 'Now', 'perflocale' ) : $now_t;
 		$result   = BlockCompare::compare( $before, $now );
 		$note     = self::mode_note( $result['mode'] );
+
+		// Classic content previews as one row, turned into blocks by core's rawHandler (review-visual.js); Code keeps its bytes.
+		$preview = 'alone' === $view;
+
+		if ( $classic && $preview && BlockCompare::MODE_CLASSIC === $result['mode'] ) {
+			$note           = '';
+			$result['rows'] = [
+				[
+					'status'   => BlockCompare::CHANGED,
+					'name'     => null,
+					'before'   => $before,
+					'now'      => $now,
+					'own'      => null,
+					'children' => [],
+					'path'     => '',
+					'classic'  => true,
+				],
+			];
+		}
 
 		if ( '' !== $note ) {
 			echo '<p class="description">' . esc_html( $note ) . '</p>';
@@ -172,18 +256,13 @@ final class ReviewBlocks {
 			return;
 		}
 
-		$counts = self::counts( $result['rows'] );
-
-		if ( [] === array_filter( $counts ) ) {
+		if ( [] === array_filter( $result['rows'], static fn( array $row ): bool => BlockCompare::SAME !== $row['status'] ) ) {
 			echo '<p class="description">' . esc_html__( 'No visible difference.', 'perflocale' ) . '</p>';
 
 			return;
 		}
 
-		echo '<p class="perflocale-review-blocks__summary">' . esc_html( self::summary( $counts ) ) . '</p>';
-
-		if ( ! $visual ) {
-			echo '<p class="description">' . esc_html__( 'Only the code is shown: this update holds markup your account would not store. The code shows it exactly.', 'perflocale' ) . '</p>';
+		if ( ! $preview ) {
 			echo '<div class="perflocale-review-blocks">';
 			$this->used = [];
 			$this->code( $result['rows'], $before_t, $now_t );
@@ -194,31 +273,37 @@ final class ReviewBlocks {
 
 		$rows = $this->visual_rows( $result['rows'] );
 
-		echo '<div class="perflocale-review-blocks" data-perflocale-review-blocks="' . esc_attr( Assets::attr_json( $rows ) ) . '" data-perflocale-review-left="' . esc_attr( $before_t ) . '" data-perflocale-review-right="' . esc_attr( $now_t ) . '">';
-		echo '<div class="perflocale-review-blocks__tabs" role="tablist" aria-label="' . esc_attr__( 'How to show the content', 'perflocale' ) . '" hidden>';
-		echo '<button type="button" class="perflocale-review-blocks__tab" role="tab" id="' . esc_attr( self::TAB_VISUAL ) . '" aria-controls="' . esc_attr( self::PANEL_VISUAL ) . '" aria-selected="true">' . esc_html__( 'Visual', 'perflocale' ) . '</button>';
-		echo '<button type="button" class="perflocale-review-blocks__tab" role="tab" id="' . esc_attr( self::TAB_CODE ) . '" aria-controls="' . esc_attr( self::PANEL_CODE ) . '" aria-selected="false" tabindex="-1">' . esc_html__( 'Code', 'perflocale' ) . '</button>';
-		echo '</div>';
-		echo '<div class="perflocale-review-blocks__panel" id="' . esc_attr( self::PANEL_VISUAL ) . '" role="tabpanel" aria-labelledby="' . esc_attr( self::TAB_VISUAL ) . '" tabindex="0" hidden></div>';
-		echo '<div class="perflocale-review-blocks__panel" id="' . esc_attr( self::PANEL_CODE ) . '" role="tabpanel" aria-labelledby="' . esc_attr( self::TAB_CODE ) . '">';
-		$this->used = [];
-		$this->code( $result['rows'], $before_t, $now_t );
-		echo '</div></div>';
-
+		// The script fills the panel; the note stays only when it cannot (no JavaScript or no editor).
+		echo '<div class="perflocale-review-blocks is-alone" data-perflocale-review-blocks="' . esc_attr( Assets::attr_json( $rows ) ) . '" data-perflocale-review-left="' . esc_attr( $before_t ) . '" data-perflocale-review-right="' . esc_attr( $now_t ) . '">';
+		echo '<div class="perflocale-review-blocks__panel"><p class="description perflocale-review-blocks__wait">' . esc_html__( 'The preview needs JavaScript. The Visual and Code views work without it.', 'perflocale' ) . '</p></div></div>';
 		self::enqueue();
 	}
 
 	/**
 	 * Whether a proposal may show in the block preview: stored by this viewer exactly as proposed (the save chain
-	 * removes nothing) and not flagged for added code. The preview runs the blocks' editor code in this admin page.
+	 * removes nothing), not flagged for added code, and with nothing on either side that would run (WriteTripwire::runs()):
+	 * the preview runs the blocks' editor code in this admin page.
 	 *
 	 * @param string             $proposed The proposed content.
 	 * @param mixed              $stored   What this viewer's save would store (SaveProbe::stored()), null when unknown.
 	 * @param array<int, string> $flags    The change's flags.
+	 * @param string             $live     The translation now, shown beside it.
 	 * @return bool
 	 */
-	public static function previewable( string $proposed, mixed $stored, array $flags ): bool {
-		return is_string( $stored ) && $stored === $proposed && ! in_array( 'unsafe_markup', $flags, true );
+	public static function previewable( string $proposed, mixed $stored, array $flags, string $live = '' ): bool {
+		return is_string( $stored ) && $stored === $proposed && ! in_array( 'unsafe_markup', $flags, true ) && ! WriteTripwire::runs( $live, $proposed );
+	}
+
+	/**
+	 * Whether a refused preview is refused for code on either side that would run, not for what this viewer may save.
+	 *
+	 * @param string $proposed The proposed content.
+	 * @param mixed  $stored   What this viewer's save would store, null when unknown.
+	 * @param string $live     The translation now.
+	 * @return bool
+	 */
+	public static function code_runs( string $proposed, mixed $stored, string $live ): bool {
+		return $stored === $proposed && WriteTripwire::runs( $live, $proposed );
 	}
 
 	/**
@@ -238,57 +323,6 @@ final class ReviewBlocks {
 			default:
 				return '';
 		}
-	}
-
-	/**
-	 * Top-level rows per state.
-	 *
-	 * @param array<int, array<string, mixed>> $rows Rows.
-	 * @return array{added: int, changed: int, removed: int}
-	 */
-	public static function counts( array $rows ): array {
-		$out = [
-			'added'   => 0,
-			'changed' => 0,
-			'removed' => 0,
-		];
-
-		foreach ( $rows as $row ) {
-			$status = $row['status'] ?? '';
-
-			if ( is_string( $status ) && isset( $out[ $status ] ) ) {
-				++$out[ $status ];
-			}
-		}
-
-		return $out;
-	}
-
-	/**
-	 * The summary line, one part per non-zero count.
-	 *
-	 * @param array{added: int, changed: int, removed: int} $counts Counts.
-	 * @return string
-	 */
-	public static function summary( array $counts ): string {
-		$parts = [];
-
-		if ( $counts['added'] > 0 ) {
-			/* translators: %d: number of blocks */
-			$parts[] = sprintf( _n( '%d block added', '%d blocks added', $counts['added'], 'perflocale' ), $counts['added'] );
-		}
-
-		if ( $counts['changed'] > 0 ) {
-			/* translators: %d: number of blocks */
-			$parts[] = sprintf( _n( '%d block changed', '%d blocks changed', $counts['changed'], 'perflocale' ), $counts['changed'] );
-		}
-
-		if ( $counts['removed'] > 0 ) {
-			/* translators: %d: number of blocks */
-			$parts[] = sprintf( _n( '%d block removed', '%d blocks removed', $counts['removed'], 'perflocale' ), $counts['removed'] );
-		}
-
-		return implode( ', ', $parts ) . '.';
 	}
 
 	/**
@@ -321,7 +355,7 @@ final class ReviewBlocks {
 				$same  = [];
 			}
 
-			[ $originals, $machine ] = BlockCompare::REMOVED === $row['status'] ? [ [], false ] : $this->notes_for( Scalar::str( $row['now'] ?? '' ) );
+			[ $originals, $machine, $left ] = BlockCompare::REMOVED === $row['status'] ? [ [], false, [] ] : $this->notes_for( Scalar::str( $row['now'] ?? '' ) );
 
 			$out[] = self::with_texts(
 				[
@@ -338,6 +372,29 @@ final class ReviewBlocks {
 					'nt' => $row['now'],
 				]
 			);
+
+			$last = array_key_last( $out );
+
+			// Classic content gets its paragraphs from core's wpautop(), as the editor's Classic block shows it.
+			$markup  = static fn( mixed $m ): ?string => is_string( $m ) ? ( empty( $row['classic'] ) ? $m : wpautop( $m ) ) : null;
+			$changes = $this->changes( $markup( $row['before'] ?? null ), $markup( $row['now'] ?? null ), $left );
+
+			if ( null !== $changes ) {
+				$out[ $last ]['d'] = $changes;
+			}
+
+			// No listed segment holds an untranslated part (or no list): the pill goes in the column head.
+			if ( [] !== $left && [] === array_filter( $changes[1] ?? [], static fn( array $c ): bool => isset( $c['u'] ) ) ) {
+				$out[ $last ]['nu'] = true;
+			}
+
+			if ( ! empty( $row['classic'] ) ) {
+				$last              = array_key_last( $out );
+				$out[ $last ]['c'] = true;
+				$out[ $last ]['b'] = wpautop( Scalar::str( $row['before'] ) );
+				$out[ $last ]['n'] = wpautop( Scalar::str( $row['now'] ) );
+			}
+
 			$next += 1 + self::anchors_inside( $row );
 		}
 
@@ -362,8 +419,8 @@ final class ReviewBlocks {
 
 		// A space at block-level tags keeps "quick delivery.</p><cite>Anna" two words.
 		$spaced = preg_replace( '#<(/?(?:p|div|li|ul|ol|h[1-6]|cite|blockquote|figure|figcaption|table|tr|td|th|section|br)\b)#i', ' <$1', $markup ) ?? $markup;
-		$text   = html_entity_decode( wp_strip_all_tags( $spaced ), ENT_QUOTES | ENT_HTML5, 'UTF-8' );
-		$text = trim( preg_replace( '/\s+/u', ' ', $text ) ?? (string) preg_replace( '/\s+/', ' ', $text ) );
+		$text   = Review\BlockTexts::decode( wp_strip_all_tags( $spaced ) );
+		$text   = trim( preg_replace( '/\s+/u', ' ', $text ) ?? (string) preg_replace( '/\s+/', ' ', $text ) );
 
 		// Invalid UTF-8 fails the /u match: a byte cut then, never the whole text.
 		if ( 1 === preg_match( '/^.{' . self::TEXT_CHARS . '}(?=.)/us', $text, $m ) ) {
@@ -516,7 +573,7 @@ final class ReviewBlocks {
 	}
 
 	/**
-	 * The "Original (language): text" lines under a block.
+	 * The "Original in language: text" lines under a block.
 	 *
 	 * @param list<string> $lines Lines.
 	 * @return void
@@ -525,6 +582,24 @@ final class ReviewBlocks {
 		foreach ( $lines as $line ) {
 			echo '<p class="perflocale-review-block__original">' . esc_html( $line ) . '</p>';
 		}
+	}
+
+	/**
+	 * Unchanged blocks the Code view folds.
+	 *
+	 * @param array<mixed> $rows Rows.
+	 * @return int
+	 */
+	public static function unchanged( array $rows ): int {
+		$n = 0;
+
+		foreach ( $rows as $row ) {
+			if ( is_array( $row ) ) {
+				$n += BlockCompare::SAME === ( $row['status'] ?? '' ) ? 1 : self::unchanged( is_array( $row['children'] ?? null ) ? $row['children'] : [] );
+			}
+		}
+
+		return $n;
 	}
 
 	/**
@@ -572,13 +647,17 @@ final class ReviewBlocks {
 		$children = is_array( $row['children'] ?? null ) ? $row['children'] : [];
 
 		// A changed container leaves its parts to the blocks inside it.
-		[ $originals, $machine ] = BlockCompare::REMOVED === $status || ( BlockCompare::CHANGED === $status && [] !== $children ) ? [ [], false ] : $this->notes_for( $now );
+		[ $originals, $machine, $left ] = BlockCompare::REMOVED === $status || ( BlockCompare::CHANGED === $status && [] !== $children ) ? [ [], false, [] ] : $this->notes_for( $now );
 
 		echo '<li class="perflocale-review-block is-' . esc_attr( $status ) . '" id="' . esc_attr( self::anchor_id( $this->anchor++ ) ) . '" tabindex="-1">';
 		echo '<p class="perflocale-review-block__head"><span class="perflocale-review-badge is-' . esc_attr( $status ) . '">' . esc_html( $badges[ $status ] ?? $status ) . '</span> ';
 
 		if ( $machine ) {
 			echo '<span class="perflocale-review-badge is-machine">' . esc_html__( 'Machine translated', 'perflocale' ) . '</span> ';
+		}
+
+		if ( [] !== $left ) {
+			echo '<span class="perflocale-review-badge is-untranslated">' . esc_html__( 'Not translated yet', 'perflocale' ) . '</span> ';
 		}
 
 		echo '<span class="perflocale-review-block__name">' . esc_html( self::label( $row['name'] ?? null ) ) . '</span></p>';
@@ -623,7 +702,9 @@ final class ReviewBlocks {
 			? get_block_editor_settings( [], new \WP_Block_Editor_Context( [ 'name' => self::EDITOR_CONTEXT ] ) )
 			: [];
 
-		Assets::enqueue_script( self::SCRIPT, 'review-visual.js', [ 'wp-blocks', 'wp-block-editor', 'wp-block-library', 'wp-format-library', 'wp-element', 'wp-data', 'wp-components' ] );
+		// The script registers core's blocks: the marker filters come first, or a marked block previews as invalid.
+		BlockToolbarAssets::enqueue_marker();
+		Assets::enqueue_script( self::SCRIPT, 'review-visual.js', [ BlockToolbarAssets::MARKER, 'wp-blocks', 'wp-block-editor', 'wp-block-library', 'wp-format-library', 'wp-element', 'wp-data', 'wp-components' ] );
 
 		foreach ( [ 'wp-components', 'wp-block-editor', 'wp-format-library' ] as $style ) {
 			wp_enqueue_style( $style );
@@ -635,18 +716,25 @@ final class ReviewBlocks {
 			[
 				'settings' => array_intersect_key( $settings, array_flip( self::EDITOR_SETTINGS ) ),
 				'i18n'     => [
-					'before'  => __( 'Before', 'perflocale' ),
-					'now'     => __( 'Now', 'perflocale' ),
-					'added'   => __( 'New', 'perflocale' ),
-					'removed' => __( 'Removed', 'perflocale' ),
-					'changed' => __( 'Changed', 'perflocale' ),
-					'missing' => __( 'Not in this version', 'perflocale' ),
-					'code'    => __( 'Show the changes in the code', 'perflocale' ),
-					'hide'    => __( 'Hide the blocks that did not change', 'perflocale' ),
-					'failed'  => __( 'This block cannot be shown here. The Code tab shows it.', 'perflocale' ),
-					'asText'  => __( 'Shown as text: a block from another plugin cannot be previewed here. The editor shows it.', 'perflocale' ),
-					'noText'  => __( 'This block has no text.', 'perflocale' ),
-					'machine' => __( 'Machine translated', 'perflocale' ),
+					'before'       => __( 'Before', 'perflocale' ),
+					'now'          => __( 'Now', 'perflocale' ),
+					'added'        => __( 'New', 'perflocale' ),
+					'removed'      => __( 'Removed', 'perflocale' ),
+					'changed'      => __( 'Changed', 'perflocale' ),
+					'missing'      => __( 'Not in this version', 'perflocale' ),
+					'hide'         => __( 'Hide the blocks that did not change', 'perflocale' ),
+					'failed'       => __( 'This block cannot be shown here. The Code tab shows it.', 'perflocale' ),
+					'noPreview'    => __( 'The preview cannot be shown in this browser. The Visual and Code views show the changes.', 'perflocale' ),
+					'asText'       => __( 'Shown as text: a block from another plugin cannot be previewed here. The editor shows it.', 'perflocale' ),
+					'noText'       => __( 'This block has no text.', 'perflocale' ),
+					'machine'      => __( 'Machine translated', 'perflocale' ),
+					'changes'      => __( 'What changed', 'perflocale' ),
+					'srAdded'      => __( 'Added:', 'perflocale' ),
+					'srRemoved'    => __( 'Removed:', 'perflocale' ),
+					'untranslated' => __( 'Not translated yet', 'perflocale' ),
+					'showChanges'  => __( 'Show changes', 'perflocale' ),
+					'markAdded'    => __( 'Added', 'perflocale' ),
+					'markRemoved'  => __( 'Removed', 'perflocale' ),
 				],
 			]
 		);

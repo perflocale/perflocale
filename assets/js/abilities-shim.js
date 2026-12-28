@@ -105,6 +105,26 @@
 	}
 
 	/**
+	 * A boolean as core's rest_sanitize_boolean() reads it: "false" and "0" are false.
+	 *
+	 * @param {*} value Input value.
+	 * @returns {boolean} The value.
+	 */
+	function toBool( value ) {
+		return !! value && [ 'false', '0' ].indexOf( String( value ).toLowerCase() ) < 0;
+	}
+
+	/**
+	 * A language as PHP's sanitize_key() reads it.
+	 *
+	 * @param {*} value Input value.
+	 * @returns {string} The slug.
+	 */
+	function toKey( value ) {
+		return String( value || '' ).replace( /[^A-Za-z0-9_-]/g, '' ).toLowerCase();
+	}
+
+	/**
 	 * Invoke one ability through core's run route; the method follows its annotations.
 	 * Core reads GET/DELETE input from query args `input[key]`, POST from the JSON body
 	 * (7.2 class-wp-rest-abilities-v1-run-controller.php get_input_from_request()).
@@ -127,10 +147,22 @@
 		}
 
 		if ( method === 'POST' ) {
+			// The intent nonce only for the post, language and flag it is bound to (Create: copy; translate: replace edits);
+			// the server refuses a cookie write without it.
+			var intent  = ( config.intents || {} )[ ability.name ];
+			var headers = {};
+			var flag    = toBool( intent && intent.edited ? payload.include_edited : payload.copy_content );
+			var key     = toKey( payload.target_language ) + ( intent && ( intent.copy || intent.edited ) ? ':' + ( flag ? '1' : '0' ) : '' );
+
+			if ( intent && Number( payload[ intent.param ] ) === Number( intent.id ) && ( intent.nonces || {} )[ key ] ) {
+				headers[ 'X-PerfLocale-Intent' ] = intent.nonces[ key ];
+			}
+
 			return apiFetch( {
-				path:   path,
-				method: method,
-				data:   { input: payload }
+				path:    path,
+				method:  method,
+				headers: headers,
+				data:    { input: payload }
 			} );
 		}
 

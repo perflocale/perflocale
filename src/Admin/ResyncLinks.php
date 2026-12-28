@@ -26,7 +26,7 @@ if ( ! defined( 'ABSPATH' ) ) {
  */
 final class ResyncLinks {
 
-	/** The nonce action of the per-post link. */
+	/** The per-post link's nonce action base; action() binds it to post + language. */
 	public const NONCE = 'perflocale_resync';
 
 	/** The admin-post action of "Start from now". */
@@ -52,13 +52,6 @@ final class ResyncLinks {
 	 * @var array<int, string>
 	 */
 	private static array $post_urls = [];
-
-	/**
-	 * The per-post link's nonce, per blog and user.
-	 *
-	 * @var array<string, string>
-	 */
-	private static array $nonces = [];
 
 	/**
 	 * Whether the current user may press "Resync from source" on a post of this type; every per-post control
@@ -121,13 +114,15 @@ final class ResyncLinks {
 		$action = Scalar::str( $args['action'] ?? '' );
 
 		if ( 'perflocale_resync' === $action ) {
-			return self::nonce();
+			$post = Scalar::int( $args['post'] ?? 0 );
+
+			return $post > 0 ? self::bound_nonce( $post, Scalar::str( $args['lang'] ?? 'all' ) ) : '';
 		}
 
 		if ( self::FROM_NOW === $action ) {
 			$translation = Scalar::int( $args['translation'] ?? 0 );
 
-			return $translation > 0 ? wp_create_nonce( self::FROM_NOW . '_' . $translation ) : '';
+			return $translation > 0 ? wp_create_nonce( self::FROM_NOW . '_' . get_current_blog_id() . '_' . $translation ) : '';
 		}
 
 		if ( ! in_array( $action, [ 'perflocale_resync_start', 'perflocale_resync_cancel' ], true ) ) {
@@ -136,7 +131,7 @@ final class ResyncLinks {
 
 		$token = RunRequest::valid_token( Scalar::str( $args['token'] ?? '' ) );
 
-		return '' === $token ? '' : wp_create_nonce( $action . '_' . $token );
+		return '' === $token ? '' : wp_create_nonce( $action . '_' . get_current_blog_id() . '_' . $token );
 	}
 
 	/**
@@ -154,35 +149,45 @@ final class ResyncLinks {
 		}
 
 		if ( ! wp_script_is( 'perflocale-admin-actions', 'enqueued' ) ) {
-			wp_enqueue_script( 'perflocale-admin-actions', Scalar::str( constant( 'PERFLOCALE_URL' ) ) . 'assets/js/admin-actions.js', [], Scalar::str( constant( 'PERFLOCALE_VERSION' ) ), true );
+			wp_enqueue_script( 'perflocale-admin-actions', Scalar::str( constant( 'PERFLOCALE_URL' ) ) . 'assets/js/admin-actions.js', [ Assets::confirm_dialog() ], Scalar::str( constant( 'PERFLOCALE_VERSION' ) ), true );
 		}
 
 		return ' data-perflocale-post="' . esc_attr( $nonce ) . '"';
 	}
 
 	/**
-	 * The per-post link's nonce (one per user and session).
+	 * The per-post handler's nonce action, bound to the post and the language ('' is `all`, as the handler reads it).
 	 *
+	 * @param int    $post_id The post the press is on.
+	 * @param string $lang    A language slug, or `all`.
 	 * @return string
 	 */
-	public static function nonce(): string {
-		$key = get_current_blog_id() . ':' . get_current_user_id();
+	public static function action( int $post_id, string $lang ): string {
+		$lang = sanitize_key( $lang );
 
-		if ( ! isset( self::$nonces[ $key ] ) ) {
-			self::$nonces[ $key ] = wp_create_nonce( self::NONCE );
-		}
-
-		return self::$nonces[ $key ];
+		return self::NONCE . '_' . get_current_blog_id() . '_' . $post_id . '_' . ( '' === $lang ? 'all' : $lang );
 	}
 
 	/**
-	 * What the block editor and Site Editor need to build the link; null when the handler would refuse.
+	 * The per-post handler's nonce for one post and language.
+	 *
+	 * @param int    $post_id The post the press is on.
+	 * @param string $lang    A language slug, or `all`.
+	 * @return string
+	 */
+	public static function bound_nonce( int $post_id, string $lang ): string {
+		return wp_create_nonce( self::action( $post_id, $lang ) );
+	}
+
+	/**
+	 * What the block editor and Site Editor need to build the link; null when the handler would refuse. The nonces
+	 * come with the editors' translations read (TranslationsController::get_translations()), one per language.
 	 *
 	 * @param string               $post_type The edited type ('' in the Site Editor: any of its types in scope).
 	 * @param array<int, string>   $types     The Site Editor's types, when `$post_type` is ''.
 	 * @param \WP_Post|null        $post      The edited post (the block editor; null in the Site Editor, which has none at load).
 	 * @param array<string, mixed> $map       The edited post's translations by language slug, as the screen already read them.
-	 * @return array{url: string, nonce: string, types: list<string>}|null
+	 * @return array{url: string, types: list<string>}|null
 	 */
 	public static function editor_config( string $post_type, array $types = [], ?\WP_Post $post = null, array $map = [] ): ?array {
 		$candidates = '' === $post_type ? $types : [ $post_type ];
@@ -194,7 +199,6 @@ final class ResyncLinks {
 
 		return [
 			'url'   => self::post_url(),
-			'nonce' => self::nonce(),
 			'types' => $allowed,
 		];
 	}

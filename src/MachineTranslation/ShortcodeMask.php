@@ -94,13 +94,7 @@ final class ShortcodeMask {
 	public static function mask( string $text, bool $elements = false, bool $raw = false, array $keep = [] ): ?self {
 		$braces = $raw && str_contains( $text, '{' ) && 1 === preg_match( self::BRACE_TOKEN, $text );
 		$held   = 1 === preg_match( '/<[a-zA-Z]/', $text );
-		$names  = [];
-
-		if ( str_contains( $text, '[' ) && function_exists( 'get_shortcode_regex' ) ) {
-			// Such a provider changes a tag sent as text (name, attributes, closer): every tag is held back.
-			$names = array_diff( array_keys( (array) ( $GLOBALS['shortcode_tags'] ?? [] ) ), $elements ? [] : self::text_shortcodes() );
-			$names = array_values( array_filter( array_map( 'strval', $names ), static fn( string $n ): bool => '' !== $n ) );
-		}
+		$names  = self::names( $text, $elements );
 
 		if ( [] === $names && ! $held && ! $braces ) {
 			return null;
@@ -141,6 +135,92 @@ final class ShortcodeMask {
 		}
 
 		return [] === $mask->tags ? null : $mask;
+	}
+
+	/**
+	 * Byte ranges of a text that mask() holds back as markup: each whole unit and each shortcode opening tag (its
+	 * attributes). Null when a match fails.
+	 *
+	 * @param string $text     Text as it is sent.
+	 * @param bool   $elements As for mask().
+	 * @param array  $keep     As for mask().
+	 * @return list<array{int, int}>|null
+	 * @phpstan-param list<array{int, int}> $keep
+	 */
+	public static function held_ranges( string $text, bool $elements = false, array $keep = [] ): ?array {
+		$out = [];
+
+		// Same-length filler without '<', '[', '/' or ']' for kept ranges and held units, as their placeholders are to mask().
+		foreach ( $keep as [ $from, $to ] ) {
+			$text = substr_replace( $text, str_repeat( "\x01", $to - $from ), $from, $to - $from );
+		}
+
+		if ( 1 === preg_match( '/<[a-zA-Z]/', $text ) ) {
+			require_once __DIR__ . '/HeldMarkup.php';
+
+			foreach ( HeldMarkup::held( $text ) as [ $from, $to ] ) {
+				$out[] = [ $from, $to ];
+				$text  = substr_replace( $text, str_repeat( "\x01", $to - $from ), $from, $to - $from );
+			}
+		}
+
+		$names = self::names( $text, $elements );
+
+		return [] === $names || self::opening_tags( $text, '/' . get_shortcode_regex( $names ) . '/s', 0, 0, $out ) ? $out : null;
+	}
+
+	/**
+	 * Add the byte ranges of the shortcode opening tags of a text to $out, recursing into enclosed content as replace().
+	 *
+	 * @param string                $text   Text.
+	 * @param string                $regex  Shortcode expression.
+	 * @param int                   $offset Offset of $text in the whole text.
+	 * @param int                   $depth  Recursion depth.
+	 * @param list<array{int, int}> $out    Ranges.
+	 * @return bool False when a match fails.
+	 */
+	private static function opening_tags( string $text, string $regex, int $offset, int $depth, array &$out ): bool {
+		if ( $depth > 20 ) {
+			return true;
+		}
+
+		if ( false === preg_match_all( $regex, $text, $matches, PREG_SET_ORDER | PREG_OFFSET_CAPTURE ) ) {
+			return false;
+		}
+
+		foreach ( $matches as $m ) {
+			// An escaped [[tag]] is shown as text.
+			if ( '[' === ( $m[1][0] ?? '' ) && ']' === ( $m[6][0] ?? '' ) ) {
+				continue;
+			}
+
+			$end   = '/' === ( $m[4][0] ?? '' ) ? $m[4][1] + 2 : $m[3][1] + strlen( $m[3][0] ) + 1;
+			$out[] = [ $offset + $m[2][1] - 1, $offset + $end ];
+
+			if ( isset( $m[5] ) && $m[5][1] >= 0 && ! self::opening_tags( $m[5][0], $regex, $offset + $m[5][1], $depth + 1, $out ) ) {
+				return false;
+			}
+		}
+
+		return true;
+	}
+
+	/**
+	 * Registered shortcode names whose tags mask() holds back.
+	 *
+	 * @param string $text     Text.
+	 * @param bool   $elements As for mask().
+	 * @return list<string>
+	 */
+	private static function names( string $text, bool $elements ): array {
+		if ( ! str_contains( $text, '[' ) || ! function_exists( 'get_shortcode_regex' ) ) {
+			return [];
+		}
+
+		// Such a provider changes a tag sent as text (name, attributes, closer): every tag is held back.
+		$names = array_diff( array_keys( (array) ( $GLOBALS['shortcode_tags'] ?? [] ) ), $elements ? [] : self::text_shortcodes() );
+
+		return array_values( array_filter( array_map( 'strval', $names ), static fn( string $n ): bool => '' !== $n ) );
 	}
 
 	/**

@@ -41,7 +41,7 @@ if ( ! defined( 'ABSPATH' ) ) {
  * @api Stable addon-facing API surface: the type, the arguments and the result keys are semver-bound.
  *
  * @phpstan-type Args array{mode: string, source_ids: list<int>, language_ids: list<int>, query: array{post_types: list<string>, outdated: bool, missing: bool, record_in_sync: bool}, fill: string, only_outdated: bool, machine: bool, trigger: string, run_id: string, dry_run: bool, mt_budget: int|null, own_post: int}
- * @phpstan-type RunState array{started_at: int, cursor: int, current: int, done: list<int>, starts: array<string, int>, counts: array<string, mixed>, total: int, waits: int}
+ * @phpstan-type RunState array{started_at: int, cursor: int, current: int, done: list<int>, refill: int, starts: array<string, int>, counts: array<string, mixed>, total: int, waits: int}
  * @phpstan-import-type StateRow from \PerfLocale\Database\Repository\ResyncRepository
  * @phpstan-type PageLink array{translation_id: int, status: string, empty: bool, state: bool, narrow: StateRow|null, drift: bool}
  */
@@ -112,6 +112,9 @@ final class ContentResyncJob extends AbstractJob {
 	/** Pair outcomes the result lists, at most. */
 	public const ITEMS_MAX = 100;
 
+	/** Pairs refused for memory the result lists apart from `items`, at most; `memory_refused` counts them all. */
+	public const MEMORY_ITEMS_MAX = 20;
+
 	/** Provider waits in a row (open breaker, rate limit) a background run takes before the pair fails and the run stops. */
 	public const MAX_PROVIDER_WAITS = 12;
 
@@ -121,8 +124,8 @@ final class ContentResyncJob extends AbstractJob {
 	/** A pair's status when the switch stopped it before any write; never tallied. */
 	private const OFF = 'off';
 
-	/** A pair's status when the switch could not be read before any write; never tallied. */
-	private const UNREAD = 'switch_unread';
+	/** A pair's status when the switch or a read the pair needs failed before any send or write; never tallied. */
+	public const UNREAD = 'switch_unread';
 
 	/** Stage keys (the Jobs page labels them). */
 	public const STAGE_RESYNC   = 'resync';
@@ -321,6 +324,13 @@ final class ContentResyncJob extends AbstractJob {
 	private array $prior = [];
 
 	/**
+	 * What the run may still send to machine translation; null in a dry run.
+	 *
+	 * @var \PerfLocale\Resync\RunBudget|null
+	 */
+	private ?\PerfLocale\Resync\RunBudget $spend = null;
+
+	/**
 	 * The run options of the run (without the per-pair clock).
 	 *
 	 * @var array<string, mixed>
@@ -356,6 +366,13 @@ final class ContentResyncJob extends AbstractJob {
 	 * @var array<int, array{keys: list<string>, seen: array<string, string>|null}>
 	 */
 	private array $page_bases = [];
+
+	/**
+	 * The page's bases without a text (ResyncRepository::empty_bases()), by source id; null: not read yet.
+	 *
+	 * @var array<int, list<mixed>>|null
+	 */
+	private ?array $page_empty = null;
 
 	/**
 	 * Meta bytes of the page's sources, by source id, read once per page.
@@ -407,6 +424,13 @@ final class ContentResyncJob extends AbstractJob {
 	 */
 	private bool $page_fallback = false;
 
+	/**
+	 * Whether this is the run an update queued as nobody's ({@see \PerfLocale\Resync\StartPoints::granted()}).
+	 *
+	 * @var bool
+	 */
+	private bool $unattended = false;
+
 	/** {@inheritDoc} */
 	public function get_type(): string {
 		return self::TYPE;
@@ -420,6 +444,21 @@ final class ContentResyncJob extends AbstractJob {
 	 */
 	public function get_required_capability(): string {
 		return 'perflocale_translate';
+	}
+
+	/**
+	 * {@inheritDoc}
+	 *
+	 * The run an update queues has no user: only nobody queues or works on it without a capability, and run() then asks for
+	 * StartPoints::granted(), or a person who holds the row for `perflocale_manage_translations`.
+	 */
+	public function required_capability_for( array $args ): string {
+		return 0 === get_current_user_id() && self::update_run( self::normalize_args( $args ) ) ? 'exist' : $this->get_required_capability();
+	}
+
+	/** {@inheritDoc} */
+	public function runs_without_user(): bool {
+		return true;
 	}
 
 	/** {@inheritDoc} */
@@ -460,6 +499,18 @@ final class ContentResyncJob extends AbstractJob {
 		}
 
 		return parent::should_run_async( $args, $settings );
+	}
+
+	/**
+	 * A second approval of the same run joins the one in flight, whatever its ceiling: that run sends at most its own.
+	 *
+	 * @param array<mixed> $args Job args.
+	 * @return array<mixed>
+	 */
+	public function admission_args( array $args ): array {
+		unset( $args['mt_budget'] );
+
+		return $args;
 	}
 
 	/**
@@ -687,6 +738,17 @@ final class ContentResyncJob extends AbstractJob {
 	}
 
 	/**
+	 * Whether these are the arguments of the run an update owes: record only, nothing sent or filled.
+	 *
+	 * @param array<string, mixed> $args Normalised arguments.
+	 * @phpstan-param Args $args
+	 * @return bool
+	 */
+	private static function update_run( array $args ): bool {
+		return \PerfLocale\Resync\StartPoints::TRIGGER === $args['trigger'] && self::record_only( $args ) && ! $args['machine'] && '' === $args['fill'] && ! $args['dry_run'];
+	}
+
+	/**
 	 * A result with every key at its start value.
 	 *
 	 * @return array<string, mixed>
@@ -714,6 +776,7 @@ final class ContentResyncJob extends AbstractJob {
 			'waits'              => 0,
 			'too_slow'           => 0,
 			'no_base'            => 0,
+			'unproven'           => 0,
 			'unsupported'        => 0,
 			'missing'            => 0,
 			'failed'             => 0,
@@ -727,36 +790,56 @@ final class ContentResyncJob extends AbstractJob {
 			'mt_chars'           => 0,
 			'fill_chars'         => 0,
 			'needs_estimate'     => 0,
+			'run_budget'         => 0,
 			'needs_mt'           => 0,
 			'source_changed'     => 0,
 			'mt_unavailable'     => '',
 			'stopped'            => '',
 			'continued'          => '',
 			'first_error'        => '',
+			'memory_refused'     => 0,
+			'memory_items'       => [],
 			'items'              => [],
+			'emptied'            => [],
 		];
 	}
 
 	/**
 	 * Count one pair's outcome into a result; `items` (capped) lists [source, language, translation, status,
-	 * reason, change].
+	 * reason, change], `memory_items` (capped) the same for pairs refused for memory.
 	 *
 	 * @param array<string, mixed> $result      The result.
 	 * @param Outcome              $outcome     The pair's outcome.
 	 * @param int                  $source_id   Source id.
 	 * @param int                  $language_id Language id.
+	 * @param bool                 $charged     The run counted the pair's spend from its budget: the outcome's figures are not added.
 	 * @return array<string, mixed>
 	 */
-	public static function tally( array $result, Outcome $outcome, int $source_id, int $language_id ): array {
+	public static function tally( array $result, Outcome $outcome, int $source_id, int $language_id, bool $charged = false ): array {
 		$key = self::STATUS_KEYS[ $outcome->status ] ?? 'skipped';
 
 		$result['pairs'] = Scalar::int( $result['pairs'] ?? 0 ) + 1;
 		$result[ $key ]  = Scalar::int( $result[ $key ] ?? 0 ) + 1;
 
+		// Of those, the pairs the run's approved total refused (the rest now need machine translation).
+		if ( 'needs_estimate' === $outcome->status && \PerfLocale\Resync\RunBudget::REASON === $outcome->reason ) {
+			$result['run_budget'] = Scalar::int( $result['run_budget'] ?? 0 ) + 1;
+		}
+
+		// Of the dry run's fills, those translate_post() sends: the estimate cannot price their whole payload yet.
+		if ( 'fill' === $outcome->status && Scalar::int( $outcome->counts['post_fill'] ?? 0 ) > 0 ) {
+			$result['post_fills'] = Scalar::int( $result['post_fills'] ?? 0 ) + 1;
+		}
+
 		// A machine fill of a missing translation also created it; an existing empty one is counted apart.
 		if ( 'filled' === $outcome->status ) {
 			$also            = Scalar::int( $outcome->counts['created'] ?? 0 ) > 0 ? 'created' : 'filled_existing';
 			$result[ $also ] = Scalar::int( $result[ $also ] ?? 0 ) + 1;
+		}
+
+		// Of `no_base`: the source's text is not the one the change detector stored (PairRunner::source_seen()).
+		if ( 'no_base' === $outcome->status && 'unproven' === $outcome->reason ) {
+			$result['unproven'] = Scalar::int( $result['unproven'] ?? 0 ) + 1;
 		}
 
 		if ( in_array( $outcome->status, self::NOT_PROCESSED, true ) ) {
@@ -767,26 +850,55 @@ final class ContentResyncJob extends AbstractJob {
 			$result[ $count ] = Scalar::int( $result[ $count ] ?? 0 ) + Scalar::int( $outcome->counts[ $count ] ?? 0 );
 		}
 
-		if ( ! in_array( $outcome->status, self::NOT_SENT, true ) ) {
+		// A limit refusal after answered requests keeps what they sent.
+		if ( ! $charged && ( ! in_array( $outcome->status, self::NOT_SENT, true ) || $outcome->mt_requests > 0 ) ) {
 			$chars_key            = 'fill' === $outcome->status ? 'fill_chars' : 'mt_chars';
 			$result[ $chars_key ] = Scalar::int( $result[ $chars_key ] ?? 0 ) + $outcome->mt_chars;
 		}
 
-		$result['mt_requests'] = Scalar::int( $result['mt_requests'] ?? 0 ) + $outcome->mt_requests;
+		$result['mt_requests'] = Scalar::int( $result['mt_requests'] ?? 0 ) + ( $charged ? 0 : $outcome->mt_requests );
 
 		if ( '' !== $outcome->mt_unavailable && '' === Scalar::str( $result['mt_unavailable'] ?? '' ) ) {
 			$result['mt_unavailable'] = $outcome->mt_unavailable;
 		}
 
+		if ( [] !== $outcome->emptied ) {
+			$result['emptied'] = \PerfLocale\Resync\EmptiedFields::add( $result['emptied'] ?? [], $outcome->emptied );
+		}
+
+		$item  = [ $source_id, $language_id, $outcome->translation_id, $outcome->status, $outcome->reason, $outcome->change_id ];
 		$items = is_array( $result['items'] ?? null ) ? $result['items'] : [];
 
 		if ( count( $items ) < self::ITEMS_MAX ) {
-			$items[] = [ $source_id, $language_id, $outcome->translation_id, $outcome->status, $outcome->reason, $outcome->change_id ];
+			$items[] = $item;
 		}
 
 		$result['items'] = $items;
 
+		// Listed apart from `items`, so later outcomes never crowd a memory refusal out of the notice.
+		if ( self::memory_refusal( $outcome->status, $outcome->reason ) ) {
+			$memory = is_array( $result['memory_items'] ?? null ) ? $result['memory_items'] : [];
+
+			if ( count( $memory ) < self::MEMORY_ITEMS_MAX ) {
+				$memory[] = $item;
+			}
+
+			$result['memory_items']   = $memory;
+			$result['memory_refused'] = Scalar::int( $result['memory_refused'] ?? 0 ) + 1;
+		}
+
 		return $result;
+	}
+
+	/**
+	 * Whether a pair was refused because its source or its translation is too large for the PHP memory limit.
+	 *
+	 * @param string $status The pair's status.
+	 * @param string $reason The pair's reason.
+	 * @return bool
+	 */
+	private static function memory_refusal( string $status, string $reason ): bool {
+		return 'unsupported' === $status && in_array( $reason, [ 'source: ' . Engine::ERROR_MEMORY, 'translation: ' . Engine::ERROR_MEMORY ], true );
 	}
 
 	/**
@@ -856,8 +968,11 @@ final class ContentResyncJob extends AbstractJob {
 			return $this->failed( \PerfLocale\Util\ResyncOff::refused_text() );
 		}
 
+		// The run an update queued as nobody's; everyone else needs the rights below.
+		$this->unattended = 0 === get_current_user_id() && self::update_run( $args ) && \PerfLocale\Resync\StartPoints::granted( $this->job_id );
+
 		// A query run re-checks the manager capability every slice: the worker re-checks only the job capability.
-		if ( self::MODE_QUERY === $args['mode'] && ! current_user_can( 'perflocale_manage_translations' ) ) {
+		if ( self::MODE_QUERY === $args['mode'] && ! $this->unattended && ! current_user_can( 'perflocale_manage_translations' ) ) {
 			return $this->failed( __( 'You are not allowed to update translations across the site.', 'perflocale' ) );
 		}
 
@@ -868,7 +983,8 @@ final class ContentResyncJob extends AbstractJob {
 			return $this->failed( __( 'Machine translation is disabled in settings.', 'perflocale' ) );
 		}
 
-		$this->run = $this->load_run( null !== $slice ? $slice : [] );
+		$this->run   = $this->load_run( null !== $slice ? $slice : [] );
+		$this->spend = $this->run_budget();
 
 		// A run handed on from an inline press carries its run id: it began there.
 		if ( $this->began_run && ! $args['dry_run'] && '' === $args['run_id'] && has_action( 'perflocale/resync/started' ) ) {
@@ -884,6 +1000,7 @@ final class ContentResyncJob extends AbstractJob {
 			'own_lock'        => self::own_lock_post( $args, null !== $slice, $per_post ),
 			'query_mode'      => self::MODE_QUERY === $args['mode'],
 			'record_only'     => self::record_only( $args ),
+			'unattended'      => $this->unattended,
 			'trigger'         => $args['trigger'],
 			'job_id'          => Scalar::str( $this->result['run_id'] ),
 			'mt_budget'       => $args['mt_budget'],
@@ -896,6 +1013,13 @@ final class ContentResyncJob extends AbstractJob {
 
 		// A data import or a migration is running: nothing runs until it is done (a URL-slug write is no import).
 		if ( null === \PerfLocale\Automation\ChangeService::import_fence() ) {
+			// A background run waits for it, also when the lock could not be read: its queued work is not done.
+			if ( '' !== $this->job_id && ! $args['dry_run'] ) {
+				$this->continue_at = time() + MINUTE_IN_SECONDS;
+
+				return $this->finish( true );
+			}
+
 			$this->result['stopped']     = 'import';
 			$this->result['first_error'] = __( 'An import is running, so the run stopped before any translation. Run it again when the import has finished.', 'perflocale' );
 
@@ -939,6 +1063,7 @@ final class ContentResyncJob extends AbstractJob {
 			$this->page_read   = [];
 			$this->page_posts  = [];
 			$this->page_bases  = [];
+			$this->page_empty  = null;
 			$this->page_meta   = [];
 			$this->page_groups = [];
 			$this->page_sizes  = [];
@@ -1180,6 +1305,7 @@ final class ContentResyncJob extends AbstractJob {
 		$this->page_groups = $groups;
 		$this->page_posts  = [];
 		$this->page_bases  = [];
+		$this->page_empty  = null;
 		$this->page_meta   = [];
 		$this->page_split  = [];
 
@@ -1277,7 +1403,7 @@ final class ContentResyncJob extends AbstractJob {
 				$read = $this->hold( $starts[ $source_id ] );
 			}
 
-			$stop = $this->source( $source_id, $links[ $source_id ] ?? [] );
+			$stop = $this->source( $source_id, $links[ $source_id ] ?? [] ) ?? $this->fill_text( $source_id );
 
 			if ( null !== $stop ) {
 				return $stop;
@@ -1299,6 +1425,69 @@ final class ContentResyncJob extends AbstractJob {
 	}
 
 	/**
+	 * Fill a source's bases of 1.0.8.2 that hold no text, in a run that records starting points. After its pairs, so a run
+	 * that also sends text decides what its estimate did, and once per source: a write that fails is counted, not retried.
+	 *
+	 * @param int $source_id Source id.
+	 * @return bool|null See page().
+	 */
+	private function fill_text( int $source_id ): ?bool {
+		if ( self::MODE_QUERY !== $this->args['mode'] || ! $this->args['query']['record_in_sync'] || $this->args['dry_run'] ) {
+			return null;
+		}
+
+		if ( null === $this->page_empty ) {
+			$rows = ( new \PerfLocale\Database\Repository\ResyncRepository() )->empty_bases( array_keys( $this->page_groups ) );
+
+			if ( null === $rows ) {
+				return $this->read_failed( $source_id );
+			}
+
+			$this->page_empty = [];
+
+			foreach ( $rows as $row ) {
+				$this->page_empty[ Scalar::int( ( (array) $row )['source_id'] ?? 0 ) ][] = $row;
+			}
+		}
+
+		$bases = $this->page_empty[ $source_id ] ?? null;
+
+		if ( null === $bases || PostReads::too_large( $this->page_sizes, $source_id, $this->page_bound ) ) {
+			return null;
+		}
+
+		$on = $this->still_on( true );
+
+		if ( false === $on ) {
+			$this->off = true;
+
+			return false;
+		}
+
+		$source = null === $on ? null : ( $this->page_posts[ $source_id ] ?? get_post( $source_id ) );
+
+		// Deleted since the page was read: its bases went with it.
+		if ( null !== $on && ! $source instanceof \WP_Post && '' === self::db()->last_error ) {
+			return null;
+		}
+
+		// The source's pairs are saved as done first: a run killed here must not compute them again, now with a base.
+		if ( ! self::record_only( $this->args ) ) {
+			$this->save_run();
+		}
+
+		$failed = $source instanceof \WP_Post ? \PerfLocale\Resync\SyncRecorder::fill_bases( $source, $this->page_bound, $bases ) : null;
+
+		if ( null === $failed ) {
+			return $this->read_failed( $source_id );
+		}
+
+		$this->result['not_processed'] = Scalar::int( $this->result['not_processed'] ) + $failed;
+
+		return null;
+	}
+
+	/**
 	 * The pairs of one source.
 	 *
 	 * @param int                              $source_id Source id.
@@ -1311,6 +1500,7 @@ final class ContentResyncJob extends AbstractJob {
 		if ( $this->run['current'] !== $source_id ) {
 			$this->run['current'] = $source_id;
 			$this->run['done']    = [];
+			$this->run['refill']  = 0;
 		}
 
 		$source = $this->page_posts[ $source_id ] ?? ( PostReads::too_large( $this->page_sizes, $source_id, $this->page_bound ) ? null : get_post( $source_id ) );
@@ -1321,6 +1511,12 @@ final class ContentResyncJob extends AbstractJob {
 			}
 
 			$kind = $this->kind( $links[ $language_id ] ?? null );
+
+			// A fill this run, or one before it, stopped in may have saved its text already: no longer empty, not finished.
+			// Another run's is asked for only while the pair has no state row (a finished fill has one).
+			if ( 'fill' !== $kind && ( $language_id === $this->run['refill'] || empty( $links[ $language_id ]['state'] ) ) && $this->unfinished( $source, $language_id, $links[ $language_id ] ?? null ) ) {
+				$kind = 'fill';
+			}
 
 			if ( '' === $kind ) {
 				$this->run['done'][] = $language_id;
@@ -1344,7 +1540,28 @@ final class ContentResyncJob extends AbstractJob {
 				return $this->stop( $source_id );
 			}
 
-			$outcome = $this->counted_wait( $this->pair( $source, $source_id, $language_id, $kind ) );
+			$this->run['refill'] = 'fill' === $kind ? $language_id : 0;
+
+			$mark    = $this->spend?->charged();
+			// The pair's sends, a hook's while it writes included, are charged to the run's total where the month is.
+			$outcome = $this->counted_wait(
+				null === $this->spend
+					? $this->pair( $source, $source_id, $language_id, $kind )
+					: \PerfLocale\MachineTranslation\AbstractProvider::with_send_charge(
+						$this->spend,
+						function () use ( &$source, $source_id, $language_id, $kind ): Outcome {
+							return $this->pair( $source, $source_id, $language_id, $kind ); // By reference: pair() may load the source.
+						}
+					)
+			);
+			$spend   = $this->spend;
+			$charged = null !== $mark && null !== $spend;
+
+			// What the run charged during the pair is its spend, whatever the outcome (a stale retry's two tries included).
+			if ( null !== $mark && null !== $spend ) {
+				$this->result['mt_chars']    = Scalar::int( $this->result['mt_chars'] ) + $spend->charged()[0] - $mark[0];
+				$this->result['mt_requests'] = Scalar::int( $this->result['mt_requests'] ) + $spend->charged()[1] - $mark[1];
+			}
 
 			if ( self::OFF === $outcome->status ) {
 				$this->off = true;
@@ -1354,7 +1571,7 @@ final class ContentResyncJob extends AbstractJob {
 
 			// A pair whose group or builder ownership was not read stops the run, as any failed read.
 			if ( self::UNREAD === $outcome->status || ( 'busy' === $outcome->status && \PerfLocale\Resync\PairRunner::READ_UNREAD === $outcome->reason ) ) {
-				return $this->read_failed( $source_id );
+				return $this->read_failed( $source_id, self::unread_why( $outcome->reason ) );
 			}
 
 			// An estimate is not complete while a pair's size, row or import fence (unread, or an import runs) is unknown.
@@ -1386,11 +1603,12 @@ final class ContentResyncJob extends AbstractJob {
 				return $this->stop( $source_id );
 			}
 
-			$this->result = self::tally( $this->result, $outcome, $source_id, $language_id );
+			$this->result = self::tally( $this->result, $outcome, $source_id, $language_id, $charged );
 			++$this->pairs_done;
 
 			$this->run['done'][] = $language_id;
 			$this->run['waits']  = 0;
+			$this->run['refill'] = 0;
 
 			// A cancel stops the run here too when the pair did not defer (outputs not kept).
 			if ( null !== $this->canceled ) {
@@ -1405,9 +1623,13 @@ final class ContentResyncJob extends AbstractJob {
 				return false;
 			}
 
-			if ( 'failed' === $outcome->status && 'provider_unavailable' === $outcome->reason ) {
-				$this->result['stopped']     = 'provider_unavailable';
-				$this->result['first_error'] = __( 'The machine translation provider is not available right now; the run stopped. Run it again later.', 'perflocale' );
+			if ( 'failed' === $outcome->status && in_array( $outcome->reason, [ 'provider_unavailable', 'provider_no_credit', 'provider_quota_used' ], true ) ) {
+				$this->result['stopped']     = $outcome->reason;
+				$this->result['first_error'] = match ( $outcome->reason ) {
+					'provider_no_credit' => __( 'The machine translation provider account has no credit left; the run stopped. Add credit or check billing with the provider, then run it again in a few minutes.', 'perflocale' ),
+					'provider_quota_used' => __( 'The machine translation provider quota for this period is used up; the run stopped. Change the plan with the provider or wait for the next period, then run it again.', 'perflocale' ),
+					default => __( 'The machine translation provider is not available right now; the run stopped. Run it again later.', 'perflocale' ),
+				};
 				$this->count_rest( $source_id );
 
 				return false;
@@ -1420,6 +1642,11 @@ final class ContentResyncJob extends AbstractJob {
 					? sprintf( __( 'Translation %d was not updated: an import ran during this run. Run Update translations again.', 'perflocale' ), $outcome->translation_id )
 					/* translators: %d: source post id */
 					: sprintf( __( 'The translation of post %d was not written: an import ran during this run. Run Update translations again.', 'perflocale' ), $source_id );
+			}
+
+			// Running it again does not help until the other job ends.
+			if ( 'busy' === $outcome->status && 'other_job' === $outcome->reason && '' === Scalar::str( $this->result['first_error'] ) ) {
+				$this->result['first_error'] = \PerfLocale\Admin\ResyncNotices::other_job_text();
 			}
 
 			if ( 'busy' === $outcome->status && Filler::CHARS_UNREAD === $outcome->reason && '' === Scalar::str( $this->result['first_error'] ) ) {
@@ -1447,6 +1674,10 @@ final class ContentResyncJob extends AbstractJob {
 						$source_id,
 						$outcome->reason
 					);
+
+				if ( 'kses_cut' === $outcome->reason ) {
+					$this->result['first_error'] .= ' ' . \PerfLocale\Translation\KsesFailed::cut_text();
+				}
 			}
 
 			if ( $this->foreground && '' !== $this->job_id && 0 === $this->pairs_done % self::RELEASE_EVERY_PAIRS ) {
@@ -1513,6 +1744,26 @@ final class ContentResyncJob extends AbstractJob {
 	}
 
 	/**
+	 * Whether the pair's translation is a machine fill's saved text whose custom fields are still to come (a failed read
+	 * says yes: Filler::fill() reads it again and stops the run on a second failure).
+	 *
+	 * @param \WP_Post|null             $source      The source.
+	 * @param int                       $language_id Language id.
+	 * @param array<string, mixed>|null $link        The pair's translation, null when missing.
+	 * @phpstan-param PageLink|null $link
+	 * @return bool
+	 */
+	private function unfinished( ?\WP_Post $source, int $language_id, ?array $link ): bool {
+		if ( null === $source || null === $link || self::FILL_MACHINE !== $this->args['fill'] ) {
+			return false;
+		}
+
+		$slug = Scalar::str( Scalar::prop( \PerfLocale\Plugin::get_instance()->lang_repo()->find( $language_id ), 'slug' ) );
+
+		return [] !== Filler::unfinished( $source, $slug, $language_id, $link['translation_id'] );
+	}
+
+	/**
 	 * Run one pair: skip a too-slow one; else the runner (once more after a stale answer, both MT spends counted)
 	 * or the filler. A throw counts `failed` (`error`) and the run goes on; a write that changed the source rereads it.
 	 *
@@ -1533,7 +1784,7 @@ final class ContentResyncJob extends AbstractJob {
 			'translation' => $translation_id,
 		] as $side => $id ) {
 			if ( $id > 0 && PostReads::too_large( $this->page_sizes, $id, $this->page_bound ) ) {
-				return PostReads::may_pair( $kind, $source_id, $translation_id, $this->page_fields )
+				return $this->unattended || PostReads::may_pair( $kind, $source_id, $translation_id, $this->page_fields )
 					? new Outcome( 'unsupported', $side . ': ' . Engine::ERROR_MEMORY, $translation_id )
 					: new Outcome( 'skipped_permission', '', $translation_id );
 			}
@@ -1596,6 +1847,7 @@ final class ContentResyncJob extends AbstractJob {
 			} else {
 				$outcome = PairRunner::run( $source_id, $language_id, $options );
 
+				// The second try charges the same budget: the first try's requests are already counted.
 				if ( 'stale' === $outcome->status ) {
 					$this->count_spend( $outcome );
 					$outcome = PairRunner::run( $source_id, $language_id, $this->pair_options() );
@@ -1856,11 +2108,15 @@ final class ContentResyncJob extends AbstractJob {
 	}
 
 	/**
-	 * Count requests already sent before a continuation or a retry.
+	 * Count requests already sent before a continuation or a retry; a charged run counts its spend from its budget.
 	 *
 	 * @param Outcome $outcome Earlier attempt.
 	 */
 	private function count_spend( Outcome $outcome ): void {
+		if ( null !== $this->spend ) {
+			return;
+		}
+
 		$this->result['mt_chars']    = Scalar::int( $this->result['mt_chars'] ) + $outcome->mt_chars;
 		$this->result['mt_requests'] = Scalar::int( $this->result['mt_requests'] ) + $outcome->mt_requests;
 	}
@@ -1891,13 +2147,7 @@ final class ContentResyncJob extends AbstractJob {
 			return true;
 		};
 
-		$o         = $this->options;
-		$remaining = null;
-
-		if ( null !== $o['mt_budget'] ) {
-			$spent     = Scalar::int( $this->prior['mt_chars'] ?? 0 ) + Scalar::int( $this->result['mt_chars'] );
-			$remaining = max( 0, Scalar::int( $o['mt_budget'] ) - $spent );
-		}
+		$o = $this->options;
 
 		return new RunOptions(
 			machine: (bool) $o['machine'],
@@ -1907,12 +2157,14 @@ final class ContentResyncJob extends AbstractJob {
 			query_mode: (bool) $o['query_mode'],
 			ignore_own_lock: Scalar::int( $o['own_lock'] ),
 			trigger: Scalar::str( $o['trigger'] ),
+			unattended: ! empty( $o['unattended'] ),
 			job_id: Scalar::str( $o['job_id'] ),
-			mt_budget: $remaining,
+			mt_budget: null === $o['mt_budget'] ? null : Scalar::int( $o['mt_budget'] ),
 			dry_run: (bool) $o['dry_run'],
 			before_request: $clock,
 			post_bound: $this->page_bound,
-			record_only: ! empty( $o['record_only'] )
+			record_only: ! empty( $o['record_only'] ),
+			budget: $this->spend
 		);
 	}
 
@@ -2026,7 +2278,13 @@ final class ContentResyncJob extends AbstractJob {
 		$args               = $this->args;
 		$args['source_ids'] = $rest;
 		$args['run_id']     = Scalar::str( $this->result['run_id'] );
-		$queued             = Dispatcher::enqueue( new self(), self::normalize_args( $args ) );
+
+		// The job gets what is left of the ceiling, not the whole of it.
+		if ( null !== $args['mt_budget'] ) {
+			$args['mt_budget'] = max( 0, $args['mt_budget'] - ( null === $this->spend ? 0 : $this->spend->charged()[0] ) );
+		}
+
+		$queued = Dispatcher::enqueue( new self(), self::normalize_args( $args ) );
 
 		if ( isset( $queued['job_id'] ) && '' !== $queued['job_id'] ) {
 			$this->result['continued'] = $queued['job_id'];
@@ -2039,15 +2297,30 @@ final class ContentResyncJob extends AbstractJob {
 	}
 
 	/**
+	 * The stop text of an unread pair's reason; '' for the database text.
+	 *
+	 * @param string $reason The outcome's reason.
+	 * @return string
+	 */
+	private static function unread_why( string $reason ): string {
+		return match ( $reason ) {
+			\PerfLocale\Resync\RunBudget::REASON         => \PerfLocale\Resync\RunBudget::unread_text(),
+			\PerfLocale\Resync\UnitTranslator::KEPT_UNREAD => \PerfLocale\Resync\UnitTranslator::kept_unread_text(),
+			default                                      => '',
+		};
+	}
+
+	/**
 	 * A read the run decides on failed: stop before the unread sources, cursor kept. A background slice saves its
 	 * run and throws so the worker retries from the cursor; inline hands the rest on as stop(); dry run = `db_error`.
 	 *
-	 * @param int $source_id The first source not processed.
+	 * @param int    $source_id The first source not processed.
+	 * @param string $why       The stop's text, used as given; '' for a ReSync read.
 	 * @return bool See stop().
 	 * @throws \RuntimeException In a background slice.
 	 */
-	private function read_failed( int $source_id ): bool {
-		$text = self::read_failed_text( __( 'A database read failed, so the run stopped before the translations it could not read. Run it again to continue.', 'perflocale' ) );
+	private function read_failed( int $source_id, string $why = '' ): bool {
+		$text = '' !== $why ? $why : self::read_failed_text( __( 'A database read failed, so the run stopped before the translations it could not read. Run it again to continue.', 'perflocale' ) );
 
 		if ( '' !== $this->job_id && ! $this->args['dry_run'] ) {
 			$this->save_run();
@@ -2162,7 +2435,7 @@ final class ContentResyncJob extends AbstractJob {
 			$this->save_run();
 			$result['__perflocale_continue'] = true;
 
-			// Waiting for the provider: the slice is scheduled then, and the Jobs screen and `jobs get` show until when.
+			// Waiting for the provider or an import: the slice is scheduled then, and the Jobs screen and `jobs get` show until when.
 			if ( $this->continue_at > time() ) {
 				$result['__perflocale_continue_at'] = $this->continue_at;
 				$result['waiting_until']            = $this->continue_at;
@@ -2171,16 +2444,20 @@ final class ContentResyncJob extends AbstractJob {
 			return $result;
 		}
 
-		$this->forget_run();
+		if ( $this->run_is_ours() ) {
+			$this->forget_run();
+		}
+
+		$done = ! $this->args['dry_run'] && '' === Scalar::str( $result['stopped'] ?? '' );
 
 		// A finished run re-read what it covered: later estimates stop saying the sources are read again.
-		if ( ! $this->args['dry_run'] ) {
+		if ( $done ) {
 			\PerfLocale\Util\ResyncOff::reread_done();
 		}
 
-		// A record-only run did what a failed switch-on could not queue.
-		if ( ! $this->args['dry_run'] && self::record_only( $this->args ) && false !== get_option( \PerfLocale\Resync\StartPoints::FAILED_OPTION, false ) ) {
-			delete_option( \PerfLocale\Resync\StartPoints::FAILED_OPTION );
+		// A record-only run: the starting points' loss and marker go only on proof that no pair is left (StartPoints).
+		if ( ! $this->args['dry_run'] && self::record_only( $this->args ) ) {
+			\PerfLocale\Resync\StartPoints::after_run( $result, false, $this->job_id, $this->args );
 		}
 
 		if ( '' === Scalar::str( $result['first_error'] ?? '' ) ) {
@@ -2208,14 +2485,23 @@ final class ContentResyncJob extends AbstractJob {
 		$why_mt   = $needs_mt > 0 ? \PerfLocale\Admin\ResyncNotices::mt_unavailable_text( Scalar::str( $result['mt_unavailable'] ?? '' ) ) : '';
 		$needs_mt = '' === $why_mt ? 0 : $needs_mt;
 		$waiting  = Scalar::int( $result['needs_estimate'] ?? 0 );
+		$budget   = min( $waiting, Scalar::int( $result['run_budget'] ?? 0 ) );
 		$rest     = $left - $needs_mt - $waiting;
 		$notes    = '' === $why_mt ? [] : [ $why_mt ];
 
-		if ( $waiting > 0 ) {
+		if ( $budget > 0 ) {
 			$notes[] = sprintf(
 				/* translators: %d: number of translations */
-				_n( '%d translation now needs machine translation, so it waits for an estimate. Run it again to see the estimate.', '%d translations now need machine translation, so they wait for an estimate. Run it again to see the estimate.', $waiting, 'perflocale' ),
-				$waiting
+				_n( '%d translation was not processed: the run reached the characters you approved. Run it again to see a new estimate.', '%d translations were not processed: the run reached the characters you approved. Run it again to see a new estimate.', $budget, 'perflocale' ),
+				$budget
+			);
+		}
+
+		if ( $waiting > $budget ) {
+			$notes[] = sprintf(
+				/* translators: %d: number of translations */
+				_n( '%d translation now needs machine translation, so it waits for an estimate. Run it again to see the estimate.', '%d translations now need machine translation, so they wait for an estimate. Run it again to see the estimate.', $waiting - $budget, 'perflocale' ),
+				$waiting - $budget
 			);
 		}
 
@@ -2243,6 +2529,10 @@ final class ContentResyncJob extends AbstractJob {
 		$result['run_failed']  = true;
 		$result['first_error'] = $reason;
 
+		if ( ! $this->args['dry_run'] && self::record_only( $this->args ) ) {
+			\PerfLocale\Resync\StartPoints::after_run( $result, true, $this->job_id, $this->args );
+		}
+
 		if ( ! $this->args['dry_run'] && has_action( 'perflocale/resync/finished' ) ) {
 			\PerfLocale\Resync\RunFinished::fire( $result, $this->args );
 		}
@@ -2259,6 +2549,17 @@ final class ContentResyncJob extends AbstractJob {
 		$result = $this->result;
 		$prior  = $this->prior;
 
+		// A run option stored by 1.0.8.2 has no refusal list: its sample's refusals seed it.
+		if ( [] !== $prior && ! array_key_exists( 'memory_items', $prior ) ) {
+			$prior['memory_items']   = array_values(
+				array_filter(
+					is_array( $prior['items'] ?? null ) ? $prior['items'] : [],
+					static fn ( $item ): bool => is_array( $item ) && self::memory_refusal( Scalar::str( $item[3] ?? '' ), Scalar::str( $item[4] ?? '' ) )
+				)
+			);
+			$prior['memory_refused'] = count( $prior['memory_items'] );
+		}
+
 		foreach ( $result as $key => $value ) {
 			if ( is_int( $value ) && is_int( $prior[ $key ] ?? null ) ) {
 				$result[ $key ] = $value + $prior[ $key ];
@@ -2273,11 +2574,34 @@ final class ContentResyncJob extends AbstractJob {
 			$result['mt_unavailable'] = $prior['mt_unavailable'];
 		}
 
+		if ( is_array( $prior['emptied'] ?? null ) && [] !== $prior['emptied'] ) {
+			$result['emptied'] = \PerfLocale\Resync\EmptiedFields::add( $prior['emptied'], \PerfLocale\Resync\EmptiedFields::add( $result['emptied'], [] ) );
+		}
+
 		$items = is_array( $prior['items'] ?? null ) ? $prior['items'] : [];
 
 		$result['items'] = array_slice( array_merge( $items, is_array( $result['items'] ) ? $result['items'] : [] ), 0, self::ITEMS_MAX );
 
+		$memory = is_array( $prior['memory_items'] ?? null ) ? $prior['memory_items'] : [];
+
+		$result['memory_items'] = array_slice( array_merge( $memory, is_array( $result['memory_items'] ?? null ) ? $result['memory_items'] : [] ), 0, self::MEMORY_ITEMS_MAX );
+
 		return $result;
+	}
+
+	/**
+	 * Open the charge row of an approved background run when its job row is created (dry runs and runs with no
+	 * ceiling have none).
+	 *
+	 * @since 1.0.8.3
+	 * @param string       $job_id Job id.
+	 * @param array<mixed> $args   Job args.
+	 * @return bool False when the row could not be made or read back.
+	 */
+	public function admitted( string $job_id, array $args ): bool {
+		$args = self::normalize_args( $args );
+
+		return $args['dry_run'] || null === $args['mt_budget'] || \PerfLocale\Resync\RunBudget::open( $job_id );
 	}
 
 	/**
@@ -2296,6 +2620,7 @@ final class ContentResyncJob extends AbstractJob {
 			'cursor'     => 0,
 			'current'    => 0,
 			'done'       => [],
+			'refill'     => 0,
 			'starts'     => [],
 			'counts'     => [],
 			'total'      => 0,
@@ -2315,7 +2640,7 @@ final class ContentResyncJob extends AbstractJob {
 
 		if ( null !== $read && ! $read[0] ) {
 			$fresh['total'] = $this->total() ?? -1;
-			$created        = self::create_run( $name, $fresh );
+			$created = self::create_run( $name, $fresh );
 
 			if ( true === $created ) {
 				$this->began_run = true;
@@ -2354,6 +2679,7 @@ final class ContentResyncJob extends AbstractJob {
 			'cursor'     => Scalar::int( $stored['cursor'] ?? 0 ),
 			'current'    => Scalar::int( $stored['current'] ?? 0 ),
 			'done'       => self::ids( $stored['done'] ?? [] ),
+			'refill'     => Scalar::int( $stored['refill'] ?? 0 ),
 			'starts'     => $starts,
 			'counts'     => $this->prior,
 			'total'      => Scalar::int( $stored['total'] ?? 0 ) < 0 ? ( $this->total() ?? -1 ) : Scalar::int( $stored['total'] ?? 0 ),
@@ -2362,15 +2688,36 @@ final class ContentResyncJob extends AbstractJob {
 	}
 
 	/**
-	 * The run option's row from the table, not the cache: [ exists, value ], null when the read failed
-	 * (get_option() answers its default for both).
+	 * The run's budget: a background run with a ceiling on its charge row, else in memory; null in a dry run.
+	 *
+	 * @return \PerfLocale\Resync\RunBudget|null
+	 * @throws \RuntimeException When the charge row cannot be read (the slice stops).
+	 */
+	private function run_budget(): ?\PerfLocale\Resync\RunBudget {
+		$ceiling = $this->args['mt_budget'];
+
+		if ( $this->args['dry_run'] ) {
+			return null;
+		}
+
+		if ( '' === $this->job_id || null === $ceiling ) {
+			return \PerfLocale\Resync\RunBudget::in_memory( $ceiling );
+		}
+
+		return \PerfLocale\Resync\RunBudget::for_worker( $ceiling, $this->job_id, '' !== $this->args['run_id'] );
+	}
+
+	/**
+	 * The run option's row from the table, not the cache: [ exists, value ], null when the read failed or did not run
+	 * as sent (only a proven absence starts a fresh run record).
 	 *
 	 * @param string $name Option name.
 	 * @return array{0: bool, 1: mixed}|null
 	 */
 	private static function read_run( string $name ): ?array {
 		$wpdb = self::db();
-		$rows = self::read_rows( $wpdb->prepare( 'SELECT option_value FROM %i WHERE option_name = %s LIMIT 1', $wpdb->options, $name ) );
+		$sql  = $wpdb->prepare( 'SELECT option_value FROM %i WHERE option_name = %s LIMIT 1', $wpdb->options, $name );
+		$rows = \PerfLocale\Database\Readback::select( $wpdb, is_string( $sql ) ? $sql : null );
 
 		if ( null === $rows ) {
 			return null;
@@ -2408,7 +2755,8 @@ final class ContentResyncJob extends AbstractJob {
 	}
 
 	/**
-	 * Write a background job's run option, counts included so a retry keeps them.
+	 * Write a background job's run option, counts included so a retry keeps them. Only while this worker holds the job's
+	 * lock: after a takeover the option is the new worker's.
 	 *
 	 * @return void
 	 */
@@ -2421,24 +2769,45 @@ final class ContentResyncJob extends AbstractJob {
 		$run['counts']            = $this->public_result();
 		$run['counts']['sources'] = $this->processed;
 		$name                     = self::run_option( $this->job_id );
+		$fence                    = \PerfLocale\Background\JobLock::job_fence( $this->job_id );
 
-		if ( ! self::write_run( $name, $run ) ) {
+		if ( ( null === $fence || ! self::write_run( $name, $run, $fence ) ) && $this->run_is_ours() ) {
 			update_option( $name, $run, false );
 		}
+	}
+
+	/**
+	 * Whether the run option is still this worker's: it holds the job's lock, or an operator canceled the job (which deletes
+	 * the lock) and nobody retried it. A failed read is no.
+	 *
+	 * @return bool
+	 */
+	private function run_is_ours(): bool {
+		return '' !== $this->job_id && ( \PerfLocale\Background\JobLock::owns( $this->job_id ) || 'canceled' === ( JobState::owner( $this->job_id )['status'] ?? '' ) );
 	}
 
 	/**
 	 * Write the stored run option's row in place, as update_option() caches a row not autoloaded. Not update_option():
 	 * it first fetches alloptions from the persistent cache, twice the autoloaded bytes at its peak, once per page.
 	 *
-	 * @param string               $name Option name.
-	 * @param array<string, mixed> $run  The run.
-	 * @return bool False when no row changed (none stored, the same value, or the write failed).
+	 * @param string                      $name  Option name.
+	 * @param array<string, mixed>        $run   The run.
+	 * @param array{0: string, 1: string} $fence JobLock::job_fence(): the lock row must still hold this value.
+	 * @return bool False when no row changed (none stored, the same value, another worker's lock, or the write failed).
 	 */
-	private static function write_run( string $name, array $run ): bool {
+	private static function write_run( string $name, array $run, array $fence ): bool {
 		$wpdb  = self::db();
 		$value = maybe_serialize( $run );
-		$sql   = $wpdb->prepare( "UPDATE %i SET option_value = %s WHERE option_name = %s AND autoload NOT IN ( 'yes', 'on', 'auto-on', 'auto' )", $wpdb->options, $value, $name );
+		$sql   = $wpdb->prepare(
+			"UPDATE %i SET option_value = %s WHERE option_name = %s AND autoload NOT IN ( 'yes', 'on', 'auto-on', 'auto' )
+			AND EXISTS ( SELECT 1 FROM ( SELECT COUNT(*) AS n FROM %i WHERE option_name = %s AND option_value = %s ) AS l WHERE l.n > 0 )",
+			$wpdb->options,
+			$value,
+			$name,
+			$wpdb->options,
+			$fence[0],
+			$fence[1]
+		);
 
 		if ( ! is_string( $sql ) || '' === $sql ) {
 			return false;
@@ -2455,7 +2824,8 @@ final class ContentResyncJob extends AbstractJob {
 	}
 
 	/**
-	 * Delete the run option of a background job that is done.
+	 * Delete the run option of a background job that is done. Its charge row stays until housekeeping proves the job
+	 * complete or gone (a Retry continues on it).
 	 *
 	 * @return void
 	 */

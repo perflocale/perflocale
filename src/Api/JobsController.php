@@ -124,6 +124,10 @@ final class JobsController extends RestController {
 						],
 						'maxItems'    => 50,
 					],
+					'locale'  => [
+						'description' => __( 'Locale of the times in the answer (the Jobs screen sends its own).', 'perflocale' ),
+						'type'        => 'string',
+					],
 				],
 			]
 		);
@@ -140,7 +144,7 @@ final class JobsController extends RestController {
 				[
 					'methods'             => \WP_REST_Server::DELETABLE,
 					'callback'            => [ $this, 'delete_job' ],
-					'permission_callback' => [ $this, 'mutate_job_permissions_check' ],
+					'permission_callback' => [ $this, 'delete_job_permissions_check' ],
 				],
 			]
 		);
@@ -174,7 +178,6 @@ final class JobsController extends RestController {
 	 * @return \WP_REST_Response
 	 */
 	public function list_jobs( ?\WP_REST_Request $request = null ): \WP_REST_Response {
-		$jobs    = [];
 		$include = null === $request ? null : $request->get_param( 'include' );
 		$ids     = is_array( $include ) ? array_values( array_unique( array_filter( $include, 'is_string' ) ) ) : [];
 
@@ -188,8 +191,38 @@ final class JobsController extends RestController {
 			);
 		}
 
+		// The page's own language: the locale filter gives a REST answer the site's default language.
+		$locale   = null === $request ? null : $request->get_param( 'locale' );
+		$switched = is_string( $locale ) && '' !== $locale && switch_to_locale( $locale );
+
+		try {
+			$jobs = $this->active_rows( $ids );
+		} finally {
+			if ( $switched ) {
+				restore_previous_locale();
+			}
+		}
+
+		return rest_ensure_response(
+			[
+				'jobs'   => $jobs,
+				'engine' => JobRunnerFactory::pick()->get_engine_name(),
+			]
+		);
+	}
+
+	/**
+	 * The active jobs as list_jobs() answers them.
+	 *
+	 * @param list<string> $ids Only these; [] for all.
+	 * @return list<array<string, int|string>>
+	 */
+	private function active_rows( array $ids ): array {
+		$jobs = [];
+
 		// Summary rows (no args, result or log columns on a client polling every 5 s), only those the user may open.
 		foreach ( JobAccess::visible( JobState::list_active_summary( $ids ) ) as $job_id => $row ) {
+			$running = 'running' === ( $row['status'] ?? '' );
 			$jobs[] = [
 				'id'         => $job_id,
 				'type'       => (string) ( $row['type'] ?? '' ),
@@ -199,15 +232,39 @@ final class JobsController extends RestController {
 				'processed'  => (int) ( $row['processed'] ?? 0 ),
 				'total'      => (int) ( $row['total'] ?? 0 ),
 				'updated_at' => (int) ( $row['updated_at'] ?? 0 ),
+				// In the words of the Jobs screen: '' and '-' until it runs.
+				'started'    => $running ? \PerfLocale\Admin\View\Ui::ago( (int) ( $row['started_at'] ?? 0 ) ) : '',
+				'run_time'   => $running ? \PerfLocale\Admin\View\JobsView::run_time( $row, time() ) : '-',
 			];
 		}
 
-		return rest_ensure_response(
-			[
-				'jobs'   => $jobs,
-				'engine' => JobRunnerFactory::pick()->get_engine_name(),
-			]
-		);
+		return $jobs;
+	}
+
+	/**
+	 * A job result without its internal keys (kept answers; a bulk translation's cut and run state), as REST and WP-CLI show it.
+	 *
+	 * @since 1.0.8.3
+	 * @internal
+	 *
+	 * @param string              $type   Job type.
+	 * @param array<mixed, mixed> $result Stored result.
+	 * @return array<mixed, mixed>
+	 */
+	public static function shown_result( string $type, array $result ): array {
+		if ( 'bulk_translate' === $type ) {
+			unset( $result['cut'], $result[ \PerfLocale\Background\JobResume::PARTIAL_KEY ], $result['__perflocale_latency'], $result['__perflocale_paced'] );
+		}
+
+		if ( in_array( $type, [ 'bulk_translate', 'auto_translate', 'site_translate' ], true ) ) {
+			unset( $result['pieces'] );
+		}
+
+		if ( 'bulk_string_translate' === $type ) {
+			unset( $result['pieces'], $result[ \PerfLocale\Background\JobResume::PARTIAL_KEY ], $result['__perflocale_paced'] );
+		}
+
+		return $result;
 	}
 
 	/**
@@ -341,7 +398,7 @@ final class JobsController extends RestController {
 		}
 
 		// The retrying user needs the job's capability; another user's retry makes them the owner, so the worker runs it
-		// with their rights (it runs as `created_by`).
+		// with their rights (it runs as `created_by`). An uploaded file keeps its uploader's trust (payload_least()).
 		$type    = (string) $state['type'];
 		$current = (int) get_current_user_id();
 		$owner   = (int) ( $state['created_by'] ?? 0 ) === $current ? -1 : $current;
@@ -352,27 +409,8 @@ final class JobsController extends RestController {
 
 		// REST requests bind no job listeners; the ReSync workers are bound here so their factory is found.
 		\PerfLocale\BootstrapWrites::bind_resync_workers();
-		$factory = \PerfLocale\Background\WorkerRegistry::factory_for_type( $type );
 
-		// A type whose worker is not registered here (stock jobs) is checked against JobAccess's capability for it.
-		$required_cap = JobAccess::type_capability( $type );
-		$also_held    = true;
-
-		if ( is_callable( $factory ) ) {
-			try {
-				$probe_job = $factory();
-				if ( $probe_job instanceof \PerfLocale\Background\AbstractJob ) {
-					$required_cap = $probe_job->required_capability_for( is_array( $state['args'] ?? null ) ? $state['args'] : [] );
-					$also_held    = $probe_job->holds_also_required();
-				}
-			} catch ( \Throwable $e ) {
-				// The factory failed; the worker marks the job failed.
-				unset( $e );
-				$required_cap = '';
-			}
-		}
-
-		if ( ( '' !== $required_cap && ! current_user_can( $required_cap ) ) || ! $also_held ) {
+		if ( ! JobAccess::may_retry( $state ) ) {
 			return new \WP_Error(
 				'rest_forbidden',
 				__( 'You do not have permission to run this job.', 'perflocale' ),
@@ -388,7 +426,7 @@ final class JobsController extends RestController {
 		);
 
 		// Reset and enqueue as one step against a Cancel (cancel_job()).
-		return JobState::control( $id, fn() => $this->retry_held( $id, $state, $owner, $worker_args ) ) ?? self::busy();
+		return self::paced( JobState::control( $id, fn() => $this->retry_held( $id, $state, $owner, $worker_args ) ) ?? self::busy() );
 	}
 
 	/**
@@ -401,6 +439,12 @@ final class JobsController extends RestController {
 	 * @return \WP_REST_Response|\WP_Error
 	 */
 	private function retry_held( string $id, array $state, int $owner, array $worker_args ): \WP_REST_Response|\WP_Error {
+		$refused = \PerfLocale\Background\Dispatcher::retry_admission( $state );
+
+		if ( null !== $refused ) {
+			return $refused;
+		}
+
 		// Only the row version checked above is reset: a racing retry gets the 409 below.
 		$version = $state['version'] ?? null;
 		$reset   = is_int( $version ) && JobState::reset_for_retry( $id, true, -1, $owner, $version );
@@ -417,9 +461,18 @@ final class JobsController extends RestController {
 		}
 
 		if ( $owner > 0 ) {
+			/** @var array<string, mixed>&array{type?: string} $state */
 			// No user ID: the eraser zeroes `created_by` only, and Created by names the new owner.
-			JobState::append_log( $id, __( 'Retried by another user; the job now runs with that user\'s permissions.', 'perflocale' ) );
+			JobState::append_log(
+				$id,
+				JobAccess::carries_file( (string) ( $state['type'] ?? '' ) )
+					? __( 'Retried by another user; the job now runs with that user\'s permissions. The file keeps the permissions of the person who uploaded it.', 'perflocale' )
+					: __( 'Retried by another user; the job now runs with that user\'s permissions.', 'perflocale' )
+			);
 		}
+
+		/** @var non-empty-array<string, mixed>&array{type: string, hook: mixed, args?: array<string, mixed>} $state As JobState::hydrate() builds it. */
+		\PerfLocale\Background\Dispatcher::before_retry( (string) $state['type'], (array) ( $state['args'] ?? [] ) );
 
 		// Store the engine that queued it (as WorkerRunner::schedule_recording_engine()), so cancel and is_scheduled
 		// probe the right store.
@@ -462,18 +515,46 @@ final class JobsController extends RestController {
 	}
 
 	/**
+	 * A job read that failed: nothing was decided or deleted (503, as busy).
+	 *
+	 * @return \WP_Error
+	 */
+	private static function read_failed(): \WP_Error {
+		return new \WP_Error( 'perflocale_job_busy', __( 'The job could not be read or deleted right now. Try again in a moment.', 'perflocale' ), [ 'status' => 503 ] );
+	}
+
+	/**
+	 * A visible job this user may not delete (another user's export file: JobAccess::may_delete()).
+	 *
+	 * @return \WP_Error
+	 */
+	private static function not_deletable(): \WP_Error {
+		return new \WP_Error( 'rest_forbidden', __( 'Insufficient permissions.', 'perflocale' ), [ 'status' => 403 ] );
+	}
+
+	/**
 	 * DELETE /jobs/{id}: delete the row of a finished job (complete, failed, canceled); cancel a live one first.
 	 *
 	 * @param \WP_REST_Request $request
 	 * @return \WP_REST_Response|\WP_Error
 	 */
 	public function delete_job( \WP_REST_Request $request ): \WP_REST_Response|\WP_Error {
-		$id    = $this->url_id( $request );
-		$state = $this->get_job_state( $id );
+		$id  = $this->url_id( $request );
+		$key = $this->job_state_key( $id );
+		// The admin-post delete calls this without the permission check, so its read is checked here.
+		$state = array_key_exists( $key, $this->job_state_memo ) ? $this->job_state_memo[ $key ] : JobState::read( $id );
+
+		if ( false === $state ) {
+			return self::read_failed();
+		}
 
 		// 404 for missing and not yours alike.
 		if ( ! $state || ! $this->user_can_mutate( $state ) ) {
 			return new \WP_Error( 'rest_not_found', __( 'Job not found.', 'perflocale' ), [ 'status' => 404 ] );
+		}
+
+		if ( ! JobAccess::may_delete( $state ) ) {
+			return self::not_deletable();
 		}
 
 		// Under the control lock (no Retry or Cancel in between); each row read is checked again before it goes.
@@ -487,14 +568,26 @@ final class JobsController extends RestController {
 	 * @return \WP_REST_Response|\WP_Error
 	 */
 	private function delete_held( string $id ): \WP_REST_Response|\WP_Error {
-		$deleted = JobState::delete_finished( $id, fn( array $row ): bool => $this->user_can_mutate( $row ) );
+		$deleted = JobState::delete_finished( $id, fn( array $row ): bool => $this->user_can_mutate( $row ) && JobAccess::may_delete( $row ) );
 		$this->forget_job_state( $id );
 
+		if ( null === $deleted ) {
+			return self::read_failed();
+		}
+
 		if ( ! $deleted ) {
-			$latest = JobState::get( $id );
+			$latest = JobState::read( $id );
+
+			if ( false === $latest ) {
+				return self::read_failed();
+			}
 
 			if ( is_array( $latest ) && ! $this->user_can_mutate( $latest ) ) {
 				return new \WP_Error( 'rest_not_found', __( 'Job not found.', 'perflocale' ), [ 'status' => 404 ] );
+			}
+
+			if ( is_array( $latest ) && ! JobAccess::may_delete( $latest ) ) {
+				return self::not_deletable();
 			}
 
 			return new \WP_Error(
@@ -561,6 +654,37 @@ final class JobsController extends RestController {
 		}
 
 		return true;
+	}
+
+	/**
+	 * Per-job delete permission: as mutate_job_permissions_check() on a checked read (failed = 503), and may_delete().
+	 *
+	 * @param \WP_REST_Request $request
+	 * @return bool|\WP_Error
+	 */
+	public function delete_job_permissions_check( \WP_REST_Request $request ): bool|\WP_Error {
+		$base = $this->mutate_permissions_check();
+		if ( is_wp_error( $base ) ) {
+			return $base;
+		}
+
+		$id = $this->url_id( $request );
+		if ( $id === '' ) {
+			return new \WP_Error( 'rest_not_found', __( 'Job not found.', 'perflocale' ), [ 'status' => 404 ] );
+		}
+
+		// A failed read is busy, never "not found": a delete is neither refused nor granted on it.
+		$state = JobState::read( $id );
+		if ( false === $state ) {
+			return self::read_failed();
+		}
+
+		$this->job_state_memo[ $this->job_state_key( $id ) ] = $state;
+		if ( ! $state || ! $this->user_can_mutate( $state ) ) {
+			return new \WP_Error( 'rest_not_found', __( 'Job not found.', 'perflocale' ), [ 'status' => 404 ] );
+		}
+
+		return JobAccess::may_delete( $state ) ? true : self::not_deletable();
 	}
 
 	/**
@@ -641,9 +765,12 @@ final class JobsController extends RestController {
 	private function sanitize_state_for_response( array $state ): array {
 		// Args can name files and ids: shown to the dispatcher and to a supervisor with the type's capability (JobAccess).
 		$created_by = (int) ( $state['created_by'] ?? 0 );
-		$current    = (int) get_current_user_id();
-		$show_args  = ( $created_by > 0 && $current === $created_by )
-			|| JobAccess::may_handle_others( is_string( $state['type'] ?? null ) ? $state['type'] : '' );
+		$show_args  = JobAccess::may_see_args( $state );
+
+		// A backup row never names its file (the download works by job id).
+		if ( JobAccess::is_backup( is_string( $state['type'] ?? null ) ? $state['type'] : '' ) ) {
+			$state = \PerfLocale\Admin\BackupAccess::for_response( $state );
+		}
 
 		// Dispatcher label: created_by 0 (a system job, or anonymized), a deleted user, or a user's display name.
 		$created_by_label = null;
@@ -662,17 +789,14 @@ final class JobsController extends RestController {
 			}
 		}
 
-		// A `path` in the result (data_export) needs the download capability (`perflocale_import_export`), whatever the job
-		// type; the other result fields stay visible.
+		// A `path` in the result (data_export: its file name is the download secret) needs the download capability
+		// (`perflocale_import_export`) and JobAccess::may_download(), whatever the job type; the other fields stay visible.
 		$result = (array) ( $state['result'] ?? [] );
 		unset( $result[ JobState::REQUEUES_KEY ] );
 
-		// A bulk translation's `cut` (the pair its next slice redoes), the answers kept for it and its run state: internal.
-		if ( 'bulk_translate' === ( $state['type'] ?? null ) ) {
-			unset( $result['cut'], $result['pieces'], $result[ \PerfLocale\Background\JobResume::PARTIAL_KEY ], $result['__perflocale_latency'], $result['__perflocale_paced'] );
-		}
+		$result = self::shown_result( is_string( $state['type'] ?? null ) ? $state['type'] : '', $result );
 
-		if ( isset( $result['path'] ) && ! current_user_can( 'perflocale_import_export' ) ) {
+		if ( isset( $result['path'] ) && ( ! current_user_can( 'perflocale_import_export' ) || ! JobAccess::may_download( $state ) ) ) {
 			unset( $result['path'] );
 		}
 
@@ -680,7 +804,7 @@ final class JobsController extends RestController {
 			'id'               => (string) ( $state['id'] ?? '' ),
 			'type'             => (string) ( $state['type'] ?? '' ),
 			'engine'           => (string) ( $state['engine'] ?? '' ),
-			'status'           => (string) ( $state['status'] ?? '' ),
+			'status'           => \PerfLocale\Util\Scalar::str( $state['status'] ?? '' ),
 			'created_at'       => (int) ( $state['created_at'] ?? 0 ),
 			'started_at'       => (int) ( $state['started_at'] ?? 0 ),
 			'completed_at'     => (int) ( $state['completed_at'] ?? 0 ),
@@ -688,14 +812,14 @@ final class JobsController extends RestController {
 			'total'            => (int) ( $state['total'] ?? 0 ),
 			'processed'        => (int) ( $state['processed'] ?? 0 ),
 			'attempts'         => (int) ( $state['attempts'] ?? 0 ),
-			'error'            => (string) ( $state['error'] ?? '' ),
+			'error'            => \PerfLocale\Util\Scalar::str( $state['error'] ?? '' ),
 			'result'           => $result,
 			'log'              => array_values( (array) ( $state['log'] ?? [] ) ),
-			'created_by'       => (int) ( $state['created_by'] ?? 0 ),
+			'created_by'       => \PerfLocale\Util\Scalar::int( $state['created_by'] ?? 0 ),
 			'created_by_label' => $created_by_label,
 			'blog_id'          => (int) ( $state['blog_id'] ?? 0 ),
 			// Others get a sentinel: args exist, values hidden.
-			'args'             => $show_args ? (array) ( $state['args'] ?? [] ) : null,
+			'args'             => $show_args ? array_diff_key( (array) ( $state['args'] ?? [] ), [ \PerfLocale\Background\JobSite::KEY => true ] ) : null,
 			'args_redacted'    => $show_args ? null : __( '(redacted - supervisors only)', 'perflocale' ),
 		];
 	}

@@ -284,7 +284,7 @@ final class PoSync {
 					$unwritten = self::decode_extra_forms( self::field( $row, 'extra_forms' ) );
 				}
 
-				// Stored forms the file has no msgstr for: a replace import of it removes them.
+				// Stored forms the file has no msgstr for; an import of it keeps them.
 				if ( [] !== array_filter( $unwritten, static fn( string $form ): bool => $form !== '' ) ) {
 					++$report['forms_not_written'];
 
@@ -892,7 +892,7 @@ final class PoSync {
 			return null;
 		}
 
-		$cache->delete( "all_str2_translations_{$lang->id}", 'perflocale_strings' );
+		$cache->delete( "all_str3_translations_{$lang->id}", 'perflocale_strings' );
 		$cache->invalidate_group( 'perflocale_strings' );
 		$cache->invalidate_group( 'perflocale_trans' );
 
@@ -908,6 +908,51 @@ final class PoSync {
 	 */
 	private static function normalise_newlines( string $text ): string {
 		return str_replace( [ "\r\n", "\r" ], "\n", $text );
+	}
+
+	/**
+	 * Whether the file's texts are what the export writes for the stored ones: LF line ends, and outer ones as the
+	 * original has them (core's PO::match_begin_and_end_newlines()); stored forms past the file's count do not matter.
+	 *
+	 * @param array<int, string> $stored Stored texts.
+	 * @param array<int, string> $file   The file's.
+	 */
+	private static function same_in_po( array $stored, array $file ): bool {
+		$count = count( $file );
+
+		return array_map( self::in_po( ... ), array_pad( array_slice( $stored, 0, $count ), $count, '' ) ) === array_map( self::in_po( ... ), array_values( $file ) );
+	}
+
+	/**
+	 * A text without what a PO file cannot state of it, to compare it with a file's: see same_in_po().
+	 *
+	 * @param string $text Stored or file text.
+	 */
+	private static function in_po( string $text ): string {
+		return trim( self::normalise_newlines( $text ), "\n" );
+	}
+
+	/**
+	 * The result's line about changed texts that stand beside their old plural forms.
+	 *
+	 * @param array<int, string> $texts The plural texts, at least one.
+	 */
+	private static function kept_forms_line( array $texts ): string {
+		$names = array_map( static fn( string $text ): string => '"' . mb_substr( $text, 0, 60 ) . '"', array_slice( $texts, 0, 3 ) );
+		$count = count( $texts );
+		$more  = $count - count( $names );
+
+		if ( $more > 0 ) {
+			/* translators: %d: number of further translations; the last item of a list ("A, B, and 3 more"). */
+			$names[] = sprintf( _n( '%d more', '%d more', $more, 'perflocale' ), $more );
+		}
+
+		return sprintf(
+			/* translators: 1: number of plural translations, 2: list of up to three of their texts. */
+			_n( 'The text of %1$s plural translation changed, but its other plural forms are still the old ones, because the file has none: %2$s. Check them on the Strings screen.', 'The texts of %1$s plural translations changed, but their other plural forms are still the old ones, because the file has none: %2$s. Check them on the Strings screen.', $count, 'perflocale' ),
+			number_format_i18n( $count ),
+			wp_sprintf( '%l', $names )
+		);
 	}
 
 	/**
@@ -927,12 +972,22 @@ final class PoSync {
 	 *
 	 * @param string        $path      Input PO path.
 	 * @param string        $lang_slug Target language slug.
-	 * @param bool          $replace   Delete this language's string translations first (sources and other languages kept).
-	 * @param callable|null $sanitize  Called ( value, the row's original ) for every non-empty value of an importable entry
+	 * @param bool          $replace   Then delete this language's other translations in the text domains the file names and
+	 *                                 wrote (sources, other domains and other languages kept). Entries without a `domain:`
+	 *                                 comment are only added; a file of only those is merged, with a `note`. A text the
+	 *                                 file lists is never deleted, a fuzzy or untranslated entry included.
+	 * @param callable|null $sanitize  Called ( value, the row's original, language id ) for every non-empty value of an importable entry
 	 *                                 before it writes; returns what to store. Null stores the file's bytes (WP-CLI); the
 	 *                                 admin upload passes one for users without `unfiltered_html`.
 	 * @param string[]      $exclude_domains Domains skipped and counted in `restricted` (the user may not see them); a
 	 *                                 replace keeps their values and links.
+	 * @param bool          $plan      Replace only: write nothing, answer `unlisted`, `links` and `domains` (absent when the
+	 *                                 file cannot be imported).
+	 * @param mixed         $confirmed Replace only: those three as the user confirmed them; others under the lock roll back
+	 *                                 and answer the current ones. True: anything goes (WP-CLI --yes). Any other value deletes
+	 *                                 nothing; not typed, as a weakly typed caller's 1 or "no" would become true.
+	 * @phpstan-param array{unlisted: int, links: int, domains: list<string>, language?: int}|bool|null $confirmed
+	 * @since 1.0.8.3 A Replace needs $confirmed: a call with only $replace deletes nothing and answers an error.
 	 * @return array{
 	 *     imported:int,
 	 *     skipped:int,
@@ -945,13 +1000,21 @@ final class PoSync {
 	 *     total_entries:int,
 	 *     sanitized:int,
 	 *     sanitized_empty:int,
+	 *     unlisted?:int,
+	 *     links?:int,
+	 *     domains?:list<string>,
+	 *     language?:int,
+	 *     note?:string,
+	 *     kept_forms?:string,
 	 * } The first three keys are the standard importer shape; the rest break it down for the notice. `sanitized`:
-	 * entries $sanitize changed; `sanitized_empty`: those left with no translation (always with an error line).
+	 * entries $sanitize or the NUL removal changed; `sanitized_empty`: those left with no translation (always with an error line).
+	 * `unlisted`: translations a Replace deletes, in `domains`; `links`: links without a translation it deletes when that is 0.
+	 * `note`: why a Replace deleted nothing. `kept_forms`: the changed texts whose stored plural forms the file did not replace.
 	 *
 	 * @throws \Throwable Re-thrown after the replace-mode transaction is rolled back, so the next statement cannot
 	 *                     commit half a Replace.
 	 */
-	public static function import_from_file( string $path, string $lang_slug, bool $replace = false, ?callable $sanitize = null, array $exclude_domains = [] ): array {
+	public static function import_from_file( string $path, string $lang_slug, bool $replace = false, ?callable $sanitize = null, array $exclude_domains = [], bool $plan = false, mixed $confirmed = null ): array {
 		$result = [
 			'imported'        => 0,
 			'skipped'         => 0,
@@ -978,6 +1041,7 @@ final class PoSync {
 
 		global $wpdb;
 
+		/** @var object{id: int|string}|false|null $lang */
 		$lang = $wpdb instanceof \wpdb ? self::resolve_language( $wpdb, $lang_slug ) : false;
 
 		// Unread (failed or cancelled lookup, no database): nothing is wiped or written.
@@ -999,7 +1063,20 @@ final class PoSync {
 			return $result;
 		}
 
-		$po = new \PO();
+		// The slug names another language than the confirmed one (renamed meanwhile): nothing is written, it is asked again.
+		if ( $replace && ! $plan && is_array( $confirmed ) && isset( $confirmed['language'] ) && self::language_id( $lang ) !== $confirmed['language'] ) {
+			$result = self::import_from_file( $path, $lang_slug, true, $sanitize, $exclude_domains, true );
+
+			if ( [] === $result['errors'] ) {
+				$result['errors'][] = __( 'Replace import did not start, so nothing was changed.', 'perflocale' );
+			}
+
+			return $result;
+		}
+
+		// The language decides the quote marks UntrustedTranslation::clean() writes.
+		$sanitize = null === $sanitize ? null : static fn( string $value, string $original ): mixed => $sanitize( $value, $original, (int) $lang->id );
+		$po       = new \PO();
 
 		if ( ! $po->import_from_file( $path ) ) {
 			$result['errors'][] = __( 'Failed to parse PO file.', 'perflocale' );
@@ -1113,6 +1190,8 @@ final class PoSync {
 		// Every entry validated before the first write (a merge's identity moves); the sanitized forms are kept.
 		$entries  = array_values( (array) $po->entries );
 		$prepared = [];
+		$named    = []; // Indexes of entries that name their domain, as keys: only those let a Replace delete in it.
+		$in_file  = []; // text_key() of every text the file lists, stored or not: a Replace deletes none of them.
 
 		foreach ( $entries as $index => $entry ) {
 			if ( ! $entry instanceof \Translation_Entry ) {
@@ -1128,8 +1207,20 @@ final class PoSync {
 			++$result['total_entries'];
 
 			$raw_context = $entry->context !== null ? (string) $entry->context : '';
-			$domain      = self::extract_domain( (string) ( $entry->extracted_comments ?? '' ) );
+			$named_as    = self::named_domain( (string) ( $entry->extracted_comments ?? '' ) );
+			$domain      = $named_as ?? 'default';
 			$keep        = [];
+			// A gettext plural entry (msgid + msgid_plural, as in a translate.wordpress.org pack or PerfLocale's export)
+			// becomes the two rows the scanner and loader expect.
+			$forms = self::entry_to_forms( $entry, $singular, $raw_context, $domain );
+
+			foreach ( $replace ? $forms : [] as $form ) {
+				$in_file[ self::text_key( $domain, $form['context'], $form['original'] ) ] = true;
+			}
+
+			if ( null !== $named_as ) {
+				$named[ $index ] = true;
+			}
 
 			// A domain with a bar is no text domain: the hash is over `domain|context|text`, so such an entry could
 			// carry another domain's hash and be stored or served in its place.
@@ -1141,7 +1232,6 @@ final class PoSync {
 					mb_substr( $singular, 0, 60 ),
 					mb_substr( $domain, 0, 60 )
 				);
-				$forms = self::entry_to_forms( $entry, $singular, $raw_context, $domain );
 				self::refuse_forms( $forms, $keep, array_keys( $forms ), $replace );
 
 				if ( [] !== $keep ) {
@@ -1163,10 +1253,6 @@ final class PoSync {
 				continue;
 			}
 
-			// A gettext plural entry (msgid + msgid_plural, as in a translate.wordpress.org pack or PerfLocale's export)
-			// becomes the two rows the scanner and loader expect.
-			$forms = self::entry_to_forms( $entry, $singular, $raw_context, $domain );
-
 			if ( ! self::forms_have_translation( $forms ) ) {
 				// No translation on any form (a fresh PO): counted apart, so the notice can say msgid-only.
 				++$result['no_translation'];
@@ -1181,12 +1267,16 @@ final class PoSync {
 				continue;
 			}
 
+			// entry_to_forms() dropped it already.
+			$nul_dropped          = str_contains( implode( '', \PerfLocale\Util\Scalar::strings( $entry->translations ) ), "\0" );
+			$result['sanitized'] += (int) $nul_dropped;
+
 			// Sanitized only once importable, so msgid-only and fuzzy entries count as without a sanitizer; an emptied value
 			// is reported.
 			if ( $sanitize !== null ) {
 				[ $clean_forms, $altered ] = self::sanitize_forms( $forms, $sanitize );
 
-				if ( $altered ) {
+				if ( $altered && ! $nul_dropped ) {
 					++$result['sanitized'];
 				}
 
@@ -1273,14 +1363,14 @@ final class PoSync {
 					continue;
 				}
 
-				$why = \PerfLocale\Strings\Placeholders::refusal_forms( $form['original'], array_merge( [ $form['translation'] ], array_map( 'strval', (array) ( $form['extra_forms'] ?? [] ) ) ), self::language_id( $lang ) );
+				$why = \PerfLocale\Strings\Placeholders::row_refusal( $domain, $form['context'], $form['original'], array_merge( [ $form['translation'] ], array_map( 'strval', (array) ( $form['extra_forms'] ?? [] ) ) ), self::language_id( $lang ), 0, count( $forms ) > 1 );
 
 				if ( '' !== $why ) {
 					$result['errors'][] = sprintf(
 						/* translators: 1: PO msgid, 2: why the pages could not print it */
 						__( 'Not imported: the pages that show "%1$s" could not print its translation: %2$s.', 'perflocale' ),
 						mb_substr( $form['original'], 0, 60 ),
-						\PerfLocale\Strings\Placeholders::message( $why )
+						\PerfLocale\Strings\Placeholders::message( $why, $form['original'], '', count( $forms ) > 1 || \PerfLocale\Strings\Placeholders::plural_context( $form['context'] ) )
 					);
 					++$result['skipped'];
 					self::refuse_forms( $forms, $keep, [ $i ], $replace );
@@ -1301,6 +1391,39 @@ final class PoSync {
 
 		// A Replace that would write nothing deletes nothing (wp_insert_post() refuses before its insert).
 		if ( $replace && [] === array_filter( $prepared, static fn( array $entry ): bool => self::forms_have_translation( $entry['forms'] ) ) ) {
+			array_unshift( $result['errors'], __( 'Replace import did not start, so nothing was changed.', 'perflocale' ) );
+
+			return $result;
+		}
+
+		$domains = $replace ? self::replaced_domains( array_intersect_key( $prepared, $named ) ) : [];
+
+		// No stored entry names its domain: nothing proves which rows the file replaces, so it is merged.
+		if ( $replace && ! $plan && [] === $domains ) {
+			$header = mb_substr( trim( Scalar::str( ( (array) $po->headers )['X-Domain'] ?? '' ) ), 0, 60 );
+
+			return self::import_from_file( $path, $lang_slug, false, $sanitize, $exclude_domains ) + [
+				'note' => '' === $header
+					? __( 'The file does not say which plugin or theme it belongs to, so nothing was deleted.', 'perflocale' )
+					/* translators: %1$s: text domain. */
+					: sprintf( __( 'Nothing was deleted: the file names "%1$s" only in its header. To replace, each entry needs the comment line "#. domain: %1$s".', 'perflocale' ), $header ),
+			];
+		}
+
+		if ( $replace && $plan ) {
+			$goes = [] === $domains ? [] : self::unlisted( self::language_id( $lang ), $domains, $in_file );
+
+			if ( null === $goes ) {
+				array_unshift( $result['errors'], __( 'Replace import did not start, so nothing was changed.', 'perflocale' ) );
+
+				return $result;
+			}
+
+			return self::announced( $goes, $domains, self::language_id( $lang ) ) + $result;
+		}
+
+		// Nobody confirmed what goes: a caller whose plan failed, or that forgot to ask.
+		if ( $replace && true !== $confirmed && ! is_array( $confirmed ) ) {
 			array_unshift( $result['errors'], __( 'Replace import did not start, so nothing was changed.', 'perflocale' ) );
 
 			return $result;
@@ -1351,10 +1474,12 @@ final class PoSync {
 		// Replace writes as Merge does and deletes the rest last (wp_set_object_terms()). $written: string id => group id
 		// of each stored value; $intended: string id => the translation and forms it must hold. $held is what each string
 		// held before its write, for the inserted / updated / unchanged counts (SQLite's upsert reports 1 for all three).
-		$held     = [];
-		$written  = [];
-		$intended = [];
-		$kept     = [];
+		$held      = [];
+		$written   = [];
+		$intended  = [];
+		$kept      = [];
+		$old_forms = []; // String id => text of each changed plural whose forms 2..N stay as stored: the file has none.
+		$scope     = []; // Domains named by written entries, as keys: a Replace deletes in no other.
 
 		// In a replace transaction no statement may fail (on SQLite one failure ends it): a failed write stops the import.
 		$refused = __( 'Replace import rolled back: the database refused a write, so nothing was changed.', 'perflocale' );
@@ -1422,6 +1547,8 @@ final class PoSync {
 				}
 
 				[ 'domain' => $domain, 'forms' => $forms, 'extra_jsons' => $extra_jsons, 'keep' => $keep ] = $prepared[ $index ];
+
+				$changed = false; // Whether a text of the entry differs from the stored one.
 
 				foreach ( $forms as $i => $form ) {
 					$singular = $form['original'];
@@ -1606,6 +1733,8 @@ final class PoSync {
 
 					// The link before the value, its group healed first (as BulkStringTranslateJob::save_translation()): a value
 					// without a link is never served or retried. group_id can be 0, gone, or a post or term group's.
+					// A Merge entry with forms 2..N can still be refused below: its link is relabelled after the value.
+					$late       = ! $replace && isset( $extra_jsons[ $i ] );
 					$link_error = self::link_string_translation(
 						$group_repo,
 						$string_id,
@@ -1613,7 +1742,7 @@ final class PoSync {
 						(int) $lang->id,
 						$group_verified,
 						$replace,
-						false, // Write-first keeps the own link: it is relabelled, never insert-only.
+						$late,
 						$guard
 					);
 
@@ -1633,12 +1762,54 @@ final class PoSync {
 						continue;
 					}
 
-					// Upsert the value; updated_at moves by its ON UPDATE clause (SQLite: Schema::touch_write_time()). Only a genuine
-					// msgid_plural entry may write or clear extra_forms: a flat re-imported entry would erase stored forms.
-					// Stored as the Strings screen stores them (trailing empty forms dropped), so an export imported back is unchanged.
-					// In Replace every written row is authoritative: the file's entry is all the row keeps.
-					$authoritative = $replace || array_key_exists( $i, $extra_jsons );
+					// Upsert the value; updated_at moves by its ON UPDATE clause (SQLite: Schema::touch_write_time()). Only an entry
+					// that carries forms 2..N writes extra_forms: the export writes a plural it cannot pair, or forms its language has
+					// no msgstr for, without them. Stored as the Strings screen stores them (trailing empty forms dropped).
 					$extra_json    = $extra_jsons[ $i ] ?? null;
+					$authoritative = null !== $extra_json;
+					$old           = null;
+					$upsert        = null;
+					$as_read       = null;
+
+					// A Replace keeps the stored bytes of what the file holds unchanged: a PO carries no CR and no outer line end.
+					if ( ( $replace || $authoritative ) && ! $group_verified ) {
+						// phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared -- The lock suffix is a constant.
+						$stored = Readback::select( Typed::wpdb(), Typed::wpdb()->prepare( 'SELECT translation, extra_forms FROM %i WHERE string_id = %d AND language_id = %d' . ( $replace ? ConnectionGuard::lock_suffix() : '' ), $st_table, $string_id, self::language_id( $lang ) ) );
+
+						if ( $replace && ( $gone() || Schema::transaction_lost( $tx_errors, null === $stored ) ) ) {
+							$abort( $refused );
+							return $result;
+						}
+
+						$upsert = null === $stored ? false : null; // Not read: refused below.
+
+						if ( isset( $stored[0] ) ) {
+							$text          = Scalar::str( $stored[0]['translation'] ?? '' );
+							$json          = Scalar::str( $stored[0]['extra_forms'] ?? '' );
+							$file_forms    = array_values( $form['extra_forms'] ?? [] );
+							$held_forms    = self::decode_extra_forms( $json );
+							$extra         = $file_forms;
+
+							// A form without text, or none, in the file: the stored one stays.
+							foreach ( $held_forms as $at => $held_form ) {
+								$extra[ $at ] = '' === ( $extra[ $at ] ?? '' ) ? $held_form : $extra[ $at ];
+							}
+
+							$authoritative = $authoritative && ! self::same_in_po( $held_forms, $extra );
+
+							if ( $authoritative && $extra !== $file_forms ) {
+								$joined     = \PerfLocale\Database\Repository\StringTranslationRepository::normalize_extra_forms( $extra );
+								$extra_json = is_string( $joined ) ? $joined : null;
+								$upsert     = is_string( $joined ) ? null : false;
+								$as_read    = $replace ? null : [ $text, $json ];
+							}
+
+							if ( $replace ) {
+								$old    = self::held_pair( $stored[0] );
+								$msgstr = self::same_in_po( [ $text ], [ $msgstr ] ) ? $text : $msgstr;
+							}
+						}
+					}
 
 					// IF(%d, VALUES(extra_forms), extra_forms) takes the value only when authoritative; NULLIF(%s, '') restores the NULL
 					// prepare() flattens. One unique key (string_id, language_id), unlike translation_links.
@@ -1652,11 +1823,17 @@ final class PoSync {
 						$held[ $string_id ] = $group_verified ? null : self::held_translation( $st_table, $lang, $string_id );
 					}
 
+					// Merge holds no lock: forms taken from the stored row are saved only over the row as read. 2: a changed row, as below.
+					if ( null !== $as_read && null === $upsert ) {
+						$saved  = \PerfLocale\Strings\StringCellWrite::save( $group_repo, $string_group_id, $string_id, self::language_id( $lang ), $as_read[0], $as_read[1], $msgstr, $extra_json, false, strict: true );
+						$upsert = in_array( $saved, [ 'saved', 'unlinked', 'same' ], true ) ? 2 : false;
+					}
+
 					// In a Replace on MySQL/MariaDB the row comes from a SELECT on the marker: resent on a new connection it writes nothing.
 					$row_sql = null === $guard ? "VALUES (%d, %d, %s, NULLIF(%s, ''))" : "SELECT %d, %d, %s, NULLIF(%s, '') FROM DUAL WHERE " . $guard->condition();
 
 					// phpcs:disable WordPress.DB.PreparedSQL.NotPrepared, WordPress.DB.PreparedSQL.InterpolatedNotPrepared, WordPress.DB.PreparedSQLPlaceholders -- $touch is Schema::touch_write_time(): column names and VALUES() only, '' on MySQL; $row_sql is placeholders and the guard's marker.
-					$upsert = $wpdb->query(
+					$upsert ??= $wpdb->query(
 						$wpdb->prepare(
 							"INSERT INTO %i (string_id, language_id, translation, extra_forms)
 						 {$row_sql}
@@ -1684,14 +1861,25 @@ final class PoSync {
 						$written[ $string_id ] = $string_group_id;
 
 						if ( $replace ) {
-							$intended[ $string_id ] = [ $msgstr, $extra_json ];
+							$intended[ $string_id ] = $authoritative ? [ $msgstr, $extra_json ] : [ $msgstr ];
+
+							if ( isset( $named[ $index ] ) ) {
+								$scope[ $domain ] = true;
+							}
 						}
 
-						$was      = $held[ $string_id ] ?? null;
+						$was      = $held[ $string_id ] ?? $old; // A Replace reads the row just before its write.
 						$now_held = [
 							sha1( $msgstr ),
 							$authoritative ? ( null === $extra_json ? null : sha1( (string) $extra_json ) ) : ( $was[1] ?? null ),
+							sha1( self::in_po( $msgstr ) ),
 						];
+						$old    ??= $was;
+						$changed = $changed || $now_held[2] !== ( $old[2] ?? null );
+
+						if ( $changed && null === $extra_json && isset( $old[1] ) ) {
+							$old_forms[ $string_id ] = $singular;
+						}
 
 						if ( null === $was ) {
 							++$result['inserted'];
@@ -1705,7 +1893,7 @@ final class PoSync {
 
 						// A skip-existing MT run may relabel the link between the link and value writes. Only a changed row (MySQL: 2)
 						// can have held that run's text; SQLite reports 1 for every upsert. Replace runs in one transaction.
-						if ( ! $replace && ( ( is_int( $upsert ) && $upsert > 1 ) || ! \PerfLocale\Database\ConnectionGuard::applies() ) ) {
+						if ( ! $replace && ( $late || ( is_int( $upsert ) && $upsert > 1 ) || ! \PerfLocale\Database\ConnectionGuard::applies() ) ) {
 							$claim = static fn(): ?bool => \PerfLocale\Strings\StringLinkLabel::claim( $group_repo, $string_group_id, $string_id, self::language_id( $lang ), \PerfLocale\Enum\SourceType::Manual, $msgstr );
 
 							if ( null === ( $claim() ?? $claim() ) ) {
@@ -1757,7 +1945,13 @@ final class PoSync {
 					return $result;
 				}
 
-				$refusal = self::delete_unlisted( self::language_id( $lang ), $written + $kept, $intended, array_map( 'strval', array_keys( $excluded ) ), null === $guard ? '' : $guard->condition() );
+				$domains = array_map( 'strval', array_keys( $scope ) );
+				$goes    = $confirmed;
+				$refusal = self::delete_unlisted( self::language_id( $lang ), $written + $kept, $intended, $domains, null === $guard ? '' : $guard->condition(), $in_file, $goes );
+
+				if ( is_array( $goes ) && $goes !== $confirmed && ! $gone() ) {
+					$result += $goes;
+				}
 
 				if ( '' !== $refusal ) {
 					// Read before the ROLLBACK clears it.
@@ -1807,6 +2001,10 @@ final class PoSync {
 			}
 
 			throw $e;
+		}
+
+		if ( [] !== $old_forms ) {
+			$result['kept_forms'] = self::kept_forms_line( $old_forms );
 		}
 
 		// Only after a write (a Replace here always wrote): caches and files first, then the listeners, as core fires its
@@ -2098,7 +2296,7 @@ final class PoSync {
 	 * @param int                                                        $language_id Target language id.
 	 * @param bool                                                       $verified    True when the caller minted this exact group as `type = 'string'` moments ago, so the type probe can be skipped.
 	 * @param bool                                                       $in_transaction True inside a replace import's transaction: a failed link write is returned at once, with no retry (no statement may run after a failure there).
-	 * @param bool                                                       $preserve_owner Insert-only link write (upsert_link()); the import passes false, so its own link is relabelled.
+	 * @param bool                                                       $preserve_owner Insert-only link write (upsert_link()): the own link is kept as it is, and the caller relabels it.
 	 * @param \PerfLocale\Database\ConnectionGuard|null                  $guard          The Replace's open unit: every write carries its marker.
 	 * @return string Empty string on success; otherwise the operator-facing reason nothing was linked.
 	 */
@@ -2285,33 +2483,41 @@ final class PoSync {
 	}
 
 	/**
-	 * Replace's last step, in its transaction: list the language's values and string links of string groups under a lock
-	 * (excluded domains stay unlisted, byte for byte), prove every written row holds the file's text and forms, then
-	 * delete only the listed rest, each chunk by its exact row count. With exclusions a link is listed only by its own
-	 * visible string and only in a group no denied string names.
+	 * Replace's last step, in its transaction: list what goes (unlisted()) under a lock, prove every written row holds the
+	 * file's text and forms, then delete only the listed rest, each chunk by its exact row count.
 	 *
-	 * @param int                                      $language_id Language ID.
-	 * @param array<int, int>                          $written     String id => group id of each stored or kept value.
-	 * @param array<int, array{0: string, 1: ?string}> $intended    String id => the translation and extra_forms written.
-	 * @param array<int, string>                       $excluded    Domains whose values and links stay.
-	 * @param string                                   $marker      The guard's condition, '' when none.
+	 * @param int                                       $language_id Language ID.
+	 * @param array<int, int>                           $written     String id => group id of each stored or kept value.
+	 * @param array<int, array{0: string, 1?: ?string}> $intended    String id => the translation, and extra_forms when written.
+	 * @param string[]                                  $domains     Domains to delete in; none deletes nothing.
+	 * @param string                                    $marker      The guard's condition, '' when none.
+	 * @param array<string, true>                       $in_file     text_key() of the file's texts, as keys.
+	 * @param array|bool|null                           $confirmed   announced() as the user confirmed it, true for anything; becomes the current one when that differs.
+	 * @phpstan-param list<string> $domains
+	 * @phpstan-param array{unlisted: int, links: int, domains: list<string>, language?: int}|bool|null $confirmed
 	 * @return string '' when done, else the Replace-level refusal.
 	 */
-	private static function delete_unlisted( int $language_id, array $written, array $intended, array $excluded, string $marker ): string {
-		$wpdb                     = Typed::wpdb();
-		$st                       = Schema::table( 'string_translations' );
-		$links                    = Schema::table( 'translation_links' );
-		$strings                  = Schema::table( 'strings' );
-		$failed                   = __( 'Replace import rolled back: the database could not remove the existing translations, so nothing was changed.', 'perflocale' );
-		[ $deny_sql, $deny_args ] = self::exclusion( 'domain', $excluded );
-		$visible                  = '' === $deny_sql ? '' : " AND string_id IN ( SELECT id FROM %i WHERE 1=1{$deny_sql} )";
-		$values                   = self::listed( $wpdb, "SELECT string_id FROM %i WHERE language_id = %d AND string_id > %d{$visible} ORDER BY string_id", [ $st, $language_id ], '' === $deny_sql ? [] : array_merge( [ $strings ], $deny_args ), false );
-		// A link serves every string of its group: one a denied string names stays.
-		$visible                  = '' === $deny_sql ? '' : " AND object_id IN ( SELECT id FROM %i WHERE 1=1{$deny_sql} ) AND group_id NOT IN ( SELECT group_id FROM %i WHERE NOT ( 1=1{$deny_sql} ) )";
-		$listed                   = self::listed( $wpdb, "SELECT id, group_id FROM %i WHERE language_id = %d AND id > %d AND type = %s AND group_id IN ( SELECT id FROM %i WHERE type = 'string' ){$visible} ORDER BY id", [ $links, $language_id ], array_merge( [ \PerfLocale\Enum\ObjectType::String->value, Schema::table( 'translation_groups' ) ], '' === $deny_sql ? [] : array_merge( [ $strings ], $deny_args, [ $strings ], $deny_args ) ), true );
+	private static function delete_unlisted( int $language_id, array $written, array $intended, array $domains, string $marker, array $in_file, array|bool|null &$confirmed ): string {
+		if ( [] === $domains ) {
+			return '';
+		}
 
-		if ( null === $values || null === $listed ) {
+		$wpdb   = Typed::wpdb();
+		$st     = Schema::table( 'string_translations' );
+		$links  = Schema::table( 'translation_links' );
+		$failed = __( 'Replace import rolled back: the database could not remove the existing translations, so nothing was changed.', 'perflocale' );
+		$goes   = self::unlisted( $language_id, $domains, $in_file, $written, ConnectionGuard::lock_suffix() );
+
+		if ( null === $goes ) {
 			return $failed;
+		}
+
+		$now = self::announced( $goes, $domains, $language_id );
+
+		if ( true !== $confirmed && ( ! is_array( $confirmed ) || self::sorted( $now ) !== self::sorted( $confirmed ) ) ) {
+			$confirmed = $now;
+
+			return __( 'Replace import did not start, so nothing was changed.', 'perflocale' );
 		}
 
 		// The stored-value proof, under the same lock: each written row holds the file's text and forms byte for byte (an
@@ -2331,15 +2537,14 @@ final class PoSync {
 			}
 
 			foreach ( $chunk as $id ) {
-				if ( ( $stored[ $id ] ?? null ) !== $intended[ $id ] ) {
+				if ( array_slice( $stored[ $id ] ?? [], 0, count( $intended[ $id ] ) ) !== $intended[ $id ] ) {
 					return __( 'Replace import rolled back: the database did not store every translation of the file, so nothing was changed.', 'perflocale' );
 				}
 			}
 		}
 
-		$groups = array_flip( $written );
-		$guard  = '' === $marker ? '' : ' AND ' . $marker;
-		$drop   = static function ( bool $link_ids, array $ids ) use ( $wpdb, $language_id, $guard, $st, $links ): bool {
+		$guard = '' === $marker ? '' : ' AND ' . $marker;
+		$drop  = static function ( bool $link_ids, array $ids ) use ( $wpdb, $language_id, $guard, $st, $links ): bool {
 			foreach ( array_chunk( $ids, 500 ) as $chunk ) {
 				$in = implode( ',', array_fill( 0, count( $chunk ), '%d' ) );
 				// phpcs:disable WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.NotPrepared, WordPress.DB.PreparedSQL.InterpolatedNotPrepared, WordPress.DB.PreparedSQLPlaceholders, PluginCheck.Security.DirectDB.UnescapedDBParameter -- One %d per id.
@@ -2357,30 +2562,171 @@ final class PoSync {
 			return true;
 		};
 
-		$done = $drop( false, array_keys( array_diff_key( $values, $written ) ) )
-			&& $drop( true, array_keys( array_filter( $listed, static fn( int $group ): bool => ! isset( $groups[ $group ] ) ) ) );
+		return $drop( false, $goes['values'] ) && $drop( true, $goes['links'] ) ? '' : $failed;
+	}
 
-		return $done ? '' : $failed;
+	/**
+	 * The condition "a strings row is in one of these domains", byte for byte; its values are the domains.
+	 *
+	 * @param string[] $domains Domains, at least one.
+	 * @phpstan-param list<string> $domains
+	 * @phpstan-return literal-string
+	 */
+	private static function inclusion( array $domains ): string {
+		return 'CAST(domain AS BINARY) IN (' . implode( ',', array_fill( 0, count( $domains ), 'CAST(%s AS BINARY)' ) ) . ')';
+	}
+
+	/**
+	 * The domains a Replace of these entries deletes in: those they store a translation in, never one only named.
+	 *
+	 * @param array<int, array{domain: string, forms: array<int, array{original: string, context: string, translation: string, extra_forms?: array<int, string>}>, extra_jsons: array<int, string|null>, keep: array<int, true>}> $prepared Validated entries.
+	 * @return list<string>
+	 */
+	private static function replaced_domains( array $prepared ): array {
+		$domains = [];
+
+		foreach ( $prepared as $entry ) {
+			if ( self::forms_have_translation( $entry['forms'] ) ) {
+				$domains[ $entry['domain'] ] = true;
+			}
+		}
+
+		return array_map( 'strval', array_keys( $domains ) );
+	}
+
+	/**
+	 * What a Replace deletes in these domains (byte for byte): the language's values and string links whose text the file
+	 * does not list. A link goes only by its own string, and only from a group that neither another domain's string nor a
+	 * text of the file names. The plan reads it without a lock, delete_unlisted() again under one.
+	 *
+	 * @param int                 $language_id Language ID.
+	 * @param string[]            $domains     Domains, at least one.
+	 * @param array<string, true> $in_file     text_key() of the file's texts, as keys.
+	 * @param array<int, int>     $written     String id => group id of each stored or kept value.
+	 * @param literal-string      $lock        ConnectionGuard::lock_suffix() inside the transaction, '' without a lock.
+	 * @phpstan-param list<string> $domains
+	 * @return array{values: list<int>, links: list<int>}|null String ids of the values and link ids; null when a read failed.
+	 */
+	private static function unlisted( int $language_id, array $domains, array $in_file, array $written = [], string $lock = '' ): ?array {
+		$wpdb    = Typed::wpdb();
+		$strings = Schema::table( 'strings' );
+		$in_sql  = self::inclusion( $domains );
+		$values  = self::listed( $wpdb, "SELECT string_id FROM %i WHERE language_id = %d AND string_id > %d AND string_id IN ( SELECT id FROM %i WHERE {$in_sql} ) ORDER BY string_id", [ Schema::table( 'string_translations' ), $language_id ], array_merge( [ $strings ], $domains ), false, $lock );
+		$links   = self::listed( $wpdb, "SELECT id, group_id FROM %i WHERE language_id = %d AND id > %d AND type = %s AND group_id IN ( SELECT id FROM %i WHERE type = 'string' ) AND object_id IN ( SELECT id FROM %i WHERE {$in_sql} ) AND group_id NOT IN ( SELECT group_id FROM %i WHERE NOT ( {$in_sql} ) ) ORDER BY id", [ Schema::table( 'translation_links' ), $language_id ], array_merge( [ \PerfLocale\Enum\ObjectType::String->value, Schema::table( 'translation_groups' ), $strings ], $domains, [ $strings ], $domains ), true, $lock );
+
+		if ( null === $values || null === $links ) {
+			return null;
+		}
+
+		$groups = array_flip( $written );
+		$values = array_diff_key( $values, $written );
+		$links  = array_filter( $links, static fn( int $group ): bool => ! isset( $groups[ $group ] ) );
+		$ids    = self::held_by_file( $wpdb, 'id', array_keys( $values ), $in_file, $lock );
+		$groups = null === $ids ? null : self::held_by_file( $wpdb, 'group_id', array_values( array_unique( $links ) ), $in_file, $lock );
+
+		return null === $ids || null === $groups ? null : [
+			'values' => array_keys( array_diff_key( $values, $ids ) ),
+			'links'  => array_keys( array_filter( $links, static fn( int $group ): bool => ! isset( $groups[ $group ] ) ) ),
+		];
+	}
+
+	/**
+	 * What the user is told that goes: the number of values; of links only while no value goes (a value's own link is not news).
+	 *
+	 * @param array    $goes    unlisted(), [] for nothing.
+	 * @param string[] $domains The domains it covers.
+	 * @param int      $language_id The language it is for.
+	 * @phpstan-param array{values?: list<int>, links?: list<int>} $goes
+	 * @phpstan-param list<string> $domains
+	 * @return array{unlisted: int, links: int, domains: list<string>, language: int}
+	 */
+	private static function announced( array $goes, array $domains, int $language_id ): array {
+		$values = count( $goes['values'] ?? [] );
+
+		return [
+			'unlisted' => $values,
+			'links'    => 0 === $values ? count( $goes['links'] ?? [] ) : 0,
+			'domains'  => $domains,
+			'language' => $language_id,
+		];
+	}
+
+	/**
+	 * An announced() with its domains in byte order, to compare two of them.
+	 *
+	 * @param array{unlisted: int, links: int, domains: list<string>, language?: int} $goes The announcement.
+	 * @return array{0: int, 1: int, 2: list<string>}
+	 */
+	private static function sorted( array $goes ): array {
+		sort( $goes['domains'], SORT_STRING );
+
+		return [ $goes['unlisted'], $goes['links'], $goes['domains'] ];
+	}
+
+	/**
+	 * Which of these string or group ids belong to a text the file lists; an empty text counts as listed, as no PO entry can hold one.
+	 *
+	 * @param \wpdb               $wpdb    Database.
+	 * @param string              $column  id or group_id.
+	 * @param array<int, int>     $ids     Values of that column.
+	 * @param array<string, true> $in_file text_key() of the file's texts, as keys.
+	 * @param literal-string      $lock    As unlisted().
+	 * @return array<int, true>|null As keys; null when a read failed.
+	 */
+	private static function held_by_file( \wpdb $wpdb, string $column, array $ids, array $in_file, string $lock ): ?array {
+		$held = [];
+
+		foreach ( array_chunk( $ids, 500 ) as $chunk ) {
+			// phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared, WordPress.DB.PreparedSQLPlaceholders, PluginCheck.Security.DirectDB.UnescapedDBParameter -- One %d per id; the lock suffix is a constant.
+			$rows = Readback::select( $wpdb, $wpdb->prepare( 'SELECT %i AS held_by, domain, context, original FROM %i WHERE %i IN (' . implode( ',', array_fill( 0, count( $chunk ), '%d' ) ) . ')' . $lock, $column, Schema::table( 'strings' ), $column, ...$chunk ) );
+
+			if ( null === $rows ) {
+				return null;
+			}
+
+			foreach ( $rows as $row ) {
+				$text = Scalar::str( $row['original'] ?? '' );
+
+				if ( '' === $text || isset( $in_file[ self::text_key( Scalar::str( $row['domain'] ?? '' ), Scalar::str( $row['context'] ?? '' ), $text ) ] ) ) {
+					$held[ Scalar::int( $row['held_by'] ?? 0 ) ] = true;
+				}
+			}
+		}
+
+		return $held;
+	}
+
+	/**
+	 * A text's identity as a PO file can state it: LF line ends, and no context for the default domain's '0' (core's
+	 * PO::export_entry() writes none for a falsy one).
+	 *
+	 * @param string $domain   Text domain.
+	 * @param string $context  Stored context.
+	 * @param string $original Original text.
+	 */
+	private static function text_key( string $domain, string $context, string $original ): string {
+		return \PerfLocale\Util\StateHash::plain( $domain, '0' === $context && 'default' === $domain ? '' : $context, self::normalise_newlines( $original ) );
 	}
 
 	/**
 	 * A language's rows by checked reads (Readback: a failed or cancelled read is not "none") in pages of 5000 by key,
-	 * locked to COMMIT.
+	 * locked to COMMIT with a lock suffix.
 	 *
 	 * @param \wpdb          $wpdb Database.
 	 * @param literal-string $sql  SELECT key[, value] ... `key > %d` ... ORDER BY key, without LIMIT.
 	 * @param array<mixed>   $head Arguments before the key bound.
 	 * @param array<mixed>   $tail Arguments after it.
 	 * @param bool           $pair Whether a second column is read.
+	 * @param literal-string $lock As unlisted().
 	 * @return array<int, int>|null Key => second column (or key), null when a read failed.
 	 */
-	private static function listed( \wpdb $wpdb, string $sql, array $head, array $tail, bool $pair ): ?array {
+	private static function listed( \wpdb $wpdb, string $sql, array $head, array $tail, bool $pair, string $lock ): ?array {
 		$rows  = [];
 		$after = 0;
 
 		do {
 			// phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared, WordPress.DB.PreparedSQLPlaceholders, PluginCheck.Security.DirectDB.UnescapedDBParameter -- Fixed texts and placeholders only.
-			$page = Readback::select( $wpdb, $wpdb->prepare( $sql . ' LIMIT 5000' . ConnectionGuard::lock_suffix(), ...array_merge( $head, [ $after ], $tail ) ) );
+			$page = Readback::select( $wpdb, $wpdb->prepare( $sql . ' LIMIT 5000' . $lock, ...array_merge( $head, [ $after ], $tail ) ) );
 
 			if ( null === $page ) {
 				return null;
@@ -2433,6 +2779,16 @@ final class PoSync {
 	 * @return string Domain string, or 'default' when absent.
 	 */
 	private static function extract_domain( string $extracted ): string {
+		return self::named_domain( $extracted ) ?? 'default';
+	}
+
+	/**
+	 * As extract_domain(), null when the entry names none.
+	 *
+	 * @param string $extracted PO `#.` comments for one entry.
+	 * @return string|null
+	 */
+	private static function named_domain( string $extracted ): ?string {
 		foreach ( preg_split( '/\r?\n/', $extracted ) as $line ) {
 			$line = trim( $line );
 
@@ -2441,7 +2797,7 @@ final class PoSync {
 			}
 		}
 
-		return 'default';
+		return null;
 	}
 
 	/**
@@ -2456,13 +2812,15 @@ final class PoSync {
 	 */
 	private static function entry_to_forms( \Translation_Entry $entry, string $singular, string $raw_ctx, string $domain ): array {
 		$plural = (string) ( $entry->plural ?? '' );
+		// NUL ends a plural form in the translation files.
+		$texts = array_map( static fn( mixed $text ): string => str_replace( "\0", '', \PerfLocale\Util\Scalar::str( $text ) ), (array) $entry->translations );
 
 		if ( ! $entry->is_plural || $plural === '' ) {
 			return [
 				[
 					'original'    => $singular,
 					'context'     => self::decompose_context( $raw_ctx, $domain ),
-					'translation' => isset( $entry->translations[0] ) ? (string) $entry->translations[0] : '',
+					'translation' => $texts[0] ?? '',
 				],
 			];
 		}
@@ -2470,36 +2828,32 @@ final class PoSync {
 		$base = self::decompose_context( $raw_ctx, $domain );
 
 		// Forms 2..N ride on the plural row; both runtimes pick one by the locale's CLDR form index.
-		$extra = [];
-		foreach ( array_slice( (array) $entry->translations, 2 ) as $form ) {
-			$extra[] = (string) $form;
-		}
+		$extra = array_values( array_slice( $texts, 2 ) );
 
 		return [
 			[
 				'original'    => $singular,
 				'context'     => $base !== '' ? $base : 'singular',
-				'translation' => isset( $entry->translations[0] ) ? (string) $entry->translations[0] : '',
+				'translation' => $texts[0] ?? '',
 			],
 			[
 				'original'    => $plural,
 				'context'     => $base !== '' ? $base . ' (plural)' : 'plural',
-				'translation' => isset( $entry->translations[1] ) ? (string) $entry->translations[1] : '',
+				'translation' => $texts[1] ?? '',
 				'extra_forms' => $extra,
 			],
 		];
 	}
 
 	/**
-	 * What a batch's strings hold in a language, per string id: SHA-1s of the translation and of the extra forms (null
-	 * without), or null without a translation; one read by source hash, missing strings absent.
+	 * What a batch's strings hold in a language, per string id: held_pair(), or null without a translation; one read by source hash, missing strings absent.
 	 *
 	 * @param string $strings_table The strings table.
 	 * @param string $st_table      The string_translations table.
 	 * @param object $lang          The language row.
 	 * @param array  $entries       The batch's validated entries; a refused form has translation ''.
 	 * @phpstan-param list<array{domain: string, forms: array<int, array{original: string, context: string, translation: string, extra_forms?: array<int, string>}>, extra_jsons: array<int, string|null>, keep: array<int, true>}> $entries
-	 * @return array<int, array{0: string, 1: string|null}|null>
+	 * @return array<int, array{0: string, 1: string|null, 2: string}|null>
 	 */
 	private static function held_translations( string $strings_table, string $st_table, object $lang, array $entries ): array {
 		global $wpdb;
@@ -2563,7 +2917,7 @@ final class PoSync {
 	 * @param string $st_table  The string_translations table.
 	 * @param object $lang      The language row.
 	 * @param int    $string_id The string id.
-	 * @return array{0: string, 1: string|null}|null
+	 * @return array{0: string, 1: string|null, 2: string}|null
 	 */
 	private static function held_translation( string $st_table, object $lang, int $string_id ): ?array {
 		global $wpdb;
@@ -2601,15 +2955,15 @@ final class PoSync {
 	}
 
 	/**
-	 * The SHA-1 pair of a string_translations row.
+	 * The SHA-1s of a string_translations row: the translation, the extra forms (null without), the translation as in_po().
 	 *
 	 * @param array<mixed> $row The row, with translation and extra_forms.
-	 * @return array{0: string, 1: string|null}
+	 * @return array{0: string, 1: string|null, 2: string}
 	 */
 	private static function held_pair( array $row ): array {
-		$translation = $row['translation'] ?? '';
+		$translation = Scalar::str( $row['translation'] ?? '' );
 		$extra       = $row['extra_forms'] ?? null;
 
-		return [ sha1( is_string( $translation ) ? $translation : '' ), is_string( $extra ) ? sha1( $extra ) : null ];
+		return [ sha1( $translation ), is_string( $extra ) ? sha1( $extra ) : null, sha1( self::in_po( $translation ) ) ];
 	}
 }

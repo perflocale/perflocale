@@ -40,7 +40,7 @@ if ( ! defined( 'ABSPATH' ) ) {
  * @phpstan-import-type BaseRow from ResyncRepository
  * @phpstan-import-type Stored from SaveProbe
  * @phpstan-import-type StringState from StringTarget as StringTargetState
- * @phpstan-type WriteResult array{ok: bool, reason: string, read: LiveRead|null, previous: array<string, mixed>, intent: string, state: array<string, mixed>, bases: array<int, int>, written: list<string>, base: BaseRow|null, source_hash: string, quality: string, expected: array{post_hash: string, fields_digest: string, fields: array<string, string|null>}}
+ * @phpstan-type WriteResult array{ok: bool, reason: string, read: LiveRead|null, previous: array<string, mixed>, intent: string, state: array<string, mixed>, bases: array<int, int>, written: list<string>, values: array<string, string|null>, base: BaseRow|null, source_hash: string, quality: string, expected: array{post_hash: string, fields_digest: string, fields: array<string, string|null>}}
  */
 final class ChangeService {
 
@@ -73,6 +73,14 @@ final class ChangeService {
 
 	/** The areas of a resync write to a post. */
 	public const RESYNC_AREAS = [ 'published_update', 'draft_update' ];
+
+	/**
+	 * Summary key of a post hold: 1 when it was made while the translation was open in an editor (or that is unknown), else 0.
+	 * Bulk Keep needs 0; set_reason() leaves the summary as it is.
+	 *
+	 * @since 1.0.8.3
+	 */
+	public const HELD_WHILE_OPEN = 'held_while_open';
 
 	/**
 	 * Object cache key and group of the pending count. The stored key carries the group's generation
@@ -303,6 +311,42 @@ final class ChangeService {
 	}
 
 	/**
+	 * Whether the source, read now, still allows a change computed from it: its text, its fields and, for a change that
+	 * carries raw markup, its writers.
+	 *
+	 * @param int                  $source_id Source post.
+	 * @param array<int, string>   $keys      The change's field keys.
+	 * @param array<string, mixed> $summary   The change's summary (source_hash, fields_hash).
+	 * @param bool                 $least     Whether the change was computed from the least view (needs no trusted writers).
+	 * @return string '' when it does; 'busy' when a read failed; 'stale' otherwise.
+	 */
+	private static function source_refusal( int $source_id, array $keys, array $summary, bool $least ): string {
+		$read = PostTarget::read_checked( $source_id, $keys );
+
+		if ( false === $read ) {
+			return 'busy';
+		}
+
+		$text   = Scalar::str( $summary['source_hash'] ?? '' );
+		$fields = Scalar::str( $summary['fields_hash'] ?? '' );
+
+		if ( null === $read || ( '' !== $text && Store::content_hash( $read['post']->post_title, $read['post']->post_content, $read['post']->post_excerpt ) !== $text )
+			|| ( '' !== $fields && $read['digest'] !== $fields )
+		) {
+			return 'stale';
+		}
+
+		if ( $least ) {
+			return '';
+		}
+
+		require_once __DIR__ . '/../Translation/SourceTrust.php';
+		$verdict = \PerfLocale\Translation\SourceTrust::verdict( $source_id, $read['post'] );
+
+		return $verdict->unread() ? 'busy' : ( $verdict->as_stored() ? '' : 'stale' );
+	}
+
+	/**
 	 * Hold a change for review, superseding the target's older pending change.
 	 *
 	 * @param array<string, mixed> $change  Change row with its payload.
@@ -310,7 +354,7 @@ final class ChangeService {
 	 *                                      `state` (posts): the state row the producer read (null: none); a row moved since is stale.
 	 * @return array{status: string, id: int, reason?: string} status: held, busy (the target is locked; reason `import`
 	 *                                        when an import ran or runs), stale (a post change computed from a source
-	 *                                        saved since, or reason `state` from a state row moved since), failed
+	 *                                        saved since, reason `source`, or from a state row moved since, reason `state`), failed
 	 *                                        (reason `unencodable`: the change cannot be stored as JSON), target_gone (its language was deleted) or unavailable.
 	 */
 	public static function hold( array $change, array $options = [] ): array {
@@ -385,6 +429,7 @@ final class ChangeService {
 					$result = [
 						'status' => 'stale',
 						'id'     => 0,
+						'reason' => 'source',
 					];
 
 					return true;
@@ -401,6 +446,10 @@ final class ChangeService {
 					];
 
 					return true;
+				}
+
+				if ( 'post' === $type ) {
+					$change['summary'] = self::open_mark( $repo, $change, $object, $lang );
 				}
 
 				// The new row and the supersede of the older one land together or not at all; an import counted since
@@ -463,6 +512,75 @@ final class ChangeService {
 		}
 
 		return $result;
+	}
+
+	/**
+	 * Complete a row held before 1.0.8.3 with what hold() stores today: its open fields and HELD_WHILE_OPEN. Written over the
+	 * summary the run read, or not at all: the next run tries again. A person's save from before proves nothing for it.
+	 *
+	 * @param array{id: int, reason: string, summary: string} $row        The pending row as the run read it.
+	 * @param int                                             $object     Translation id.
+	 * @param int                                             $lang       Language id.
+	 * @param array<int, string>                              $open       The open fields.
+	 * @param int|null                                        $generation The run's import_fence().
+	 * @param array|null                                      $state      The state row the run read (null: none).
+	 * @phpstan-param array<mixed>|null $state
+	 * @return void
+	 */
+	public static function complete_hold( array $row, int $object, int $lang, array $open, ?int $generation, ?array $state ): void {
+		Lock::with(
+			self::lock_name( 'post', $object, $lang ),
+			self::target_lock_ttl(),
+			static function () use ( $row, $object, $lang, $open, $generation, $state ): bool {
+				$repo    = new Repo();
+				$summary = self::import_moved( $generation ) || '' !== self::state_moved( $object, $state ) ? null : self::open_mark( $repo, $row, $object, $lang );
+
+				if ( is_array( $summary ) ) {
+					unset( $summary[ \PerfLocale\Resync\HeldSave::KEY ] );
+					$repo->replace_pending_summary( $row['id'], $row['summary'], [ 'fields_open' => $open ] + $summary );
+				}
+
+				return true;
+			}
+		);
+	}
+
+	/**
+	 * A post hold's summary with HELD_WHILE_OPEN, read under the target lock: 1 for a post_locked hold, a translation
+	 * open in an editor now, or a superseded pending row at the same source state that is not 0; a failed read is 1. A row
+	 * without the mark (made before 1.0.8.3, or imported) says nothing, unless it was held for post_locked.
+	 *
+	 * @param Repo                 $repo   Repository.
+	 * @param array<string, mixed> $change The change.
+	 * @param int                  $object Translation id.
+	 * @param int                  $lang   Language id.
+	 * @return mixed The summary (unchanged when it is not a JSON object: Keep then finds no 0 and keeps nothing in bulk).
+	 */
+	private static function open_mark( Repo $repo, array $change, int $object, int $lang ): mixed {
+		global $wpdb;
+
+		$summary = $change['summary'] ?? [];
+		$decoded = is_string( $summary ) ? Repo::decode_strict( $summary ) : $summary;
+
+		if ( ! is_array( $decoded ) ) {
+			return $summary;
+		}
+
+		$open = 'post_locked' === Scalar::str( $change['reason'] ?? '' ) || PostTarget::lock_user( $object ) > 0 || ( $wpdb instanceof \wpdb && '' !== $wpdb->last_error );
+
+		if ( ! $open ) {
+			$prev = $repo->pending_narrow_for_target( 'post', $object, $lang );
+			$was  = is_array( $prev ) ? Repo::decode_strict( $prev['summary'] ) : [];
+			$open = false === $prev || ! is_array( $was )
+				|| ( null !== $prev
+					&& Scalar::str( $was['source_hash'] ?? '' ) === Scalar::str( $decoded['source_hash'] ?? '' )
+					&& Scalar::str( $was['fields_hash'] ?? '' ) === Scalar::str( $decoded['fields_hash'] ?? '' )
+					&& ( array_key_exists( self::HELD_WHILE_OPEN, $was ) ? 0 !== $was[ self::HELD_WHILE_OPEN ] : 'post_locked' === $prev['reason'] ) );
+		}
+
+		$decoded[ self::HELD_WHILE_OPEN ] = $open ? 1 : 0;
+
+		return $decoded;
 	}
 
 	/**
@@ -775,6 +893,19 @@ final class ChangeService {
 	}
 
 	/**
+	 * Whether the current user may read the original a change was made from: the one question before a post change's
+	 * text is shown or written, translated text included. A missing or unread original answers false.
+	 *
+	 * @since 1.0.8.3
+	 *
+	 * @param \WP_Post|null $original The original.
+	 * @return bool
+	 */
+	public static function may_read_original( ?\WP_Post $original ): bool {
+		return $original instanceof \WP_Post && \PerfLocale\Util\ObjectPermission::read_text( $original );
+	}
+
+	/**
 	 * Whether the current user may see a change on a review list (`review list`, KeepDecision::held()): its type's
 	 * capability and may_see().
 	 *
@@ -928,22 +1059,28 @@ final class ChangeService {
 			return self::outcome( 'target_gone' );
 		}
 
-		// A machine proposal passes the MT allowlist whoever approves it; the original's own held elements are kept under
-		// the approver's rules.
-		$mt = static function ( string $value ) use ( $state ): string {
+		// A machine proposal passes the MT allowlist and quotes() whoever approves it (its writer is the provider, rule 23);
+		// the original's own held elements are kept under the approver's rules.
+		$mt = static function ( string $value ) use ( $state, $lang ): string {
 			$clean = \PerfLocale\MachineTranslation\TranslationService::sanitize_mt_value_kept( $value, $state['original'], $kept );
 
-			return self::untrusted_quotes( $kept ? SaveProbe::as_user( $clean ) : $clean, $state['original'] );
+			return \PerfLocale\Strings\UntrustedTranslation::quotes( $kept ? SaveProbe::as_user( $clean ) : $clean, $state['original'], $lang );
 		};
 
 		$payload  = Repo::decode( $row['payload'] );
 		$source   = SourceType::MachineTranslation;
 		$reason   = 'approved';
-		$proposal = [
-			'translation' => $mt( Scalar::str( $payload['translation'] ?? '' ) ),
-			'extra_forms' => is_array( $payload['extra_forms'] ?? null ) ? array_map( $mt, Scalar::strings( $payload['extra_forms'] ) ) : null,
-		];
-		$values   = $proposal;
+
+		try {
+			$proposal = [
+				'translation' => $mt( Scalar::str( $payload['translation'] ?? '' ) ),
+				'extra_forms' => is_array( $payload['extra_forms'] ?? null ) ? array_map( $mt, Scalar::strings( $payload['extra_forms'] ) ) : null,
+			];
+		} catch ( \PerfLocale\Translation\KsesFailed $e ) {
+			return self::outcome( $e->reason() );
+		}
+
+		$values = $proposal;
 
 		// Forms that cannot be encoded are refused before any comparison, hash or intent (they would hash as no forms).
 		$forms_error = StringTarget::forms_error( $proposal['extra_forms'] );
@@ -973,7 +1110,7 @@ final class ChangeService {
 		}
 
 		if ( null !== $edited ) {
-			$clean = self::clean_edit( $edited, $state['original'] );
+			$clean = self::clean_edit( $edited, $state['original'], $lang );
 
 			if ( null === $clean ) {
 				return self::outcome( 'invalid_edit' );
@@ -1783,7 +1920,7 @@ final class ChangeService {
 	 *                                      `import_generation`: the producer's import_fence(), checked again after the intent;
 	 *                                      `source_wins`: "Never hold" applies (PairRunner::source_wins()), so a person's edit is replaced.
 	 *                                      `state`: the state row the producer read (null: none); the write lands only over that row.
-	 * @return array{status: string, id: int, reason: string} status: applied, stale, edited, post_locked, missed_schedule, kses, target_gone, forbidden, source_hidden, failed, busy, invalid or unavailable; id: the applied row.
+	 * @return array{status: string, id: int, reason: string} status: applied, stale, edited, post_locked, missed_schedule, kses, kses_failed, target_gone, forbidden, source_hidden, failed, busy, invalid or unavailable; id: the applied row.
 	 */
 	public static function apply( array $change, array $payload, array $options = [] ): array {
 		$answer = static fn ( string $status, int $id = 0, string $reason = '' ): array => [
@@ -1934,7 +2071,12 @@ final class ChangeService {
 
 		// The row digest is read before the locked read: the write lands only on that row.
 		$digest = PostTarget::row_digest( $translation_id );
-		$read   = PostTarget::read( $translation_id, $keys );
+		$read   = PostTarget::read_checked( $translation_id, $keys );
+
+		// A failed read is not a deleted translation: busy keeps the paid answers for the next try.
+		if ( false === $read ) {
+			return $answer( 'busy' );
+		}
 
 		if ( null === $read || 'trash' === $read['status'] ) {
 			return $answer( 'target_gone' );
@@ -1958,8 +2100,8 @@ final class ChangeService {
 
 		$summary = self::map( $change['summary'] ?? [] );
 
-		// Source-language text is written only by a user who can read the source text.
-		if ( ! \PerfLocale\Util\ObjectPermission::read_text( $source ) && PostPayload::holds_source_text( $clean['parts'], $summary, $clean['parts_complete'] ) ) {
+		// Written only by a user who may read the original.
+		if ( ! self::may_read_original( $source ) ) {
 			return $answer( 'source_hidden', 0, 'source_hidden' );
 		}
 
@@ -1987,7 +2129,11 @@ final class ChangeService {
 		}
 
 		// A write the acting user's HTML rules hold is never made automatically; otherwise it stores what they store.
-		$stored = self::stored_as_user( $clean, $read['post'], $translation_id, $source_id );
+		try {
+			$stored = self::stored_as_user( $clean, $read['post'], $translation_id, $source_id );
+		} catch ( \PerfLocale\Translation\KsesFailed $e ) {
+			return $answer( 'kses_failed', 0, $e->reason() );
+		}
 
 		// Before the rules hold: such a change is never written, so it is held with that reason.
 		if ( self::adds_script( self::written_texts( $clean, $stored, $read['post'] ), $read, $source, $keys ) ) {
@@ -1996,6 +2142,13 @@ final class ChangeService {
 
 		if ( self::rules_hold( $stored ) ) {
 			return $answer( 'kses', 0, 'kses' );
+		}
+
+		// Last before the write: the source as approve() checks it, so a change decided on other bytes or writers is not written.
+		$moved = self::source_refusal( $source_id, $keys, $summary, $clean['least_source'] );
+
+		if ( '' !== $moved ) {
+			return $answer( $moved, 0, 'source' );
 		}
 
 		$row = $change;
@@ -2207,6 +2360,26 @@ final class ChangeService {
 			return self::outcome( 'source_changed' );
 		}
 
+		// A row without the least_source marker carries the source's raw markup: closed when its writers are untrusted now
+		// (the next run proposes from the least view); an unreadable verdict is busy, the row kept.
+		require_once __DIR__ . '/../Translation/SourceTrust.php';
+		$verdict = $clean['least_source'] ? null : \PerfLocale\Translation\SourceTrust::verdict( $source_id, $source );
+
+		if ( null !== $verdict && $verdict->unread() ) {
+			return self::outcome( 'busy' );
+		}
+
+		if ( null !== $verdict && ! $verdict->as_stored() ) {
+			// A row left pending would read as held_same and never be proposed again.
+			if ( 1 !== $repo->close_pending( [ $id ], 'source_changed' ) ) {
+				return self::outcome( 'busy' );
+			}
+
+			self::mark_badge_dirty();
+
+			return self::outcome( 'source_changed' );
+		}
+
 		if ( null === $digest ) {
 			return self::outcome( 'write_failed', PostTarget::ROW_UNREADABLE );
 		}
@@ -2233,14 +2406,19 @@ final class ChangeService {
 			return self::outcome( $refused );
 		}
 
-		// Source-language text is applied only by an approver who can read the source text: nothing
-		// written, the row stays pending, no intent.
-		if ( ! \PerfLocale\Util\ObjectPermission::read_text( $source ) && PostPayload::holds_source_text( $clean['parts'], $summary, $clean['parts_complete'] ) ) {
+		// Applied only by an approver who may read the original: nothing written, the row stays pending, no intent.
+		if ( ! self::may_read_original( $source ) ) {
 			return self::outcome( 'source_hidden' );
 		}
 
 		// The approver's HTML rules: save filters over every re-filtered field, and the custom-field values.
-		$stored = self::stored_as_user( $clean, $read['post'], $translation_id, $source_id );
+		try {
+			$stored = self::stored_as_user( $clean, $read['post'], $translation_id, $source_id );
+		} catch ( \PerfLocale\Translation\KsesFailed $e ) {
+			$repo->set_reason( $id, Repo::STATUS_PENDING, $e->reason() );
+
+			return self::outcome( $e->reason() );
+		}
 
 		// Never written, whoever approves (an acknowledgement of the save filters included): the row stays pending.
 		if ( self::adds_script( self::written_texts( $clean, $stored, $read['post'] ), $read, $source, $keys ) ) {
@@ -2400,7 +2578,13 @@ final class ChangeService {
 		$meta = is_array( $previous['meta'] ?? null ) ? $previous['meta'] : [];
 
 		// The undo restores bytes exactly, so only a user who could save every changed text may make it.
-		if ( [] !== SaveProbe::unsavable( self::undo_changes( $previous, $read ), self::undo_field_changes( $keys, $meta, $read['fields'] ), $translation_id, $row['source_id'] ) ) {
+		try {
+			$unsavable = SaveProbe::unsavable( self::undo_changes( $previous, $read ), self::undo_field_changes( $keys, $meta, $read['fields'] ), $translation_id, $row['source_id'] );
+		} catch ( \PerfLocale\Translation\KsesFailed $e ) {
+			return self::outcome( 'undo_kses', $e->getMessage() );
+		}
+
+		if ( [] !== $unsavable ) {
 			return self::outcome( 'undo_kses' );
 		}
 
@@ -2756,25 +2940,6 @@ final class ChangeService {
 	}
 
 	/**
-	 * The title, content and excerpt a validated payload writes.
-	 *
-	 * @param array<string, mixed> $clean The validated payload.
-	 * @phpstan-param Payload $clean
-	 * @return array<string, string>
-	 */
-	private static function proposal_fields( array $clean ): array {
-		$fields = [ 'post_content' => Scalar::str( $clean['post_content'] ) ];
-
-		foreach ( [ 'post_title', 'post_excerpt' ] as $field ) {
-			if ( is_string( $clean[ $field ] ?? null ) ) {
-				$fields[ $field ] = $clean[ $field ];
-			}
-		}
-
-		return $fields;
-	}
-
-	/**
 	 * The texts a write of a validated payload holds: as composed and as the acting user's save stores them.
 	 *
 	 * @param array<string, mixed> $clean  The validated payload.
@@ -2830,9 +2995,10 @@ final class ChangeService {
 	 * @param int                  $source_id The source id.
 	 * @return array<string, mixed>
 	 * @phpstan-return Stored
+	 * @throws \PerfLocale\Translation\KsesFailed When kses failed: the caller refuses.
 	 */
 	private static function stored_as_user( array $clean, \WP_Post $post, int $post_id, int $source_id ): array {
-		return SaveProbe::stored( SaveProbe::fields_of( $clean, $post->post_title, $post->post_excerpt ), $clean['meta'], $post_id, $source_id );
+		return SaveProbe::stored( SaveProbe::written( $clean ), $clean['meta'], $post_id, $source_id );
 	}
 
 	/**
@@ -2886,6 +3052,7 @@ final class ChangeService {
 			'state'       => [],
 			'bases'       => [],
 			'written'     => [],
+			'values'      => [],
 			'base'        => null,
 			'source_hash' => '',
 			'quality'     => '',
@@ -2943,7 +3110,7 @@ final class ChangeService {
 		$previous['state']       = $state_old;
 
 		// What the acting user's save stores for the text fields and custom fields: what is written and expected.
-		$fields = self::proposal_fields( $clean );
+		$fields = SaveProbe::written( $clean );
 		$probed = SaveProbe::fields_of( $clean, $post->post_title, $post->post_excerpt );
 		$text   = array_merge( $probed, array_intersect_key( $stored['fields'], $probed ) );
 		$meta   = array_intersect_key( $stored['meta'], $clean['meta'] ) + $clean['meta'];
@@ -2961,22 +3128,13 @@ final class ChangeService {
 			'fields'        => $hashes,
 		];
 
-		// Owned fields: every written value, plus an unwritten key whose live value still has its recorded hash.
-		$owned = [];
-
-		foreach ( Repo::decode( Scalar::str( $state_old['fields_owned'] ?? '' ) ) as $key => $hash ) {
-			$key = (string) $key;
-
-			if ( ! array_key_exists( $key, $clean['meta'] ) && is_string( $read['fields'][ $key ] ?? null ) && hash( 'sha256', $read['fields'][ $key ] ) === $hash ) {
-				$owned[ $key ] = $hash;
-			}
-		}
+		$wrote = [];
 
 		foreach ( $meta as $key => $value ) {
-			if ( is_string( $value ) ) {
-				$owned[ $key ] = hash( 'sha256', $value );
-			}
+			$wrote[ $key ] = is_string( $value ) ? hash( 'sha256', $value ) : null;
 		}
+
+		$owned = SyncRecorder::owned_after_write( $state_old, $language_id, $wrote );
 
 		// The new base is the source snapshot, quality exact; the proposal's base quality decides the
 		// Outdated flag for this write alone.
@@ -3177,6 +3335,7 @@ final class ChangeService {
 			'state'       => $state,
 			'bases'       => $bases,
 			'written'     => array_map( 'strval', array_keys( $clean['meta'] ) ),
+			'values'      => $values,
 			'base'        => $base,
 			'source_hash' => Scalar::str( $clean['source_hash'] ),
 			'quality'     => $quality,
@@ -3422,6 +3581,13 @@ final class ChangeService {
 			return false;
 		}
 
+		// The fields written are PerfLocale's translation of the base's source values: a meta run keeps them until the
+		// source changes. The values as stored, not the read-back: a person may have saved a field since.
+		if ( [] !== $written['written'] ) {
+			require_once __DIR__ . '/../MachineTranslation/MetaWritten.php';
+			\PerfLocale\MachineTranslation\MetaWritten::note_resync( $translation_id, $written['base']['fields'], $written['values'], $written['written'] );
+		}
+
 		self::settle_flag( $translation_id, $language_id, $source_id, $written, $after );
 		SyncRecorder::clear_intent( $translation_id, $written['intent'] );
 
@@ -3475,10 +3641,11 @@ final class ChangeService {
 	 *
 	 * @param string $value    Kses'd value.
 	 * @param string $original The string's original.
+	 * @param int    $lang     Language id.
 	 * @return string
 	 */
-	private static function untrusted_quotes( string $value, string $original ): string {
-		return \PerfLocale\Strings\UntrustedTranslation::trusted() ? $value : \PerfLocale\Strings\UntrustedTranslation::quotes( $value, $original );
+	private static function untrusted_quotes( string $value, string $original, int $lang ): string {
+		return \PerfLocale\Strings\UntrustedTranslation::trusted() ? $value : \PerfLocale\Strings\UntrustedTranslation::quotes( $value, $original, $lang );
 	}
 
 	/**
@@ -3489,14 +3656,15 @@ final class ChangeService {
 	 *
 	 * @param array<string, mixed> $edited   ['translation' => string, 'extra_forms' => string[]].
 	 * @param string               $original The string's original.
+	 * @param int                  $lang     Language id.
 	 * @return array{translation: string, extra_forms: array<int, string>}|null Null when refused.
 	 */
-	private static function clean_edit( array $edited, string $original ): ?array {
-		$translation = self::untrusted_quotes( wp_kses_post( Scalar::str( $edited['translation'] ?? '' ) ), $original );
+	private static function clean_edit( array $edited, string $original, int $lang ): ?array {
+		$translation = self::untrusted_quotes( wp_kses_post( Scalar::str( $edited['translation'] ?? '' ) ), $original, $lang );
 		$forms       = [];
 
 		foreach ( Scalar::strings( $edited['extra_forms'] ?? [] ) as $form ) {
-			$forms[] = self::untrusted_quotes( wp_kses_post( $form ), $original );
+			$forms[] = self::untrusted_quotes( wp_kses_post( $form ), $original, $lang );
 		}
 
 		if ( '' === trim( $translation ) ) {
@@ -3838,7 +4006,7 @@ final class ChangeService {
 			'import_running'  => __( 'An import is running on this site, so nothing was written. Try again when it has finished.', 'perflocale' ),
 			'not_pending'     => __( 'The change is no longer waiting for review.', 'perflocale' ),
 			'not_applied'     => __( 'Only an applied change can be undone.', 'perflocale' ),
-			'target_gone'     => __( 'The translation or its language no longer exists.', 'perflocale' ),
+			'target_gone'     => __( 'The translation or its language no longer exists, or the translation now belongs to another original.', 'perflocale' ),
 			'edited_since'    => __( 'The translation was changed after this change was made, so it was not overwritten. Compare both versions.', 'perflocale' ),
 			'invalid_edit'    => __( 'The translation is empty or lost a placeholder of the original.', 'perflocale' ),
 			'write_failed'    => __( 'The translation could not be written.', 'perflocale' ),
@@ -3858,7 +4026,11 @@ final class ChangeService {
 			'keep_empty'      => __( 'The translation is empty, so there is nothing to keep. Apply the update or translate the post first.', 'perflocale' ),
 			'unplaced'        => __( 'Some source changes could not be placed next to a person\'s text, so nothing was written. Translate them in the editor, then Mark as up to date.', 'perflocale' ),
 			'keep_failed'     => __( 'The translation could not be marked as up to date. Try again in a few minutes.', 'perflocale' ),
+			'keep_unproven'   => __( 'Kept for review: it cannot be shown that a person saved the translation after this update, or custom fields of the original may have changed too. Open it to decide.', 'perflocale' ),
 			'nothing_to_undo' => __( 'This translation was kept as it was, so there is nothing to undo.', 'perflocale' ),
+			'kses_cut'        => \PerfLocale\Translation\KsesFailed::cut_text(),
+			// The KsesFailed text: Apply on the review screen refuses this too.
+			'kses_failed'     => __( 'Not saved: the text could not be cleaned of disallowed markup (a server limit was reached).', 'perflocale' ),
 			'undo_kses'       => __( 'The earlier version holds HTML your account cannot save, so it cannot be restored exactly. Ask a user who can save unfiltered HTML to undo it. The translation\'s revisions may also hold its earlier title, content and excerpt.', 'perflocale' ),
 		];
 

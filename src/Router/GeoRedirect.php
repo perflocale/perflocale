@@ -46,6 +46,13 @@ final class GeoRedirect {
 	private ?array $country_map_cache = null;
 
 	/**
+	 * Whether the last lookup_country() failed (file or provider), so its '' is no answer.
+	 *
+	 * @var bool
+	 */
+	private bool $lookup_failed = false;
+
+	/**
 	 * Failures within CB_WINDOW before the provider is skipped.
 	 */
 	public const CB_THRESHOLD = 3;
@@ -264,6 +271,11 @@ final class GeoRedirect {
 		$country_code = $this->lookup_country( $ip );
 
 		if ( $country_code === '' ) {
+			// No answer: the default-language cookie of this visit lasts one day, so its pages stay cacheable and tomorrow asks again.
+			if ( $this->lookup_failed ) {
+				Redirect\Sender::forget_language_cookie( DAY_IN_SECONDS );
+			}
+
 			return;
 		}
 
@@ -346,6 +358,8 @@ final class GeoRedirect {
 	 * @return string Two-letter country code (uppercase) or empty string.
 	 */
 	private function lookup_country( string $ip ): string {
+		$this->lookup_failed = false;
+
 		if ( $this->header_source() ) {
 			// Read per request: no cache (keyed by REMOTE_ADDR, a CDN edge here) and no breaker. The filter still wins.
 			$filtered = apply_filters( 'perflocale/geo/lookup_country', '', $ip );
@@ -445,6 +459,7 @@ final class GeoRedirect {
 
 		// Circuit-breaker: skip outright while the cooldown is active.
 		if ( $this->is_breaker_open( $provider_id ) ) {
+			$this->lookup_failed = true;
 			return '';
 		}
 
@@ -452,6 +467,7 @@ final class GeoRedirect {
 
 		if ( null === $result ) {
 			$this->record_breaker_failure( $provider_id );
+			$this->lookup_failed = true;
 			return '';
 		}
 
@@ -470,7 +486,11 @@ final class GeoRedirect {
 	private function database_country( string $ip ): string {
 		require_once __DIR__ . '/GeoDatabaseSource.php';
 
-		return GeoDatabaseSource::lookup( $this->settings, $ip );
+		$country = GeoDatabaseSource::lookup( $this->settings, $ip );
+
+		$this->lookup_failed = null === $country;
+
+		return $country ?? '';
 	}
 
 	/**

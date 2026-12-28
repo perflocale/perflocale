@@ -331,12 +331,20 @@ final class SiteHealth {
 			}
 		}
 
-		// Copies a stock change could not reach (StockDriftFlag), only while inventory sync runs; its class loads with the test.
-		if ( class_exists( 'WooCommerce' ) && ! \PerfLocale\WooCommerce\Api::ready() instanceof \WP_Error ) {
+		// Copies a sync could not reach (StockDriftFlag): the add-on always syncs tax, Inventory Sync off too; its class loads with the test.
+		if ( class_exists( 'WooCommerce' ) && \PerfLocale\Helper::get_instance()->is_addon_active( 'woocommerce' ) ) {
 			$direct['perflocale_stock_drift'] = [
-				'label' => __( 'PerfLocale stock across languages', 'perflocale' ),
+				'label' => __( 'PerfLocale product data across languages', 'perflocale' ),
 				'test'  => [ SiteHealthHooks::class, 'stock_drift' ],
 			];
+
+			// Copies whose value a save turned into "Any" before 1.0.8.3: only an attribute with a non-Latin name can have them.
+			if ( [] !== \PerfLocale\WooCommerce\AttributeSlugRepair::attributes() ) {
+				$direct['perflocale_lost_attribute_values'] = [
+					'label' => __( 'PerfLocale variation values across languages', 'perflocale' ),
+					'test'  => [ SiteHealthHooks::class, 'lost_attribute_values' ],
+				];
+			}
 		}
 
 		// A network key that a stored address may not receive (MtAddressMark): only a network can have one.
@@ -344,6 +352,16 @@ final class SiteHealth {
 			$direct['perflocale_mt_address'] = [
 				'label' => __( 'PerfLocale machine translation address', 'perflocale' ),
 				'test'  => [ $this, 'test_mt_address' ],
+			];
+		}
+
+		// A stored plain-http LibreTranslate URL (a new one is refused on save): no DNS, so cron runs it too.
+		$libre = $settings instanceof \PerfLocale\Settings ? \PerfLocale\Util\Scalar::str( $settings->get( 'mt_libre_url' ) ) : '';
+
+		if ( '' !== trim( $libre ) && ! \PerfLocale\Util\OutboundUrl::is_https_or_trusted( $libre ) ) {
+			$direct['perflocale_mt_libre_http'] = [
+				'label' => __( 'PerfLocale LibreTranslate address', 'perflocale' ),
+				'test'  => [ $this, 'test_mt_libre_http' ],
 			];
 		}
 
@@ -355,8 +373,8 @@ final class SiteHealth {
 			];
 		}
 
-		// A switch-on whose starting points could not be queued (Resync\StartPoints::FAILED_OPTION); literal, no class loads.
-		if ( false !== get_option( 'perflocale_resync_start_failed', false ) ) {
+		// ReSync starting points not queued, not finished or left pairs (Resync\StartPoints): only while ReSync is on.
+		if ( \PerfLocale\Util\ResyncSwitch::on() && ( false !== get_option( 'perflocale_resync_start_failed', false ) || ( '' !== \PerfLocale\Util\Scalar::str( get_option( 'perflocale_resync_start_running', '' ) ) && \PerfLocale\Resync\StartPoints::run_lost() ) ) ) {
 			$direct['perflocale_resync_start_points'] = [
 				'label' => __( 'PerfLocale Content ReSync starting points', 'perflocale' ),
 				'test'  => [ \PerfLocale\Resync\StartPoints::class, 'site_health' ],
@@ -400,6 +418,13 @@ final class SiteHealth {
 			'test'              => 'perflocale-term-slug-review',
 			'has_rest'          => false,
 			'async_direct_test' => [ SiteHealthHooks::class, 'term_slug_review' ],
+		];
+
+		$tests['async']['perflocale_menu_languages'] = [
+			'label'             => __( 'PerfLocale menu languages', 'perflocale' ),
+			'test'              => 'perflocale-menu-languages',
+			'has_rest'          => false,
+			'async_direct_test' => [ SiteHealthHooks::class, 'menu_languages' ],
 		];
 
 		return $tests;
@@ -1207,7 +1232,10 @@ final class SiteHealth {
 				$target = strtolower( $slug . '.' . $host . $port_suffix );
 			} else {
 				// apply_domain() has no default exemption: a default-language domain replaces the base host too.
-				$target = self::normalize_authority( $settings->get_language_domain( $slug ) );
+				require_once __DIR__ . '/../Router/BrowserUrl.php';
+
+				// The authority apply_domain() writes.
+				$target = \PerfLocale\Router\BrowserUrl::authority( $settings->get_language_domain( $slug ) );
 
 				if ( $target === '' || $target === $host . $port_suffix ) {
 					continue;
@@ -1281,48 +1309,6 @@ final class SiteHealth {
 		}
 
 		return $found;
-	}
-
-	/**
-	 * The authority WordPress compares for a configured language domain (operators paste schemes and slashes, and
-	 * apply_domain() uses the value verbatim): the host, normalised, plus a nonstandard port.
-	 *
-	 * @param string $domain Configured domain, possibly with scheme or path.
-	 * @return string Authority (host, optionally `host:port`), or '' when the
-	 *                value carries no hostname at all.
-	 */
-	private static function normalize_authority( string $domain ): string {
-		$domain = trim( $domain );
-
-		if ( $domain === '' ) {
-			return '';
-		}
-
-		// wp_parse_url() reads a bare `example.fr` as a path: add a protocol-relative prefix.
-		if ( ! str_contains( $domain, '//' ) ) {
-			$domain = '//' . $domain;
-		}
-
-		$parsed = wp_parse_url( $domain );
-
-		if ( ! is_array( $parsed ) || empty( $parsed['host'] ) ) {
-			return '';
-		}
-
-		// The router's own normaliser (lowercase and punycode), so card and router compare the same host.
-		$authority = \PerfLocale\Router\LanguageRouter::normalize_host( (string) $parsed['host'] );
-
-		if ( '' === $authority ) {
-			return '';
-		}
-
-		$port = $parsed['port'] ?? null;
-
-		if ( is_int( $port ) && 80 !== $port && 443 !== $port ) {
-			$authority .= ':' . $port;
-		}
-
-		return $authority;
 	}
 
 	/**
@@ -1440,7 +1426,7 @@ final class SiteHealth {
 		return '<a class="button" href="' . esc_url( $url ) . '">' . esc_html(
 			sprintf(
 				/* translators: %s: plugin name, e.g. "WooCommerce Multilingual" */
-				__( 'Deactivate %s', 'perflocale' ),
+				__( 'Find %s on the Plugins screen', 'perflocale' ),
 				$name
 			)
 		) . '</a>';
@@ -1582,11 +1568,11 @@ final class SiteHealth {
 		);
 		$desc = '' === $constant ? sprintf(
 			/* translators: %1$s: provider name */
-			__( 'The network supplies the %1$s API key, but a network admin has not confirmed the %1$s endpoint saved on this site, so nothing is sent to it. This happens when a site admin changes the endpoint, and on every site at once when the AUTH_KEY or AUTH_SALT security keys in wp-config.php change. To fix it, a network admin opens Settings → Integrations → Machine Translation on this site and saves.', 'perflocale' ),
+			__( 'The network supplies the %1$s API key, but a network admin has not confirmed the %1$s endpoint saved on this site, so nothing is sent to it. This happens when a site admin changes the endpoint, and on every site at once when the AUTH_KEY or AUTH_SALT security keys in wp-config.php change. To fix it, a network admin opens Settings → Integrations → Machine Translation on this site, ticks the box under the endpoint and saves.', 'perflocale' ),
 			$name
 		) : sprintf(
 			/* translators: 1: provider name, 2: constant name */
-			__( 'The network supplies the %1$s API key, but a network admin has not confirmed the %1$s URL saved on this site, so nothing is sent to it. This happens when a site admin changes the URL, and on every site at once when the AUTH_KEY or AUTH_SALT security keys in wp-config.php change. To fix it, a network admin opens Settings → Integrations → Machine Translation on this site and saves, or the network defines %2$s.', 'perflocale' ),
+			__( 'The network supplies the %1$s API key, but a network admin has not confirmed the %1$s URL saved on this site, so nothing is sent to it. This happens when a site admin changes the URL, and on every site at once when the AUTH_KEY or AUTH_SALT security keys in wp-config.php change. To fix it, a network admin opens Settings → Integrations → Machine Translation on this site, ticks the box under the URL and saves, or the network defines %2$s.', 'perflocale' ),
 			$name,
 			$constant
 		);
@@ -1597,6 +1583,45 @@ final class SiteHealth {
 			: $this->recommended( 'perflocale_mt_address', $label, esc_html( $desc ) );
 
 		return $result;
+	}
+
+	/**
+	 * The LibreTranslate URL is plain http to a host not on perflocale/mt/trusted_hosts: text and key travel unencrypted.
+	 *
+	 * @since 1.0.8.3
+	 *
+	 * @return array<string, mixed>
+	 */
+	public function test_mt_libre_http(): array {
+		$plugin   = Plugin::get_instance();
+		$settings = $plugin->has( 'settings' ) ? $plugin->get( 'settings' ) : null;
+		$url      = $settings instanceof \PerfLocale\Settings ? \PerfLocale\Util\Scalar::str( $settings->get( 'mt_libre_url' ) ) : '';
+
+		if ( '' === trim( $url ) || \PerfLocale\Util\OutboundUrl::is_https_or_trusted( $url ) ) {
+			return $this->pass(
+				'perflocale_mt_libre_http',
+				__( 'The LibreTranslate address needs no change', 'perflocale' ),
+				esc_html(
+					sprintf(
+						/* translators: %s: filter name */
+						__( 'The LibreTranslate URL is empty, uses https://, or names a host on the %s filter.', 'perflocale' ),
+						'perflocale/mt/trusted_hosts'
+					)
+				)
+			);
+		}
+
+		return $this->recommended(
+			'perflocale_mt_libre_http',
+			__( 'LibreTranslate is reached over http://', 'perflocale' ),
+			esc_html(
+				sprintf(
+					/* translators: %s: filter name */
+					__( 'Texts and the API key go to the LibreTranslate server unencrypted. Change the LibreTranslate URL to https:// under PerfLocale → Settings → Integrations → Machine Translation. A server on your own network can keep http:// when its host is added to the %s filter.', 'perflocale' ),
+					'perflocale/mt/trusted_hosts'
+				)
+			)
+		);
 	}
 
 	/**
@@ -1636,7 +1661,16 @@ final class SiteHealth {
 			);
 		}
 
-		$usage   = $budget->used() ?? $limit;
+		$usage = $budget->used();
+
+		if ( null === $usage ) {
+			return $this->recommended(
+				'perflocale_mt_usage',
+				__( 'MT usage check skipped', 'perflocale' ),
+				esc_html( \PerfLocale\MachineTranslation\AbstractProvider::unread( $budget ) )
+			);
+		}
+
 		$percent = $limit > 0 ? ( $usage / $limit ) : 0.0;
 
 		$formatted = sprintf(
@@ -1815,8 +1849,7 @@ final class SiteHealth {
 	}
 
 	/**
-	 * A nonce'd admin-post URL that force-closes one breaker; '' for a user without the capability (the handler checks
-	 * too).
+	 * The confirm page that force-closes one breaker; '' for a user without the capability (the handler checks too).
 	 *
 	 * @param string $key Breaker key.
 	 * @return string
@@ -1826,16 +1859,7 @@ final class SiteHealth {
 			return '';
 		}
 
-		return wp_nonce_url(
-			add_query_arg(
-				[
-					'action' => 'perflocale_reset_breaker',
-					'key'    => rawurlencode( $key ),
-				],
-				admin_url( 'admin-post.php' )
-			),
-			'perflocale_reset_breaker_' . $key
-		);
+		return Pages\ConfirmPage::url( 'reset_breaker', [ 'key' => $key ] );
 	}
 
 	/**
@@ -1891,9 +1915,9 @@ final class SiteHealth {
 					'perflocale_fx_staleness',
 					__( 'Some languages have no exchange rate', 'perflocale' ),
 					sprintf(
-						/* translators: 1: comma-separated currency codes, 2: the store's base currency. */
-						esc_html__( '%1$s have a rate of 1 without Manual ticked, so their languages show prices in %2$s. Enter each rate in the currency settings, or tick Manual to keep a rate of 1.', 'perflocale' ),
-						'<code>' . esc_html( implode( ', ', $unpriced ) ) . '</code>',
+						/* translators: 1: list of currency codes, 2: the store's base currency. */
+						esc_html__( '%1$s have no exchange rate for %2$s, so their languages show %2$s prices. Enter each rate in the currency settings and save. Tick Manual for a rate of 1.', 'perflocale' ),
+						'<code>' . esc_html( wp_sprintf( '%l', $unpriced ) ) . '</code>',
 						'<code>' . esc_html( $store ) . '</code>'
 					)
 				);
@@ -1967,7 +1991,10 @@ final class SiteHealth {
 			? ' ' . sprintf(
 				/* translators: %s: the message the last exchange-rate sync stored. */
 				esc_html__( 'Last sync error: %s', 'perflocale' ),
-				esc_html( $error['message'] )
+				// Text only from marked rows: older rows kept provider text.
+				true === ( $error['safe'] ?? null )
+					? esc_html( \PerfLocale\Util\SecretMasker::mask( $error['message'] ) )
+					: esc_html__( 'the details are not shown for this entry; sync again to see the current error.', 'perflocale' )
 			)
 			: '';
 
@@ -2054,29 +2081,24 @@ final class SiteHealth {
 	}
 
 	/**
-	 * Currencies the storefront does not price: not manual, no synced rate, the 1.0 placeholder.
-	 *
-	 * Mirrors MultiCurrency::load_currencies(); with auto-sync off the caller passes no synced rates.
+	 * Currencies the storefront does not price (MultiCurrency::row_rate()) and that no rate for another store
+	 * currency explains (CurrencyRebased): no number, a 1 without Manual, or a number without its store currency.
 	 *
 	 * @param mixed        $currencies wc_currencies.
-	 * @param mixed        $rates      ExchangeRateSync::RATES_OPTION.
-	 * @param array<mixed> $last       ExchangeRateSync::LAST_SYNC_OPTION.
+	 * @param mixed        $rates      ExchangeRateSync::RATES_OPTION ([] with auto-sync off).
+	 * @param array<mixed> $last       ExchangeRateSync::LAST_SYNC_OPTION ([] with auto-sync off).
 	 * @param string       $base       Store currency.
 	 * @return array<int, string>
 	 */
 	public static function fx_unpriced( mixed $currencies, mixed $rates, array $last, string $base ): array {
 		$codes = [];
+		$base  = \PerfLocale\WooCommerce\MultiCurrency::base_code( $base );
 
-		foreach ( is_array( $currencies ) ? $currencies : [] as $slug => $data ) {
-			if ( ! is_array( $data ) || empty( $data['currency_code'] ) || ! empty( $data['manual_rate'] ) ) {
-				continue;
-			}
+		foreach ( '' !== $base && is_array( $currencies ) ? $currencies : [] as $slug => $data ) {
+			$for = \PerfLocale\WooCommerce\CurrencyRebased::unpriced_for( $data, sanitize_key( (string) $slug ), $base, $rates, $last );
 
-			$code = sanitize_text_field( (string) $data['currency_code'] );
-			$rate = \PerfLocale\WooCommerce\MultiCurrency::usable_rate( $data['exchange_rate'] ?? 1.0 ) ?? 1.0;
-
-			if ( $code !== $base && 1.0 === $rate && null === \PerfLocale\WooCommerce\MultiCurrency::synced_rate( $rates, $last, sanitize_key( (string) $slug ), $code, $base ) ) {
-				$codes[ $code ] = true;
+			if ( null !== $for && ( '' === $for || $for === $base ) ) {
+				$codes[ \PerfLocale\WooCommerce\MultiCurrency::row_code( (array) $data ) ] = true;
 			}
 		}
 
@@ -2181,7 +2203,7 @@ final class SiteHealth {
 			);
 		}
 
-		$language_id = (int) substr( $flag['key'], strlen( 'all_str2_translations_' ) );
+		$language_id = (int) substr( $flag['key'], strlen( 'all_str3_translations_' ) );
 		$repo        = $plugin->get( 'lang_repo' );
 		$language    = $language_id > 0 && method_exists( $repo, 'find' ) ? $repo->find( $language_id ) : null;
 		$name        = is_object( $language ) ? LanguageLabel::get( $language ) : '';
@@ -2248,7 +2270,7 @@ final class SiteHealth {
 	}
 
 	/**
-	 * Recommend files mode when database mode's per-language whole-map blob (all_str2_translations_{lang}) gets large
+	 * Recommend files mode when database mode's per-language whole-map blob (all_str3_translations_{lang}) gets large
 	 * enough to cost every request memory and CPU; never switched automatically. Docs: docs-ai/11-code-rationale.md,
 	 * "SiteHealth: string mode and translation files".
 	 *
@@ -3199,21 +3221,18 @@ final class SiteHealth {
 			}
 		}
 
-		if ( [] !== $web_refused ) {
-			return $this->recommended(
-				'perflocale_bg_jobs_health',
-				__( 'Some tasks are too large for one web request on this site', 'perflocale' ),
-				'<p>' . esc_html__( 'They were refused because they need longer than this site lets one web request run. Run them with WP-CLI:', 'perflocale' ) . '</p><ul><li><code>'
-					. implode( '</code></li><li><code>', array_map( 'esc_html', $web_refused ) ) . '</code></li></ul>'
-			);
-		}
+		$too_large = [] === $web_refused ? '' : '<p>' . esc_html__( 'They were refused because they need longer than this site lets one web request run. Run them with WP-CLI:', 'perflocale' ) . '</p><ul><li><code>'
+			. implode( '</code></li><li><code>', array_map( 'esc_html', $web_refused ) ) . '</code></li></ul>';
+		$too_large_title = __( 'Some tasks are too large for one web request on this site', 'perflocale' );
+		// A cron problem keeps its own card and lists the refusals below its text.
+		$also = '' === $too_large ? '' : '<p>' . esc_html( $too_large_title ) . '.</p>' . $too_large;
 
 		// GC event missing first.
 		if ( ! $gc_scheduled ) {
 			return $this->recommended(
 				'perflocale_bg_jobs_health',
 				__( 'Background-jobs garbage collection is not scheduled', 'perflocale' ),
-				__( 'The daily perflocale_jobs_gc cron event is missing. Stuck jobs and stale lock rows will not be cleaned up. PerfLocale re-registers it automatically on any admin page load (checked at most once every 6 hours); saving a PerfLocale setting forces an immediate re-check.', 'perflocale' )
+				'<p>' . __( 'The daily perflocale_jobs_gc cron event is missing. Stuck jobs and stale lock rows will not be cleaned up. PerfLocale re-registers it automatically on any admin page load (checked at most once every 6 hours); saving a PerfLocale setting forces an immediate re-check.', 'perflocale' ) . '</p>' . $also
 			);
 		}
 
@@ -3223,9 +3242,17 @@ final class SiteHealth {
 				'perflocale_bg_jobs_health',
 				__( 'WP-Cron is disabled and jobs are queued in WP-Cron', 'perflocale' ),
 				// Name the real reason: "Force WP-Cron" bypasses an installed Action Scheduler, so "install it" would change nothing.
-				( 'force_wp_cron' === (string) $plugin->get( 'settings' )->get( 'background_engine', '' ) )
+				'<p>' . ( ( 'force_wp_cron' === (string) $plugin->get( 'settings' )->get( 'background_engine', '' ) )
 					? __( 'Background jobs are queued in WP-Cron because the background engine is set to "Force WP-Cron", and DISABLE_WP_CRON is also set - so nothing will run them. Either point a system cron at wp-cron.php every minute, or change the background engine back to automatic in Settings → Performance so Action Scheduler can be used when it is available.', 'perflocale' )
-					: __( 'Background jobs are enqueued in WP-Cron but DISABLE_WP_CRON is set. Configure an external system cron to hit wp-cron.php every minute, install WooCommerce or the Action Scheduler plugin, or jobs will sit in the queue indefinitely.', 'perflocale' )
+					: __( 'Background jobs are enqueued in WP-Cron but DISABLE_WP_CRON is set. Configure an external system cron to hit wp-cron.php every minute, install WooCommerce or the Action Scheduler plugin, or jobs will sit in the queue indefinitely.', 'perflocale' ) ) . '</p>' . $also
+			);
+		}
+
+		if ( '' !== $too_large ) {
+			return $this->recommended(
+				'perflocale_bg_jobs_health',
+				$too_large_title,
+				$too_large
 			);
 		}
 
@@ -4092,10 +4119,28 @@ final class SiteHealth {
 				sprintf(
 					/* translators: %s: the most recent error message recorded, e.g. for a failed job or a webhook delivery. */
 					esc_html__( 'Most recent error: %s', 'perflocale' ),
-					'<code>' . esc_html( (string) ( $last['error'] ?? '' ) ) . '</code>'
+					self::webhook_error_text( $last )
 				)
 			)
 		);
+	}
+
+	/**
+	 * The shown error of a webhook failure row: its text only from a marked row or a bare `HTTP NNN`; else a fixed line.
+	 *
+	 * Older rows kept transport text, which can quote the webhook path or a local path.
+	 *
+	 * @param array<mixed> $row Failure log row.
+	 * @return string HTML.
+	 */
+	private static function webhook_error_text( array $row ): string {
+		$error = is_string( $row['error'] ?? null ) ? $row['error'] : '';
+
+		if ( true === ( $row['safe'] ?? null ) || 1 === preg_match( '/^HTTP \d{3}\z/', $error ) ) {
+			return '<code>' . esc_html( \PerfLocale\Util\SecretMasker::mask( $error ) ) . '</code>';
+		}
+
+		return esc_html__( 'the details are not shown for this entry.', 'perflocale' );
 	}
 
 	/**
@@ -4149,15 +4194,14 @@ final class SiteHealth {
 	 */
 	public function test_eager_link_map(): array {
 		$id           = 'perflocale_eager_link_map';
-		// Options `perflocale_eager_links_{type}` (TranslationGroupRepository::get_eager_link_map()) hold the map array, the
-		// 'too_large' or 'empty' string sentinel, or nothing; keep the is_array() guard (a string cast of the array would
-		// warn and measure 5 bytes). The size is the serialized form.
+		// Options `perflocale_eager_links_{type}` (TranslationGroupRepository::eager_map()) hold the map, a string that starts
+		// with "=", the 'too_large' or 'empty' sentinel, or nothing.
 		$post_option  = get_option( 'perflocale_eager_links_post', '' );
 		$term_option  = get_option( 'perflocale_eager_links_term', '' );
 		$post_too_big = $post_option === 'too_large';
 		$term_too_big = $term_option === 'too_large';
-		$post_bytes   = is_array( $post_option ) ? strlen( (string) maybe_serialize( $post_option ) ) : 0;
-		$term_bytes   = is_array( $term_option ) ? strlen( (string) maybe_serialize( $term_option ) ) : 0;
+		$post_bytes   = is_string( $post_option ) && str_starts_with( $post_option, '=' ) ? strlen( $post_option ) : 0;
+		$term_bytes   = is_string( $term_option ) && str_starts_with( $term_option, '=' ) ? strlen( $term_option ) : 0;
 		$total_bytes  = $post_bytes + $term_bytes;
 
 		if ( $post_too_big || $term_too_big ) {
@@ -4174,7 +4218,7 @@ final class SiteHealth {
 				__( 'PerfLocale eager-link-map is over the size sentinel', 'perflocale' ),
 				sprintf(
 					/* translators: %s is a comma-separated list of object types (post, term). */
-					esc_html__( 'The eager-link-map autoloaded option for %s tripped its size sentinel and is currently disabled. Lookups fall back to per-row DB queries, which is correct but slower. This typically means the site has more translation groups than the per-blog cap. Consider archiving stale translation groups, or override the cap via the perflocale/cache/eager_map_byte_cap filter if your hosting can absorb the alloptions cost.', 'perflocale' ),
+					esc_html__( 'The eager-link-map autoloaded option for %s tripped its size sentinel and is currently disabled. Lookups fall back to per-row DB queries, which is correct but slower. This typically means the site has more translation groups than the per-blog cap. Consider archiving stale translation groups, or override the cap via the perflocale/cache/eager_map_row_cap filter if your hosting can absorb the alloptions cost.', 'perflocale' ),
 					esc_html( implode( ', ', $which ) )
 				)
 			);
@@ -4534,26 +4578,29 @@ final class SiteHealth {
 	 * @return array<string, mixed>
 	 */
 	/**
-	 * Is the export directory protected on this server? nginx and Caddy ignore its .htaccess, so a random canary is
-	 * written and fetched over HTTP, then deleted; cached an hour. Docs: docs-ai/11-code-rationale.md, "SiteHealth:
-	 * export exposure probe".
+	 * Are the backup folders (exports/, and temp/ with staged imports) protected on this server? nginx and Caddy ignore
+	 * their .htaccess, so a random canary is written in each and fetched over HTTP, then deleted; one served folder
+	 * decides (a later inconclusive probe never hides it); cached an hour. Docs: docs-ai/11-code-rationale.md,
+	 * "SiteHealth: export exposure probe".
 	 *
 	 * @return array<string, mixed>
 	 */
 	public function test_exports_not_public(): array {
-		$id = 'perflocale_exports_exposed';
+		$id   = 'perflocale_exports_exposed';
+		$base = wp_upload_dir()['baseurl'];
+		$path = rtrim( (string) wp_parse_url( $base, PHP_URL_PATH ), '/' ) . '/perflocale/';
 
 		$fix = sprintf(
 			/* translators: 1: nginx configuration snippet, 2: Caddy configuration snippet */
-			__( 'Add a rule to your server configuration that denies access to the directory. For nginx: %1$s For Caddy: %2$s After adding it, reload the server and re-run this check.', 'perflocale' ),
-			'<br><code>location ~* /wp-content/uploads/perflocale/exports/ { deny all; return 404; }</code><br>',
-			'<br><code>@perflocale_exports path /wp-content/uploads/perflocale/exports/*</code><br><code>respond @perflocale_exports 404</code><br>'
+			__( 'Add a rule to your server configuration that denies access to the PerfLocale export and import folders. For nginx: %1$s For Caddy: %2$s After adding it, reload the server and re-run this check.', 'perflocale' ),
+			'<br><code>' . esc_html( 'location ~* ' . $path . '(exports|temp)/ { deny all; return 404; }' ) . '</code><br>',
+			'<br><code>' . esc_html( '@perflocale_backups path ' . $path . 'exports/* ' . $path . 'temp/*' ) . '</code><br><code>respond @perflocale_backups 404</code><br>'
 		);
 
 		/**
-		 * Filter whether to run the export exposure probe (a temporary file and one loopback request). False skips only the
-		 * measurement, for hosts where loopback is blocked and the verdict cannot be cached; the advice still shows, and an
-		 * unverified state is never `good`.
+		 * Filter whether to run the export exposure probe (a temporary file and one loopback request per folder). False
+		 * skips only the measurement, for hosts where loopback is blocked and the verdict cannot be cached; the advice
+		 * still shows, and an unverified state is never `good`.
 		 *
 		 * @hook perflocale/site_health/probe_export_exposure Set false to skip the active export-exposure probe.
 		 * @param bool $probe Whether to write the canary and make the request. Default true.
@@ -4562,83 +4609,99 @@ final class SiteHealth {
 			return $this->recommended(
 				$id,
 				__( 'PerfLocale export exposure check is disabled', 'perflocale' ),
-				esc_html__( 'The active check has been switched off on this site, so PerfLocale has not verified whether export files are reachable over the web. If this site runs on nginx or Caddy, add the export deny rule from the installation notes and confirm it yourself - .htaccess alone does not protect that directory on those servers.', 'perflocale' )
-			);
-		}
-
-		$cached = get_transient( 'perflocale_exports_exposed' );
-
-		if ( 'open' === $cached ) {
-			return $this->critical(
-				$id,
-				__( 'PerfLocale export files are readable over the web', 'perflocale' ),
-				esc_html__( 'A test file placed in the export directory was served over HTTP, so anyone who learns or guesses an export URL can download that export without logging in. Export filenames carry 32 characters of randomness, so they cannot realistically be guessed, but they can leak through server logs, browser history, referrers or backups.', 'perflocale' ),
+				esc_html__( 'The active check has been switched off on this site, so PerfLocale has not verified whether export and import files are reachable over the web. If this site runs on nginx or Caddy, add the deny rule for both folders from the installation notes and confirm it yourself - .htaccess alone does not protect them on those servers.', 'perflocale' ),
 				$fix
 			);
 		}
 
-		if ( 'closed' === $cached ) {
+		// Prefixed since both folders are probed: an older verdict (exports/ only) is probed again.
+		$cached = get_transient( 'perflocale_exports_exposed' );
+		$state  = is_string( $cached ) && str_starts_with( $cached, 'backups-' ) ? substr( $cached, 8 ) : '';
+
+		if ( ! in_array( $state, [ 'open', 'closed', 'unknown' ], true ) ) {
+			$folders = [];
+
+			foreach ( [ 'exports' => \PerfLocale\Helper::uploads_exports_dir(), 'temp' => \PerfLocale\Helper::uploads_temp_dir() ] as $folder => $dir ) {
+				if ( '' !== $dir && is_dir( $dir ) ) {
+					$folders[ $folder ] = $dir;
+				}
+			}
+
+			if ( [] === $folders ) {
+				// Not cached: a folder appearing should make the check run for real.
+				return $this->pass(
+					$id,
+					__( 'PerfLocale export directory does not exist yet', 'perflocale' ),
+					esc_html__( 'No export or import has been made on this site, so there is nothing to expose. This check runs again once one of the folders exists.', 'perflocale' )
+				);
+			}
+
+			$state = 'closed';
+
+			foreach ( $folders as $folder => $dir ) {
+				$served = '' === $base ? 'unknown' : self::folder_served( $dir, trailingslashit( $base ) . 'perflocale/' . $folder . '/' );
+
+				// A served folder decides; an inconclusive one never hides it.
+				if ( 'open' === $served ) {
+					$state = 'open';
+					break;
+				}
+
+				if ( 'unknown' === $served ) {
+					$state = 'unknown';
+				}
+			}
+
+			set_transient( 'perflocale_exports_exposed', 'backups-' . $state, 'unknown' === $state ? 15 * MINUTE_IN_SECONDS : HOUR_IN_SECONDS );
+		}
+
+		if ( 'open' === $state ) {
+			return $this->critical(
+				$id,
+				__( 'PerfLocale export files are readable over the web', 'perflocale' ),
+				esc_html__( 'A test file placed in a PerfLocale export or import folder was served over HTTP, so anyone who learns a backup file\'s address can download it without logging in. The file names carry random characters, so they cannot realistically be guessed, but they can leak through server logs, browser history, referrers or backups.', 'perflocale' ),
+				$fix
+			);
+		}
+
+		if ( 'closed' === $state ) {
 			return $this->pass(
 				$id,
 				__( 'PerfLocale export files are not web-readable', 'perflocale' ),
-				esc_html__( 'A test file placed in the export directory was refused over HTTP, so exports are only reachable through the authenticated download in the admin.', 'perflocale' )
+				esc_html__( 'A test file placed in each PerfLocale export and import folder was refused over HTTP, so backups are only reachable through the admin screens.', 'perflocale' )
 			);
 		}
 
 		// An inconclusive run is cached too (for less), or hosts that block loopback pay the timeout on every load.
-		if ( 'unknown' === $cached ) {
-			return $this->recommended(
-				$id,
-				__( 'PerfLocale export exposure could not be checked', 'perflocale' ),
-				esc_html__( 'This site could not make a request to itself, so the check was skipped. That is common on hosts that block loopback requests and does not by itself indicate a problem. If your server is nginx or Caddy, add the export deny rule from the installation notes anyway.', 'perflocale' )
-			);
-		}
+		return $this->recommended(
+			$id,
+			__( 'PerfLocale export exposure could not be checked', 'perflocale' ),
+			esc_html__( 'PerfLocale could not place a test file in its export and import folders, or this site could not make a request to itself, so it could not verify whether backups are reachable over the web. That is common on hosts that block loopback requests and is not itself evidence of a problem - but it is not evidence of safety either, and .htaccess does not protect these folders on nginx or Caddy.', 'perflocale' ),
+			$fix
+		);
+	}
 
-		$dir = \PerfLocale\Helper::uploads_exports_dir();
-
-		if ( '' === $dir || ! is_dir( $dir ) ) {
-			// Not cached: the directory appearing should make the check run for real.
-			return $this->pass(
-				$id,
-				__( 'PerfLocale export directory does not exist yet', 'perflocale' ),
-				esc_html__( 'No export has been created on this site, so there is nothing to expose. This check runs again once the directory exists.', 'perflocale' )
-			);
-		}
-
+	/**
+	 * Whether a folder serves a fresh random canary over HTTP: open, closed or unknown (no write, no answer).
+	 *
+	 * @param string $dir Folder.
+	 * @param string $url The folder's URL, with a trailing slash.
+	 * @return string
+	 */
+	private static function folder_served( string $dir, string $url ): string {
 		// Random name and body: the body proves the file was served, not a 200 error page.
-		$token  = wp_generate_password( 24, false, false );
-		$name   = 'perflocale-healthcheck-' . $token . '.txt';
-		$path   = trailingslashit( $dir ) . $name;
-		$body   = 'perflocale-canary-' . $token;
-		$upload = wp_upload_dir();
-
-		if ( ! is_array( $upload ) || empty( $upload['baseurl'] ) ) {
-			set_transient( 'perflocale_exports_exposed', 'unknown', 15 * MINUTE_IN_SECONDS );
-
-			return $this->recommended(
-				$id,
-				__( 'PerfLocale export exposure could not be checked', 'perflocale' ),
-				esc_html__( 'The uploads directory URL is unavailable, so PerfLocale could not verify whether exports are reachable over the web. This is not itself evidence of a problem, but it is not evidence of safety either. If this site runs on nginx or Caddy, add the export deny rule from the installation notes.', 'perflocale' )
-			);
-		}
+		$token = wp_generate_password( 24, false, false );
+		$name  = 'perflocale-healthcheck-' . $token . '.txt';
+		$path  = trailingslashit( $dir ) . $name;
+		$body  = 'perflocale-canary-' . $token;
 
 		// phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_file_put_contents, WordPress.PHP.NoSilencedErrors.Discouraged -- A canary write that must not raise on a read-only directory; failure is handled immediately below.
-		$written = @file_put_contents( $path, $body );
-
-		if ( false === $written ) {
-			set_transient( 'perflocale_exports_exposed', 'unknown', 15 * MINUTE_IN_SECONDS );
-
-			return $this->recommended(
-				$id,
-				__( 'PerfLocale export exposure could not be checked', 'perflocale' ),
-				esc_html__( 'The export directory is not writable from PHP, so PerfLocale could not place its test file. A directory that cannot be written cannot receive new exports, but any export already in it is still served by the web server. If this site runs on nginx or Caddy, add the export deny rule from the installation notes.', 'perflocale' )
-			);
+		if ( false === @file_put_contents( $path, $body ) ) {
+			return 'unknown';
 		}
 
-		$url = trailingslashit( $upload['baseurl'] ) . 'perflocale/exports/' . $name;
-
 		$response = wp_remote_get(
-			$url,
+			$url . $name,
 			[
 				// A static file on this very server; slower means the host blocks loopback (the WP_Error branch).
 				'timeout'     => 3,
@@ -4653,34 +4716,10 @@ final class SiteHealth {
 		wp_delete_file( $path );
 
 		if ( is_wp_error( $response ) ) {
-			set_transient( 'perflocale_exports_exposed', 'unknown', 15 * MINUTE_IN_SECONDS );
-
-			return $this->recommended(
-				$id,
-				__( 'PerfLocale export exposure could not be checked', 'perflocale' ),
-				esc_html__( 'The site could not make a request to itself, so PerfLocale could not verify whether exports are reachable over the web. That is common on hosts that block loopback requests and is not itself evidence of a problem - but it is not evidence of safety either, and .htaccess does not protect this directory on nginx or Caddy. Add the export deny rule from the installation notes.', 'perflocale' )
-			);
+			return 'unknown';
 		}
 
-		$served = 200 === (int) wp_remote_retrieve_response_code( $response )
-			&& str_contains( (string) wp_remote_retrieve_body( $response ), $body );
-
-		set_transient( 'perflocale_exports_exposed', $served ? 'open' : 'closed', HOUR_IN_SECONDS );
-
-		if ( $served ) {
-			return $this->critical(
-				$id,
-				__( 'PerfLocale export files are readable over the web', 'perflocale' ),
-				esc_html__( 'A test file placed in the export directory was served over HTTP, so anyone who learns or guesses an export URL can download that export without logging in. Export filenames carry 32 characters of randomness, so they cannot realistically be guessed, but they can leak through server logs, browser history, referrers or backups.', 'perflocale' ),
-				$fix
-			);
-		}
-
-		return $this->pass(
-			$id,
-			__( 'PerfLocale export files are not web-readable', 'perflocale' ),
-			esc_html__( 'A test file placed in the export directory was refused over HTTP, so exports are only reachable through the authenticated download in the admin.', 'perflocale' )
-		);
+		return 200 === (int) wp_remote_retrieve_response_code( $response ) && str_contains( (string) wp_remote_retrieve_body( $response ), $body ) ? 'open' : 'closed';
 	}
 
 	/**

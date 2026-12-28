@@ -32,6 +32,8 @@ final class StringDeleteRequest {
 	 * @param bool                                                             $untranslated    Only rows holding no translation.
 	 * @param bool                                                             $unlinked        Only rows whose group holds no link.
 	 * @param bool                                                             $object_links    Also delete the string links naming a deleted row.
+	 * @param array<int, string>|null                                          $sources         GC: only rows whose PHP file lies in one of these scanned sources (StringDeletion::source_predicate()).
+	 * @param array<int, string>|null                                          $excluded        GC: folders the scan skipped; their rows are kept. Null with sources deletes nothing.
 	 */
 	public function __construct(
 		public readonly array $rows,
@@ -44,7 +46,9 @@ final class StringDeleteRequest {
 		public readonly ?string $nested_guard = null,
 		public readonly bool $untranslated = false,
 		public readonly bool $unlinked = false,
-		public readonly bool $object_links = false
+		public readonly bool $object_links = false,
+		public readonly ?array $sources = null,
+		public readonly ?array $excluded = null
 	) {
 	}
 }

@@ -58,15 +58,18 @@ final class CarriedCells {
 	 *
 	 * @param list<array{0: int, 1: string, 2: string|null}> $cells    As read().
 	 * @param string                                         $original The destination's stored original.
+	 * @param string                                         $domain   The destination's domain.
+	 * @param string                                         $context  The destination's context.
+	 * @param int                                            $to_id    The destination's id (0: not inserted yet).
 	 * @return list<array{0: int, 1: string, 2: string|null, 3: string, 4: string|null}>|null Plus value and forms to store; null: forms cannot be encoded.
 	 */
-	public static function carry( array $cells, string $original ): ?array {
+	public static function carry( array $cells, string $original, string $domain = '', string $context = '', int $to_id = 0 ): ?array {
 		$trusted = UntrustedTranslation::trusted();
 		$out     = [];
 		require_once dirname( __DIR__ ) . '/Strings/Placeholders.php';
 
 		foreach ( $cells as [ $lang, $value, $json ] ) {
-			[ $new, $form ] = UntrustedTranslation::carried( $value, $json, $original, $trusted );
+			[ $new, $form ] = UntrustedTranslation::carried( $value, $json, $original, $trusted, $lang );
 
 			if ( false === $form ) {
 				return null;
@@ -75,7 +78,7 @@ final class CarriedCells {
 			// Not carried when the destination's sprintf() would throw on it (L-8970).
 			$forms = null === $form ? null : json_decode( $form, true );
 
-			if ( '' !== Placeholders::refusal_forms( $original, array_merge( [ $new ], is_array( $forms ) ? array_map( 'strval', $forms ) : [] ), $lang ) ) {
+			if ( '' !== Placeholders::row_refusal( $domain, $context, $original, array_merge( [ $new ], Scalar::strings( $forms ) ), $lang, $to_id ) ) {
 				continue;
 			}
 

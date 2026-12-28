@@ -58,6 +58,25 @@ final class HostMap {
 	}
 
 	/**
+	 * The language of the host a request asked for: the exact one, else the same host with www. added or removed (as core's
+	 * canonical redirect treats them). Not after a switch to another site: the request's host is not that site's.
+	 *
+	 * @since 1.0.8.3
+	 *
+	 * @param string $host Normalised host.
+	 * @return string|null
+	 */
+	public static function slug( string $host ): ?string {
+		$hosts = self::hosts();
+
+		if ( isset( $hosts[ $host ] ) || ( is_multisite() && ms_is_switched() ) ) {
+			return $hosts[ $host ] ?? null;
+		}
+
+		return $hosts[ str_starts_with( $host, 'www.' ) ? substr( $host, 4 ) : 'www.' . $host ] ?? null;
+	}
+
+	/**
 	 * The host map of these inputs: default first, then these slugs in order, first claim wins; the home host serves the
 	 * default unless a row claims it. The settings save judges a map with this same function.
 	 *
@@ -68,14 +87,17 @@ final class HostMap {
 	 * @return array<string, string>
 	 */
 	public static function build( string $default_slug, string $home_host, array $domains, array $slugs ): array {
-		$hosts = [ LanguageRouter::normalize_host( is_string( $domains[ $default_slug ] ?? null ) ? $domains[ $default_slug ] : '' ) => $default_slug ];
+		require_once __DIR__ . '/BrowserUrl.php';
+
+		// A row is read as the links write it: one they would write blank claims no host.
+		$hosts = [ LanguageRouter::normalize_host( BrowserUrl::authority( $domains[ $default_slug ] ?? '' ) ) => $default_slug ];
 
 		// The default is already in: each slug is normalised once (this runs on every domain-mode request).
 		foreach ( $slugs as $slug ) {
 			$slug = (string) $slug;
 
 			if ( $slug !== $default_slug ) {
-				$hosts += [ LanguageRouter::normalize_host( is_string( $domains[ $slug ] ?? null ) ? $domains[ $slug ] : '' ) => $slug ];
+				$hosts += [ LanguageRouter::normalize_host( BrowserUrl::authority( $domains[ $slug ] ?? '' ) ) => $slug ];
 			}
 		}
 

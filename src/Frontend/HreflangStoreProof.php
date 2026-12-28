@@ -1,6 +1,6 @@
 <?php
 /**
- * Whether a request may fill the shared hreflang cache.
+ * Whether a request may fill the shared hreflang and found-rows caches.
  *
  * @package PerfLocale
  */
@@ -23,7 +23,8 @@ if ( ! defined( 'ABSPATH' ) ) {
 final class HreflangStoreProof {
 
 	/**
-	 * Whether this request may store: logged out (what every visitor sees) and at the queried context's own URL.
+	 * Whether this request may store: logged out (what every visitor sees), at the queried context's own URL, and with the SEO
+	 * opt-outs read (a cancelled read leaves no database error).
 	 *
 	 * Logged in, a listing's page probes count private posts (read_private_posts, or the user's own).
 	 *
@@ -33,7 +34,83 @@ final class HreflangStoreProof {
 	 * @return bool
 	 */
 	public static function may_store( UrlConverter $converter, string $slug, string $request_url ): bool {
-		return function_exists( 'is_user_logged_in' ) && ! is_user_logged_in() && self::request_is_canonical( $converter, $slug, $request_url );
+		$unread = class_exists( \PerfLocale\Util\SeoExclusion::class, false ) && \PerfLocale\Util\SeoExclusion::unread();
+
+		return ! $unread && function_exists( 'is_user_logged_in' ) && ! is_user_logged_in() && self::request_is_canonical( $converter, $slug, $request_url );
+	}
+
+	/**
+	 * Whether this request may store a listing's found-rows counts: a logged-out GET of the context's own URL, query string included.
+	 * A count key follows every query var, so an extra arg (author=-N, cat=-a,-b) would store one entry per value.
+	 *
+	 * @param UrlConverter $converter URL converter.
+	 * @param string       $slug      Current language slug.
+	 * @return bool
+	 */
+	public static function may_store_counts( UrlConverter $converter, string $slug ): bool {
+		$method = self::server_var( 'REQUEST_METHOD' );
+
+		if ( ( 'GET' !== $method && 'HEAD' !== $method ) || ! function_exists( 'is_user_logged_in' ) || is_user_logged_in()
+			|| is_singular() || is_feed() || '' !== get_query_var( 'sitemap' ) ) {
+			return false;
+		}
+
+		$link    = self::context_link();
+		$request = self::request_url();
+
+		if ( '' === $link || '' === $slug || '' === $request ) {
+			return false;
+		}
+
+		return self::url_parts( $converter->convert( $request, $slug ) ) === self::url_parts( $converter->convert( self::page_link( $link, self::query_int( 'paged' ) ), $slug ) );
+	}
+
+	/**
+	 * This request's URL with its query string, on the home URL's authority; '' when unknown.
+	 *
+	 * @return string
+	 */
+	private static function request_url(): string {
+		$home = wp_parse_url( home_url() );
+
+		if ( '' === self::server_var( 'HTTP_HOST' ) || ! is_array( $home ) || empty( $home['host'] ) ) {
+			return '';
+		}
+
+		$uri = esc_url_raw( self::server_var( 'REQUEST_URI' ) );
+
+		return ( is_ssl() ? 'https' : 'http' ) . '://' . $home['host'] . ( isset( $home['port'] ) ? ':' . (int) $home['port'] : '' ) . $uri;
+	}
+
+	/**
+	 * A $_SERVER string, unslashed, else ''.
+	 *
+	 * @param string $name Key.
+	 * @return string
+	 */
+	private static function server_var( string $name ): string {
+		// phpcs:ignore WordPress.Security.ValidatedSanitizedInput.InputNotSanitized -- Only compared, or passed to esc_url_raw() by the caller.
+		$value = isset( $_SERVER[ $name ] ) ? wp_unslash( $_SERVER[ $name ] ) : '';
+
+		return is_string( $value ) ? $value : '';
+	}
+
+	/**
+	 * A URL as [ address without the query, its query args sorted by name ].
+	 *
+	 * @param string $url URL.
+	 * @return array{0: string, 1: array<mixed>}
+	 */
+	private static function url_parts( string $url ): array {
+		$qpos = strpos( $url, '?' );
+		$args = [];
+
+		if ( false !== $qpos ) {
+			parse_str( substr( $url, $qpos + 1 ), $args );
+			ksort( $args );
+		}
+
+		return [ false === $qpos ? $url : substr( $url, 0, $qpos ), $args ];
 	}
 
 	/**
@@ -72,12 +149,12 @@ final class HreflangStoreProof {
 			$link = $page instanceof \WP_Post ? get_permalink( $page ) : false;
 		} elseif ( is_front_page() || is_home() ) {
 			$link = home_url( '/' );
-		} elseif ( is_post_type_archive() ) {
-			$type = get_query_var( 'post_type' );
-			$link = is_string( $type ) && $type !== '' ? get_post_type_archive_link( $type ) : false;
 		} elseif ( is_tax() || is_category() || is_tag() ) {
 			$term = get_queried_object();
 			$link = $term instanceof \WP_Term ? get_term_link( $term ) : false;
+		} elseif ( is_post_type_archive() ) {
+			$type = get_query_var( 'post_type' );
+			$link = is_string( $type ) && $type !== '' ? get_post_type_archive_link( $type ) : false;
 		} elseif ( is_date() ) {
 			$link = self::date_link( self::query_int( 'year' ), self::query_int( 'monthnum' ), self::query_int( 'day' ) );
 		} elseif ( is_author() ) {

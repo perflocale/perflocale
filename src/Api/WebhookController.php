@@ -61,21 +61,14 @@ final class WebhookController extends RestController {
 	private const MIN_SECRET_LEN = 32;
 
 	/**
-	 * Supported webhook event types.
-	 */
-	private const VALID_EVENTS = [
-		'translation.created',
-		'translation.updated',
-		'content.changed',
-	];
-
-	/**
 	 * The event names a webhook may subscribe to.
 	 *
 	 * @return array<int, string>
 	 */
 	public static function valid_events(): array {
-		return self::VALID_EVENTS;
+		require_once __DIR__ . '/../Webhook/StoredRows.php';
+
+		return \PerfLocale\Webhook\StoredRows::EVENTS;
 	}
 
 	/**
@@ -120,7 +113,7 @@ final class WebhookController extends RestController {
 									return false;
 								}
 								foreach ( $value as $event ) {
-									if ( ! in_array( $event, self::VALID_EVENTS, true ) ) {
+									if ( ! in_array( $event, self::valid_events(), true ) ) {
 										return false;
 									}
 								}
@@ -142,10 +135,10 @@ final class WebhookController extends RestController {
 			]
 		);
 
-		// UUID v4 with hyphens: 8-4-4-4-12 hex characters.
+		// Every id an import stores (ExportItems::replace_webhooks()), not only the UUIDs register_webhook() makes.
 		register_rest_route(
 			$this->namespace,
-			'/' . $this->rest_base . '/(?P<id>[a-f0-9-]{32,36})',
+			'/' . $this->rest_base . '/(?P<id>[A-Za-z0-9-]{1,64})',
 			[
 				[
 					'methods'             => \WP_REST_Server::DELETABLE,
@@ -346,7 +339,7 @@ final class WebhookController extends RestController {
 
 				// Not autoloaded: HMAC secrets stay out of `alloptions`. Only over the list read: a writer without the lock
 				// (an import) is never overwritten. The new uuid makes the bytes this call's own (same_end).
-				if ( true !== OptionWriter::compare_and_set( self::OPTION_KEY, $webhooks, $old, $bytes, false, true ) ) {
+				if ( true !== self::store_list( $webhooks, $old, $bytes, false ) ) {
 					return self::write_failure();
 				}
 
@@ -446,7 +439,7 @@ final class WebhookController extends RestController {
 				unset( $webhooks[ $id ] );
 
 				// Autoloaded only once empty (no secret left); only over the list read, as register_webhook().
-				if ( true !== OptionWriter::compare_and_set( self::OPTION_KEY, $webhooks, $old, $bytes, [] === $webhooks, true ) ) {
+				if ( true !== self::store_list( $webhooks, $old, $bytes, [] === $webhooks ) ) {
 					return self::write_failure();
 				}
 
@@ -597,6 +590,29 @@ final class WebhookController extends RestController {
 	 */
 	public static function damaged_message(): string {
 		return __( 'The saved webhook list is damaged, so nothing was changed. Repair or delete the perflocale_webhooks option, then try again.', 'perflocale' );
+	}
+
+	/**
+	 * OptionWriter::compare_and_set() of the list with wpdb's error output off: the statement carries every secret.
+	 *
+	 * @internal WebhookController and ExportItems' import.
+	 * @param array<mixed> $next     The list to store.
+	 * @param mixed        $old      The list read (false: no row).
+	 * @param string|null  $bytes    The row's bytes read; null: no row.
+	 * @param bool         $autoload Autoload the row.
+	 * @return bool|null As compare_and_set().
+	 */
+	public static function store_list( array $next, mixed $old, ?string $bytes, bool $autoload ): ?bool {
+		global $wpdb;
+
+		$db    = $wpdb instanceof \wpdb ? $wpdb : null;
+		$quiet = $db?->suppress_errors( true );
+
+		try {
+			return OptionWriter::compare_and_set( self::OPTION_KEY, $next, $old, $bytes, $autoload, true );
+		} finally {
+			$db?->suppress_errors( (bool) $quiet );
+		}
 	}
 
 	/**

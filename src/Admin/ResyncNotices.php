@@ -164,7 +164,7 @@ final class ResyncNotices {
 		$kind     = Scalar::str( $request['kind'] ?? '' );
 		$estimate = RunRequest::keyed( $request['estimate'] ?? null );
 		$args     = RunRequest::keyed( $request['args'] ?? null );
-		$lines    = RunRequest::KIND_STRINGS === $kind ? self::strings_lines( $estimate ) : self::content_lines( $estimate, Scalar::str( $args['fill'] ?? '' ) );
+		$lines    = RunRequest::KIND_STRINGS === $kind ? self::strings_lines( $estimate ) : self::content_lines( $estimate, Scalar::str( $args['fill'] ?? '' ), ! empty( $args['machine'] ) );
 
 		foreach ( self::limit_lines( $estimate ) as $line ) {
 			$lines[] = $line;
@@ -292,7 +292,13 @@ final class ResyncNotices {
 				);
 			}
 
-			$skipped = Scalar::int( $counts['skipped'] ?? 0 ) + Scalar::int( $counts['no_base'] ?? 0 ) + Scalar::int( $counts['unsupported'] ?? 0 );
+			$unproven = Scalar::int( $counts['unproven'] ?? 0 );
+			$skipped  = Scalar::int( $counts['skipped'] ?? 0 ) + Scalar::int( $counts['no_base'] ?? 0 ) - $unproven + Scalar::int( $counts['unsupported'] ?? 0 );
+
+			if ( $unproven > 0 ) {
+				$lines[] = self::line( \PerfLocale\Resync\StartPoints::unproven_text( $unproven ) );
+				$warn    = true;
+			}
 
 			if ( $skipped > 0 ) {
 				$lines[] = self::line(
@@ -304,10 +310,14 @@ final class ResyncNotices {
 				);
 			}
 
-			foreach ( array_slice( self::memory_refusals( $items ), 0, 10 ) as $refusal ) {
+			foreach ( array_slice( self::memory_listed( [ 'memory_items' => $r['memory_items'] ?? null, 'items' => $items ] ), 0, 10 ) as $refusal ) {
 				$lines[] = self::line( self::memory_line( $refusal ) );
 				$warn    = true;
 			}
+		}
+
+		if ( ! empty( $counts['emptied'] ) ) {
+			$lines[] = self::line( \PerfLocale\Resync\EmptiedFields::line( $counts['emptied'] ) );
 		}
 
 		if ( '' !== Scalar::str( $r['continued'] ?? '' ) ) {
@@ -389,11 +399,12 @@ final class ResyncNotices {
 	/**
 	 * The lines of a content estimate.
 	 *
-	 * @param array<string, mixed> $e    The estimate envelope.
-	 * @param string               $fill The run's fill choice.
+	 * @param array<string, mixed> $e       The estimate envelope.
+	 * @param string               $fill    The run's fill choice.
+	 * @param bool                 $machine Whether the run uses machine translation.
 	 * @return list<array{text: string, url: string, label: string, action: string}>
 	 */
-	private static function content_lines( array $e, string $fill ): array {
+	private static function content_lines( array $e, string $fill, bool $machine = false ): array {
 		// A dry run counts parts (an exact estimate, or one an import stopped); an upper bound counts translations only.
 		$parts = Estimator::BOUND_EXACT === Scalar::str( $e['bound'] ?? '' ) || '' !== Scalar::str( $e['stopped'] ?? '' );
 		$lines = [
@@ -493,6 +504,15 @@ final class ResyncNotices {
 		}
 
 		$lines[] = self::line( self::chars_text( Scalar::int( $e['chars'] ?? 0 ), Scalar::str( $e['bound'] ?? '' ) ) );
+
+		// Start holds a machine run, or machine fills, only to an exact count (L-9536 Q2): say so.
+		if ( ( $machine || ContentResyncJob::FILL_MACHINE === $fill ) && null === Estimator::ceiling( $e ) ) {
+			$lines[] = self::line(
+				Estimator::BOUND_AT_MOST === ( $e['bound'] ?? '' )
+					? __( 'This count is not exact, so only the monthly limit applies to the run.', 'perflocale' )
+					: __( 'This count is not complete, so the run may send more characters than shown. Only the monthly limit applies.', 'perflocale' )
+			);
+		}
 
 		if ( Scalar::int( $e['proposals'] ?? 0 ) > 0 ) {
 			$lines[] = self::line( __( 'Updates to published translations are held for review.', 'perflocale' ) );
@@ -605,7 +625,7 @@ final class ResyncNotices {
 
 		if ( Estimator::BOUND_AT_MOST === $bound ) {
 			/* translators: %s: characters. */
-			return sprintf( __( 'Characters sent to machine translation: at most %s.', 'perflocale' ), $n );
+			return sprintf( __( 'Characters sent to machine translation: about %s.', 'perflocale' ), $n );
 		}
 
 		if ( Estimator::BOUND_APPROXIMATE === $bound ) {
@@ -737,6 +757,15 @@ final class ResyncNotices {
 	}
 
 	/**
+	 * Why a pair another machine translation job has not finished was left alone.
+	 *
+	 * @return string
+	 */
+	public static function other_job_text(): string {
+		return __( 'Another translation job is still running on this translation. Wait for it, or use Translate again on that translation.', 'perflocale' );
+	}
+
+	/**
 	 * One language of a per-post result.
 	 *
 	 * @param int    $language_id Language.
@@ -764,13 +793,13 @@ final class ResyncNotices {
 			'target_gone'                                                  => __( 'skipped: the translation is in the Trash', 'perflocale' ),
 			'skipped_decided'                                              => __( 'skipped: this update was rejected before', 'perflocale' ),
 			'no_source'                                                    => __( 'skipped: the source is not available', 'perflocale' ),
-			'needs_estimate'                                               => __( 'not processed: it now needs machine translation, so it needs the estimate first', 'perflocale' ),
+			'needs_estimate'                                               => \PerfLocale\Resync\RunBudget::REASON === $reason ? __( 'not processed: the run reached the characters you approved. Show the estimate to approve more', 'perflocale' ) : __( 'not processed: it now needs machine translation, so it needs the estimate first', 'perflocale' ),
 			'mt_unavailable'                                               => __( 'not changed: it needs machine translation, which is not available', 'perflocale' ),
 			'no_base'                                                      => self::no_base_text( $reason ),
 			'started'                                                      => __( 'Content ReSync now tracks changes from this point. Earlier changes were not added. Add them by hand, then save the translation', 'perflocale' ),
 			'has_base'                                                     => __( 'not started: an earlier source version exists to compare with. Use Resync from source', 'perflocale' ),
 			'unsupported', 'compose_error'                                 => __( 'not supported for resync', 'perflocale' ),
-			default                                                        => __( 'not processed; run it again', 'perflocale' ),
+			default                                                        => 'other_job' === $reason ? rtrim( self::other_job_text(), '.' ) : __( 'not processed; run it again', 'perflocale' ),
 		};
 
 		$url   = '';
@@ -885,6 +914,10 @@ final class ResyncNotices {
 				return __( 'The monthly machine translation limit was reached; the run stopped before this pair, and nothing of it was written.', 'perflocale' );
 			case 'provider_unavailable':
 				return __( 'The machine translation provider is not available right now; the run stopped. Run it again later.', 'perflocale' );
+			case 'provider_quota_used':
+				return __( 'The machine translation provider quota for this period is used up; the run stopped. Change the plan with the provider or wait for the next period, then run it again.', 'perflocale' );
+			case 'provider_no_credit':
+				return __( 'The machine translation provider account has no credit left; the run stopped. Add credit or check billing with the provider, then run it again in a few minutes.', 'perflocale' );
 			case 'import':
 				return __( 'An import is running, so the run stopped before any translation. Run it again when the import has finished.', 'perflocale' );
 		}
@@ -925,8 +958,32 @@ final class ResyncNotices {
 	}
 
 	/**
-	 * One refused pair as a line (source title, language, text); as HTML the title links to the edit screen when
-	 * the user may edit. The refused post is never loaded ({@see self::post_fields()}).
+	 * A result's pairs refused for memory to list: its own bounded `memory_items`, or the `items` sample for a result
+	 * stored without it.
+	 *
+	 * @param array<int|string, mixed> $result The result.
+	 * @return list<array{source_id: int, language_id: int, translation_id: int, post_id: int, text: string}>
+	 */
+	public static function memory_listed( array $result ): array {
+		$items = $result['memory_items'] ?? $result['items'] ?? [];
+
+		return self::memory_refusals( is_array( $items ) ? $items : [] );
+	}
+
+	/**
+	 * A result's count of pairs refused for memory; the listed count for a result stored without one.
+	 *
+	 * @param array<int|string, mixed> $result The result.
+	 * @param int                      $listed Pairs listed ({@see self::memory_listed()}).
+	 * @return int
+	 */
+	public static function memory_total( array $result, int $listed ): int {
+		return is_int( $result['memory_refused'] ?? null ) ? max( $listed, $result['memory_refused'] ) : $listed;
+	}
+
+	/**
+	 * One refused pair as a line (source title, language, text); the title only when the user may edit the source
+	 * ({@see self::can_edit()}), else "#<id>"; as HTML it links to the translation's edit screen when the user may edit that.
 	 *
 	 * @param array{source_id: int, language_id: int, translation_id: int, post_id: int, text: string} $refusal The pair.
 	 * @param bool                                                                                     $html    HTML (escaped, with the link) instead of text.
@@ -935,7 +992,8 @@ final class ResyncNotices {
 	public static function memory_line( array $refusal, bool $html = false ): string {
 		$target = $refusal['translation_id'] > 0 ? $refusal['translation_id'] : $refusal['source_id'];
 		$fields = self::post_fields( $html ? [ $refusal['source_id'], $target ] : [ $refusal['source_id'] ] );
-		$title  = mb_substr( $fields[ $refusal['source_id'] ]['title'] ?? '', 0, self::TITLE_MAX );
+		$source = $fields[ $refusal['source_id'] ] ?? null;
+		$title  = null !== $source && self::can_edit( $refusal['source_id'], $source ) ? mb_substr( $source['title'], 0, self::TITLE_MAX ) : '';
 		$title  = '' !== $title ? $title : '#' . $refusal['source_id'];
 		/* translators: 1: the source post's title, 2: language name, 3: why the translation was not resynced and what to do, without its final period. */
 		$format   = __( '%1$s (%2$s): %3$s.', 'perflocale' );
@@ -953,7 +1011,7 @@ final class ResyncNotices {
 
 	/**
 	 * Title, type, status and author of posts by id, one statement without the content: a refused post may be too
-	 * large for the memory limit, so the notice lines never load it.
+	 * large for the memory limit.
 	 *
 	 * @param array<int, int> $ids Post ids.
 	 * @return array<int, array{title: string, type: string, status: string, author: int}>
@@ -990,18 +1048,19 @@ final class ResyncNotices {
 	}
 
 	/**
-	 * A post's edit screen for the current user without loading the post: checks the primitive capabilities
-	 * map_meta_cap() asks for `edit_post`. '' for unregistered or non-post.php types, trashed posts, or no right.
+	 * Whether the current user has a post's edit screen: the primitive capabilities map_meta_cap() asks for `edit_post`,
+	 * from its columns. No check carries the id, as a filter could load the post, which may be too large.
+	 * False for unregistered or non-post.php types and trashed posts.
 	 *
 	 * @param int                                                             $id     Post id.
 	 * @param array{title: string, type: string, status: string, author: int} $fields Its fields.
-	 * @return string
+	 * @return bool
 	 */
-	private static function edit_url( int $id, array $fields ): string {
+	private static function can_edit( int $id, array $fields ): bool {
 		$type = get_post_type_object( $fields['type'] );
 
 		if ( ! $type instanceof \WP_Post_Type || 'trash' === $fields['status'] || 'post.php?post=%d' !== $type->_edit_link ) {
-			return '';
+			return false;
 		}
 
 		$cap       = (array) $type->cap;
@@ -1021,32 +1080,59 @@ final class ResyncNotices {
 			}
 		}
 
+		// As core: the privacy policy page needs this right too.
+		if ( $type->map_meta_cap && Scalar::int( get_option( 'wp_page_for_privacy_policy' ) ) === $id ) {
+			$caps[] = 'manage_privacy_options';
+		}
+
 		foreach ( Scalar::strings( $caps ) as $primitive ) {
 			if ( ! current_user_can( $primitive ) ) {
-				return '';
+				return false;
 			}
 		}
 
-		return admin_url( 'post.php?post=' . $id . '&action=edit' );
+		return true;
 	}
 
 	/**
-	 * The Jobs screen's note on pairs refused for memory (posts counted once); '' when there are none.
+	 * A post's edit screen, '' when the current user does not have it ({@see self::can_edit()}).
 	 *
-	 * @param list<array{source_id: int, language_id: int, translation_id: int, post_id: int, text: string}> $refusals The pairs ({@see self::memory_refusals()}).
+	 * @param int                                                             $id     Post id.
+	 * @param array{title: string, type: string, status: string, author: int} $fields Its fields.
 	 * @return string
 	 */
-	public static function memory_note( array $refusals ): string {
-		$posts = count( array_unique( array_column( $refusals, 'post_id' ) ) );
+	private static function edit_url( int $id, array $fields ): string {
+		return self::can_edit( $id, $fields ) ? admin_url( 'post.php?post=' . $id . '&action=edit' ) : '';
+	}
 
-		if ( 0 === $posts ) {
+	/**
+	 * The Jobs screen's note on pairs refused for memory, counted in translations as the list below it; '' when none.
+	 *
+	 * @param list<array{source_id: int, language_id: int, translation_id: int, post_id: int, text: string}> $refusals The listed pairs ({@see self::memory_listed()}).
+	 * @param int                                                                                          $total    All refused pairs ({@see self::memory_total()}).
+	 * @return string
+	 */
+	public static function memory_note( array $refusals, int $total ): string {
+		$listed = count( $refusals );
+		$total  = max( $total, $listed );
+
+		if ( 0 === $total ) {
 			return '';
 		}
 
+		if ( $total > $listed ) {
+			return sprintf(
+				/* translators: 1: translations not resynced, 2: how many of them are listed below this text. */
+				_n( '%1$d translation was not resynced because a post is too large for the current PHP memory limit. Raise the limit or update it by hand; the first %2$d are listed below.', '%1$d translations were not resynced because a post is too large for the current PHP memory limit. Raise the limit or update them by hand; the first %2$d are listed below.', $total, 'perflocale' ),
+				$total,
+				$listed
+			);
+		}
+
 		return sprintf(
-			/* translators: %d: posts too large to resync. The posts are listed below this text. */
-			_n( '%d post is too large to resync with the current PHP memory limit. Raise the limit or update it by hand; it is listed below.', '%d posts are too large to resync with the current PHP memory limit. Raise the limit or update them by hand; they are listed below.', $posts, 'perflocale' ),
-			$posts
+			/* translators: %d: translations not resynced. They are listed below this text. */
+			_n( '%d translation was not resynced because a post is too large for the current PHP memory limit. Raise the limit or update it by hand; it is listed below.', '%d translations were not resynced because a post is too large for the current PHP memory limit. Raise the limit or update them by hand; they are listed below.', $total, 'perflocale' ),
+			$total
 		);
 	}
 

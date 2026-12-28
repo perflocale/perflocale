@@ -24,18 +24,25 @@ final class PerfLocaleYoastSitemap {
 	private array $sitemap_object_map = [];
 
 	/**
+	 * The entries of the sitemap page, loaded in groups while they are rendered.
+	 *
+	 * @var \PerfLocale\Seo\SitemapPage|null
+	 */
+	private ?\PerfLocale\Seo\SitemapPage $page = null;
+
+	/**
+	 * Terms and posts the page lists, in its order.
+	 *
+	 * @var array<string, array<int, int>>
+	 */
+	private array $listed = [];
+
+	/**
 	 * Translation group repository, resolved on first use.
 	 *
 	 * @var \PerfLocale\Database\Repository\TranslationGroupRepository|null
 	 */
 	private ?\PerfLocale\Database\Repository\TranslationGroupRepository $repo = null;
-
-	/**
-	 * Language repository.
-	 *
-	 * @var \PerfLocale\Database\Repository\LanguageRepository|null
-	 */
-	private ?\PerfLocale\Database\Repository\LanguageRepository $lang_repo = null;
 
 	/**
 	 * PerfLocale's hreflang service, read through the add-on.
@@ -63,6 +70,36 @@ final class PerfLocaleYoastSitemap {
 	}
 
 	/**
+	 * Add the condition that leaves out posts of an inactive language; Yoast's statements name the posts table itself.
+	 *
+	 * @param mixed $where     Conditions so far.
+	 * @param mixed $post_type Post type listed.
+	 * @return mixed
+	 */
+	public function exclude_inactive_language_posts( mixed $where, mixed $post_type ): mixed {
+		global $wpdb;
+
+		if ( ! $wpdb instanceof \wpdb ) {
+			return $where;
+		}
+
+		$rule = ( new \PerfLocale\Seo\SitemapRequest( \PerfLocale\Plugin::get_instance()->settings() ) )
+			->listing_condition( \PerfLocale\Enum\ObjectType::Post, [ $wpdb->posts, 'ID' ], [ $wpdb->posts, 'post_type' ], $post_type );
+
+		return '' === $rule ? $where : ( is_string( $where ) ? $where : '' ) . ' AND ' . $rule;
+	}
+
+	/**
+	 * Load the links of posts Yoast lists next.
+	 *
+	 * @param array<mixed> $ids Post IDs.
+	 * @return void
+	 */
+	public function prime_links( array $ids ): void {
+		\PerfLocale\Seo\SitemapPage::prime_links( $this->repo(), \PerfLocale\Enum\ObjectType::Post, array_map( [ \PerfLocale\Util\Scalar::class, 'int' ], $ids ) );
+	}
+
+	/**
 	 * Pin an untranslated entry's loc, then map that loc to the post or term behind it.
 	 *
 	 * @param array<string, mixed> $url_data Sitemap entry data array.
@@ -82,7 +119,16 @@ final class PerfLocaleYoastSitemap {
 			return $url_data;
 		}
 
+		// Listing after a page was rendered: the next page.
+		if ( null !== $this->page ) {
+			$this->page->release();
+			$this->page   = null;
+			$this->listed = [];
+		}
+
 		if ( $type === 'term' && isset( $object->term_id ) ) {
+			$this->listed[ \PerfLocale\Enum\ObjectType::Term->value ][] = (int) $object->term_id;
+
 			// Pin BEFORE mapping so the key matches the loc Yoast renders
 			// (add_sitemap_alternates looks the entry up by its final URL).
 			$url_data = $this->pin_untranslated_loc( $url_data, (int) $object->term_id, \PerfLocale\Enum\ObjectType::Term );
@@ -92,6 +138,8 @@ final class PerfLocaleYoastSitemap {
 				'id'   => (int) $object->term_id,
 			];
 		} elseif ( $type === 'post' && isset( $object->ID ) ) {
+			$this->listed[ \PerfLocale\Enum\ObjectType::Post->value ][] = (int) $object->ID;
+
 			$url_data = $this->pin_untranslated_loc( $url_data, (int) $object->ID, \PerfLocale\Enum\ObjectType::Post );
 
 			$this->sitemap_object_map[ $url_data['loc'] ] = [
@@ -185,7 +233,14 @@ final class PerfLocaleYoastSitemap {
 	 */
 	private function get_alternates_xml( int $object_id, \PerfLocale\Enum\ObjectType $object_type = \PerfLocale\Enum\ObjectType::Post ): string {
 		$plugin = \PerfLocale\Plugin::get_instance();
-		$links  = $this->repo()->get_translations( $object_id, $object_type );
+
+		// Yoast renders after it has listed every entry.
+		if ( null === $this->page && count( $this->listed[ $object_type->value ] ?? [] ) > 1 ) {
+			$this->page = new \PerfLocale\Seo\SitemapPage( $this->repo(), $object_type, $this->listed[ $object_type->value ], \PerfLocale\Seo\SitemapPage::languages(), '_yoast_wpseo_meta-robots-noindex', false );
+		}
+
+		$this->page?->reach( $object_type, $object_id );
+		$links = $this->repo()->get_translations( $object_id, $object_type );
 
 		if ( count( $links ) < 2 ) {
 			return '';
@@ -217,13 +272,13 @@ final class PerfLocaleYoastSitemap {
 				: null;
 		}
 
-		// Active languages only: find_by_slug() also resolves deactivated languages.
-		$slug_map = $this->lang_repo()->get_slug_map();
+		$slug_map = ( new \PerfLocale\Seo\SitemapRequest( $plugin->settings() ) )->served_languages();
 
-		// Protected and noindex siblings stay out, as in Yoast's own sitemap.
+		// Siblings Yoast's own sitemap leaves out stay out.
+		$rule = static fn( int $id ): bool => class_exists( 'WPSEO_Meta' ) && '1' === \WPSEO_Meta::get_value( 'meta-robots-noindex', $id );
 		$skip = $object_type === \PerfLocale\Enum\ObjectType::Post
-			? \PerfLocale\Seo\IndexableSibling::sitemap_skips( $links, static fn( int $id ): bool => class_exists( 'WPSEO_Meta' ) && '1' === \WPSEO_Meta::get_value( 'meta-robots-noindex', $id ) )
-			: [];
+			? ( $this->page ?? new \PerfLocale\Seo\SitemapPage( $this->repo(), \PerfLocale\Enum\ObjectType::Post, [], 1, '_yoast_wpseo_meta-robots-noindex' ) )->skips( $links, $rule, true )
+			: \PerfLocale\Seo\IndexableSibling::term_skips( $links, self::leaves_out_term( ... ) );
 
 		$xml   = '';
 		$count = 0;
@@ -271,6 +326,32 @@ final class PerfLocaleYoastSitemap {
 	}
 
 	/**
+	 * Whether Yoast's taxonomy sitemap leaves a term out: the checks of WPSEO_Taxonomy_Sitemap_Provider::get_sitemap_links().
+	 *
+	 * @param \WP_Term $term Term.
+	 * @return bool
+	 */
+	private static function leaves_out_term( \WP_Term $term ): bool {
+		if ( class_exists( 'WPSEO_Taxonomy_Meta' ) ) {
+			$canonical = \WPSEO_Taxonomy_Meta::get_term_meta( $term, $term->taxonomy, 'canonical' );
+
+			if ( 'noindex' === \WPSEO_Taxonomy_Meta::get_term_meta( $term, $term->taxonomy, 'noindex' )
+				|| ( is_string( $canonical ) && '' !== $canonical && get_term_link( $term ) !== $canonical ) ) {
+				return true;
+			}
+		}
+
+		// phpcs:disable WordPress.NamingConventions.PrefixAllGlobals.NonPrefixedHooknameFound -- Yoast SEO's own filters.
+		if ( in_array( $term->term_id, (array) apply_filters( 'wpseo_exclude_from_sitemap_by_term_ids', [] ), true ) ) {
+			return true;
+		}
+
+		// Yoast's term query is hierarchical, as core's default.
+		return \PerfLocale\Seo\IndexableSibling::hidden_as_empty( $term, [ 'hide_empty' => (bool) apply_filters( 'wpseo_sitemap_exclude_empty_terms_taxonomy', apply_filters( 'wpseo_sitemap_exclude_empty_terms', true, [ $term->taxonomy ] ), $term->taxonomy ) ] );
+		// phpcs:enable WordPress.NamingConventions.PrefixAllGlobals.NonPrefixedHooknameFound
+	}
+
+	/**
 	 * Convert a WordPress locale to a BCP 47 hreflang tag (`fr_FR` -> `fr-FR`, region kept).
 	 *
 	 * @param string $locale WordPress locale.
@@ -292,19 +373,5 @@ final class PerfLocaleYoastSitemap {
 		}
 
 		return $this->repo;
-	}
-
-	/**
-	 * Lazily resolve the language repository once per request.
-	 *
-	 * @return \PerfLocale\Database\Repository\LanguageRepository
-	 */
-	private function lang_repo(): \PerfLocale\Database\Repository\LanguageRepository {
-		if ( $this->lang_repo === null ) {
-			$cache           = \PerfLocale\Plugin::get_instance()->get( 'cache' );
-			$this->lang_repo = new \PerfLocale\Database\Repository\LanguageRepository( $cache );
-		}
-
-		return $this->lang_repo;
 	}
 }

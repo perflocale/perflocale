@@ -1,6 +1,6 @@
 <?php
 /**
- * Block editor: the block-toolbar "Translate" script and its data.
+ * Block editor: the "Do not translate" marker script, and the block-toolbar "Translate" script and its data.
  *
  * @package PerfLocale
  */
@@ -25,6 +25,22 @@ if ( ! defined( 'ABSPATH' ) ) {
  * Enqueues the block-toolbar extension on `enqueue_block_editor_assets`; loaded only when the block editor opens.
  */
 final class BlockToolbarAssets {
+
+	/**
+	 * Handle of the marker script. A script that registers core's blocks depends on it.
+	 *
+	 * @var string
+	 */
+	public const MARKER = 'perflocale-block-marker';
+
+	/**
+	 * Enqueue the marker script: what keeps a block marked "Do not translate" valid in an editor.
+	 *
+	 * @return void
+	 */
+	public static function enqueue_marker(): void {
+		Assets::enqueue_script( self::MARKER, 'block-marker.js', [ 'wp-hooks' ] );
+	}
 
 	/**
 	 * `enqueue_block_assets` in admin: the canvas style. This hook also reaches the iframed canvas; the editor-assets one does not.
@@ -78,11 +94,14 @@ final class BlockToolbarAssets {
 	}
 
 	/**
-	 * Enqueue the toolbar script and data for a translator editing a translatable post type.
+	 * Enqueue the marker script in every block editor, for every user: without it a marked block is invalid or rewritten on
+	 * save. Then the toolbar script and data, for a translator editing a translatable post type.
 	 *
 	 * @return void
 	 */
 	public static function enqueue(): void {
+		self::enqueue_marker();
+
 		if ( ! self::loads() ) {
 			return;
 		}
@@ -92,7 +111,7 @@ final class BlockToolbarAssets {
 		wp_enqueue_script(
 			'perflocale-block-toolbar',
 			PERFLOCALE_URL . 'assets/js/block-toolbar.js',
-			[ 'wp-blocks', 'wp-block-editor', 'wp-components', 'wp-compose', 'wp-data', 'wp-element', 'wp-hooks', 'wp-i18n', 'wp-api-fetch' ],
+			[ self::MARKER, 'wp-blocks', 'wp-block-editor', 'wp-components', 'wp-compose', 'wp-data', 'wp-element', 'wp-hooks', 'wp-i18n', 'wp-api-fetch' ],
 			PERFLOCALE_VERSION,
 			true
 		);
@@ -198,6 +217,10 @@ final class BlockToolbarAssets {
 			}
 		}
 
+		$target_post_id = ( $edited_post instanceof \WP_Post ) ? (int) $edited_post->ID : 0;
+
+		require_once __DIR__ . '/../Api/RestIntent.php';
+
 		wp_localize_script(
 			'perflocale-block-toolbar',
 			'perflocaleBlockToolbar',
@@ -215,23 +238,16 @@ final class BlockToolbarAssets {
 				'sourcePostId'    => $source_post_id_for_sibling,
 				// The JavaScript hooks pass sourcePost only when this is true.
 				'sourcePostViewable' => $source_post_id_for_sibling > 0,
-				'targetPostId'    => ( $edited_post instanceof \WP_Post ) ? (int) $edited_post->ID : 0,
+				'targetPostId'    => $target_post_id,
+				// X-PerfLocale-Intent of the two block MT routes, bound to this post and the selected provider (the editor
+				// sends none: ''), per target language slug.
+				'intent'             => [
+					'translate'  => \PerfLocale\Api\RestIntent::nonces_each( 'block_translate', [ $target_post_id, '' ], array_column( $languages, 'slug' ) ),
+					'fromSource' => \PerfLocale\Api\RestIntent::nonces_each( 'block_from_source', [ $target_post_id, '' ], array_column( $languages, 'slug' ) ),
+				],
 				'postType'        => ( $edited_post instanceof \WP_Post ) ? (string) $edited_post->post_type : '',
 				// SCRIPT_DEBUG reports a failing JavaScript hook callback once per hook in the console.
 				'debug'           => defined( 'SCRIPT_DEBUG' ) && SCRIPT_DEBUG,
-				'supportedBlocks' => [
-					'core/paragraph',
-					'core/heading',
-					'core/list-item',
-					'core/quote',
-					'core/pullquote',
-					'core/button',
-					'core/preformatted',
-					'core/verse',
-					'core/code',
-					// Only the `summary` attribute: the body is inner blocks with their own types.
-					'core/details',
-				],
 				'i18n'            => [
 					'translating'  => __( 'Translating…', 'perflocale' ),
 					/* translators: %s: target language name */

@@ -108,9 +108,23 @@ final class SiteCleanup {
 	private const UPLOADS_OWN_DIRS = [ 'translations', 'temp', 'exports' ];
 
 	/**
+	 * Import and export files that wait there, as their writers name them (ImportUpload, AdminForms, XliffImportJob,
+	 * DataExportJob, DataExporter; the unfinished `.tmp` too). They can hold site content, so they go also when data is kept.
+	 */
+	private const UPLOADS_WAITING = [
+		'temp'    => '/^(?:import-(?:[A-Za-z0-9]{16}|u[0-9]+-s[0-9]+-[A-Za-z0-9]{24}(?:-claimed)?)\.json|xliff-[0-9a-f]{32}\.xlf|po-replace-[0-9a-f]{32}\.po)\z/',
+		'exports' => '/^perflocale-export-(?:[0-9a-f]{32}|[0-9]{4}-[0-9]{2}-[0-9]{2}-[0-9]{6}-[A-Za-z0-9]{32})\.json(?:\.[0-9a-f]{12}\.tmp)?\z/',
+	];
+
+	/**
 	 * Admin\SwitcherNotice::DISMISSED_META_PREFIX, which uninstall does not load: "<prefix><blog id>".
 	 */
 	private const SWITCHER_NOTICE_META_PREFIX = 'perflocale_switcher_notice_';
+
+	/**
+	 * Admin\ListLanguage::META_PREFIX, which uninstall does not load: "<prefix><blog id>".
+	 */
+	private const LIST_LANGUAGE_META_PREFIX = 'perflocale_list_language_';
 
 	/**
 	 * Seconds a resume marker is trusted: a forgotten one would skip blogs on an uninstall months later, while expiring
@@ -1072,8 +1086,8 @@ final class SiteCleanup {
 	 * @return bool False if a table drop, a post/term/order meta DELETE, the
 	 *     Action Scheduler history DELETE or (single site) the user-meta DELETE
 	 *     failed; the settings row is then kept, so the next pass finishes the
-	 *     job in the same mode. In preserve mode false only when a scheduled action could not be cancelled or the role
-	 *     map is unread (the blog is then left untouched).
+	 *     job in the same mode. In preserve mode false only when a scheduled action could not be cancelled, an option
+	 *     step failed or the role map is unread (the blog is then left untouched).
 	 */
 	public static function purge_current_site( bool $delete_data, bool $single_site_teardown = false, bool $network_sweep = false ): bool {
 		// An unread role map leaves the blog untouched, so the next pass still finds every role and add-on capability. A
@@ -1126,7 +1140,7 @@ final class SiteCleanup {
 		// logged in full_purge().
 		if ( ! $clean && ! $single_site_teardown ) {
 			// phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log -- Diagnostic on the uninstall path.
-			error_log( '[PerfLocale] uninstall could not delete all of site ' . get_current_blog_id() . "'s PerfLocale tables, meta, roles, scheduled actions or their history" . self::held_locks_note() . '; its settings are kept so deleting the plugin again finishes the job.' );
+			error_log( '[PerfLocale] uninstall could not delete all of site ' . get_current_blog_id() . "'s PerfLocale tables, options, meta, roles, scheduled actions or their history" . self::held_locks_note() . '; its settings are kept so deleting the plugin again finishes the job.' );
 		}
 
 		return $clean;
@@ -1291,6 +1305,11 @@ final class SiteCleanup {
 
 		// 4c. This blog's switcher notice dismissals, the same way (one exact key per blog).
 		if ( ( $single_site_teardown || $network_sweep ) && ! self::delete_meta_like( $wpdb->usermeta, 'umeta_id', 'user_id', 'user_meta', self::SWITCHER_NOTICE_META_PREFIX . get_current_blog_id(), [], true ) ) {
+			$clean = false;
+		}
+
+		// 4d. This blog's remembered list languages, the same way.
+		if ( ( $single_site_teardown || $network_sweep ) && ! self::delete_meta_like( $wpdb->usermeta, 'umeta_id', 'user_id', 'user_meta', self::LIST_LANGUAGE_META_PREFIX . get_current_blog_id(), [], true ) ) {
 			$clean = false;
 		}
 
@@ -2281,13 +2300,28 @@ final class SiteCleanup {
 
 	/**
 	 * Preserve-mode cleanup: the Translator role and the caps PerfLocale cannot give back go; the other roles keep theirs
-	 * with `perflocale_caps_version` (unless perflocale/roles/cap_roles names them), and all plugin data stays.
+	 * with `perflocale_caps_version` (unless perflocale/roles/cap_roles names them), and all plugin data stays, except the
+	 * import and export files that wait in uploads. The rules
+	 * and autoload go as at deactivation, which a site active on its own never had (core asks only the main site).
 	 *
-	 * @return bool False when the role step must run again (see strip_role_and_caps()).
+	 * @return bool False when the role step (see strip_role_and_caps()) or an option step must run again.
 	 */
 	private static function preserve_purge(): bool {
 		// `true`: may skip blogs that never had our caps; the full purge cannot (its sweep already deleted the flag).
-		return self::strip_role_and_caps( true );
+		$roles = self::strip_role_and_caps( true );
+		$mode  = self::blog_uninstall_mode();
+
+		// Unread, the choice is asked again by the next pass.
+		if ( 'failed' !== $mode ) {
+			self::delete_waiting_files();
+		}
+
+		// A site PerfLocale never ran on keeps its rules.
+		if ( 'preserve' !== $mode || ! class_exists( \PerfLocale\Deactivator::class ) ) {
+			return $roles;
+		}
+
+		return [] === \PerfLocale\Deactivator::clear_request_options() && $roles;
 	}
 
 	/**
@@ -2921,9 +2955,8 @@ final class SiteCleanup {
 	 *     neither `perflocale_caps_version` nor the Translator role is left
 	 *     alone. The full-data path must pass false: by the time it calls
 	 *     this, its own option sweep has already deleted that flag.
-	 * @param bool $drop_role_assignment Full-data path only - see
-	 *     {@see sweep_orphan_user_caps()}. Also deletes Oxygen's access
-	 *     option for the Translator role.
+	 * @param bool $drop_role_assignment Full-data path only: also sweeps users' own entries
+	 *     ({@see sweep_orphan_user_caps()}) and Oxygen's access option for the Translator role.
 	 * @return bool False when a required role read or snapshot fails and the next pass must retry the blog.
 	 */
 	private static function strip_role_and_caps( bool $allow_skip = false, bool $drop_role_assignment = false ): bool {
@@ -3050,8 +3083,11 @@ final class SiteCleanup {
 			delete_option( 'oxygen_vsb_access_role_perflocale_translator' );
 		}
 
-		// Orphaned direct grants on users.
-		self::sweep_orphan_user_caps( $drop_role_assignment );
+		// Users' own perflocale_* entries go with the data only: keep-data leaves them, so a per-user deny still beats a
+		// role grant after the reinstall (core never edits user caps when a plugin is deleted).
+		if ( $drop_role_assignment ) {
+			self::sweep_orphan_user_caps( true );
+		}
 
 		// Full path only (its sweep deleted it already): a keep-data reinstall finds the version and grants nothing again.
 		if ( $drop_role_assignment ) {
@@ -3079,10 +3115,9 @@ final class SiteCleanup {
 
 	/**
 	 * Strip every `perflocale_*` key from users' `wp_capabilities` meta; the call site has switched to the right blog.
+	 * A full-data uninstall only: keep-data and deactivation never call it.
 	 *
 	 * @param bool $drop_role_assignment Also remove the Translator ROLE key.
-	 *     Full-data uninstall only - deactivation and preserve mode keep it,
-	 *     because WordPress promises that a deactivation is reversible.
 	 * @return void
 	 */
 	public static function sweep_orphan_user_caps( bool $drop_role_assignment = false ): void {
@@ -3158,12 +3193,12 @@ final class SiteCleanup {
 	 * @return void
 	 */
 	private static function delete_translation_files(): void {
-		$upload_dir = wp_upload_dir();
-		if ( empty( $upload_dir['basedir'] ) ) {
+		$uploads = self::uploads_dir();
+		if ( '' === $uploads ) {
 			return;
 		}
 
-		$base = self::real_inside_uploads( trailingslashit( (string) $upload_dir['basedir'] ) . 'perflocale' );
+		$base = self::real_inside_uploads( trailingslashit( $uploads ) . 'perflocale' );
 
 		// phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged -- An unreadable folder deletes nothing.
 		$entries = null === $base ? false : @scandir( $base );
@@ -3207,18 +3242,64 @@ final class SiteCleanup {
 	}
 
 	/**
+	 * Delete the import and export files that wait in uploads/perflocale (UPLOADS_WAITING): plain files with an exact name,
+	 * directly in PerfLocale's own folders. Never through a link, and nothing else there.
+	 *
+	 * @return void
+	 */
+	private static function delete_waiting_files(): void {
+		$uploads = self::uploads_dir();
+		$base    = '' === $uploads ? null : self::real_inside_uploads( trailingslashit( $uploads ) . 'perflocale' );
+
+		foreach ( null === $base ? [] : self::UPLOADS_WAITING as $dir => $pattern ) {
+			$path  = $base . DIRECTORY_SEPARATOR . $dir;
+			$names = is_link( $path ) || ! is_dir( $path ) ? [] : @scandir( $path ); // phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged -- false is logged below.
+			$stuck = 0;
+
+			foreach ( is_array( $names ) ? $names : [] as $name ) {
+				$file = $path . DIRECTORY_SEPARATOR . $name;
+
+				if ( 1 !== preg_match( $pattern, $name ) || is_link( $file ) || ! is_file( $file ) ) {
+					continue;
+				}
+
+				wp_delete_file( $file );
+				clearstatcache( true, $file );
+				$stuck += file_exists( $file ) ? 1 : 0;
+			}
+
+			// The folder only: a name is what keeps an export private.
+			if ( false === $names || $stuck > 0 ) {
+				// phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log -- No screen can show it: the plugin is going.
+				error_log( sprintf( false === $names ? '[PerfLocale] uninstall could not read uploads/perflocale/%1$s of site %3$d. Delete the import and export files there by hand.' : '[PerfLocale] uninstall: %2$d import or export file(s) in uploads/perflocale/%1$s could not be deleted on site %3$d. Delete them by hand.', $dir, $stuck, get_current_blog_id() ) );
+			}
+		}
+	}
+
+	/**
+	 * The uploads folder, or '' when WordPress has none.
+	 *
+	 * @return string
+	 */
+	private static function uploads_dir(): string {
+		$base = wp_get_upload_dir()['basedir'] ?? '';
+
+		return is_string( $base ) ? $base : '';
+	}
+
+	/**
 	 * Real path of an existing directory strictly inside uploads/, else null.
 	 *
 	 * @param string $dir Absolute path.
 	 * @return string|null
 	 */
 	private static function real_inside_uploads( string $dir ): ?string {
-		$upload_dir = wp_upload_dir();
-		if ( $dir === '' || ! is_dir( $dir ) || empty( $upload_dir['basedir'] ) ) {
+		$uploads = self::uploads_dir();
+		if ( $dir === '' || ! is_dir( $dir ) || '' === $uploads ) {
 			return null;
 		}
 
-		$uploads_real = realpath( (string) $upload_dir['basedir'] );
+		$uploads_real = realpath( $uploads );
 		$dir_real     = realpath( $dir );
 
 		if ( $uploads_real === false || $dir_real === false

@@ -60,6 +60,13 @@ final class BlockDelimiterMask {
 	private array $delimiters = [];
 
 	/**
+	 * Delimiter text that is no delimiter, held back too: index => true.
+	 *
+	 * @var array<int, true>
+	 */
+	private array $spans = [];
+
+	/**
 	 * Delimiters that carry comment text: index => [ block name, void, decoded attributes ].
 	 *
 	 * @var array<int, array{0: string, 1: bool, 2: array<mixed>}>
@@ -113,14 +120,37 @@ final class BlockDelimiterMask {
 		$mask->elements = $elements;
 		$mask->tokens   = $tokens;
 		$offset         = 0;
+		$cuts           = [];
+		$from           = 0;
+		$next           = count( $tokens );
 
-		foreach ( $tokens as $i => $t ) {
-			$text = substr( $content, $t['start'], $t['end'] - $t['start'] );
+		// Delimiter text between the delimiters goes as a placeholder too (a provider may decode it into a delimiter);
+		// cuts are added in text order.
+		foreach ( [ ...$tokens, [ 'start' => strlen( $content ), 'end' => 0 ] ] as $i => $t ) {
+			foreach ( self::stray_spans( $content, $from, $t['start'] ) as [ $start, $end ] ) {
+				$cuts[ $start ]        = [ $end, $next ];
+				$mask->spans[ $next++ ] = true;
+			}
 
-			$mask->masked          .= substr( $content, $offset, $t['start'] - $offset ) . $mask->placeholder( $i );
+			if ( isset( $tokens[ $i ] ) ) {
+				$cuts[ $t['start'] ] = [ $t['end'], $i ];
+				$from                = $t['end'];
+			}
+		}
+
+		foreach ( $cuts as $start => [ $end, $i ] ) {
+			$text = substr( $content, $start, $end - $start );
+
+			$mask->masked          .= substr( $content, $offset, $start - $offset ) . $mask->placeholder( $i );
 			$mask->delimiters[ $i ] = $text;
+			$offset                 = $end;
+
+			if ( isset( $mask->spans[ $i ] ) ) {
+				continue;
+			}
+
+			$t                      = $tokens[ $i ];
 			$mask->trusted[ $text ] = true;
-			$offset                 = $t['end'];
 
 			// An opener holding a shortcode (or its placeholder) stays whole: re-serializing would change it.
 			if ( 'end' === $t['kind'] || ! $t['attrs'] || null === $t['json'] || str_contains( $text, '<!-- pfl-s-' ) || ( null !== $holds && $holds( $text ) ) ) {
@@ -258,16 +288,21 @@ final class BlockDelimiterMask {
 		$out   = [];
 		$shift = 0;
 
-		foreach ( $this->tokens as $i => $t ) {
+		foreach ( $this->delimiters as $i => $text ) {
 			$length = strlen( $this->placeholder( $i ) );
-			$start  = $t['start'] + $shift;
-			$out[]  = [
-				'kind'  => $t['kind'],
-				'name'  => $t['name'],
-				'start' => $start,
-				'end'   => $start + $length,
-			];
-			$shift += $length - ( $t['end'] - $t['start'] );
+
+			if ( ! isset( $this->spans[ $i ] ) ) {
+				$t     = $this->tokens[ $i ];
+				$start = $t['start'] + $shift;
+				$out[] = [
+					'kind'  => $t['kind'],
+					'name'  => $t['name'],
+					'start' => $start,
+					'end'   => $start + $length,
+				];
+			}
+
+			$shift += $length - strlen( $text );
 		}
 
 		return $out;
@@ -388,6 +423,102 @@ final class BlockDelimiterMask {
 		}
 
 		return $out . substr( $sanitized, $offset );
+	}
+
+	/**
+	 * Delimiter text that is no delimiter between two delimiters, as a browser, or a provider decoding once more, reads
+	 * it (`<!-- wp:` or `<!-- /wp:`): a comment holding it whole, and in text up to its `-->` or the text's end.
+	 * Never inside a tag: a placeholder there would break it.
+	 *
+	 * @param string $html Content.
+	 * @param int    $from Start of the stretch.
+	 * @param int    $to   Its end.
+	 * @return list<array{0: int, 1: int}> Byte spans in $html.
+	 */
+	private static function stray_spans( string $html, int $from, int $to ): array {
+		$gap = substr( $html, $from, $to - $from );
+
+		if ( ! str_contains( $gap, '&' ) && ! str_contains( $gap, '<!--' ) ) {
+			return [];
+		}
+
+		$out = [];
+		$len = strlen( $gap );
+		$at  = 0;
+
+		while ( $at < $len ) {
+			$lt = 1 === preg_match( '/<[!\/?A-Za-z]/', $gap, $m, PREG_OFFSET_CAPTURE, $at ) ? $m[0][1] : $len;
+
+			foreach ( $lt > $at ? self::text_spans( substr( $gap, $at, $lt - $at ) ) : [] as [ $start, $end ] ) {
+				$out[] = [ $from + $at + $start, $from + $at + $end ];
+			}
+
+			if ( $lt >= $len ) {
+				break;
+			}
+
+			if ( 0 === substr_compare( $gap, '<!--', $lt, 4 ) ) {
+				// Ends as a browser ends a comment: `-->` from `<!-` on (`<!-->` too), or an earlier `--!>`; searched
+				// only up to that `-->`, so each comment is read once.
+				$close = strpos( $gap, '-->', $lt + 2 );
+				$end   = false === $close ? $len : $close + 3;
+				$bang  = strpos( substr( $gap, $lt + 4, $end - $lt - 4 ), '--!>' );
+				$at    = false === $bang ? $end : $lt + 4 + $bang + 4;
+
+				if ( [] !== BlockStructureGuard::stray_starts( self::decoded( substr( $gap, $lt, $at - $lt ) )[0] ) ) {
+					$out[] = [ $from + $lt, $from + $at ];
+				}
+
+				continue;
+			}
+
+			$at = 1 === preg_match( '/\G<[^>"\']*+(?:(?:"[^"]*+"|\'[^\']*+\')[^>"\']*+)*+>/', $gap, $m, 0, $lt ) ? $lt + strlen( $m[0] ) : $len;
+		}
+
+		return $out;
+	}
+
+	/**
+	 * Spans of a text run that read as a delimiter's start once decoded (browser, then one more level).
+	 *
+	 * @param string $text Text without markup.
+	 * @return list<array{0: int, 1: int}> Byte spans in $text.
+	 */
+	private static function text_spans( string $text ): array {
+		if ( ! str_contains( $text, '&' ) ) {
+			return [];
+		}
+
+		[ $two, $first, $second ] = self::decoded( $text );
+
+		$out  = [];
+		$next = 0;
+		$raw  = static fn( int $pos, bool $end ): int => \PerfLocale\Resync\MarkupRemoval::raw_offset( $first, \PerfLocale\Resync\MarkupRemoval::raw_offset( $second, $pos, $end ), $end );
+
+		foreach ( BlockStructureGuard::stray_starts( $two ) as $start ) {
+			if ( $start < $next ) {
+				continue;
+			}
+
+			$close = strpos( $two, '-->', $start + 4 );
+			$next  = false === $close ? strlen( $two ) : $close + 3;
+			$out[] = [ $raw( $start, false ), $raw( $next, true ) ];
+		}
+
+		return $out;
+	}
+
+	/**
+	 * A text read as a provider decoding once more reads it: text references decoded twice, with both levels' references.
+	 *
+	 * @param string $text Text.
+	 * @return array{0: string, 1: list<array{0: int, 1: int, 2: int, 3: int}>, 2: list<array{0: int, 1: int, 2: int, 3: int}>}
+	 */
+	private static function decoded( string $text ): array {
+		[ $one, $first ]  = \PerfLocale\Resync\MarkupRemoval::decode_text( $text );
+		[ $two, $second ] = \PerfLocale\Resync\MarkupRemoval::decode_text( $one );
+
+		return [ $two, $first, $second ];
 	}
 
 	/**

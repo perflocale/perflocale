@@ -58,11 +58,11 @@ final class PerfLocaleBeaverBuilder implements \PerfLocale\Addon\AddonInterface 
 		add_filter( 'perflocale/translatable_meta_keys', [ $this, 'add_meta_keys' ], 10, 2 );
 		// Machine translation reports this layout as not translated (BuilderLayout).
 		add_filter( 'perflocale/mt/builder_documents', static fn( array $b ): array => [ ...$b, [ 'name' => 'Beaver Builder', 'keys' => [ '_fl_builder_data' ], 'mode' => [ '_fl_builder_enabled', '1' ] ] ] );
-		// Only text-free keys mirror: a mirror is bidirectional and the builder document holds the user's words.
-		add_filter( 'perflocale/sync/mirror_meta_keys', [ $this, 'add_mirror_keys' ], 10, 2 );
-
-		// A layout mirror leaves the sibling's generated asset cache built from the old layout.
+		// No Beaver key mirrors: a mirror is bidirectional, so one translation's save would rewrite the whole group.
+		// A key a site mirrors leaves the sibling's generated asset cache built from the old layout.
 		add_action( 'perflocale/sync/after_mirror', [ $this, 'invalidate_asset_cache' ], 10, 3 );
+		// A late seed of the flags or settings (seed-only) is a layout change for the sibling too.
+		add_action( 'perflocale/sync/after_seed', [ $this, 'invalidate_asset_cache' ], 10, 3 );
 
 		add_action( 'init', [ $this, 'register_module' ] );
 	}
@@ -91,25 +91,6 @@ final class PerfLocaleBeaverBuilder implements \PerfLocale\Addon\AddonInterface 
 	}
 
 	/**
-	 * Layout keys that keep full mirror semantics: the text-free ones only.
-	 *
-	 * The text-holding document is seeded once and owned by the translation; see
-	 * docs-ai/11-code-rationale.md, "PerfLocaleBeaverBuilder: text-free mirror keys".
-	 *
-	 * @param array<int, string> $keys      Meta keys.
-	 * @param string             $post_type Post type.
-	 * @return array<int, string>
-	 */
-	public function add_mirror_keys( array $keys, string $post_type ): array {
-		// Not `_fl_builder_data`: every module's text lives in the published layout.
-		$keys[] = '_fl_builder_data_settings';
-		// Decides whether BB renders the layout at all; a stale sibling would render the wrong content type.
-		$keys[] = '_fl_builder_enabled';
-
-		return $keys;
-	}
-
-	/**
 	 * Add Beaver Builder meta keys to translatable list.
 	 *
 	 * @param array<int, string> $keys      Meta keys.
@@ -117,6 +98,7 @@ final class PerfLocaleBeaverBuilder implements \PerfLocale\Addon\AddonInterface 
 	 * @return array<int, string>
 	 */
 	public function add_meta_keys( array $keys, string $post_type ): array {
+		// Seeded into a translation that has none, then owned by it (the enabled flag too: on or off per translation).
 		$keys[] = '_fl_builder_data';
 		$keys[] = '_fl_builder_data_settings';
 		$keys[] = '_fl_builder_enabled';
@@ -126,13 +108,13 @@ final class PerfLocaleBeaverBuilder implements \PerfLocale\Addon\AddonInterface 
 	}
 
 	/**
-	 * Drop the sibling's generated BB asset cache after a layout mirror.
+	 * Drop the sibling's generated BB asset cache after a layout mirror or a late seed.
 	 *
 	 * BB deletes its cached layout CSS/JS only on its own save path and regenerates missing files on enqueue.
 	 *
 	 * @param int                $source_id   Source post ID.
-	 * @param int                $target_id   Sibling post ID whose layout meta was overwritten.
-	 * @param array<int, string> $mirror_keys Mirror meta keys just written to the sibling.
+	 * @param int                $target_id   Sibling post ID whose layout meta was written.
+	 * @param array<int, string> $mirror_keys Mirror or seed meta keys just written to the sibling.
 	 * @return void
 	 */
 	public function invalidate_asset_cache( int $source_id, int $target_id, array $mirror_keys ): void {

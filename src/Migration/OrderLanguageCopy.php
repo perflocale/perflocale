@@ -41,7 +41,7 @@ final class OrderLanguageCopy {
 	 * @param callable(string):string $slug_for   The PerfLocale language slug for a stored source code; '' when none matches.
 	 * @param callable|null           $progress   Called with orders read and in total (0 while not known), at the start, per batch and at the end.
 	 * @param bool                    $count      Whether to count the orders (one query, past one batch); else the total stays 0 until the end.
-	 * @return array{written: int, missing: array<string, int>, error: string} Orders given a language; orders per unmatched source code; the first read's DB error, or ''.
+	 * @return array{written: int, missing: array<string, int>, error: string} Orders given a language; orders per unmatched source code; the DB error of a read that failed, or ''.
 	 */
 	public static function copy( \wpdb $wpdb, string $source_key, callable $slug_for, ?callable $progress = null, bool $count = false ): array {
 		$out = [
@@ -74,8 +74,8 @@ final class OrderLanguageCopy {
 			$meta_pk = 'meta_id';
 		}
 
-		// phpcs:disable WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
-		$codes = $wpdb->get_col(
+		$codes = self::read_col(
+			$wpdb,
 			$wpdb->prepare(
 				'SELECT DISTINCT m.meta_value FROM %i m INNER JOIN %i o ON o.%i = m.%i AND o.%i = %s WHERE m.meta_key = %s',
 				$meta,
@@ -87,10 +87,9 @@ final class OrderLanguageCopy {
 				$source_key
 			)
 		);
-		// phpcs:enable WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
 
-		if ( $wpdb->last_error !== '' ) {
-			$out['error'] = $wpdb->last_error;
+		if ( $codes === null ) {
+			$out['error'] = self::read_error( $wpdb );
 			return $out;
 		}
 
@@ -104,15 +103,15 @@ final class OrderLanguageCopy {
 			$progress( 0, 0 );
 		}
 
-		foreach ( (array) $codes as $code ) {
+		foreach ( $codes as $code ) {
 			$code    = (string) $code;
 			$slug    = (string) $slug_for( $code );
 			$last_id = 0;
 			$missing = 0;
 
 			do {
-				// phpcs:disable WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
-				$ids = $wpdb->get_col(
+				$ids = self::read_col(
+					$wpdb,
 					$wpdb->prepare(
 						'SELECT DISTINCT m.%i FROM %i m INNER JOIN %i o ON o.%i = m.%i AND o.%i = %s
 						LEFT JOIN %i pl ON pl.%i = m.%i AND pl.meta_key = %s
@@ -138,9 +137,14 @@ final class OrderLanguageCopy {
 						self::BATCH_SIZE
 					)
 				);
-				// phpcs:enable WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
 
-				if ( ! is_array( $ids ) || $ids === [] ) {
+				// A page that did not run is not the end: the orders after it would silently keep no language.
+				if ( $ids === null ) {
+					$out['error'] = self::read_error( $wpdb );
+					return $out;
+				}
+
+				if ( $ids === [] ) {
 					break;
 				}
 
@@ -193,6 +197,29 @@ final class OrderLanguageCopy {
 		}
 
 		return $out;
+	}
+
+	/**
+	 * The first column of a SELECT that ran as sent, or null when it did not run (Readback::select()).
+	 *
+	 * @param \wpdb       $wpdb Database.
+	 * @param string|null $sql  Prepared SELECT.
+	 * @return list<string>|null
+	 */
+	private static function read_col( \wpdb $wpdb, ?string $sql ): ?array {
+		$rows = \PerfLocale\Database\Readback::select( $wpdb, $sql );
+
+		return $rows === null ? null : array_map( static fn( array $row ): string => (string) ( array_values( $row )[0] ?? '' ), $rows );
+	}
+
+	/**
+	 * The DB error a failed read left; a cancelled read leaves none.
+	 *
+	 * @param \wpdb $wpdb Database.
+	 * @return string
+	 */
+	private static function read_error( \wpdb $wpdb ): string {
+		return $wpdb->last_error !== '' ? (string) $wpdb->last_error : 'not confirmed';
 	}
 
 	/**

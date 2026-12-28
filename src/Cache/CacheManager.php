@@ -55,7 +55,9 @@ final class CacheManager {
 		'perflocale_bulk_mt_error_',
 		'perflocale_bulk_mt_warning_',
 		'perflocale_domain_shared_',
+		'perflocale_files_requeued',
 		'perflocale_import_notice_',
+		'perflocale_import_replace_',
 		'perflocale_lang_form_',
 		'perflocale_lang_save_error_',
 		'perflocale_mt_create_notice_',
@@ -63,6 +65,7 @@ final class CacheManager {
 		'perflocale_mt_publisher_',
 		'perflocale_mt_rl_',
 		'perflocale_po_import_result_',
+		'perflocale_po_replace_',
 		'perflocale_resync_request_',
 		'perflocale_resync_result_',
 		'perflocale_resync_units_',
@@ -105,6 +108,11 @@ final class CacheManager {
 	 * Maximum number of entries in the L1 static cache.
 	 */
 	private const MAX_STATIC_ENTRIES = 5000;
+
+	/**
+	 * The largest batch L1 holds whole: what stays when the oldest 25% is dropped.
+	 */
+	public const STATIC_BATCH = 3750;
 
 	/**
 	 * Autoloaded-option name prefix for per-group L2 generations.
@@ -384,16 +392,12 @@ final class CacheManager {
 	/**
 	 * Write many entries to L1, L2 and L3, with L3 as batched multi-row INSERTs.
 	 *
-	 * Expired `_transient_timeout_` twins of $drop_timeout_keys are deleted only after every batch
-	 * succeeds; until then a rewritten row would still read as expired.
-	 *
 	 * @param array<string, mixed> $entries map of cache_key => value
 	 * @param int                  $ttl
 	 * @param string               $group
-	 * @param string[]             $drop_timeout_keys Keys of $entries whose expired timeout twin is deleted after the write.
 	 * @return void
 	 */
-	public function set_many( array $entries, int $ttl = HOUR_IN_SECONDS, string $group = self::GROUP, array $drop_timeout_keys = [] ): void {
+	public function set_many( array $entries, int $ttl = HOUR_IN_SECONDS, string $group = self::GROUP ): void {
 		if ( $entries === [] ) {
 			return;
 		}
@@ -443,55 +447,42 @@ final class CacheManager {
 			return;
 		}
 
-		// No `_transient_timeout_*` row: CacheInvalidator purges on every staling event and a row without one
-		// never expires. Expired twins of $drop_timeout_keys are deleted after the INSERTs.
+		// Each value with its `_transient_timeout_*` row, in one statement: core's daily cleanup deletes only rows that have one.
 		$option_names  = [];
-		$timeout_names = [];
-		$drop_timeouts = array_fill_keys( $drop_timeout_keys, true );
 		$values_clause = [];
 		$args          = [];
 		$batch_bytes   = 0;
-		$all_written   = true;
+		$expires       = (string) ( time() + $ttl );
 
 		foreach ( $entries as $key => $value ) {
 			$transient_id = $this->derive_transient_key( (string) $key, $group );
 			$data_name    = '_transient_' . $transient_id;
 			$serialized   = (string) maybe_serialize( [ 'v' => $value ] );
-			$row_bytes    = strlen( $data_name ) + strlen( $serialized );
+			$timeout_name = '_transient_timeout_' . $transient_id;
+			$row_bytes    = strlen( $data_name . $serialized . $timeout_name . $expires );
 
 				// Flush before appending a row that would breach a ceiling; a lone oversized row goes out alone.
 			if (
 				$values_clause !== []
-				&& ( count( $values_clause ) >= self::L3_INSERT_MAX_ROWS
+				&& ( count( $values_clause ) > self::L3_INSERT_MAX_ROWS - 2
 					|| $batch_bytes + $row_bytes > self::L3_INSERT_MAX_BYTES )
 			) {
-				$all_written = $this->insert_transient_rows( $values_clause, $args ) && $all_written;
+				$this->insert_transient_rows( $values_clause, $args );
 
 				$values_clause = [];
 				$args          = [];
 				$batch_bytes   = 0;
 			}
 
-			$option_names[]  = $data_name;
-			$values_clause[] = '(%s, %s, %s)';
-
-			$args[] = $data_name;
-			$args[] = $serialized;
-			$args[] = 'no';
+			array_push( $option_names, $data_name, $timeout_name );
+			array_push( $values_clause, '(%s, %s, %s)', '(%s, %s, %s)' );
+			array_push( $args, $data_name, $serialized, 'no', $timeout_name, $expires, 'no' );
 
 			$batch_bytes += $row_bytes;
-
-			if ( isset( $drop_timeouts[ $key ] ) ) {
-				$timeout_names[] = '_transient_timeout_' . $transient_id;
-			}
 		}
 
 		if ( $values_clause !== [] ) {
-			$all_written = $this->insert_transient_rows( $values_clause, $args ) && $all_written;
-		}
-
-		if ( $all_written && $timeout_names !== [] ) {
-			$this->delete_transient_timeout_rows( $timeout_names );
+			$this->insert_transient_rows( $values_clause, $args );
 		}
 
 		// Raw SQL bypasses update_option(), so drop each name from the options cache.
@@ -511,9 +502,9 @@ final class CacheManager {
 	 *
 	 * @param string[]     $values_clause One `(%s, %s, %s)` tuple per row.
 	 * @param array<mixed> $args Flattened bind values matching $values_clause.
-	 * @return bool False when the statement failed.
+	 * @return void
 	 */
-	private function insert_transient_rows( array $values_clause, array $args ): bool {
+	private function insert_transient_rows( array $values_clause, array $args ): void {
 		global $wpdb;
 
 		// phpcs:disable WordPress.DB.PreparedSQL.NotPrepared, WordPress.DB.PreparedSQL.InterpolatedNotPrepared, WordPress.DB.PreparedSQLPlaceholders, PluginCheck.Security.DirectDB.UnescapedDBParameter, WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
@@ -521,34 +512,8 @@ final class CacheManager {
 			. implode( ',', $values_clause )
 			. ' ON DUPLICATE KEY UPDATE option_value = VALUES(option_value), autoload = VALUES(autoload)';
 
-		$result = $wpdb->query( $wpdb->prepare( $sql, ...$args ) );
+		$wpdb->query( $wpdb->prepare( $sql, ...$args ) );
 		// phpcs:enable
-
-		return false !== $result;
-	}
-
-	/**
-	 * Delete `_transient_timeout_*` rows by exact name, at most
-	 * L3_INSERT_MAX_ROWS names per statement, and drop each name from the
-	 * options cache (the rows go by raw SQL, not delete_option()).
-	 *
-	 * @param string[] $timeout_names Full option names.
-	 * @return void
-	 */
-	private function delete_transient_timeout_rows( array $timeout_names ): void {
-		global $wpdb;
-
-		foreach ( array_chunk( $timeout_names, self::L3_INSERT_MAX_ROWS ) as $chunk ) {
-			$placeholders = implode( ',', array_fill( 0, count( $chunk ), '%s' ) );
-
-			// phpcs:disable WordPress.DB.PreparedSQL.InterpolatedNotPrepared, WordPress.DB.PreparedSQLPlaceholders, WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
-			$wpdb->query( $wpdb->prepare( "DELETE FROM %i WHERE option_name IN ({$placeholders})", $wpdb->options, ...$chunk ) );
-			// phpcs:enable
-		}
-
-		foreach ( $timeout_names as $name ) {
-			wp_cache_delete( $name, 'options' );
-		}
 	}
 
 	/**
@@ -1133,6 +1098,13 @@ final class CacheManager {
 		$all      = true;
 
 		foreach ( array_keys( self::$changes_pending ) as $blog ) {
+			// A purged blog gets no row: the uninstall deleted its options, and a deleted site has no table.
+			if ( class_exists( \PerfLocale\Database\SiteCleanup::class, false ) && \PerfLocale\Database\SiteCleanup::was_site_purged( 0 === $blog ? get_current_blog_id() : $blog ) ) {
+				unset( self::$changes_pending[ $blog ] );
+
+				continue;
+			}
+
 			// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- Atomic counter; read only by refresh_if_changed().
 			$raised = $wpdb->query( $wpdb->prepare( "INSERT INTO %i (option_name, option_value, autoload) VALUES (%s, '1', %s) ON DUPLICATE KEY UPDATE option_value = option_value + 1", 0 === $blog ? $wpdb->options : $wpdb->get_blog_prefix( $blog ) . 'options', self::CHANGES_OPTION, $autoload ) ?? '' );
 
@@ -1378,9 +1350,9 @@ final class CacheManager {
 	 *
 	 * The state transients in FLUSH_KEPT_TRANSIENTS survive; other plugins' and WordPress's keys are untouched.
 	 *
-	 * @return void
+	 * @return bool False when the stored rows could not be deleted (a database error).
 	 */
-	public function flush_all(): void {
+	public function flush_all(): bool {
 		// L1: Reset static cache.
 		$this->static_cache = [];
 
@@ -1391,27 +1363,35 @@ final class CacheManager {
 		}
 
 		// L3: the registered cache transients (never an unlisted `perflocale_*` name), the kept state ones aside, in one
-		// SELECT and one bulk DELETE: this runs on deactivation, where a per-row loop can time out before `active_plugins`
+		// bulk DELETE: this runs on deactivation, where a per-row loop can time out before `active_plugins`
 		// is updated. It also reaps rows written before a persistent object cache appeared; see docs-ai/11-code-rationale.md.
 		require_once __DIR__ . '/TransientSweep.php';
-		TransientSweep::run( TransientSweep::FLUSH_DELETED_PREFIXES, self::FLUSH_DELETED_TRANSIENTS, self::FLUSH_KEPT_TRANSIENTS );
+		$deleted = TransientSweep::run( TransientSweep::FLUSH_DELETED_PREFIXES, self::FLUSH_DELETED_TRANSIENTS, self::FLUSH_KEPT_TRANSIENTS );
 
 		// Under a persistent object cache transients live only in its `transient` group, out of the sweep's
 		// reach: the fixed-name ones go by name. The DNS answers are retired by the generation bump above.
 		if ( wp_using_ext_object_cache() ) {
 			wp_cache_delete_multiple( self::FLUSH_DELETED_TRANSIENTS, 'transient' );
-		} elseif ( wp_cache_supports( 'flush_group' ) ) {
-			// This process's options cache only: it also holds rows another process deleted, which the sweep cannot select.
-			wp_cache_flush_group( 'options' );
 		}
 
 		// L0: the eager link map is an autoloaded option that neither the bumps nor the sweep reach, and
 		// prime_translations() reads it first. A static call: deactivation must not build a repository.
 		// delete_autoloaded_options() also drops an alloptions list a concurrent request re-stored with a map.
 		\PerfLocale\Database\Repository\TranslationGroupWrites::drop_eager_maps();
+		// Counted again at the next read: an import, a migration or a table restored outside the plugin can have added post slugs.
+		self::drop_slug_flag();
 
-		/** @hook perflocale/cache/flush_all Fires after all caches are flushed. */
+		/**
+		 * Fires when every cached page must go: after all caches are flushed, or when a post stops being public.
+		 * When one request takes many posts out of public view it fires at the first, then at most every 5 seconds, and once
+		 * at the end of the request, in the site of the posts.
+		 *
+		 * @hook perflocale/cache/flush_all Purge the whole full-page cache.
+		 * @since 1.0.8.3 Also when a write takes a post out of public view.
+		 */
 		do_action( 'perflocale/cache/flush_all' );
+
+		return $deleted;
 	}
 
 	/**
@@ -1426,7 +1406,7 @@ final class CacheManager {
 	public function flush_object( int $object_id, string $object_type ): void {
 		$this->delete( "translations_{$object_type}_{$object_id}", 'perflocale_trans' );
 
-		/** @hook perflocale/cache/flush_object Fires after object caches are flushed. */
+		/** @hook perflocale/cache/flush_object Fires after object caches are flushed; a save sends it for a translation it wrote, or when a column that translation's pages may print changed. */
 		do_action( 'perflocale/cache/flush_object', $object_id, $object_type );
 	}
 
@@ -1455,13 +1435,21 @@ final class CacheManager {
 		// Md5-named long keys fall under the broader prefix that only flush_all() sweeps.
 		$this->delete_group_transients( 'perflocale_slugs' );
 
-		// Zero-state TRUE pin: the option and the raw L2 key (no l2_key(), so no bump reaches it) go together, or
-		// a survivor short-circuits the recompute. Deleted even with L2 off: a key written while on is read again.
-		delete_option( 'perflocale_has_any_slugs' );
-		wp_cache_delete( 'has_any_slugs', 'perflocale_trans' );
+		self::drop_slug_flag();
 
 		/** @hook perflocale/cache/flush_slugs Fires after slug caches are flushed. */
 		do_action( 'perflocale/cache/flush_slugs' );
+	}
+
+	/**
+	 * Forget which slug rows exist: the option (a stale alloptions copy too) and the raw L2 key (no l2_key(), so no bump
+	 * reaches it) go together, or a survivor short-circuits the recompute. Also with L2 off: a key written while on is read again.
+	 *
+	 * @return void
+	 */
+	private static function drop_slug_flag(): void {
+		self::delete_autoloaded_options( [ 'perflocale_has_any_slugs' ] );
+		wp_cache_delete( 'has_any_slugs', 'perflocale_trans' );
 	}
 
 	/**
@@ -1512,6 +1500,10 @@ final class CacheManager {
 
 		$this->bump_generation( 'perflocale_langs' );
 
+		if ( class_exists( \PerfLocale\Seo\SitemapRequest::class, false ) ) {
+			\PerfLocale\Seo\SitemapRequest::forget_languages();
+		}
+
 		// Cached hreflang chunks depend on the language set.
 		$this->bump_generation( 'perflocale_hreflang' );
 
@@ -1548,6 +1540,8 @@ final class CacheManager {
 		$full_key = $this->make_static_key( $group, $key );
 
 		$this->ensure_static_capacity( $full_key );
+		// Written again = newest: L1 drops its oldest entries first.
+		unset( $this->static_cache[ $full_key ] );
 		$this->static_cache[ $full_key ] = $value;
 	}
 

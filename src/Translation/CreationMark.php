@@ -529,20 +529,21 @@ final class CreationMark {
 	}
 
 	/**
-	 * The pair's reports this request wrote have been shown: their rows go (compare-and-set), unless held.
+	 * The pair's reports this request wrote have been shown: their rows go (compare-and-set), unless held or not shown in full.
 	 *
 	 * @param int    $source_id   Source post.
 	 * @param string $target_slug Target language slug.
+	 * @param bool   $shown       False when a draft was left out: the rows stay for the Jobs page list.
 	 * @return void
 	 */
-	public static function acknowledge( int $source_id, string $target_slug ): void {
+	public static function acknowledge( int $source_id, string $target_slug, bool $shown = true ): void {
 		$name = self::intent_name( $source_id, $target_slug );
 
 		if ( self::$held ) {
 			return;
 		}
 
-		foreach ( self::$reported[ $name ] ?? [] as $row => $value ) {
+		foreach ( $shown ? ( self::$reported[ $name ] ?? [] ) : [] as $row => $value ) {
 			self::swap( $row, $value, null );
 		}
 
@@ -788,7 +789,7 @@ final class CreationMark {
 		}
 
 		// Kept without delete rights, the mark stays as evidence for an editor.
-		if ( null !== $mark && 'cannot_delete' !== $outcome && current_user_can( 'edit_post', $id ) ) {
+		if ( null !== $mark && 'cannot_delete' !== $outcome && \PerfLocale\Util\ObjectPermission::edit_narrowed( $id ) ) {
 			delete_post_meta( $id, self::KEY, $mark );
 		}
 
@@ -809,11 +810,11 @@ final class CreationMark {
 	 */
 	private static function verdict( int $id, int $source_id, array $row, ?bool $linked, string $status, string $seal, string $insert ): string {
 		// A claimed link: the creator may still write it.
-		if ( null === $linked || 'r' !== $status || ! in_array( $row['post_status'] ?? '', [ 'draft', 'pending' ], true ) ) {
+		if ( null === $linked || 'r' !== $status || ! in_array( $row['post_status'] ?? '', [ 'draft', 'pending', 'private' ], true ) ) {
 			return 'kept';
 		}
 
-		if ( ! current_user_can( 'edit_post', $source_id ) || ! \PerfLocale\Helper::user_can_delete_object( $id ) ) {
+		if ( ! \PerfLocale\Util\ObjectPermission::edit_narrowed( $source_id ) || ! \PerfLocale\Helper::user_can_delete_object( $id ) ) {
 			return 'cannot_delete';
 		}
 
@@ -875,14 +876,14 @@ final class CreationMark {
 			return null;
 		}
 
-		$rows = (array) $wpdb->get_results( $wpdb->prepare( 'SELECT post_id, meta_value FROM %i WHERE meta_key = %s AND meta_value LIKE %s', $wpdb->postmeta, self::KEY, $wpdb->esc_like( $source_id . ':' . $target_slug . ':' ) . '%' ), ARRAY_A );
+		$rows = (array) $wpdb->get_results( $wpdb->prepare( 'SELECT post_id, meta_key, meta_value FROM %i WHERE meta_key = %s AND meta_value LIKE %s', $wpdb->postmeta, self::KEY, $wpdb->esc_like( $source_id . ':' . $target_slug . ':' ) . '%' ), ARRAY_A );
 		// phpcs:enable WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
 
 		if ( '' !== $wpdb->last_error ) {
 			return null;
 		}
 
-		foreach ( $rows as $row ) {
+		foreach ( \PerfLocale\Database\MetaRows::only( $rows, self::KEY ) as $row ) {
 			if ( is_string( $row['meta_value'] ?? null ) && ( explode( ':', $row['meta_value'] )[3] ?? '' ) === $token ) {
 				$ids[] = $row['post_id'] ?? 0;
 			}
@@ -908,13 +909,13 @@ final class CreationMark {
 		}
 
 		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- As stored now.
-		$values = (array) $wpdb->get_col( $wpdb->prepare( 'SELECT meta_value FROM %i WHERE post_id = %d AND meta_key = %s', $wpdb->postmeta, $id, self::KEY ) );
+		$rows = (array) $wpdb->get_results( $wpdb->prepare( 'SELECT meta_key, meta_value FROM %i WHERE post_id = %d AND meta_key = %s', $wpdb->postmeta, $id, self::KEY ), ARRAY_A );
 
 		if ( self::failed() ) {
 			return false;
 		}
 
-		foreach ( $values as $value ) {
+		foreach ( array_column( \PerfLocale\Database\MetaRows::only( $rows, self::KEY ), 'meta_value' ) as $value ) {
 			if ( is_string( $value ) && ( explode( ':', $value )[3] ?? '' ) === $token ) {
 				return $value;
 			}
@@ -1078,10 +1079,10 @@ final class CreationMark {
 		}
 
 		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- One indexed read, on a resumed job's first pair only.
-		$rows = $wpdb->get_results( $wpdb->prepare( 'SELECT m.post_id, m.meta_value, p.post_status FROM %i m INNER JOIN %i p ON p.ID = m.post_id WHERE m.meta_key = %s AND m.meta_value LIKE %s', $wpdb->postmeta, $wpdb->posts, self::KEY, $wpdb->esc_like( $source_id . ':' . $target_slug . ':' ) . '%' ), ARRAY_A );
+		$rows = $wpdb->get_results( $wpdb->prepare( 'SELECT m.post_id, m.meta_key, m.meta_value, p.post_status FROM %i m INNER JOIN %i p ON p.ID = m.post_id WHERE m.meta_key = %s AND m.meta_value LIKE %s', $wpdb->postmeta, $wpdb->posts, self::KEY, $wpdb->esc_like( $source_id . ':' . $target_slug . ':' ) . '%' ), ARRAY_A );
 		$out  = [];
 
-		foreach ( is_array( $rows ) ? $rows : [] as $row ) {
+		foreach ( \PerfLocale\Database\MetaRows::only( is_array( $rows ) ? $rows : [], self::KEY ) as $row ) {
 			$id    = is_numeric( $row['post_id'] ?? null ) ? (int) $row['post_id'] : 0;
 			$mark  = is_string( $row['meta_value'] ?? null ) ? $row['meta_value'] : '';
 			$parts = explode( ':', $mark );

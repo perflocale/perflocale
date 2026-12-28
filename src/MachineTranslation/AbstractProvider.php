@@ -25,6 +25,18 @@ require_once __DIR__ . '/SendGate.php';
 abstract class AbstractProvider implements ProviderInterface {
 
 	/**
+	 * Code of a send refused because no AI provider is connected (no HTTP status, so no provider's answer has it).
+	 *
+	 * @since 1.0.8.3
+	 */
+	public const NO_PROVIDER = 3452;
+
+	/**
+	 * Error codes or types of a 429 that mean the account has no credit, not a rate limit (OpenAI and compatibles).
+	 */
+	private const NO_CREDIT = [ 'insufficient_quota', 'credit_balance_exhausted' ];
+
+	/**
 	 * Plugin settings.
 	 *
 	 * @var Settings
@@ -114,6 +126,52 @@ abstract class AbstractProvider implements ProviderInterface {
 	 */
 	public function batches_natively(): bool {
 		return ( new \ReflectionMethod( $this, 'translate_batch' ) )->getDeclaringClass()->getName() !== self::class;
+	}
+
+	/**
+	 * Sizes of the consecutive groups of $texts that translate_batch() sends in one request each.
+	 *
+	 * @internal TranslationService::send(): a job slice keeps each request's answers as they arrive.
+	 * @since 1.0.8.3
+	 * @param list<string> $texts Texts, before text_before_send.
+	 * @return list<int>
+	 */
+	public function request_groups( array $texts ): array {
+		if ( [] === $texts ) {
+			return [];
+		}
+
+		return $this->batches_natively() ? [ count( $texts ) ] : array_fill( 0, count( $texts ), 1 );
+	}
+
+	/**
+	 * Sizes of consecutive chunks of at most $max_texts texts and $max_size characters (or JSON bytes); a longer text goes alone.
+	 *
+	 * @param list<string> $texts     Texts.
+	 * @param int          $max_texts Most texts per chunk.
+	 * @param int          $max_size  Most characters per chunk.
+	 * @param bool         $bytes     Measure each text's bytes in a JSON body instead (a limit on the request's size).
+	 * @return list<int>
+	 */
+	protected static function chunk_sizes( array $texts, int $max_texts, int $max_size, bool $bytes = false ): array {
+		$sizes = [];
+		$count = 0;
+		$used  = 0;
+
+		foreach ( $texts as $text ) {
+			$length = $bytes ? strlen( (string) wp_json_encode( (string) $text ) ) : \PerfLocale\Util\Utf8::length( (string) $text );
+
+			if ( $count > 0 && ( $count >= $max_texts || $used + $length > $max_size ) ) {
+				$sizes[] = $count;
+				$count   = 0;
+				$used    = 0;
+			}
+
+			++$count;
+			$used += $length;
+		}
+
+		return $count > 0 ? [ ...$sizes, $count ] : $sizes;
 	}
 
 	/**
@@ -246,7 +304,35 @@ abstract class AbstractProvider implements ProviderInterface {
 	}
 
 	/**
-	 * The request behind make_request(), sized_request() and poll_request().
+	 * try_request(), and the breaker's probe lease given back when the call ends without a word on the provider's health (a
+	 * refused text, a limit, a wait, no time left): the next caller probes at once. The breaker's state stays. After a failed
+	 * send the lease stays too and runs out by itself, or every caller would send to a provider that is down.
+	 *
+	 * @param string               $url       As try_request().
+	 * @param array<string, mixed> $args      As try_request().
+	 * @param int                  $retries   As try_request().
+	 * @param bool                 $fast_fail As try_request().
+	 * @param bool                 $asks      As try_request().
+	 * @param int|null             $chars     As try_request().
+	 * @param string               $billed    As try_request().
+	 * @return array<string, mixed>
+	 */
+	private function request( string $url, array $args, int $retries, bool $fast_fail, bool $asks, ?int $chars, string $billed ): array {
+		$passed = '';
+
+		try {
+			return $this->try_request( $url, $args, $retries, $fast_fail, $asks, $chars, $billed, $passed );
+		} finally {
+			// Only a call the breaker let through and whose last send did not fail; an answer not judged yet keeps the lease until
+			// accept_response() or reject_response().
+			if ( '' !== $passed && '' === $this->pending_success_key ) {
+				\PerfLocale\Concurrency\Breaker::record_paced( $passed );
+			}
+		}
+	}
+
+	/**
+	 * The attempts of request().
 	 *
 	 * @param string               $url       API URL.
 	 * @param array<string, mixed> $args      Request arguments.
@@ -255,12 +341,15 @@ abstract class AbstractProvider implements ProviderInterface {
 	 * @param bool                 $asks      Ask the send gate before each attempt.
 	 * @param int|null             $chars     As sized_request().
 	 * @param string               $billed    As sized_request().
+	 * @param string               $passed    Set to the breaker key once the breaker let the call through; '' again after a
+	 *                                        send that failed (no answer, 5xx).
 	 * @return array<string, mixed>
 	 * @throws \RuntimeException If all retries fail, the URL is blocked or the send is withheld.
 	 * @throws \PerfLocale\Concurrency\BreakerOpenException When the circuit breaker for this provider is open.
+	 * @throws \PerfLocale\Concurrency\BreakerOpenException When the account has no credit (code 402).
 	 * @throws DeadlineReachedException When a call or wait does not fit before a slice's deadline.
 	 */
-	private function request( string $url, array $args, int $retries, bool $fast_fail, bool $asks, ?int $chars, string $billed ): array {
+	private function try_request( string $url, array $args, int $retries, bool $fast_fail, bool $asks, ?int $chars, string $billed, string &$passed ): array {
 		$before = self::sizes( $args, $billed );
 		if ( is_multisite() ) {
 			$refusal = MtAddressMark::refusal( $this->settings, $this->get_id(), $this->get_name() );
@@ -280,26 +369,16 @@ abstract class AbstractProvider implements ProviderInterface {
 
 		// An open breaker throws at once so callers can fall back without burning the retries; `mt_{id}` is the key
 		// Site Health shows.
-		$breaker_key = 'mt_' . $this->get_id();
+		$breaker_key = $this->breaker_key();
 
 		// Drop a success armed by an earlier call whose caller never confirmed it.
 		$this->pending_success_key = '';
 
 		if ( \PerfLocale\Concurrency\Breaker::is_open( $breaker_key ) ) {
-			$status = \PerfLocale\Concurrency\Breaker::status( $breaker_key );
-			// The key is a sanitized slug; esc_html() satisfies the escaped-exception rule.
-			throw new \PerfLocale\Concurrency\BreakerOpenException(
-				esc_html( $breaker_key ),
-				esc_html(
-					sprintf(
-						/* translators: 1: Provider name, 2: seconds until probe */
-						__( 'Translation provider %1$s is temporarily unreachable (circuit breaker open; retry in %2$ds).', 'perflocale' ),
-						$this->get_name(),
-						(int) ( $status['cooldown_remaining'] ?? 0 )
-					)
-				)
-			);
+			throw self::breaker_open( $breaker_key, $this->get_name() ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Escaped there.
 		}
+
+		$passed = $breaker_key;
 
 		if ( $fast_fail ) {
 			$retries         = 1;
@@ -334,7 +413,7 @@ abstract class AbstractProvider implements ProviderInterface {
 		 * Filter the wp_remote_request() arguments sent to a machine-translation provider (proxies, longer timeouts,
 		 * tracing headers). sslverify stays on unless set to false. Since 1.0.8.1 what it adds to the body, or moves into
 		 * the text the provider bills, counts toward the monthly character limit; removing body text does not lower the count.
-		 * Redirects cannot be enabled: `redirection` is always sent as 0.
+		 * It counts toward the approved total of a Content ReSync run too. Redirects cannot be enabled: `redirection` is always sent as 0.
 		 *
 		 * @hook perflocale/mt/request_args
 		 *
@@ -363,8 +442,10 @@ abstract class AbstractProvider implements ProviderInterface {
 
 		$last_code      = 0;
 
-		// Characters of an admitted attempt proven never sent, which the retry reuses instead of a second admission.
-		$credit = 0;
+		// Characters of an admitted attempt proven never sent, which a retry on the same counter row (month) reuses
+		// instead of a second admission.
+		$credit     = 0;
+		$credit_row = '';
 
 		// This provider's characters per minute (0: off); a poll sends no text and is not paced.
 		$pace_raw = $sending > 0 ? $this->settings->get( $this->pace_key(), 0 ) : 0;
@@ -405,7 +486,7 @@ abstract class AbstractProvider implements ProviderInterface {
 			}
 
 			// Every attempt is counted under the monthly cap just before it goes out, after every refusal above.
-			if ( $sending > 0 && $credit < $sending ) {
+			if ( $sending > 0 && ( $credit < $sending || MtBudget::of( $this->settings, $this->get_id() )->row() !== $credit_row ) ) {
 				$this->admit( $sending );
 			}
 
@@ -418,13 +499,15 @@ abstract class AbstractProvider implements ProviderInterface {
 			$response = Helper::remote_request_pinned( $url, $call_args, $pinned_ip );
 
 			if ( is_wp_error( $response ) ) {
+				$passed    = '';
 				$raw       = $response->get_error_message();
 				$timed_out = 1 === preg_match( '/cURL error 28\b|timed out/i', $raw );
 
 				// Only a failure to reach the host proves nothing was sent (resolve, connect, TLS handshake); any other
 				// transport error may have been received and billed.
 				if ( 1 === preg_match( '/cURL error (6|7|35|51|58|60)\b/', $raw ) ) {
-					$credit = $sending;
+					$credit     = $sending;
+					$credit_row = $this->admitted_row;
 				}
 
 				// Cut by an interactive request's clamp: the post goes to a job (or fails named), the provider is not at fault.
@@ -459,6 +542,23 @@ abstract class AbstractProvider implements ProviderInterface {
 
 			$code      = (int) wp_remote_retrieve_response_code( $response );
 			$last_code = $code;
+			$passed    = $code >= 500 ? '' : $breaker_key;
+
+			// No credit: no retry and no wait; the breaker opens as for a refused key.
+			if ( self::no_credit( $code, wp_remote_retrieve_body( $response ) ) ) {
+				$this->log_error( 'HTTP ' . $code, 'quota' );
+				\PerfLocale\Concurrency\Breaker::record_failure( $breaker_key, 'quota', 1 );
+
+				throw self::no_credit_error( $breaker_key, $this->get_name() ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Escaped there.
+			}
+
+			// DeepL's own status for a plan whose characters are used up: the same stop with its own text.
+			if ( 456 === $code && 'deepl' === $this->get_id() ) {
+				$this->log_error( 'HTTP 456', 'quota' );
+				\PerfLocale\Concurrency\Breaker::record_failure( $breaker_key, 'quota_used', 1 );
+
+				throw self::quota_used_error( $breaker_key, $this->get_name() ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Escaped there.
+			}
 
 			// 429 or 503 with a usable Retry-After: slept when it fits (at most 60 s), else a paced stop at the provider's
 			// time, never a failure of the item and never a breaker record (a provider pacing us is working).
@@ -656,8 +756,8 @@ abstract class AbstractProvider implements ProviderInterface {
 
 	/**
 	 * The REST status for a machine translation failure: the provider's refusal of the item as its own 4xx (400, 413,
-	 * 422), a provider wait as 429, a timeout as 504, any other provider failure as 502; a send refused on an unread size
-	 * or usage as 503 (busy, try again); 500 for the site's own.
+	 * 422), a provider wait as 429, a timeout as 504, any other provider failure (no credit too) as 502; a send refused on an unread size
+	 * or usage, or by an open breaker, as 503 (busy, try again); 500 for the site's own.
 	 *
 	 * @since 1.0.8
 	 * @param \Throwable $e The failure.
@@ -671,6 +771,7 @@ abstract class AbstractProvider implements ProviderInterface {
 		$code = $e->getCode();
 
 		return match ( true ) {
+			$e instanceof \PerfLocale\Concurrency\BreakerOpenException => in_array( $code, [ 402, 456, self::NO_PROVIDER ], true ) ? 502 : 503,
 			! is_int( $code ) || $e instanceof NotSavedException => 500,
 			$e instanceof NotSentException && NotSentException::UNREAD === $code => 503,
 			in_array( $code, [ 400, 413, 422, 429, 504 ], true ) => $code,
@@ -680,14 +781,18 @@ abstract class AbstractProvider implements ProviderInterface {
 	}
 
 	/**
-	 * Seconds a REST 429 asks the caller to wait (Retry-After): the wait the failure carries (a paced stop, a hand-off
-	 * that could not queue, own_wait()), else the backoff after one try.
+	 * Seconds a REST 429, or an open breaker's 503, asks the caller to wait (Retry-After): the wait the failure carries (a
+	 * paced stop, a hand-off that could not queue, own_wait(), the breaker's cooldown left), else the backoff after one try.
 	 *
 	 * @since 1.0.8.1
-	 * @param \Throwable $e A failure rest_status() maps to 429.
+	 * @param \Throwable $e A failure rest_status() maps to 429, or an open breaker.
 	 * @return int At least 1.
 	 */
 	public static function rest_wait( \Throwable $e ): int {
+		if ( $e instanceof \PerfLocale\Concurrency\BreakerOpenException ) {
+			return max( 1, \PerfLocale\Util\Scalar::int( \PerfLocale\Concurrency\Breaker::status( $e->get_breaker_key() )['cooldown_remaining'] ?? 0 ) );
+		}
+
 		for ( $depth = 0; null !== $e && $depth < 8; $depth++, $e = $e->getPrevious() ) {
 			if ( $e instanceof DeadlineReachedException && $e->paced() ) {
 				return $e->wait();
@@ -755,6 +860,164 @@ abstract class AbstractProvider implements ProviderInterface {
 	 */
 	private static function clamp_wait( mixed $max ): int {
 		return is_numeric( $max ) && is_finite( (float) $max ) ? (int) max( 1, min( 3600, (float) $max ) ) : 300;
+	}
+
+	/**
+	 * Whether a breaker is open because the account has no credit or its quota is used up; false once its cooldown passed (a send may try again).
+	 *
+	 * @since 1.0.8.3
+	 * @param string $breaker_key Breaker key.
+	 * @return bool
+	 */
+	public static function out_of_credit( string $breaker_key ): bool {
+		$status = \PerfLocale\Concurrency\Breaker::status( $breaker_key );
+
+		return in_array( $status['reason'] ?? '', [ 'quota', 'quota_used' ], true ) && 'open' === ( $status['state'] ?? '' ) && \PerfLocale\Util\Scalar::int( $status['cooldown_remaining'] ?? 0 ) > 0;
+	}
+
+	/**
+	 * Why a failed send stops every later one: 'quota' (no credit, or the quota used up), 'auth' (refused key),
+	 * 'no_provider' (the WordPress AI Client has no provider), else ''.
+	 *
+	 * @since 1.0.8.3
+	 * @param \Throwable $e What the send threw.
+	 * @return string
+	 */
+	public static function stop_reason( \Throwable $e ): string {
+		return match ( true ) {
+			$e instanceof NotSavedException => '',
+			402 === $e->getCode() => 'quota',
+			self::NO_PROVIDER === $e->getCode() => 'no_provider',
+			$e instanceof \PerfLocale\Concurrency\BreakerOpenException => match ( true ) {
+				456 === $e->getCode() => 'quota',
+				self::out_of_credit( $e->get_breaker_key() ) => 'quota',
+				'auth' === ( \PerfLocale\Concurrency\Breaker::status( $e->get_breaker_key() )['reason'] ?? '' ) => 'auth',
+				default => '',
+			},
+			in_array( $e->getCode(), [ 401, 403 ], true ) => 'auth',
+			default => '',
+		};
+	}
+
+	/**
+	 * Key of the breaker that pauses this provider's sends.
+	 *
+	 * @since 1.0.8.3
+	 * @return string
+	 */
+	public function breaker_key(): string {
+		return 'mt_' . $this->get_id();
+	}
+
+	/**
+	 * Name of the account a send is billed to, for a no-credit text.
+	 *
+	 * @since 1.0.8.3
+	 * @return string
+	 */
+	public function account_label(): string {
+		return $this->get_name();
+	}
+
+	/**
+	 * Whether an answer says the account has no credit: HTTP 402, or a 429 whose error code or type says so.
+	 *
+	 * @param int   $code HTTP status.
+	 * @param mixed $body Response body.
+	 * @return bool
+	 */
+	protected static function no_credit( int $code, mixed $body ): bool {
+		if ( 402 === $code ) {
+			return true;
+		}
+
+		$json  = 429 === $code && is_string( $body ) ? json_decode( $body, true, 16 ) : null;
+		$error = is_array( $json ) && is_array( $json['error'] ?? null ) ? $json['error'] : [];
+
+		return in_array( $error['code'] ?? null, self::NO_CREDIT, true ) || in_array( $error['type'] ?? null, self::NO_CREDIT, true );
+	}
+
+	/**
+	 * The failure of a send the provider refused for want of credit, code 402.
+	 *
+	 * @param string $breaker_key Breaker key (a sanitized slug).
+	 * @param string $name        Provider name.
+	 * @return \PerfLocale\Concurrency\BreakerOpenException
+	 */
+	protected static function no_credit_error( string $breaker_key, string $name ): \PerfLocale\Concurrency\BreakerOpenException {
+		/* translators: %s: provider name, such as OpenAI */
+		$text = sprintf( __( 'The %s account has no credit left. Add credit or check billing with the provider, then try again.', 'perflocale' ), $name );
+
+		return new \PerfLocale\Concurrency\BreakerOpenException( $breaker_key, esc_html( $text ), null, 402 );
+	}
+
+	/**
+	 * The failure of a send while the account's quota for the period is used up, code 456.
+	 *
+	 * @param string $breaker_key Breaker key (a sanitized slug).
+	 * @param string $name        Provider name.
+	 * @return \PerfLocale\Concurrency\BreakerOpenException
+	 */
+	private static function quota_used_error( string $breaker_key, string $name ): \PerfLocale\Concurrency\BreakerOpenException {
+		/* translators: %s: provider name, such as DeepL */
+		$text = sprintf( __( 'The %s quota for this period is used up, so nothing was sent. Change the plan with the provider or wait for the next period, then try again.', 'perflocale' ), $name );
+
+		return new \PerfLocale\Concurrency\BreakerOpenException( $breaker_key, esc_html( $text ), null, 456 );
+	}
+
+	/**
+	 * What to do when the WordPress AI Client has no provider.
+	 *
+	 * @since 1.0.8.3
+	 * @return string
+	 */
+	public static function no_provider_text(): string {
+		return __( 'No AI provider is connected. Connect one under Settings → Connectors.', 'perflocale' );
+	}
+
+	/**
+	 * The refusal of a call while the breaker is open: no credit (code 402), quota used up (456), else unreachable.
+	 *
+	 * @since 1.0.8.3
+	 * @param string $breaker_key Breaker key (a sanitized slug).
+	 * @param string $name        Provider name.
+	 * @return \PerfLocale\Concurrency\BreakerOpenException
+	 */
+	public static function breaker_open( string $breaker_key, string $name ): \PerfLocale\Concurrency\BreakerOpenException {
+		$status = \PerfLocale\Concurrency\Breaker::status( $breaker_key );
+		$wait   = \PerfLocale\Util\Scalar::int( $status['cooldown_remaining'] ?? 0 );
+
+		if ( self::out_of_credit( $breaker_key ) ) {
+			if ( 'quota_used' === $status['reason'] ) {
+				return self::quota_used_error( $breaker_key, $name );
+			}
+
+			$wait = max( 1, $wait );
+			/* translators: 1: provider name, such as OpenAI, 2: seconds until the provider is tried again */
+			$text = sprintf( _n( 'The %1$s account has no credit left, so nothing was sent. Add credit or check billing with the provider, then try again in %2$d second.', 'The %1$s account has no credit left, so nothing was sent. Add credit or check billing with the provider, then try again in %2$d seconds.', $wait, 'perflocale' ), $name, $wait );
+
+			return new \PerfLocale\Concurrency\BreakerOpenException( $breaker_key, esc_html( $text ), null, 402 );
+		}
+
+		/* translators: 1: Provider name, 2: seconds until probe */
+		$text = sprintf( __( 'Translation provider %1$s is temporarily unreachable (circuit breaker open; retry in %2$ds).', 'perflocale' ), $name, $wait );
+
+		return new \PerfLocale\Concurrency\BreakerOpenException( $breaker_key, esc_html( $text ) );
+	}
+
+	/**
+	 * Why a job stopped at an account without credit or with its quota used up, and the next step.
+	 *
+	 * @since 1.0.8.3
+	 * @param \Throwable $e A failure whose stop_reason() is 'quota'.
+	 * @return string
+	 */
+	public static function no_credit_stop( \Throwable $e ): string {
+		if ( 456 === $e->getCode() ) {
+			return __( 'The provider quota for this period is used up, so the job was stopped. Change the plan with the provider or wait for the next period, then retry the job.', 'perflocale' );
+		}
+
+		return __( 'The provider account has no credit left, so the job was stopped. Add credit or check billing with the provider, then retry the job.', 'perflocale' );
 	}
 
 	/**
@@ -971,7 +1234,7 @@ abstract class AbstractProvider implements ProviderInterface {
 	 * @return void
 	 */
 	protected function reject_response( string $reason = 'malformed' ): void {
-		$key                       = $this->pending_success_key !== '' ? $this->pending_success_key : 'mt_' . $this->get_id();
+		$key                       = $this->pending_success_key !== '' ? $this->pending_success_key : $this->breaker_key();
 		$this->pending_success_key = '';
 
 		\PerfLocale\Concurrency\Breaker::record_failure( $key, $reason );
@@ -1227,6 +1490,21 @@ abstract class AbstractProvider implements ProviderInterface {
 	}
 
 	/**
+	 * Characters each call sends besides its texts and context, for the pre-checks and estimates (0: none).
+	 *
+	 * @since 1.0.8.3
+	 *
+	 * @param string $source_lang Source language slug.
+	 * @param string $target_lang Target language slug.
+	 * @param string $format      'html' or 'text'.
+	 * @param bool   $context     With a context.
+	 * @return int
+	 */
+	public function call_overhead( string $source_lang, string $target_lang, string $format = 'html', bool $context = false ): int {
+		return 0;
+	}
+
+	/**
 	 * Track character usage.
 	 *
 	 * @param string $text Text that was translated.
@@ -1256,6 +1534,13 @@ abstract class AbstractProvider implements ProviderInterface {
 	 */
 	private static array $send = [ 0, 0 ];
 
+	/**
+	 * Limits charged with the monthly one ({@see with_send_charge()}), outer first.
+	 *
+	 * @var list<SendCharge>
+	 */
+	private static array $charges = [];
+
 
 	/**
 	 * Characters the service admitted for this instance's current call ({@see prepaid()}), which admit() draws first.
@@ -1277,6 +1562,13 @@ abstract class AbstractProvider implements ProviderInterface {
 	 * @var string
 	 */
 	private string $prepaid_row = '';
+
+	/**
+	 * The counter row of the last attempt admit() counted: a retry's credit holds only on that row (month).
+	 *
+	 * @var string
+	 */
+	private string $admitted_row = '';
 
 	/**
 	 * Admit $chars under $budget, then run $fn with them as $provider's prepayment; the previous one is restored after.
@@ -1326,13 +1618,21 @@ abstract class AbstractProvider implements ProviderInterface {
 	}
 
 	/**
-	 * Characters the innermost with_send_cap() still admits; null when no cap is set.
+	 * Characters every limit on this send still admits: the innermost with_send_cap() and each open send charge; null
+	 * when none is set. An unread charge admits 0.
 	 *
 	 * @since 1.0.8.2
 	 * @return int|null
 	 */
 	public static function send_left(): ?int {
-		return self::$send[0] > 0 ? self::$send[1] : null;
+		$left = self::$send[0] > 0 ? self::$send[1] : null;
+
+		foreach ( self::$charges as $charge ) {
+			$rest = $charge->remaining() ?? 0;
+			$left = PHP_INT_MAX === $rest ? $left : min( $left ?? PHP_INT_MAX, max( 0, $rest ) );
+		}
+
+		return $left;
 	}
 
 	/**
@@ -1343,6 +1643,60 @@ abstract class AbstractProvider implements ProviderInterface {
 	 */
 	public static function send_used(): int {
 		return self::$send[0] - self::$send[1];
+	}
+
+	/**
+	 * Run $work with $charge open: every admission inside is held to it and to every limit already open (a run a hook
+	 * starts inside another run's pair). The previous list is restored after.
+	 *
+	 * @since 1.0.8.3
+	 * @template T
+	 * @param SendCharge    $charge The limit.
+	 * @param callable(): T $work   The work.
+	 * @return T What $work returns.
+	 */
+	public static function with_send_charge( SendCharge $charge, callable $work ): mixed {
+		$was = self::$charges;
+
+		if ( ! self::charge_open( $charge ) ) {
+			self::$charges[] = $charge;
+		}
+
+		try {
+			return $work();
+		} finally {
+			self::$charges = $was;
+		}
+	}
+
+	/**
+	 * Whether $charge is open ({@see with_send_charge()}).
+	 *
+	 * @since 1.0.8.3
+	 * @param SendCharge $charge The limit.
+	 * @return bool
+	 */
+	public static function charge_open( SendCharge $charge ): bool {
+		return in_array( $charge, self::$charges, true );
+	}
+
+	/**
+	 * Whether every open limit still admits $chars, without charging: a pre-check that only refuses early.
+	 *
+	 * @since 1.0.8.3
+	 * @param int $chars Characters still to send.
+	 * @return bool|null Null: a limit's count could not be read.
+	 */
+	public static function charges_admit( int $chars ): ?bool {
+		foreach ( self::$charges as $charge ) {
+			$fits = $charge->check( $chars );
+
+			if ( true !== $fits ) {
+				return $fits;
+			}
+		}
+
+		return true;
 	}
 
 	/**
@@ -1362,19 +1716,26 @@ abstract class AbstractProvider implements ProviderInterface {
 	 * @param string $text     Text to send.
 	 * @param string $provider Provider ID.
 	 * @param string $lang     Target language.
-	 * @return mixed What the filter returned.
-	 * @throws \RuntimeException When refused (code TranslationService::WITHHELD).
+	 * @return string What the filter returned.
+	 * @throws \RuntimeException When refused (code TranslationService::WITHHELD), or the filter returned no string: a
+	 *                           text nobody measured would be sent uncounted.
 	 */
 	protected function before_send( string $text, string $provider, string $lang ): mixed {
 		/**
 		 * Filter text before sending to machine translation (after shortcode placeholders). The text returned is what
-		 * counts toward the monthly character limit. On text from an untrusted source a change adding markup is refused.
+		 * counts toward the monthly character limit and a Content ReSync run's approved total. On text from an untrusted
+		 * source a change adding markup is refused; an answer that is no string sends nothing.
 		 *
 		 * @param string $text     Text to translate.
 		 * @param string $provider Provider ID.
 		 * @param string $lang     Target language.
 		 */
 		$out = apply_filters( 'perflocale/machine_translation/text_before_send', $text, $provider, $lang );
+
+		/** @var mixed $out A filter may return anything; the documented string type is not a promise. */
+		if ( ! is_string( $out ) ) {
+			throw new \RuntimeException( esc_html__( 'A filter on the text before it is sent returned no text; nothing was sent.', 'perflocale' ) );
+		}
 
 		SendGate::check_before_send( $text, $out );
 
@@ -1387,14 +1748,15 @@ abstract class AbstractProvider implements ProviderInterface {
 	 *
 	 * @param int $chars Characters the call sends, counted as track_usage() counts them.
 	 * @return void
-	 * @throws \RuntimeException When withheld (code TranslationService::WITHHELD) or the request's cap would be passed.
+	 * @throws \RuntimeException When withheld (code TranslationService::WITHHELD).
+	 * @throws NotSentException When the request's cap would be passed.
 	 */
 	protected function guard_send( int $chars ): void {
 		SendGate::ask( $this->get_id() );
 
 		if ( self::$send[0] > 0 ) {
 			if ( $chars > self::$send[1] ) {
-				throw new \RuntimeException(
+				throw new NotSentException(
 					esc_html(
 						sprintf(
 							/* translators: 1: characters, 2: the request's limit */
@@ -1435,7 +1797,8 @@ abstract class AbstractProvider implements ProviderInterface {
 			self::admit_in( $budget, $chars - $draw );
 		}
 
-		$this->prepaid -= $draw;
+		$this->admitted_row = $budget->row();
+		$this->prepaid     -= $draw;
 		++self::$attempts;
 	}
 
@@ -1553,10 +1916,18 @@ abstract class AbstractProvider implements ProviderInterface {
 	public static function admit_in( MtBudget $budget, int $chars ): void {
 		self::refuse_unread( $budget );
 
+		// Every run total is read before the month is charged (a refusal costs the month nothing) and charged after it:
+		// a run charge lost then over-counts the month by this attempt, never sends past any.
+		$runs = self::$charges;
+
+		foreach ( $runs as $run ) {
+			self::refuse_run( $run, $run->check( $chars ) );
+		}
+
 		$admitted = $budget->admit( $chars );
 
 		if ( null === $admitted ) {
-			throw new NotSentException( esc_html__( 'Machine translation refused: the monthly character count could not be updated, so nothing was sent. Try again.', 'perflocale' ) );
+			throw new NotSentException( esc_html__( 'Machine translation refused: the monthly character count could not be updated, so nothing was sent. Try again.', 'perflocale' ), NotSentException::UNREAD ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- An int constant.
 		}
 
 		if ( ! $admitted ) {
@@ -1564,6 +1935,56 @@ abstract class AbstractProvider implements ProviderInterface {
 
 			throw new NotSentException( esc_html( self::over_cap( $chars, $budget->limit ) ) );
 		}
+
+		foreach ( $runs as $run ) {
+			self::refuse_run( $run, $run->take( $chars ) );
+		}
+	}
+
+	/**
+	 * Refuse, before the first of several requests, characters that together pass an open run's total; nothing is charged.
+	 *
+	 * @since 1.0.8.3
+	 * @param int $chars Characters still to send.
+	 * @return void
+	 * @throws NotSentException RUN_OVER or RUN_UNREAD.
+	 */
+	public static function refuse_past_runs( int $chars ): void {
+		foreach ( self::$charges as $run ) {
+			self::refuse_run( $run, $run->check( $chars ) );
+		}
+	}
+
+	/**
+	 * Refuse an attempt the run's total does not admit (false: over it; null: its count is unknown).
+	 *
+	 * @param SendCharge $run    The run's total.
+	 * @param bool|null  $answer check() or take().
+	 * @return void
+	 * @throws NotSentException RUN_OVER or RUN_UNREAD.
+	 */
+	private static function refuse_run( SendCharge $run, ?bool $answer ): void {
+		if ( true === $answer ) {
+			return;
+		}
+
+		if ( null === $answer ) {
+			throw new NotSentException( esc_html( $run::unread_text() ), NotSentException::RUN_UNREAD ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Escaped here.
+		}
+
+		$e = new NotSentException(
+			esc_html(
+				sprintf(
+					/* translators: %s: the number of characters approved for the run. */
+					__( 'Not sent: this run reached the %s characters you approved. Run the estimate again to approve more.', 'perflocale' ),
+					number_format_i18n( $run->approved() )
+				)
+			),
+			NotSentException::RUN_OVER
+		);
+		$e->approved = $run->approved();
+
+		throw $e;
 	}
 
 	/**
@@ -1577,6 +1998,16 @@ abstract class AbstractProvider implements ProviderInterface {
 		if ( $budget->unread ) {
 			NotSentException::refuse_unread( $budget );
 		}
+	}
+
+	/**
+	 * The refusal of a send whose cap or month counter could not be read.
+	 *
+	 * @param MtBudget $budget Budget.
+	 * @return string
+	 */
+	public static function unread( MtBudget $budget ): string {
+		return $budget->network ? __( 'The network limit could not be read; nothing was sent. Try again.', 'perflocale' ) : __( 'The monthly character limit could not be read; nothing was sent. Try again.', 'perflocale' );
 	}
 
 	/**

@@ -73,7 +73,7 @@ final class GroupLinks {
 
 		$key    = 'translations_post_' . $post_id;
 		$cached = wp_using_ext_object_cache() ? $this->cache->get_cached( $key, self::GROUP ) : $this->cache->get_static( $key, self::GROUP );
-		$eager  = is_array( $cached ) || $post_id <= 0 ? null : $this->repo->get_eager_link_map( ObjectType::Post );
+		$eager  = is_array( $cached ) || $post_id <= 0 ? null : $this->repo->eager_links( ObjectType::Post, $post_id );
 
 		if ( $post_id <= 0 || is_array( $cached ) || is_array( $eager ) ) {
 			return $this->map( $post_id );
@@ -154,11 +154,9 @@ final class GroupLinks {
 		}
 
 		// The eager map, null while a run suspends it, over the cap, or with no links.
-		$eager = $this->repo->get_eager_link_map( ObjectType::Post );
+		$links = $this->repo->eager_links( ObjectType::Post, $post_id );
 
-		if ( is_array( $eager ) ) {
-			$links = is_array( $eager[ $post_id ] ?? null ) ? $eager[ $post_id ] : [];
-		} else {
+		if ( null === $links ) {
 			global $wpdb;
 
 			$links = $this->repo->get_translations_for_objects( [ $post_id ], ObjectType::Post )[ $post_id ] ?? [];

@@ -148,9 +148,10 @@ final class EmailTranslation {
 	}
 
 	/**
-	 * Save the current language as order meta when a new order is placed.
+	 * Save the current language as order meta when a new order is placed; an order created with one keeps it.
 	 *
-	 * @param int $order_id Order ID.
+	 * @param int   $order_id Order ID.
+	 * @param mixed $order    Order object, when the hook passes it.
 	 * @return void
 	 */
 	public function save_order_language( int $order_id, $order = null ): void {
@@ -165,21 +166,7 @@ final class EmailTranslation {
 			$order = wc_get_order( $order_id );
 		}
 
-		if ( ! $order ) {
-			return;
-		}
-
-		$slug = sanitize_key( $lang_slug );
-
-		if ( (string) $order->get_meta( self::ORDER_LANG_META, true ) === $slug ) {
-			return;
-		}
-
-		$order->update_meta_data( self::ORDER_LANG_META, $slug );
-
-		// Not save(): inside woocommerce_new_order that rewrites the order, bumps
-		// date_modified and fires a nested woocommerce_update_order for one meta row.
-		$order->save_meta_data();
+		$this->save_missing_order_language( $order, $lang_slug );
 	}
 
 	/**
@@ -199,35 +186,81 @@ final class EmailTranslation {
 	}
 
 	/**
-	 * Store API order-pay and checkout: give an order without a language the shopper's language.
+	 * Store API order-pay and checkout: give an order without a language the shopper's language. This session's own unpaid
+	 * checkout order, reused for another try, takes the language of that try; a pay link's order keeps its own.
 	 *
 	 * @param mixed $order Order being paid.
 	 * @return void
 	 */
 	public function save_store_api_paid_order_language( $order ): void {
-		$this->save_missing_order_language( $order, $this->get_current_language_slug() );
+		$this->save_missing_order_language( $order, $this->get_current_language_slug(), self::is_sessions_order( $order ) );
 	}
 
 	/**
-	 * Store a language on an order that has none.
+	 * Classic checkout reuses this session's unpaid order: it takes the language of this try.
+	 *
+	 * @param mixed $order_id Order ID.
+	 * @return void
+	 */
+	public function save_resumed_order_language( $order_id ): void {
+		$this->save_missing_order_language( function_exists( 'wc_get_order' ) ? wc_get_order( $order_id ) : null, $this->get_current_language_slug(), true );
+	}
+
+	/**
+	 * Store a language on an order that has none, or that is tried again before it was ever paid.
 	 *
 	 * @param mixed  $order Order.
 	 * @param string $slug  Language slug; nothing is stored when empty.
+	 * @param bool   $retry Whether this session's checkout is reusing the order.
 	 * @return void
 	 */
-	private function save_missing_order_language( $order, string $slug ): void {
+	private function save_missing_order_language( $order, string $slug, bool $retry = false ): void {
 		$slug = sanitize_key( $slug );
 
 		if ( $slug === '' || ! $order instanceof \WC_Order || $order->get_id() <= 0 ) {
 			return;
 		}
 
-		if ( (string) $order->get_meta( self::ORDER_LANG_META, true ) !== '' ) {
+		$held = (string) $order->get_meta( self::ORDER_LANG_META, true );
+
+		if ( $held === $slug || ( $held !== '' && ( ! $retry || ! self::is_never_paid( $order ) ) ) ) {
 			return;
 		}
 
 		$order->update_meta_data( self::ORDER_LANG_META, $slug );
+
+		// Not save(): inside woocommerce_new_order that rewrites the order, bumps
+		// date_modified and fires a nested woocommerce_update_order for one meta row.
 		$order->save_meta_data();
+	}
+
+	/**
+	 * Whether an order is the one this session's block checkout works on.
+	 *
+	 * @param mixed $order Order.
+	 * @return bool
+	 */
+	private static function is_sessions_order( $order ): bool {
+		$woo     = function_exists( 'WC' ) ? WC() : null;
+		$session = is_object( $woo ) && property_exists( $woo, 'session' ) ? $woo->session : null;
+
+		if ( ! is_object( $session ) || ! method_exists( $session, 'get' ) || ! is_object( $order ) || ! is_a( get_class( $order ), 'WC_Order', true ) || ! method_exists( $order, 'get_id' ) ) {
+			return false;
+		}
+
+		$id = $session->get( 'store_api_draft_order', 0 );
+
+		return is_scalar( $id ) && $order->get_id() === (int) $id;
+	}
+
+	/**
+	 * Whether an order waits for its first payment.
+	 *
+	 * @param object $order WC_Order.
+	 * @return bool
+	 */
+	private static function is_never_paid( object $order ): bool {
+		return method_exists( $order, 'get_date_paid' ) && method_exists( $order, 'has_status' ) && ! $order->get_date_paid() && $order->has_status( [ 'pending', 'failed' ] );
 	}
 
 	/**
@@ -737,8 +770,9 @@ final class EmailTranslation {
 
 			// When the router fell back to empty/default (Store API checkout), prefer the shopper's
 			// cookie. Not in wp-admin (a manager's own language); admin-ajax.php stays in, as the
-			// classic checkout posts there.
-			if ( is_admin() && ! wp_doing_ajax() ) {
+			// classic checkout posts there. Not in WP-Cron or an Action Scheduler run, which have no shopper: its async
+			// runner posts to admin-ajax.php with the cookies of whoever started it.
+			if ( ( is_admin() && ! wp_doing_ajax() ) || wp_doing_cron() || doing_action( 'action_scheduler_run_queue' ) ) {
 				// Cast here: the getter returns mixed, and the release gate checks PHPStan's return.type baseline.
 				return (string) $slug;
 			}
@@ -749,7 +783,8 @@ final class EmailTranslation {
 			if ( $cookie !== '' && $cookie !== $slug ) {
 				$lang_repo = Plugin::get_instance()->get( 'lang_repo' );
 				$default   = $lang_repo->get_default();
-				$ambiguous = ( $slug === '' || ( $default && $slug === $default->slug ) );
+				// A default the URL named (its prefix, host, tag or clean URL) is the shopper's choice, not a fallback.
+				$ambiguous = ( $slug === '' || ( $default && $slug === $default->slug && ! \PerfLocale\Router\LanguageRouter::url_named() ) );
 
 				// The active slug map, not find_by_slug() (which returns inactive rows), as the router does.
 				if ( $ambiguous && isset( $lang_repo->get_slug_map()[ $cookie ] ) ) {

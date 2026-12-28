@@ -204,7 +204,7 @@ final class TranslationFileLoader {
 				return (string) ( $translation ?? '' );
 			}
 			$form_context = $base_ctx !== '' ? $base_ctx : 'singular';
-			return $this->get_translation( $original, (string) $domain, $form_context ) ?? (string) $translation;
+			return PluralRules::counted( $this->get_translation( $original, (string) $domain, $form_context ), $original ) ?? (string) $translation;
 		}
 
 		$original = $plural;
@@ -285,7 +285,7 @@ final class TranslationFileLoader {
 	 * Build the translations-map key (files mode only; never compared with a stored hash).
 	 *
 	 * Combined bundles persist these keys: a format change bumps TranslationFileGenerator::COMBINED_VERSION and its
-	 * literal in load_translations().
+	 * literal in read().
 	 *
 	 * @param string $domain  Text domain.
 	 * @param string $context Gettext context ('' when none).
@@ -322,7 +322,7 @@ final class TranslationFileLoader {
 		$suffix = '-' . sanitize_file_name( $locale ) . '.l10n.php';
 
 		// The generator's manifest (sole writer of the directory) replaces a glob; glob only when it is absent. The
-		// generator's MANIFEST_OPTION, COMBINED_PREFIX and COMBINED_VERSION are literals here: a page never loads it.
+		// generator's MANIFEST_OPTION and COMBINED_PREFIX are literals here: a page never loads it.
 		$manifest = get_option( 'perflocale_l10n_manifest' );
 
 		// Equals TranslationFileGenerator::combined_basename( $locale ).
@@ -348,11 +348,7 @@ final class TranslationFileLoader {
 					return;
 				}
 
-				if (
-					2 === (int) ( $data['v'] ?? 0 )
-					&& is_array( $data['map'] ?? null )
-					&& $data['map'] !== []
-				) {
+				if ( is_array( $data['map'] ?? null ) && $data['map'] !== [] ) {
 					$this->loaded       = true;
 					$this->translations = $data['map'];
 
@@ -459,10 +455,11 @@ final class TranslationFileLoader {
 	}
 
 	/**
-	 * Include a generated file; a damaged one (throws or returns no array) goes to FileLoadFallback.
+	 * Include a generated file; a damaged one (throws or returns no array) or one of an earlier version
+	 * (TranslationFileGenerator::COMBINED_VERSION, as a literal) goes to FileLoadFallback.
 	 *
 	 * @param string $file Absolute path.
-	 * @return array<mixed>|null Null when damaged.
+	 * @return array<mixed>|null Null when not served.
 	 */
 	private function read( string $file ): ?array {
 		try {
@@ -470,7 +467,7 @@ final class TranslationFileLoader {
 		} catch ( \Throwable $data ) { // phpcs:ignore Generic.CodeAnalysis.EmptyStatement.DetectedCatch -- Caught into $data.
 		}
 
-		return is_array( $data ) ? $data : FileLoadFallback::start( $this, $file, $data );
+		return is_array( $data ) && 3 === ( $data['v'] ?? 0 ) ? $data : FileLoadFallback::start( $this, $file, $data );
 	}
 
 	/**

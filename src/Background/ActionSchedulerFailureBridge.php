@@ -109,8 +109,8 @@ final class ActionSchedulerFailureBridge {
 	/**
 	 * Fail the job of a failed action when nothing else carries it.
 	 *
-	 * @param array{id: string, status: string, engine: string, version: int} $state  The job row, read before anything else.
-	 * @param string                                                         $detail AS's error message starting with ": ", or ''.
+	 * @param array{id: string, status: string, engine: string, version: int, import: bool, file: string} $state  The job row from job_of(), read before anything else.
+	 * @param string                                                                       $detail AS's error message starting with ": ", or ''.
 	 * @return void
 	 */
 	private static function reconcile( array $state, string $detail ): void {
@@ -136,18 +136,22 @@ final class ActionSchedulerFailureBridge {
 		/* translators: %s is an optional AS-supplied error message starting with ": ". */
 		$error = sprintf( __( '[AS marked failed] Worker terminated before completion%s', 'perflocale' ), $detail );
 
+		// AS's text may name an import's staged file.
+		if ( '' !== $detail && $state['import'] ) {
+			$error = \PerfLocale\Admin\BackupAccess::without_staged_name( $error, $state['file'] );
+		}
+
 		if ( JobState::fail_queued( $job_id, $error, $state['version'] ) ) {
 			JobState::fire_failed( $job_id, $error );
 		}
 	}
 
 	/**
-	 * The id, status, engine and version of the queued or running job of a
-	 * failed action in the plugin's group, or null when the action is
-	 * someone else's or its job is finished.
+	 * The id, status, engine, version, import flag and staged file ('' when unknown) of the queued or running job of a
+	 * failed action in the plugin's group, or null when the action is someone else's or its job is finished.
 	 *
 	 * @param mixed $action_id Action ID.
-	 * @return array{id: string, status: string, engine: string, version: int}|null
+	 * @return array{id: string, status: string, engine: string, version: int, import: bool, file: string}|null
 	 */
 	private static function job_of( $action_id ): ?array {
 		if ( ! class_exists( '\\ActionScheduler' ) ) {
@@ -180,6 +184,8 @@ final class ActionSchedulerFailureBridge {
 		$status  = $state['status'] ?? null;
 		$engine  = $state['engine'] ?? null;
 		$version = $state['version'] ?? null;
+		$args    = is_array( $state['args'] ?? null ) ? $state['args'] : [];
+		$import  = 'data_import' === ( $state['type'] ?? null );
 
 		if ( ( 'queued' !== $status && 'running' !== $status ) || ! is_int( $version ) ) {
 			return null;
@@ -190,6 +196,8 @@ final class ActionSchedulerFailureBridge {
 			'status'  => $status,
 			'engine'  => is_string( $engine ) ? $engine : '',
 			'version' => $version,
+			'import'  => $import,
+			'file'    => $import && is_string( $args['file_path'] ?? null ) ? $args['file_path'] : '',
 		];
 	}
 }

@@ -781,18 +781,12 @@ final class LanguageSwitcherBlock {
 				$html      .= '<a ' . $link_attrs . '>';
 			}
 
-			$inner = '';
+			// The style already set $show_flags / $show_names; a language with no flag shows its name, so no link is empty.
+			$flag  = $show_flags ? \PerfLocale\Helper::get_flag_emoji( $lang ) : '';
+			$inner = $flag ? '<span class="perflocale-switcher-block__flag">' . esc_html( $flag ) . '</span>' : '';
 
-			if ( $show_flags && $style !== 'names_only' ) {
-				$inner .= '<span class="perflocale-switcher-block__flag">';
-				$inner .= esc_html( \PerfLocale\Helper::get_flag_emoji( $lang ) );
-				$inner .= '</span>';
-			}
-
-			if ( $show_names && $style !== 'flags_only' ) {
-				$inner .= '<span class="perflocale-switcher-block__label">';
-				$inner .= esc_html( $label );
-				$inner .= '</span>';
+			if ( $show_names || ! $flag ) {
+				$inner .= '<span class="perflocale-switcher-block__label">' . esc_html( $label ) . '</span>';
 			}
 
 			$html .= self::kses_fragment(
@@ -919,11 +913,13 @@ final class LanguageSwitcherBlock {
 
 		$html .= '<button type="button" id="' . esc_attr( $trigger_id ) . '" class="perflocale-dd__trigger" aria-haspopup="listbox" aria-expanded="false" aria-controls="' . esc_attr( $dropdown_id ) . '" aria-label="' . esc_attr( $trigger_label ) . '"' . self::language_attr_string( $current_lang ) . self::data_attr_string( self::language_data_attrs( $current_lang, false ) ) . '>';
 
-		if ( $show_flags ) {
-			$html .= '<span class="perflocale-dd__flag">' . esc_html( \PerfLocale\Helper::get_flag_emoji( $current_lang ) ) . '</span>';
+		$current_flag = $show_flags ? \PerfLocale\Helper::get_flag_emoji( $current_lang ) : '';
+
+		if ( $current_flag ) {
+			$html .= '<span class="perflocale-dd__flag">' . esc_html( $current_flag ) . '</span>';
 		}
 
-		if ( $show_names ) {
+		if ( $show_names || ! $current_flag ) {
 			$html .= '<span class="perflocale-dd__label">' . esc_html( $current_name ) . '</span>';
 		}
 
@@ -1001,13 +997,10 @@ final class LanguageSwitcherBlock {
 				$html .= '<span class="' . esc_attr( $option_class ) . ' perflocale-dd__option--disabled" role="option" aria-disabled="true" tabindex="-1"' . ( $is_active ? ' aria-selected="true"' : '' ) . self::language_attr_string( $lang ) . self::data_attr_string( $data_attrs ) . '>';
 			}
 
-			$inner = '';
+			$flag  = $show_flags ? \PerfLocale\Helper::get_flag_emoji( $lang ) : '';
+			$inner = $flag ? '<span class="perflocale-dd__flag">' . esc_html( $flag ) . '</span>' : '';
 
-			if ( $show_flags ) {
-				$inner .= '<span class="perflocale-dd__flag">' . esc_html( \PerfLocale\Helper::get_flag_emoji( $lang ) ) . '</span>';
-			}
-
-			if ( $show_names ) {
+			if ( $show_names || ! $flag ) {
 				$inner .= '<span>' . esc_html( $this->format_name( $lang, $name_format ) ) . '</span>';
 			}
 

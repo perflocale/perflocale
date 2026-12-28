@@ -109,9 +109,12 @@ final class AdminController {
 		add_action( 'admin_post_perflocale_create_translation', [ $this, 'handle_create_translation' ] );
 		add_action( 'admin_post_perflocale_create_term_translation', [ $this, 'handle_create_term_translation' ] );
 		add_action( 'admin_post_perflocale_reset_breaker', [ $this, 'handle_reset_breaker_action' ] );
+		add_action( 'admin_post_perflocale_job_retry', [ $this, 'handle_job_retry' ] );
+		add_action( 'admin_post_perflocale_job_delete', [ $this, 'handle_job_delete' ] );
 		add_action( 'admin_post_perflocale_save_addon_settings', [ $this, 'handle_save_addon_settings' ] );
 		add_action( 'admin_post_perflocale_toggle_addon', [ $this, 'handle_toggle_addon' ] );
 		add_action( 'admin_post_perflocale_kept_draft', [ Pages\KeptDraftsPanel::class, 'handle' ] );
+		add_action( 'admin_post_perflocale_sync_rates', [ AdminForms::class, 'handle_rate_sync' ] );
 		add_action( 'admin_post_perflocale_dismiss_copy_errors', [ MetaBox::class, 'dismiss_copy_errors' ] );
 		add_action( 'admin_post_perflocale_switcher_after_title', [ SwitcherNotice::class, 'handle_on' ] );
 		add_action( 'admin_post_perflocale_switcher_notice_dismiss', [ SwitcherNotice::class, 'handle_dismiss' ] );
@@ -352,7 +355,7 @@ final class AdminController {
 	 * @internal
 	 * @param string $path    Readable PO file.
 	 * @param string $lang    Target language slug.
-	 * @param bool   $replace Replace mode, as PoSync::import_from_file().
+	 * @param bool   $replace Replace mode, as PoSync::import_from_file(); without a confirmation it deletes nothing.
 	 * @return array<mixed> AdminForms::import_po_upload()'s result.
 	 */
 	public static function import_po_upload( string $path, string $lang, bool $replace ): array {
@@ -578,7 +581,7 @@ final class AdminController {
 	}
 
 	/**
-	 * Register the Screen Options of the Strings and Translations screens.
+	 * Register the Screen Options of the Strings, Languages, Translations and Jobs screens.
 	 *
 	 * @return void
 	 */
@@ -595,6 +598,10 @@ final class AdminController {
 			'translations' => [
 				'label'  => __( 'Translations per page', 'perflocale' ),
 				'option' => 'perflocale_translations_per_page',
+			],
+			'jobs'         => [
+				'label'  => __( 'Jobs per page', 'perflocale' ),
+				'option' => 'perflocale_jobs_per_page',
 			],
 		];
 
@@ -848,6 +855,24 @@ final class AdminController {
 	}
 
 	/**
+	 * The Jobs page's Retry, from its confirm page.
+	 *
+	 * @return void
+	 */
+	public function handle_job_retry(): void {
+		AdminForms::handle_job_action( 'retry' );
+	}
+
+	/**
+	 * The Jobs page's Delete, from its confirm page.
+	 *
+	 * @return void
+	 */
+	public function handle_job_delete(): void {
+		AdminForms::handle_job_action( 'delete' );
+	}
+
+	/**
 	 * Apply a held update (admin-post, Review update screen or Strings review).
 	 *
 	 * @return void
@@ -1089,6 +1114,17 @@ final class AdminController {
 			self::redirect_old_integrations_address();
 		}
 
+		// Not in the menu: the confirm page of an acting link, registered on its own request only; each operation checks its
+		// own capability on load, before a nonce is made (Pages\ConfirmPage).
+		// phpcs:ignore WordPress.Security.NonceVerification.Recommended, WordPress.Security.ValidatedSanitizedInput.MissingUnslash, WordPress.Security.ValidatedSanitizedInput.InputNotSanitized -- Strictly compared with a literal.
+		if ( Pages\ConfirmPage::SLUG === ( $_GET['page'] ?? null ) ) {
+			$confirm = add_submenu_page( '', __( 'Confirm', 'perflocale' ), __( 'Confirm', 'perflocale' ), 'read', Pages\ConfirmPage::SLUG, [ Pages\ConfirmPage::class, 'render' ] );
+
+			if ( is_string( $confirm ) ) {
+				add_action( 'load-' . $confirm, [ Pages\ConfirmPage::class, 'load' ] );
+			}
+		}
+
 		// Not in the menu: reached from a held update's links, registered on its own request only (the menu
 		// capability check costs reads on every admin page); none while Content ReSync is off.
 		// phpcs:ignore WordPress.Security.NonceVerification.Recommended, WordPress.Security.ValidatedSanitizedInput.MissingUnslash, WordPress.Security.ValidatedSanitizedInput.InputNotSanitized -- Strictly compared with a literal, never printed.
@@ -1107,6 +1143,18 @@ final class AdminController {
 
 		// Core finds no title for a page with an empty parent, and strip_tags( null ) in admin-header.php logs a deprecation.
 		$GLOBALS['title'] = __( 'Review update', 'perflocale' ); // phpcs:ignore WordPress.WP.GlobalVariablesOverride.Prohibited -- Core's own screen title variable, for this screen only.
+
+		// Core's menu highlight for a page outside the menu (menu-header.php): under Translations, as its breadcrumb. The
+		// empty-parent entry goes first, else get_admin_page_parent() maps the page back to no parent.
+		add_filter(
+			'parent_file',
+			static function (): string {
+				remove_submenu_page( '', 'perflocale-review-update' );
+
+				return 'perflocale';
+			}
+		);
+		add_filter( 'submenu_file', static fn(): string => 'perflocale-translations' );
 	}
 
 	/**

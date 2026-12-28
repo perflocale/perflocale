@@ -85,10 +85,15 @@ final class StringLookup {
 
 			$value = $sid > 0 ? ( new StringTranslationRepository( $cache ) )->get( $sid, $id ) : '';
 
+			// Writer unknown, so served as the string map serves it (MapBuilder::served()).
+			if ( false !== strpbrk( $value, '"&\\' ) ) {
+				$value = \PerfLocale\Strings\UntrustedTranslation::quotes( $value, $text, $id );
+			}
+
 			// A value the caller's sprintf() would throw on reads as none: the source is used (L-8970).
 			if ( str_contains( $value, '%' ) ) {
 				require_once dirname( __DIR__ ) . '/Strings/Placeholders.php';
-				$value = \PerfLocale\Strings\Placeholders::unsafe( $text, [ $value ] ) ? '' : $value;
+				$value = \PerfLocale\Strings\Placeholders::served_unsafe( $domain, $context, $text, [ $value ] ) ? '' : $value;
 			}
 
 			self::$memo[ $key ] = $value;

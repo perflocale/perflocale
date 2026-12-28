@@ -65,6 +65,11 @@ final class XliffImporter {
 	public const ERROR_BYTES = 32768;
 
 	/**
+	 * @param bool $least Store the file untrusted whatever the current user holds (an import job's payload_least()).
+	 */
+	public function __construct( private bool $least = false ) {}
+
+	/**
 	 * Import translations from XLIFF content in one run.
 	 *
 	 * @param string $xliff_content XLIFF XML string.
@@ -147,9 +152,7 @@ final class XliffImporter {
 
 		// Refuse declared internal entities ("billion laughs" expansion): PerfLocale files declare none.
 		if ( $dom->doctype && $dom->doctype->entities && $dom->doctype->entities->length > 0 ) {
-			throw new XliffFormatException(
-				esc_html__( 'XLIFF document declares XML entities and was rejected as unsafe.', 'perflocale' )
-			);
+			throw self::entity_refusal(); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- The message is escaped in entity_refusal().
 		}
 
 		// The decoded count: the byte checks before parsing see no `<unit` in UTF-16 and other encodings.
@@ -181,8 +184,8 @@ final class XliffImporter {
 	 * @param int                  $max_errors  Most messages kept (0: all), within ERROR_BYTES; the rest are counted in
 	 *                                          errors_more.
 	 * @param bool                 $titles      Whether messages may name a post the user can edit by its title.
-	 * @return array{done: int, posts: int, imported: int, skipped: int, errors: array<int, string>, errors_more: int}
-	 *         Finished when done equals posts.
+	 * @return array{done: int, posts: int, imported: int, skipped: int, refused: int, errors: array<int, string>, errors_more: int, first_error: string}
+	 *         Finished when done equals posts. refused counts the posts SamePost refused; first_error is the first one's message.
 	 */
 	public function apply( \DOMDocument $dom, string $target_slug, array $from = [], ?callable $before_post = null, int $max_errors = 0, bool $titles = true ): array {
 		[ $posts, $plan_skipped ] = self::plan( $dom );
@@ -194,8 +197,10 @@ final class XliffImporter {
 			'posts'       => $total,
 			'imported'    => 0,
 			'skipped'     => $plan_skipped,
+			'refused'     => 0,
 			'errors'      => [],
 			'errors_more' => 0,
+			'first_error' => '',
 		];
 		$start   = $state['done'];
 		$bytes   = $max_errors > 0 ? strlen( (string) wp_json_encode( $state['errors'] ) ) : 0;
@@ -204,10 +209,15 @@ final class XliffImporter {
 		$guard   = self::original_guard( $dom, $target_slug );
 
 		// A title only for a post the user can edit and read (as the export); never for a missing post.
-		$title_for = static function ( int $id ) use ( $titles ): string {
-			$post = $titles && $id > 0 ? get_post( $id ) : null;
+		$title_for = static function ( int $id, string $cause = '' ) use ( $titles ): string {
+			$other = XliffImportErrors::OTHER_POST === $cause;
+			$post  = $id > 0 && ( $titles || ( $other && is_post_publicly_viewable( $id ) ) ) ? get_post( $id ) : null;
 
-			return $post instanceof \WP_Post && current_user_can( 'edit_post', $id ) && \PerfLocale\Util\ObjectPermission::read_narrowed( $id ) ? (string) $post->post_title : '';
+			if ( ! $post instanceof \WP_Post || ! \PerfLocale\Util\ObjectPermission::edit_narrowed( $id ) || ! \PerfLocale\Util\ObjectPermission::read_narrowed( $id ) ) {
+				return '';
+			}
+
+			return $other && '' === $post->post_title ? __( '(no title)', 'perflocale' ) : (string) $post->post_title;
 		};
 
 		for ( $i = $start; $i < $total; $i++ ) {
@@ -220,18 +230,35 @@ final class XliffImporter {
 			$open  = [];
 			$fresh = [];
 
+			// Before anything of the post is recovered, created or written, in every run.
+			$cause = self::not_the_post( $posts[ $i ][0], $posts[ $i ][1] );
+
 			// A resumed run's first post may have been stopped inside the creation of its translation; a translation
 			// edited since keeps its text.
-			if ( null !== $resumed && $i === $start && ! self::recover_creation( $manager, $posts[ $i ][0], $target_slug, $posts[ $i ][1], $report, $open, $fresh ) ) {
+			if ( '' !== $cause ) {
+				[ $imported, $skipped ] = self::refuse_post( $posts[ $i ][0], $posts[ $i ][1], $cause, $report );
+				$refused                = XliffImportErrors::OTHER_POST === $cause && $skipped < count( $posts[ $i ][1] );
+				$state['refused']      += $refused ? 1 : 0;
+
+				if ( null !== $resumed && $i === $start && XliffImportErrors::OTHER_POST === $cause ) {
+					self::note_unfinished( $manager, $posts[ $i ][0], $target_slug, $posts[ $i ][1], $report );
+				}
+			} elseif ( null !== $resumed && $i === $start && ! self::recover_creation( $manager, $posts[ $i ][0], $target_slug, $posts[ $i ][1], $report, $open, $fresh ) ) {
 				[ $imported, $skipped ] = [ 0, count( $posts[ $i ][1] ) ];
 			} else {
 				// A resumed run's first post may have been saved before the stop: an identical save is skipped.
 				[ $imported, $skipped ] = $this->apply_post( $posts[ $i ][1], $target_slug, $manager, $report, null !== $resumed && $i === $start, $guard, $open, $fresh );
 			}
 
+			$post = $imported > 0 ? get_post( $posts[ $i ][0] ) : null;
+
+			if ( $post instanceof \WP_Post && SamePost::changed( $post, $posts[ $i ][1] ) ) {
+				$report->add( XliffImportErrors::CHANGED_SINCE, $posts[ $i ][0], '' );
+			}
+
 			// A creation whose copy failed again kept its mark until its post was done, so a stop before here redoes the copy.
 			foreach ( $open as $id => $mark ) {
-				if ( current_user_can( 'edit_post', $id ) ) {
+				if ( \PerfLocale\Util\ObjectPermission::edit_narrowed( $id ) ) {
 					delete_post_meta( $id, self::CREATING_META_KEY, $mark );
 				}
 			}
@@ -240,6 +267,10 @@ final class XliffImporter {
 			$state['skipped']  += $skipped;
 
 			foreach ( $report->messages( $title_for ) as $message ) {
+				if ( XliffImportErrors::OTHER_POST === $cause && '' === $state['first_error'] ) {
+					$state['first_error'] = $message;
+				}
+
 				$size = $max_errors > 0 ? strlen( (string) wp_json_encode( $message ) ) + 1 : 0;
 
 				if ( $max_errors > 0 && ( count( $state['errors'] ) >= $max_errors || $bytes + $size > self::ERROR_BYTES ) ) {
@@ -254,6 +285,81 @@ final class XliffImporter {
 		}
 
 		return $state;
+	}
+
+	/**
+	 * Why nothing of a post may be written, before any write: it cannot be read, or it is not the post the file was
+	 * exported from; else ''.
+	 *
+	 * @param int                     $post_id Post the unit ids name.
+	 * @param array<int, \DOMElement> $units   Its units.
+	 * @return string A cause.
+	 */
+	private static function not_the_post( int $post_id, array $units ): string {
+		$post = get_post( $post_id );
+
+		if ( ! $post instanceof \WP_Post ) {
+			return XliffImportErrors::NOT_FOUND;
+		}
+
+		if ( SamePost::matches( $post, $units ) ) {
+			return '';
+		}
+
+		return \PerfLocale\Util\ObjectPermission::edit_narrowed( $post_id ) ? XliffImportErrors::OTHER_POST : XliffImportErrors::CANNOT_EDIT;
+	}
+
+	/**
+	 * Report every unit of a post that has a translation, writing nothing.
+	 *
+	 * @param int                     $post_id Post the unit ids name.
+	 * @param array<int, \DOMElement> $units   Its units.
+	 * @param string                  $cause   Why.
+	 * @param XliffImportErrors       $report  Collects them.
+	 * @return array{0: int, 1: int} Units imported (0) and units skipped (without a translation).
+	 */
+	private static function refuse_post( int $post_id, array $units, string $cause, XliffImportErrors $report ): array {
+		$detail  = XliffImportErrors::OTHER_POST === $cause ? SamePost::file_title( $units ) : '';
+		$skipped = 0;
+
+		foreach ( $units as $unit ) {
+			$filled = false;
+
+			foreach ( $unit->getElementsByTagName( 'target' ) as $target ) {
+				$filled = $filled || '' !== trim( $target->textContent );
+			}
+
+			if ( $filled ) {
+				$report->add( $cause, $post_id, $unit->getAttribute( 'id' ), 0, $detail );
+			} else {
+				++$skipped;
+			}
+		}
+
+		return [ 0, $skipped ];
+	}
+
+	/**
+	 * Report the translation a stopped creation left half-made, of a post now refused: its copy steps do not run, and one
+	 * the user may not see is named nowhere.
+	 *
+	 * @param \PerfLocale\Translation\PostTranslationManager $manager     Manager.
+	 * @param int                                            $source_id   Source post.
+	 * @param string                                         $target_slug Target language slug.
+	 * @param array<int, \DOMElement>                        $units       The post's units, named in the report.
+	 * @param XliffImportErrors                              $report      Collects it.
+	 * @return void
+	 */
+	private static function note_unfinished( \PerfLocale\Translation\PostTranslationManager $manager, int $source_id, string $target_slug, array $units, XliffImportErrors $report ): void {
+		foreach ( \PerfLocale\Translation\CreationMark::stale( $source_id, $target_slug ) as $row ) {
+			if ( (int) $manager->get_translation_id( $source_id, $target_slug ) !== $row['id'] || ! \PerfLocale\Helper::user_can_view_object( $row['id'] ) ) {
+				continue;
+			}
+
+			foreach ( $units as $unit ) {
+				$report->add( XliffImportErrors::RECOVERY_COPY_FAILED, $source_id, $unit->getAttribute( 'id' ), $row['id'] );
+			}
+		}
 	}
 
 	/**
@@ -328,7 +434,7 @@ final class XliffImporter {
 	 *
 	 * @param array<string, mixed> $from  A state apply() returned.
 	 * @param int                  $total Posts in this document.
-	 * @return array{done: int, posts: int, imported: int, skipped: int, errors: array<int, string>, errors_more: int}|null
+	 * @return array{done: int, posts: int, imported: int, skipped: int, refused: int, errors: array<int, string>, errors_more: int, first_error: string}|null
 	 */
 	private static function resumed( array $from, int $total ): ?array {
 		if ( [] === $from ) {
@@ -338,8 +444,11 @@ final class XliffImporter {
 		$done = $from['done'] ?? null;
 
 		if ( ! is_int( $done ) || $done < 0 || $done > $total || ( $from['posts'] ?? null ) !== $total ) {
-			// phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log -- Operator-facing diagnostic for a checkpoint that does not match the file.
-			error_log( 'PerfLocale XLIFF import: the stored progress does not match the file, so the import starts again at the first post.' );
+			// A failed import's result has no `done`: its Retry starts again on purpose.
+			if ( null !== $done ) {
+				// phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log -- Operator-facing diagnostic for a checkpoint that does not match the file.
+				error_log( 'PerfLocale XLIFF import: the stored progress does not match the file, so the import starts again at the first post.' );
+			}
 
 			return null;
 		}
@@ -349,8 +458,10 @@ final class XliffImporter {
 			'posts'       => $total,
 			'imported'    => \PerfLocale\Admin\Typed::int( $from['imported'] ?? 0 ),
 			'skipped'     => \PerfLocale\Admin\Typed::int( $from['skipped'] ?? 0 ),
+			'refused'     => \PerfLocale\Admin\Typed::int( $from['refused'] ?? 0 ),
 			'errors'      => \PerfLocale\Admin\Typed::strs( $from['errors'] ?? [] ),
 			'errors_more' => \PerfLocale\Admin\Typed::int( $from['errors_more'] ?? 0 ),
+			'first_error' => is_string( $from['first_error'] ?? null ) ? $from['first_error'] : '',
 		];
 	}
 
@@ -376,6 +487,8 @@ final class XliffImporter {
 		$held = [];
 		/** @var list<array{0: string, 1: int, 2: string, 3: string}> $parsed Units with a target: id, post, field, text. */
 		$parsed = [];
+		/** @var array<string, true> $partial Columns with a segment left untranslated. */
+		$partial = [];
 
 		foreach ( $units as $unit ) {
 			$unit_id = $unit->getAttribute( 'id' );
@@ -393,7 +506,7 @@ final class XliffImporter {
 			}
 
 			// A unit's content is its <segment>/<ignorable> children in order (XLIFF 2.0 2.1); an untranslated segment
-			// falls back to its <source>, so a partial translation loses nothing.
+			// falls back to its <source>, which only a new translation takes. Untranslated too: a copied source still marked initial.
 			$parts      = [];
 			$has_target = false;
 
@@ -407,17 +520,21 @@ final class XliffImporter {
 				}
 
 				$target = $child->getElementsByTagName( 'target' )->item( 0 );
+				$source = $child->getElementsByTagName( 'source' )->item( 0 );
+				$copied = 'initial' === $child->getAttribute( 'state' ) && trim( $target->textContent ?? '' ) === trim( $source->textContent ?? '' );
 
-				if ( $target instanceof \DOMElement && trim( $target->textContent ) !== '' ) {
+				if ( $target instanceof \DOMElement && trim( $target->textContent ) !== '' && ! $copied ) {
 					$parts[]    = $target->textContent;
 					$has_target = true;
 					continue;
 				}
 
-				$source = $child->getElementsByTagName( 'source' )->item( 0 );
-
 				if ( $source instanceof \DOMElement ) {
 					$parts[] = $source->textContent;
+
+					if ( 'segment' === $child->localName && '' !== trim( $source->textContent ) ) {
+						$partial[ 'post_' . $field ] = true;
+					}
 				}
 			}
 
@@ -432,11 +549,17 @@ final class XliffImporter {
 		// Every content and excerpt unit is judged before anything is created: a refused one creates no translation.
 		$refused = [];
 
-		foreach ( $parsed as [ $unit_id, $post_id, $field, $translated_text ] ) {
+		foreach ( $parsed as $i => [ $unit_id, $post_id, $field, $translated_text ] ) {
 			$source_post = 'title' === $field ? null : get_post( $post_id );
 
-			if ( $source_post instanceof \WP_Post && current_user_can( 'edit_post', $post_id ) ) {
-				$refusal = self::refusal( $field, $translated_text, $source_post, $target_slug, $manager );
+			if ( $source_post instanceof \WP_Post && \PerfLocale\Util\ObjectPermission::edit_narrowed( $post_id ) ) {
+				// Markup kses cannot check (it failed) is refused as unsafe.
+				try {
+					$refusal         = self::refusal( $field, $translated_text, $source_post, $target_slug, $manager, $this->least );
+					$parsed[ $i ][3] = $translated_text;
+				} catch ( \PerfLocale\Translation\KsesFailed $e ) {
+					$refusal = [ XliffImportErrors::UNSAFE_MARKUP, '' ];
+				}
 
 				if ( null !== $refusal ) {
 					$refused[ $unit_id ] = $refusal;
@@ -456,8 +579,8 @@ final class XliffImporter {
 				continue;
 			}
 
-			// Edit rights on the source post the file names, as on export; the copy source is checked at creation below.
-			if ( ! current_user_can( 'edit_post', $post_id ) ) {
+			// Edit rights on the source post the file names, host-narrowed as on export; the copy source is checked at creation below.
+			if ( ! \PerfLocale\Util\ObjectPermission::edit_narrowed( $post_id ) ) {
 				$report->add( XliffImportErrors::CANNOT_EDIT, $post_id, $unit_id );
 				continue;
 			}
@@ -499,11 +622,13 @@ final class XliffImporter {
 				$created   = \PerfLocale\Translation\CreationMark::create( $manager, $post_id, $target_slug, true, \PerfLocale\Enum\SourceType::Manual, $was_created, $recovered );
 
 				// A stopped import's draft of this pair, recovered first.
-				foreach ( $recovered as $draft => $outcome ) {
+				$named = self::nameable( $recovered );
+
+				foreach ( $named as $draft => $outcome ) {
 					$report->add( self::RECOVERY_CAUSES[ $outcome ] ?? XliffImportErrors::RECOVERY_KEPT_DRAFT, $post_id, $unit_id, (int) $draft );
 				}
 
-				\PerfLocale\Translation\CreationMark::acknowledge( $post_id, $target_slug );
+				\PerfLocale\Translation\CreationMark::acknowledge( $post_id, $target_slug, $named === $recovered );
 
 				if ( $created === false ) {
 					// Logged whatever WP_DEBUG says: the reported error points here.
@@ -531,8 +656,8 @@ final class XliffImporter {
 				continue;
 			}
 
-			// Permission is checked on the TARGET post being written.
-			if ( ! current_user_can( 'edit_post', $target_id ) ) {
+			// Permission is checked on the TARGET post being written; the host can refuse, not grant.
+			if ( ! \PerfLocale\Util\ObjectPermission::edit_narrowed( $target_id ) ) {
 				if ( \PerfLocale\Helper::user_can_view_object( $target_id ) ) {
 					$report->add( XliffImportErrors::CANNOT_EDIT_TRANSLATION, $post_id, $unit_id, $target_id );
 				} else {
@@ -558,20 +683,40 @@ final class XliffImporter {
 					}
 
 					// The user's rules: as given with unfiltered_html, else the MT allowlist (wp_update_post() applies kses by
-					// capability too).
-					if ( 'excerpt' === $field ) {
-						$fields['post_excerpt'] = current_user_can( 'unfiltered_html' ) ? $translated_text : \PerfLocale\MachineTranslation\TranslationService::sanitize_mt_html( $translated_text );
-						break;
-					}
+					// capability too). A unit kses cannot clean (it failed) is refused as unsafe markup.
+					try {
+						if ( 'excerpt' === $field ) {
+							$fields['post_excerpt'] = $this->raw_ok() ? $translated_text : $this->clean( $translated_text );
+							break;
+						}
 
-					if ( current_user_can( 'unfiltered_html' ) ) {
-						$fields['post_content'] = $translated_text;
-						break;
-					}
+						if ( $this->raw_ok() ) {
+							$fields['post_content'] = $translated_text;
+							break;
+						}
 
-					require_once __DIR__ . '/../Translation/SourceTrust.php';
-					$fields['post_content'] = \PerfLocale\Translation\ProtectedUnits::sanitize_around( $translated_text, \PerfLocale\Translation\SourceTrust::read( $post_id ), [ \PerfLocale\MachineTranslation\TranslationService::class, 'sanitize_mt_html' ] );
+						require_once __DIR__ . '/../Translation/SourceTrust.php';
+						$fields['post_content'] = \PerfLocale\Translation\ProtectedUnits::sanitize_around( $translated_text, \PerfLocale\Translation\SourceTrust::read( $post_id ), fn( string $html ): string => $this->clean( $html ) );
+					} catch ( \PerfLocale\Translation\KsesFailed $e ) {
+						$report->add( XliffImportErrors::UNSAFE_MARKUP, $post_id, $unit_id );
+						continue 2;
+					}
 					break;
+			}
+
+			// A partly translated text replaces only the original's own text, never a translation; a failed read keeps it too.
+			$column = 'post_' . $field;
+
+			if ( isset( $partial[ $column ] ) && ! isset( $fresh[ $target_id ] ) && ! self::still_copied( $source_post, $target_id, $field ) ) {
+				// An earlier run may have stored this text: with its links mapped and cleaned by the save.
+				$links = 'content' === $field && \PerfLocale\Plugin::get_instance()->settings()->content_links_enabled();
+				$saved = $links ? \PerfLocale\Translation\ContentLinks::map( $fields[ $column ] ?? '', $post_id, $target_slug, $target_id, 'wp_navigation' === $source_post->post_type ? 'navigation' : 'xliff' )['content'] : ( $fields[ $column ] ?? '' );
+
+				if ( ! self::holds( $target_id, [ $column => wp_unslash( \PerfLocale\Util\Scalar::str( sanitize_post_field( $column, wp_slash( $saved ), $target_id, 'db' ) ) ) ] ) ) {
+					unset( $fields[ $column ] );
+					$report->add( XliffImportErrors::UNFINISHED, $post_id, $unit_id );
+					continue;
+				}
 			}
 
 			$held[ $unit_id ] = $post_id;
@@ -580,6 +725,37 @@ final class XliffImporter {
 		if ( [] === $held ) {
 			return [ 0, $skipped ];
 		}
+
+		// Links to posts with a published translation point at it, before the same-text skip (setting off: no class loaded).
+		$links_mapped  = [];
+		$links_missed  = [];
+		$links_written = false;
+		$links_unit    = '';
+		$links_source  = 0;
+		$links_writer  = 'xliff';
+
+		foreach ( $held as $held_unit => $held_post ) {
+			if ( str_ends_with( $held_unit, '-content' ) ) {
+				$links_unit   = $held_unit;
+				$links_source = $held_post;
+			}
+		}
+
+		if ( isset( $fields['post_content'] ) && $links_source > 0 && \PerfLocale\Plugin::get_instance()->settings()->content_links_enabled() ) {
+			$links_writer = 'wp_navigation' === get_post_type( $links_source ) ? 'navigation' : $links_writer;
+			$links        = \PerfLocale\Translation\ContentLinks::map( $fields['post_content'], $links_source, $target_slug, $target_id, $links_writer );
+
+			if ( $links['failed'] ) {
+				$report->add( XliffImportErrors::LINKS_NOT_UPDATED, $links_source, $links_unit );
+			}
+
+			$fields['post_content'] = $links['content'];
+			$links_mapped           = $links['mapped'];
+			$links_missed           = $links['not_mapped'];
+		}
+
+		$source_id   = (int) reset( $held );
+		$source_hash = \PerfLocale\Translation\OutdatedSettle::stored_hash( $source_id );
 
 		if ( ! $skip_same || ! self::holds( $target_id, $fields ) ) {
 			// One wp_slash() before one wp_update_post() (textContent is unslashed and wp_update_post() unslashes). An empty
@@ -599,14 +775,28 @@ final class XliffImporter {
 				add_action( 'post_updated', $reseal, PHP_INT_MIN, 1 );
 			}
 
+			$unkeep = null;
+
 			// Core would rename a published translation whose slug a same-language draft holds.
 			require_once __DIR__ . '/../MachineTranslation/SlugPin.php';
 			$unpin = \PerfLocale\MachineTranslation\SlugPin::keep( $target_id );
 
 			try {
+				// Outdated is settled below: the file may be older than the source.
+				\PerfLocale\Translation\ContentChangeDetector::hold_flag( $target_id );
+
+				// A column no unit wrote keeps its stored bytes: core's merge would run the saver's kses on it again.
+				require_once __DIR__ . '/../Translation/UnwrittenPin.php';
+				$unkeep = \PerfLocale\Translation\UnwrittenPin::keep( $target_id, $postarr );
+
 				$result = wp_update_post( wp_slash( $postarr ), true );
 			} finally {
 				$unpin();
+				\PerfLocale\Translation\ContentChangeDetector::release_flag( $target_id );
+
+				if ( null !== $unkeep ) {
+					$unkeep();
+				}
 
 				if ( null !== $reseal ) {
 					remove_action( 'post_updated', $reseal, PHP_INT_MIN );
@@ -624,6 +814,18 @@ final class XliffImporter {
 
 				return [ 0, $skipped ];
 			}
+
+			$links_written = true;
+		}
+
+		if ( $links_written && ( [] !== $links_mapped || [] !== $links_missed ) ) {
+			\PerfLocale\Translation\ContentLinks::written( $target_id, $links_source, $target_slug, $links_mapped, $links_missed, $links_writer );
+		}
+
+		$source = get_post( $source_id );
+
+		if ( $source instanceof \WP_Post && self::exported_as_is( $units, $source ) && self::applied_in_full( array_diff_key( $fields, $partial ), $source, $target_id ) ) {
+			\PerfLocale\Translation\OutdatedSettle::settle( $source, $target_id, $target_slug, $source_hash );
 		}
 
 		if ( isset( $fields['post_content'] ) && \PerfLocale\Translation\BlockTemplateSupport::is_template_type( (string) get_post_type( $target_id ) ) ) {
@@ -639,16 +841,69 @@ final class XliffImporter {
 	}
 
 	/**
-	 * Why a content or excerpt unit is refused against its source, before any write: [ cause, detail ], or null.
+	 * Whether every source text the file holds of a post, translated or not, is the post's text now.
+	 *
+	 * @param array<int, \DOMElement> $units  The post's units.
+	 * @param \WP_Post                $source The source post.
+	 * @return bool
+	 */
+	private static function exported_as_is( array $units, \WP_Post $source ): bool {
+		$stored = [
+			'title'   => $source->post_title,
+			'content' => $source->post_content,
+			'excerpt' => $source->post_excerpt,
+		];
+
+		foreach ( $units as $unit ) {
+			$field = substr( (string) strrchr( $unit->getAttribute( 'id' ), '-' ), 1 );
+			$text  = '';
+
+			foreach ( $unit->childNodes as $child ) {
+				if ( $child instanceof \DOMElement && in_array( $child->localName, [ 'segment', 'ignorable' ], true ) ) {
+					$text .= $child->getElementsByTagName( 'source' )->item( 0 )->textContent ?? '';
+				}
+			}
+
+			// An XML parser reads every line end as \n.
+			if ( isset( $stored[ $field ] ) && str_replace( [ "\r\n", "\r" ], "\n", $stored[ $field ] ) !== $text ) {
+				return false;
+			}
+		}
+
+		return true;
+	}
+
+	/**
+	 * Whether every text the source has was translated into the post: none missing or refused, no page builder's layout beside it.
+	 *
+	 * @param array<string, string> $fields    The texts applied in full, by column.
+	 * @param \WP_Post              $source    The source post.
+	 * @param int                   $target_id The translation.
+	 * @return bool
+	 */
+	private static function applied_in_full( array $fields, \WP_Post $source, int $target_id ): bool {
+		foreach ( [ 'post_title', 'post_content', 'post_excerpt' ] as $column ) {
+			if ( '' !== trim( (string) $source->{$column} ) && '' === trim( $fields[ $column ] ?? '' ) ) {
+				return false;
+			}
+		}
+
+		return '' === \PerfLocale\MachineTranslation\BuilderLayout::owner( $source->ID ) && '' === \PerfLocale\MachineTranslation\BuilderLayout::owner( $target_id );
+	}
+
+	/**
+	 * Why a content or excerpt unit is refused against its source, before any write: [ cause, detail ], or null. Content
+	 * for an untrusted source loses its block custom CSS, as a copy of that source does.
 	 *
 	 * @param string                                         $field       'content' or 'excerpt'.
-	 * @param string                                         $text        The unit's text.
+	 * @param string                                         $text        The unit's text; set to the text to write.
 	 * @param \WP_Post                                       $source      Source post.
 	 * @param string                                         $target_slug Target language slug.
 	 * @param \PerfLocale\Translation\PostTranslationManager $manager     Reads the translation and its copy source.
+	 * @param bool                                           $least       The file is stored untrusted.
 	 * @return array{0: string, 1: string}|null
 	 */
-	private static function refusal( string $field, string $text, \WP_Post $source, string $target_slug, \PerfLocale\Translation\PostTranslationManager $manager ): ?array {
+	private static function refusal( string $field, string &$text, \WP_Post $source, string $target_slug, \PerfLocale\Translation\PostTranslationManager $manager, bool $least = false ): ?array {
 		// A host document's content and excerpt are the host plugin's data, never a file's text.
 		if ( \PerfLocale\MachineTranslation\HostDocuments::covers( $source->post_type ) ) {
 			return [ XliffImportErrors::HOST_DOCUMENT, '' ];
@@ -666,10 +921,19 @@ final class XliffImporter {
 			}
 		}
 
+		$verdict = self::source_verdict( $source );
+		$trusted = ! $least && $verdict->with_actor();
+		$stored  = (string) ( 'content' === $field ? $source->post_content : $source->post_excerpt );
+
+		// Both sides, so that a file with or without it matches the source's blocks. The writers' trust alone: a trusted source's
+		// marked blocks stay whole for every importer.
+		if ( 'content' === $field && ! $verdict->as_stored() ) {
+			$stored = \PerfLocale\Translation\SourceVerdict::without_block_css( $stored );
+			$text   = \PerfLocale\Translation\SourceVerdict::without_block_css( $text );
+		}
+
 		// A file is third-party text: markup the source's unit does not hold byte for byte must be inside the MT allowlist.
 		$checked = 'content' === $field ? self::outside_protected( $text, $source ) : $text;
-		$trusted = self::trusted_source( $source );
-		$stored  = (string) ( 'content' === $field ? $source->post_content : $source->post_excerpt );
 
 		if ( self::adds_markup( $checked, $trusted ? $stored : '' ) ) {
 			return [ XliffImportErrors::UNSAFE_MARKUP, '' ];
@@ -680,15 +944,37 @@ final class XliffImporter {
 	}
 
 	/**
-	 * Whether the source post's markup counts as kept by the file (least trust: SourceTrust).
+	 * Whether the file's text is stored as given: not a least-trust payload, and the user holds unfiltered_html.
 	 *
-	 * @param \WP_Post $post Source post.
 	 * @return bool
 	 */
-	private static function trusted_source( \WP_Post $post ): bool {
+	private function raw_ok(): bool {
+		return ! $this->least && current_user_can( 'unfiltered_html' );
+	}
+
+	/**
+	 * The MT allowlist, then for a least-trust payload core's post KSES too: the save skips it for a user with unfiltered_html.
+	 *
+	 * @param string $html Imported text.
+	 * @return string
+	 * @throws \PerfLocale\Translation\KsesFailed When either gave no whole result.
+	 */
+	private function clean( string $html ): string {
+		$clean = \PerfLocale\MachineTranslation\TranslationService::sanitize_mt_html( $html );
+
+		return $this->least ? \PerfLocale\Translation\KsesFailed::unless_cleaned( 'wp_kses_post', $clean ) : $clean;
+	}
+
+	/**
+	 * The trust verdict on the source post's writers.
+	 *
+	 * @param \WP_Post $post Source post.
+	 * @return \PerfLocale\Translation\SourceVerdict
+	 */
+	private static function source_verdict( \WP_Post $post ): \PerfLocale\Translation\SourceVerdict {
 		require_once __DIR__ . '/../Translation/SourceTrust.php';
 
-		return \PerfLocale\Translation\SourceTrust::verdict( (int) $post->ID )->with_actor();
+		return \PerfLocale\Translation\SourceTrust::verdict( (int) $post->ID );
 	}
 
 	/**
@@ -757,13 +1043,15 @@ final class XliffImporter {
 		};
 
 		// The stopped creation's unlinked draft, also when the pair was linked since; left for a user who may edit the source.
-		$drafts = current_user_can( 'edit_post', $source_id ) ? \PerfLocale\Translation\CreationMark::recover_pair( $source_id, $target_slug ) : [];
+		$drafts = \PerfLocale\Util\ObjectPermission::edit_narrowed( $source_id ) ? \PerfLocale\Translation\CreationMark::recover_pair( $source_id, $target_slug ) : [];
 
-		foreach ( $drafts as $draft => $outcome ) {
+		$named  = self::nameable( $drafts );
+
+		foreach ( $named as $draft => $outcome ) {
 			$note( self::RECOVERY_CAUSES[ $outcome ] ?? XliffImportErrors::RECOVERY_KEPT_DRAFT, (int) $draft );
 		}
 
-		\PerfLocale\Translation\CreationMark::acknowledge( $source_id, $target_slug );
+		\PerfLocale\Translation\CreationMark::acknowledge( $source_id, $target_slug, $named === $drafts );
 
 		foreach ( \PerfLocale\Translation\CreationMark::stale( $source_id, $target_slug ) as $row ) {
 			$id = $row['id'];
@@ -773,7 +1061,10 @@ final class XliffImporter {
 			}
 
 			if ( ! self::may_finish( $manager, $source_id, $id ) ) {
-				$note( XliffImportErrors::RECOVERY_CANNOT_FINISH, $id );
+				// One the user may not see is named nowhere; the units' own checks report the post.
+				if ( \PerfLocale\Helper::user_can_view_object( $id ) ) {
+					$note( XliffImportErrors::RECOVERY_CANNOT_FINISH, $id );
+				}
 				continue;
 			}
 
@@ -806,12 +1097,22 @@ final class XliffImporter {
 				$apply = false;
 			}
 
-			if ( current_user_can( 'edit_post', $id ) ) {
+			if ( \PerfLocale\Util\ObjectPermission::edit_narrowed( $id ) ) {
 				delete_post_meta( $id, self::CREATING_META_KEY, $row['mark'] );
 			}
 		}
 
 		return $apply;
+	}
+
+	/**
+	 * The stopped creation's drafts a message may name: those the user can see, and 0 (it could not be read).
+	 *
+	 * @param array<int, string> $drafts Draft => outcome.
+	 * @return array<int, string>
+	 */
+	private static function nameable( array $drafts ): array {
+		return array_filter( $drafts, static fn( int $id ): bool => $id <= 0 || \PerfLocale\Helper::user_can_view_object( $id ), ARRAY_FILTER_USE_KEY );
 	}
 
 	/**
@@ -823,7 +1124,7 @@ final class XliffImporter {
 	 * @return bool
 	 */
 	private static function may_finish( \PerfLocale\Translation\PostTranslationManager $manager, int $source_id, int $id ): bool {
-		if ( ! current_user_can( 'edit_post', $source_id ) || ! current_user_can( 'edit_post', $id ) ) {
+		if ( ! \PerfLocale\Util\ObjectPermission::edit_narrowed( $source_id ) || ! \PerfLocale\Util\ObjectPermission::edit_narrowed( $id ) ) {
 			return false;
 		}
 
@@ -908,6 +1209,32 @@ final class XliffImporter {
 	}
 
 	/**
+	 * Whether a translation's column is the original's text, as stored or as a copy is cleaned.
+	 *
+	 * @param \WP_Post $source    The original.
+	 * @param int      $target_id Its translation.
+	 * @param string   $field     'title', 'content' or 'excerpt'.
+	 * @return bool
+	 */
+	private static function still_copied( \WP_Post $source, int $target_id, string $field ): bool {
+		require_once __DIR__ . '/../Translation/SourceTrust.php';
+		$read = \PerfLocale\Translation\SourceTrust::read( $source->ID );
+
+		try {
+			[ $text, $copy ] = match ( $field ) {
+				'title'   => [ $source->post_title, $read->title() ],
+				'content' => [ $source->post_content, $read->content() ],
+				default   => [ $source->post_excerpt, $read->excerpt() ],
+			};
+
+			// Its holds() is false when the original's row could not be read.
+			return $read->holds( $source->post_content ) && ( self::holds( $target_id, [ 'post_' . $field => $text ] ) || self::holds( $target_id, [ 'post_' . $field => $copy ] ) );
+		} catch ( \PerfLocale\Translation\KsesFailed $e ) {
+			return false;
+		}
+	}
+
+	/**
 	 * Whether the post already holds every value.
 	 *
 	 * @param int                   $post_id Post ID.
@@ -937,8 +1264,9 @@ final class XliffImporter {
 	}
 
 	/**
-	 * Refuse a document over MAX_BYTES, in an encoding the byte counts cannot read, or over MAX_UNITS units without
-	 * building a DOM: substr_count( "<unit" ) is an upper bound, and only a file over it pays for the exact count.
+	 * Refuse a document over MAX_BYTES, in an encoding the byte counts cannot read, with a DOCTYPE that can bring
+	 * entities, or over MAX_NODES or MAX_UNITS, without building a DOM: substr_count( "<unit" ) is an upper bound, and
+	 * only a file over it pays for the exact count.
 	 *
 	 * @param string $xml XLIFF XML string.
 	 * @throws XliffFormatException When a limit is exceeded.
@@ -949,6 +1277,10 @@ final class XliffImporter {
 		}
 
 		$text = self::countable_text( $xml );
+
+		if ( self::brings_entities( $text ) ) {
+			throw self::entity_refusal(); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- The message is escaped in entity_refusal().
+		}
 
 		// Before the unit count: its XMLReader pass parses too.
 		if ( self::over_markup( $text ) ) {
@@ -1099,6 +1431,39 @@ final class XliffImporter {
 	}
 
 	/**
+	 * Whether the document's DOCTYPE has an internal subset or an external DTD, or cannot be read: a parser builds a node
+	 * per entity reference such a document holds. Only the prolog is read, so DOCTYPE text in the content passes.
+	 *
+	 * @param string $xml As countable_text().
+	 * @return bool
+	 */
+	private static function brings_entities( string $xml ): bool {
+		$pos = str_starts_with( $xml, "\xEF\xBB\xBF" ) ? 3 : 0;
+
+		while ( true ) {
+			$pos  += strspn( $xml, " \t\r\n", $pos );
+			$start = substr( $xml, $pos, 4 );
+
+			if ( '<!--' === $start ) {
+				$end = strpos( $xml, '-->', $pos + 4 );
+				$pos = false === $end ? false : $end + 3;
+			} elseif ( str_starts_with( $start, '<?' ) ) {
+				$end = strpos( $xml, '?>', $pos + 2 );
+				$pos = false === $end ? false : $end + 2;
+			} else {
+				break;
+			}
+
+			// Unclosed: the parser refuses it before any reference.
+			if ( false === $pos ) {
+				return false;
+			}
+		}
+
+		return '<!DOCTYPE' === substr( $xml, $pos, 9 ) && 1 !== preg_match( '/\G<!DOCTYPE[ \t\r\n]++[^ \t\r\n<>\[\]"\']++[ \t\r\n]*+>/', $xml, $m, 0, $pos );
+	}
+
+	/**
 	 * Whether the document has over MAX_NODES markup items or an element with over MAX_ATTRIBUTES attributes,
 	 * read without a parser: CDATA, comment and instruction bodies are skipped, a quoted value is one attribute.
 	 *
@@ -1189,6 +1554,13 @@ final class XliffImporter {
 		}
 
 		return $count;
+	}
+
+	/**
+	 * The refusal of a document that can bring XML entities.
+	 */
+	private static function entity_refusal(): XliffFormatException {
+		return new XliffFormatException( esc_html__( 'This XLIFF file uses a feature that is not allowed, so it was not imported.', 'perflocale' ) );
 	}
 
 	/**

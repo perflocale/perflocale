@@ -99,7 +99,7 @@ final class DataImporter {
 
 	/**
 	 * Free-text columns a NUL byte can reach on a real site (scanned code, REST and PO writes): imported byte-exact, as
-	 * exported. A NUL anywhere else (names, slugs, keys, settings) still refuses the file.
+	 * exported, a translation without the NUL (strip_nul()). A NUL anywhere else (names, slugs, keys, settings) still refuses the file.
 	 */
 	private const NUL_TEXT = [
 		'languages'           => [ 'name', 'native_name' ],
@@ -156,7 +156,7 @@ final class DataImporter {
 	private ?ConnectionGuard $adopt_guard = null;
 
 	/**
-	 * The file is format 2: a string row stored under neither of its own hashes is a kept twin (resolve_string()).
+	 * The file is format 2 or 3: a string row stored under neither of its own hashes is a kept twin (resolve_string()).
 	 *
 	 * @var bool
 	 */
@@ -228,6 +228,20 @@ final class DataImporter {
 	private bool $languages_changed = false;
 
 	/**
+	 * Whether this import added, replaced or removed URL slug rows.
+	 *
+	 * @var bool
+	 */
+	private bool $slugs_changed = false;
+
+	/**
+	 * Whether this import added, replaced or removed post or term links.
+	 *
+	 * @var bool
+	 */
+	private bool $links_changed = false;
+
+	/**
 	 * Active language rows this import wrote, code => [ locale, name ]: the report names root posts their prefix takes.
 	 *
 	 * @var array<string, array{0: string, 1: string}>
@@ -296,6 +310,14 @@ final class DataImporter {
 	private array $row_scopes = [];
 
 	/**
+	 * Whether this Replace deleted the whole strings table: only then does a file id name a row this import wrote, so twins
+	 * and refused rows may act on it after the tables.
+	 *
+	 * @var bool
+	 */
+	private bool $strings_cleared = false;
+
+	/**
 	 * This site's language ids as keys, read on first use (after the languages table was imported).
 	 *
 	 * @var array<int, true>|null
@@ -311,11 +333,25 @@ final class DataImporter {
 	private array $changed_matches = [];
 
 	/**
+	 * Whether the file may set a server path and provider addresses (the `server_path` option).
+	 *
+	 * @var bool
+	 */
+	private bool $server_path = true;
+
+	/**
 	 * Term URL slug rows of slug_translations held back for restore_term_slugs(), with their sanitized flag.
 	 *
 	 * @var array<int, array{0: array<string, mixed>, 1: bool}>
 	 */
 	private array $term_slug_rows = [];
+
+	/**
+	 * Whether this import wrote a post's slug row (a Merge: or is about to, with the has-any flag saying so).
+	 *
+	 * @var bool
+	 */
+	private bool $post_slugs = false;
 
 	/**
 	 * Replace: the open transaction's connection guard (null outside it), so a write wpdb resends on a new connection
@@ -324,6 +360,9 @@ final class DataImporter {
 	 * @var ConnectionGuard|null
 	 */
 	private ?ConnectionGuard $guard = null;
+
+	/** Whether this import dropped the ReSync-unused marker. */
+	private bool $resync_unused_cleared = false;
 
 	/**
 	 * Import data from a JSON file. Result keys: docs-ai/11-code-rationale.md, "DataImporter: configuration and the
@@ -338,7 +377,9 @@ final class DataImporter {
 	 * @param array<string, mixed> $options          `allow_foreign_ids` (the operator confirmed this site is a copy of
 	 *                                               the source; read with `! empty()`, a replayed job's value is 1, '1'
 	 *                                               or true) and `addon_choices` (`addon_data` and `<owner>/<group id>`
-	 *                                               parts to import; null: all the file carries).
+	 *                                               parts to import; null: all the file carries); `webhooks` and
+	 *                                               `server_path` (also provider addresses): false when the uploader or
+	 *                                               the job's user may not set them (absent: the current user decides).
 	 * @return array{imported: int, skipped: int, errors: array<int, string>, sanitized: int, refused?: bool, not_applied?: array<int, string>, notice?: string, refused_addresses?: array<int, string>, address_notice?: string, notes?: array<int, string>, default_language_kept?: string, skipped_reasons?: array<string, int>, kept_settings?: array<int, string>, unread_sections?: array<int, string>, undeclared_sections?: array<int, string>, changed_matches?: array<string, int>, slug_clashes?: array<int, string>}
 	 *         `refused`: stopped before its first write (a failure that changed nothing); `errors` says why.
 	 *         A Replace is also refused while a Content ReSync write intent is open (after the crashed ones are repaired).
@@ -362,6 +403,8 @@ final class DataImporter {
 		$this->strings_carried      = false;
 		$this->foreign_merge        = false;
 		$this->languages_changed    = false;
+		$this->slugs_changed        = false;
+		$this->links_changed        = false;
 		$this->added_codes          = [];
 		$this->merge_writing        = false;
 		$this->replaced_link_tables = false;
@@ -371,10 +414,14 @@ final class DataImporter {
 		$this->links_keep_strings   = false;
 		$this->links_keep_objects   = false;
 		$this->row_scopes           = [];
+		$this->strings_cleared      = false;
 		$this->language_id_set      = null;
 		$this->changed_matches      = [];
+		$this->server_path          = false !== ( $options['server_path'] ?? true );
 		$this->guard                = null;
 		$this->term_slug_rows       = [];
+		$this->post_slugs           = false;
+		$this->resync_unused_cleared = false;
 
 		// Inside another plugin transaction (a hook): refused before anything is sent; its START TRANSACTION would commit that one.
 		if ( $replace && \PerfLocale\Database\Tx::open() ) {
@@ -398,6 +445,14 @@ final class DataImporter {
 		}
 
 		try {
+			// Asked under this lock, as a migration asks for this one under its own: never both run.
+			if ( \PerfLocale\Migration\MigrationLock::seconds_remaining() > 0 ) {
+				$result['errors'][] = \PerfLocale\Migration\MigrationLock::locked_message();
+				$result['refused']  = true;
+
+				return $result;
+			}
+
 			return $this->import_locked( $file_path, $replace, $sanitize_strings, $options, $result );
 		} finally {
 			ImportLock::release();
@@ -639,7 +694,7 @@ final class DataImporter {
 	private function import_from( ImportReader $reader, string $file_path, bool $replace, bool $sanitize_strings, array $options, array $limits, array $result ): array {
 		// The envelope as the checks read it: members decoded, `data` as table => row count (or the member when not a list).
 		$data = Typed::map( $reader->envelope() );
-		// Format 2 is the one that carries kept twins under their stored hash (DataExporter::legacy_unique()).
+		// Formats 2 and 3 carry kept twins under their stored hash (DataExporter::legacy_unique()).
 		$this->twin_format = 2 <= Typed::int( $data['format_version'] ?? null );
 
 		if ( $reader->has_table_data() ) {
@@ -872,10 +927,19 @@ final class DataImporter {
 		// A Replace that clears the post links (both ReSync tables go with them) or the pending changes would delete a
 		// ReSync write's intent: crashed writes are repaired first; an intent still open refuses before the first write.
 		if ( $replace ) {
-			$intent_refusal = self::open_resync_intents( self::tables_to_wipe( $data ) );
+			$plan           = self::tables_to_wipe( $data );
+			$intent_refusal = self::open_resync_intents( $plan );
 
 			if ( '' !== $intent_refusal ) {
 				$result['errors'][] = $intent_refusal;
+				$result['refused']  = true;
+
+				return $result;
+			}
+
+			// Strings cleared with the site's translations kept: those would be served for the file's strings at the same ids.
+			if ( array_key_exists( 'strings', $plan ) && ! array_key_exists( 'string_translations', $plan ) ) {
+				$result['errors'][] = __( 'Import refused: the file has strings but no string translations list, so Replace would leave this site\'s translations on other strings. Export the String Translations section again and import that file. Nothing was changed.', 'perflocale' );
 				$result['refused']  = true;
 
 				return $result;
@@ -1045,6 +1109,8 @@ final class DataImporter {
 							}
 						}
 
+						$this->strings_cleared = array_key_exists( 'strings', $wipe_plan ) && null === $wipe_plan['strings'];
+
 						// The ReSync tables copy post content by post id and are not exported: they go with the post links.
 						$this->stop_unless_connection_kept();
 						$resync_error = self::clears_post_links( $wipe_plan ) && self::wipes_resync_intents( $wipe_plan )
@@ -1114,7 +1180,8 @@ final class DataImporter {
 						$this->restore_term_slugs( $replace, $table_result );
 					}
 
-					$result['imported']  += $table_result['imported'];
+					// A Merge writes a new group per row and sweeps the unused ones: helper rows, not items imported.
+					$result['imported']  += ! $replace && 'translation_groups' === $table_name ? 0 : $table_result['imported'];
 					$result['skipped']   += $table_result['skipped'];
 					$result['sanitized'] += $table_result['sanitized'];
 
@@ -1167,6 +1234,7 @@ final class DataImporter {
 				if ( $replace && ( $this->work_table()->has( ImportWorkTable::TWIN ) || $this->work_table()->has( ImportWorkTable::REFUSED ) ) ) {
 					ImportStringTwins::settle(
 						$this->work_table(),
+						$this->strings_cleared,
 						$this->connection_guard()->condition(),
 						/* translators: %s: table name */
 						sprintf( __( 'Replace import aborted: a row of table "%s" could not be saved because of a database error; the whole import was rolled back, nothing was changed.', 'perflocale' ), 'strings' )
@@ -1193,6 +1261,11 @@ final class DataImporter {
 				}
 
 				if ( $replace ) {
+					// The flag commits with the rows.
+					if ( $this->post_slugs && ! SlugTranslationWrites::mark_post_rows( true ) ) {
+						throw new \RuntimeException( __( 'Replace import not confirmed: the database reported an error while saving it. Run the import again.', 'perflocale' ) );
+					}
+
 					$this->stop_unless_connection_verified();
 
 					// A refused COMMIT usually means the server discarded the transaction; the catch's ROLLBACK covers an open one.
@@ -1292,12 +1365,26 @@ final class DataImporter {
 				}
 			}
 
+			// A verify() could not see the post rows before COMMIT and may have set the marker: check its row again.
+			if ( $committed && $this->resync_unused_cleared && ! \PerfLocale\Util\ResyncUnused::confirm_cleared() ) {
+				self::log_db_error( 'ReSync-unused marker check', (string) $wpdb->last_error );
+			}
+
 			ImportLock::heartbeat();
 
 			// Clearing the languages table changed the codes even with no row written.
 			if ( array_key_exists( 'languages', $wipe_plan ) ) {
 				$this->languages_changed = true;
+
+				// The file's language ids are now the site's: a remembered id could name another language.
+				delete_metadata( 'user', 0, ListLanguage::META_PREFIX . get_current_blog_id(), '', true );
 			}
+
+			if ( array_key_exists( 'slug_translations', $wipe_plan ) ) {
+				$this->slugs_changed = true;
+			}
+
+			$this->links_changed = $this->links_changed || self::clears_post_links( $wipe_plan );
 
 			if ( array_key_exists( 'translation_groups', $wipe_plan ) || array_key_exists( 'translation_links', $wipe_plan ) ) {
 				$this->replaced_link_tables = true;
@@ -1395,7 +1482,7 @@ final class DataImporter {
 		$same_site = true === $identity || $allow_foreign_ids;
 
 		try {
-			$items = ExportItems::import( $reader, $lists + $addon['members'], $replace, $max_row, self::batch_size( 'options' ), $same_site );
+			$items = ExportItems::import( $reader, $lists + $addon['members'], $replace, $max_row, self::batch_size( 'options' ), $same_site, false !== ( $options['webhooks'] ?? true ) );
 		} finally {
 			if ( ! $mirror ) {
 				\PerfLocale\Translation\ContentSync::resume_meta_write_sync();
@@ -1553,6 +1640,7 @@ final class DataImporter {
 		// Through the migration helper: all eager-link maps, not only L2, inside import() so network-import's
 		// switch_to_blog() targets each blog; after the repair, so files mode generates once.
 		\PerfLocale\Background\MigrationCacheHelper::flush_post_migration_caches();
+		$this->flush_stored_sitemaps();
 
 		// Template menu and pattern references follow the links this restore wrote, from the work table a page at a time;
 		// without the table (a reconnect) they stay, and the Site Editor notice shows it.
@@ -1608,7 +1696,7 @@ final class DataImporter {
 		 *     sanitized:    int,
 		 *     not_applied?: array<int,string>,
 		 *     notice?:      string,
-		 * } $result The DataImporter result. `sanitized`: rows the untrusted-user sanitizers changed (0 for WP-CLI);
+		 * } $result The DataImporter result. `sanitized`: rows the untrusted-user sanitizers (never for WP-CLI) or the NUL removal changed;
 		 *           `not_applied` and `notice`: configuration a merge left unapplied.
 		 * @param string $file_path Absolute path to the imported file.
 		 * @param bool   $replace   Whether the import ran in replace mode.
@@ -1665,6 +1753,18 @@ final class DataImporter {
 	}
 
 	/**
+	 * Drop the SEO plugins' stored sitemaps when languages, URL slugs or post and term links changed; after the
+	 * cache flush, so that a sitemap built next reads the new rows.
+	 *
+	 * @return void
+	 */
+	private function flush_stored_sitemaps(): void {
+		if ( $this->languages_changed || $this->slugs_changed || $this->links_changed ) {
+			\PerfLocale\Router\UrlBases\Publication::flush_seo_sitemaps();
+		}
+	}
+
+	/**
 	 * A Merge stopped after it began writing (no transaction, its rows stay): mark the rewrite rules for a new language
 	 * and flush caches, as a finished Merge does; the import's own error is reported. Sweep, reap and the DB-mode repair
 	 * wait for the next run (the error asks for one; a job retries).
@@ -1678,6 +1778,7 @@ final class DataImporter {
 			}
 
 			\PerfLocale\Background\MigrationCacheHelper::flush_post_migration_caches();
+			$this->flush_stored_sitemaps();
 		} catch ( \Throwable $e ) {
 			unset( $e );
 		}
@@ -1694,6 +1795,9 @@ final class DataImporter {
 	 * @return void
 	 */
 	private function apply_configuration( array $data, array &$result ): void {
+		$keep_off = '';
+		$table    = false;
+
 		// Through the Settings singleton (validated against DEFAULTS and sanitized), so every component's in-process copy
 		// is updated; a fresh instance would leave it stale.
 		if ( isset( $data['settings'] ) && is_array( $data['settings'] ) ) {
@@ -1706,8 +1810,10 @@ final class DataImporter {
 			// Settings describing this site (domains, provider endpoints, uninstall choice, paused queue) keep its values, so a
 			// staging file cannot route production's languages to staging; differing keys are named.
 			$kept = [];
+			// A provider address (with its region) needs the same right: the save would mark it as approved for the network's key.
+			$addresses = $this->server_path ? [] : [ 'mt_libre_url', 'mt_agency_url', 'mt_microsoft_endpoint', 'mt_microsoft_region' ];
 
-			foreach ( self::kept_setting_keys() as $key ) {
+			foreach ( array_unique( array_merge( self::kept_setting_keys(), $addresses ) ) as $key ) {
 				if ( ! array_key_exists( $key, $incoming ) ) {
 					continue;
 				}
@@ -1717,6 +1823,27 @@ final class DataImporter {
 				}
 
 				unset( $incoming[ $key ] );
+			}
+
+			$table  = array_key_exists( 'wc_currencies', $incoming );
+			$stayed = false;
+			// No table beside a currency switch, auto-sync, provider or interval: over this site's own rows they would price at
+			// unchosen rates, so all stay. Judged on the row the write locks.
+			foreach ( $table ? [] : \PerfLocale\Util\SettingsWriter::AT_WRITE as $key ) {
+				if ( array_key_exists( $key, $incoming ) ) {
+					$value            = $incoming[ $key ];
+					$incoming[ $key ] = static function () use ( $key, $value, &$stayed ): mixed {
+						$own = \PerfLocale\Plugin::get_instance()->settings();
+
+						if ( empty( $own->get( 'wc_currencies' ) ) ) {
+							return $value;
+						}
+
+						$stayed = $stayed || ! self::same_setting_value( $value, $own->get( $key ) );
+
+						return null;
+					};
+				}
 			}
 
 			if ( [] !== $kept ) {
@@ -1744,7 +1871,7 @@ final class DataImporter {
 						continue;
 					}
 
-					[ $problem, $stored ] = '' === trim( $value ) ? [ 'empty', '' ] : self::server_path_problem( $key, $value );
+					[ $problem, $stored ] = '' === trim( $value ) ? [ 'empty', '' ] : ( $this->server_path ? self::server_path_problem( $key, $value ) : [ 'not_allowed', '' ] );
 
 					if ( '' === $problem ) {
 						$incoming[ $key ] = $stored;
@@ -1758,20 +1885,28 @@ final class DataImporter {
 				$result['notes'][] = self::server_path_notice( $key, is_string( $value ) ? $value : '', $problem );
 			}
 
-			// The settings screen's rule: a new agency URL must be https; this site's own value stays, http or not.
-			// Settings::update() judges it again against the row it locks.
-			$http_refused = array_key_exists( 'mt_agency_url', $incoming ) && \PerfLocale\Util\OutboundUrl::refuses_new_plain_http( $incoming['mt_agency_url'], $settings instanceof \PerfLocale\Settings ? $settings->get( 'mt_agency_url' ) : null );
+			// The settings screen's rule: a new agency or LibreTranslate URL must be https; this site's own value stays, http
+			// or not. Settings::update() judges it again against the row it locks.
+			$http_refused = [];
 
-			if ( $http_refused ) {
-				unset( $incoming['mt_agency_url'] );
+			foreach ( [ 'mt_agency_url', 'mt_libre_url' ] as $url_key ) {
+				if ( array_key_exists( $url_key, $incoming ) && \PerfLocale\Util\OutboundUrl::refuses_new_plain_http( $incoming[ $url_key ], $settings instanceof \PerfLocale\Settings ? $settings->get( $url_key ) : null ) ) {
+					unset( $incoming[ $url_key ] );
+					$http_refused[ $url_key ] = true;
+				}
 			}
 
 			$saved = true;
 
 			if ( $incoming !== [] ) {
 				// False also for an unchanged save; only a held settings lock or a refused write leaves them unapplied.
-				$saved        = $settings->update( $incoming ) || \PerfLocale\Settings::last_update_was_noop();
-				$http_refused = $http_refused || ( $saved && array_key_exists( 'mt_agency_url', $incoming ) && \PerfLocale\Util\OutboundUrl::refused_plain_http() );
+				$saved = $settings->update( $incoming ) || \PerfLocale\Settings::last_update_was_noop();
+
+				foreach ( [ 'mt_agency_url', 'mt_libre_url' ] as $url_key ) {
+					if ( $saved && array_key_exists( $url_key, $incoming ) && \PerfLocale\Util\OutboundUrl::refused_plain_http( $url_key ) ) {
+						$http_refused[ $url_key ] = true;
+					}
+				}
 
 				// The file turned Content ReSync on: say whether its starting points were queued.
 				if ( class_exists( \PerfLocale\Resync\StartPoints::class, false ) && '' !== \PerfLocale\Resync\StartPoints::last() ) {
@@ -1797,6 +1932,26 @@ final class DataImporter {
 					$result['address_notice']    = self::refused_address_notice( $refused );
 				}
 
+				// A refused currency map keeps this site's whole currency group (the rest was saved).
+				[ $whole, $rows ] = $saved ? \PerfLocale\Util\SettingsWriter::currency_refusal() : [ '', [] ];
+				// This site's rows stay under a switch that is on, or unread: a disabled WooCommerce add-on turned on would price at them.
+				$keep_off = ( ! $saved || '' !== $whole || [] !== $rows ) && ( \PerfLocale\Util\SettingsWriter::last_update_unread() || ( $settings instanceof \PerfLocale\Settings && $settings->get( 'wc_currency_per_lang' ) ) ) ? 'woocommerce' : '';
+
+				if ( $saved && $stayed && ! isset( $data['settings']['wc_currencies'] ) ) {
+					$result['notes'][] = __( 'Not imported: auto-sync, the rate provider and sync interval, and the per-language currency switch, because the file has no currency rows. This site keeps its own.', 'perflocale' );
+				}
+
+				if ( 'stored-map' === $whole ) {
+					$result['notes'][] = __( 'Not imported: the currency rows, auto-sync, the rate provider and sync interval, and the per-language currency switch, because this site\'s stored currency rows are damaged. Clear them with WP-CLI (wp perflocale addon settings set woocommerce wc_currencies \'{}\' --type=json), then run the import again.', 'perflocale' );
+				} elseif ( '' !== $whole && ! function_exists( 'get_woocommerce_currencies' ) ) {
+					$result['notes'][] = __( 'Not imported: the currency rows, auto-sync, the rate provider and sync interval, and the per-language currency switch, because WooCommerce is not active. Activate it, then run the import again.', 'perflocale' );
+				} elseif ( '' !== $whole ) {
+					$result['notes'][] = __( 'Not imported: the currency rows, auto-sync, the rate provider and sync interval, and the per-language currency switch, because the store currency could not be read or is not a currency WooCommerce knows. This site keeps its own; check the store currency, then run the import again.', 'perflocale' );
+				} elseif ( [] !== $rows ) {
+					/* translators: %s: the refused rows, each a language with its currency and the reason, e.g. "de (EUR): enter a rate above 0", as a list (wp_sprintf %l). */
+					$result['notes'][] = sprintf( __( 'Not imported: the currency rows, auto-sync, the rate provider and sync interval, and the per-language currency switch, because the file has rows this site refuses: %s. This site keeps its own; fix those rows in the file, then run the import again.', 'perflocale' ), wp_sprintf( '%l', \PerfLocale\WooCommerce\CurrencyRows::refused_lines( $rows ) ) );
+				}
+
 				// URL mode and language domains the locked write's host check left out (the rest was saved).
 				$why = $saved ? \PerfLocale\Util\SettingsWriter::last_domain_refusal() : [];
 
@@ -1810,9 +1965,14 @@ final class DataImporter {
 				$result['notes'][] = __( 'Not imported: Microsoft Endpoint, because it is not a Microsoft Translator address. This site keeps its own value.', 'perflocale' );
 			}
 
-			if ( $http_refused ) {
+			if ( isset( $http_refused['mt_agency_url'] ) ) {
 				/* translators: %s: filter name */
 				$result['notes'][] = sprintf( __( 'Not imported: Agency Endpoint URL, because it does not start with https:// (http:// only for a host added to the %s filter). This site keeps its own value; enter an https:// address under PerfLocale → Settings if needed.', 'perflocale' ), 'perflocale/mt/trusted_hosts' );
+			}
+
+			if ( isset( $http_refused['mt_libre_url'] ) ) {
+				/* translators: %s: filter name */
+				$result['notes'][] = sprintf( __( 'Not imported: LibreTranslate URL, because it does not start with https:// (http:// only for a host added to the %s filter). This site keeps its own value; enter an https:// address under PerfLocale → Settings if needed.', 'perflocale' ), 'perflocale/mt/trusted_hosts' );
 			}
 
 			if ( $saved ) {
@@ -1823,17 +1983,33 @@ final class DataImporter {
 			}
 		}
 
+		// Add-ons the export left out keep this site's settings, whatever else the file says of them.
+		$left_out = is_array( $data['addon_settings_left_out'] ?? null ) ? array_unique( array_filter( Typed::strs( $data['addon_settings_left_out'] ), [ \PerfLocale\Addon\AddonId::class, 'validate_addon_id' ] ) ) : [];
+		$told     = [] !== $left_out ? array_slice( array_values( array_filter( $left_out, [ self::class, 'has_addon' ] ) ), 0, 50 ) : [];
+
+		if ( [] !== $told ) {
+			/* translators: %s: add-on IDs, as a list (wp_sprintf %l). */
+			$result['notes'][] = sprintf( __( 'The file does not hold the settings of add-on %s, because they could not be exported safely. This site keeps its own.', 'perflocale' ), wp_sprintf( '%l', $told ) );
+		}
+
 		// Add-on entries the file names are restored (others kept), then the cache cleared for the next read.
 		if ( isset( $data['addon_settings'] ) && is_array( $data['addon_settings'] ) ) {
-			// Through the exporter's redaction: a credential in a file is dropped; an unregistered add-on's entry is kept with
-			// its credential-shaped keys stripped by name (DataExporter::CREDENTIAL_KEY_PATTERN).
+			// Through the exporter's redaction: a credential in a file is dropped; an unread add-on's entry is redacted by
+			// name and value only.
 			// phpcs:ignore Generic.Commenting.DocComment.MissingShort -- Inline type hint for static analysis; a short description would be noise.
 			/** @var array<string, mixed> $file_addons */
-			$file_addons = $data['addon_settings'];
-			$cause       = self::write_addon_settings( DataExporter::redact_addon_credentials( $file_addons ) );
+			$file_addons = array_diff_key( array_filter( $data['addon_settings'], 'is_array' ), array_flip( $left_out ) );
+			$proofs      = is_array( $data['addon_settings_proof'] ?? null ) ? $data['addon_settings_proof'] : [];
+			$kept        = [];
+			$cause       = self::write_addon_settings( DataExporter::redact_addon_credentials( $file_addons, true ), $file_addons, $proofs, $kept );
 
 			if ( '' === $cause ) {
 				++$result['imported'];
+
+				if ( [] !== $kept ) {
+					/* translators: %s: add-on IDs, as a list (wp_sprintf %l). */
+					$result['notes'][] = sprintf( __( '%s: settings not changed, because the file lacks passwords or other settings that this site has. Check them on the settings page.', 'perflocale' ), wp_sprintf( '%l', DataExporter::first_ten( $kept, count( $kept ) ) ) );
+				}
 			} else {
 				$result['notes'][] = self::refusal_note( 'addon_settings', $cause );
 			}
@@ -1844,7 +2020,13 @@ final class DataImporter {
 		// The disabled add-on list, whole (an empty list means none disabled), through the registry for its id checks, byte
 		// cap, lock and cache flush.
 		if ( isset( $data['disabled_addons'] ) && is_array( $data['disabled_addons'] ) ) {
-			if ( \PerfLocale\Addon\AddonRegistry::set_disabled_list( $data['disabled_addons'] ) ) {
+			// Without a table in the file this site's own rows under a switch that is on, or unread, keep the add-on off too.
+			if ( ! $table ) {
+				$read     = \PerfLocale\Database\OptionRead::of( 'perflocale_settings' );
+				$row      = (array) maybe_unserialize( (string) $read->bytes );
+				$keep_off = $read->failed || ( ! empty( $row['wc_currency_per_lang'] ) && ! empty( $row['wc_currencies'] ) ) ? 'woocommerce' : $keep_off;
+			}
+			if ( \PerfLocale\Addon\AddonDisabledList::set_disabled_list( $data['disabled_addons'], $keep_off ) ) {
 				++$result['imported'];
 			} else {
 				$result['notes'][] = self::refusal_note( 'disabled_addons', \PerfLocale\Addon\AddonDisabledList::last_failure() );
@@ -1854,7 +2036,9 @@ final class DataImporter {
 		// Roles and capabilities.
 		if ( isset( $data['roles'] ) && is_array( $data['roles'] ) ) {
 			$role_failed = false;
-			$dropped     = $this->restore_roles( $data['roles'], $role_failed );
+			$removed     = [];
+			$denied      = [];
+			$dropped     = $this->restore_roles( $data['roles'], $role_failed, $removed, $denied );
 
 			if ( 'unread' === $dropped ) {
 				$result['errors'][] = __( 'Not imported: roles and capabilities. The database could not be read. Run the import again.', 'perflocale' );
@@ -1871,6 +2055,24 @@ final class DataImporter {
 					/* translators: %s: comma-separated capability names */
 					__( 'Translator role: not restored from the file: %s. An import restores only PerfLocale capabilities and the editing capabilities the role needs; add any other capability again with your role editor.', 'perflocale' ),
 					implode( ', ', $dropped )
+				);
+			}
+
+			foreach ( is_array( $dropped ) && ! $role_failed ? $removed : [] as [ $role, $rights ] ) {
+				$result['notes'][] = sprintf(
+					/* translators: 1: role name, 2: list of capability names */
+					__( 'Rights removed from the role %1$s, as in the file: %2$s.', 'perflocale' ),
+					$role,
+					wp_sprintf( '%l', $rights )
+				);
+			}
+
+			foreach ( is_array( $dropped ) && ! $role_failed && [] !== $removed ? $denied : [] as [ $role, $rights ] ) {
+				$result['notes'][] = sprintf(
+					/* translators: 1: role name, 2: list of capability names */
+					__( 'The role %1$s keeps these rights denied, as set on this site: %2$s.', 'perflocale' ),
+					$role,
+					wp_sprintf( '%l', $rights )
 				);
 			}
 		}
@@ -3208,15 +3410,19 @@ final class DataImporter {
 	 * roles an export carries (DataExporter::grant_roles(); other slugs ignored), in one write of the stored role map
 	 * (RoleMap). Foreign caps dropped. The site's own grant step runs first, so the file's grants are the last write;
 	 * the file's caps_version is ignored (install state, as core's db_version: only TranslatorRole::install_caps()
-	 * writes it).
+	 * writes it). Rights the file lists as missing are unset, see missing_rights() and keep_own_rights().
 	 *
 	 * @param array<string,mixed> $roles       Snapshot from DataExporter::snapshot_roles().
 	 * @param bool                $role_failed Set true when the role write was not stored.
+	 * @param array<int, array{0: string, 1: array<int, string>}> $removed Set to the name of each role that lost
+	 *                                         PerfLocale rights, with those; true only when the write was stored.
+	 * @param array<int, array{0: string, 1: array<int, string>}> $denied  Set likewise to the rights the file lists as
+	 *                                         missing that stay denied here.
 	 * @return array<int, string>|string Translator capabilities in the file that were not restored (outside the allowlist);
 	 *                                   'unread' (also: capability version unread or behind, or its step not stored) or
 	 *                                   'differs' (WP_Roles holds no map or another site's) when nothing was written.
 	 */
-	private function restore_roles( array $roles, bool &$role_failed = false ): array|string {
+	private function restore_roles( array $roles, bool &$role_failed = false, array &$removed = [], array &$denied = [] ): array|string {
 		// An empty map in memory (core's failed cold load). The cause is the map, not a read.
 		if ( TranslatorRole::roles_unread() ) {
 			return 'differs';
@@ -3283,16 +3489,20 @@ final class DataImporter {
 			}
 		}
 
-		$name   = __( 'Translator', 'perflocale' );
-		$result = \PerfLocale\Database\RoleMap::change(
-			static function ( array $stored ) use ( $safe_caps, $grants, $name ): array {
-				$slug = TranslatorRole::ROLE_SLUG;
+		$missing = self::missing_rights( $roles, $grants, $safe_caps );
+		$name    = __( 'Translator', 'perflocale' );
+		$result  = \PerfLocale\Database\RoleMap::change(
+			static function ( array $stored ) use ( $safe_caps, $grants, $missing, $name, &$removed, &$denied ): array {
+				$slug   = TranslatorRole::ROLE_SLUG;
+				$before = $stored;
+				$admin  = self::role_caps( $before, 'administrator' );
+				$denied = [];
 
 				if ( [] !== $safe_caps ) {
 					$entry           = $stored[ $slug ] ?? null;
 					$stored[ $slug ] = [
 						'name'         => is_array( $entry ) && is_string( $entry['name'] ?? null ) ? $entry['name'] : $name,
-						'capabilities' => $safe_caps,
+						'capabilities' => self::with_file_caps( array_filter( self::role_caps( $before, $slug ), static fn( $grant ): bool => ! $grant ), $safe_caps, $admin ),
 					];
 				}
 
@@ -3301,13 +3511,28 @@ final class DataImporter {
 					$have = is_array( $stored[ $role_slug ] ?? null ) ? $stored[ $role_slug ]['capabilities'] ?? null : null;
 
 					if ( is_array( $have ) ) {
-						foreach ( $caps as $cap => $grant ) {
-							$have[ $cap ] = $grant;
-						}
-
-						$stored[ $role_slug ]['capabilities'] = $have;
+						$stored[ $role_slug ]['capabilities'] = self::with_file_caps( $have, $caps, 'administrator' === $role_slug ? [] : $admin );
 					}
 				}
+
+				// As core's remove_cap(): the entry goes; a stored `false` would also deny it to a user with a second role. One
+				// this site denies stays: without it that user would get the right back.
+				foreach ( $missing as $role_slug => $caps ) {
+					$have = is_array( $stored[ $role_slug ] ?? null ) ? $stored[ $role_slug ]['capabilities'] ?? null : null;
+
+					if ( is_array( $have ) ) {
+						$kept = array_values( array_filter( $caps, static fn( string $cap ): bool => array_key_exists( $cap, $have ) && ! $have[ $cap ] ) );
+
+						$stored[ $role_slug ]['capabilities'] = array_diff_key( $have, array_flip( array_diff( $caps, $kept ) ) );
+
+						if ( [] !== $kept ) {
+							$denied[] = [ self::role_name( $stored[ $role_slug ] ), $kept ];
+						}
+					}
+				}
+
+				$stored  = self::keep_own_rights( $before, $stored );
+				$removed = self::removed_rights( $before, $stored );
 
 				return $stored;
 			}
@@ -3322,6 +3547,125 @@ final class DataImporter {
 		$role_failed = ! \PerfLocale\Database\RoleMap::stored( $result );
 
 		return array_values( array_filter( $dropped ) );
+	}
+
+	/**
+	 * The rights a Replace removes: those the file lists as missing (`role_missing`, absent in older files), known here,
+	 * of the exported roles, and not also carried by the file's role.
+	 *
+	 * @param array<string, mixed>               $roles      The file's roles section.
+	 * @param array<string, array<string, bool>> $grants     The file's grants per role.
+	 * @param array<string, bool>                $translator The file's Translator capabilities.
+	 * @return array<string, array<int, string>> Role slug => capability names.
+	 */
+	private static function missing_rights( array $roles, array $grants, array $translator ): array {
+		$listed  = is_array( $roles['role_missing'] ?? null ) ? $roles['role_missing'] : [];
+		$missing = [];
+
+		foreach ( [ TranslatorRole::ROLE_SLUG, ...DataExporter::grant_roles() ] as $slug ) {
+			$carried = ( $grants[ $slug ] ?? [] ) + ( TranslatorRole::ROLE_SLUG === $slug ? $translator : [] );
+			$caps    = is_array( $listed[ $slug ] ?? null ) ? $listed[ $slug ] : [];
+
+			$missing[ $slug ] = array_values( array_diff( array_intersect( TranslatorRole::CAPABILITIES, Typed::strs( $caps ) ), array_keys( $carried ) ) );
+		}
+
+		return $missing;
+	}
+
+	/**
+	 * A role's capabilities with the file's entries over them. A `false` for a right the administrator role gives is not
+	 * stored, only the role's own right goes: an administrator with both roles would lose it (WP_User::get_role_caps()).
+	 * No role gains a right the file does not grant it.
+	 *
+	 * @param array<mixed>        $have  The role's capabilities.
+	 * @param array<string, bool> $file  The file's.
+	 * @param array<mixed>        $admin The administrator role's stored capabilities; [] for that role itself.
+	 * @return array<mixed>
+	 */
+	private static function with_file_caps( array $have, array $file, array $admin ): array {
+		foreach ( $file as $cap => $grant ) {
+			if ( $grant || empty( $admin[ $cap ] ) || ( array_key_exists( $cap, $have ) && ! $have[ $cap ] ) ) {
+				$have[ $cap ] = $grant;
+			} else {
+				unset( $have[ $cap ] );
+			}
+		}
+
+		return $have;
+	}
+
+	/**
+	 * A stored role's name, as wp-admin shows it.
+	 *
+	 * @param mixed $role Role map entry.
+	 * @return string
+	 */
+	private static function role_name( $role ): string {
+		return translate_user_role( Typed::str( is_array( $role ) ? $role['name'] ?? null : null ) );
+	}
+
+	/**
+	 * The new role map, with every PerfLocale right the administrator role and the importing person hold in the old one:
+	 * a right taken from the role is taken from every administrator.
+	 *
+	 * @param array<mixed> $before The stored map.
+	 * @param array<mixed> $next   The map to write.
+	 * @return array<mixed>
+	 */
+	private static function keep_own_rights( array $before, array $next ): array {
+		$user = wp_get_current_user();
+
+		foreach ( [ [ [ 'administrator' ], [] ], [ $user->roles, $user->caps ] ] as [ $slugs, $own ] ) {
+			// As WP_User::get_role_caps(): a later role's entry wins, the person's own over all.
+			$holds = static fn( array $map ): array => array_merge( ...[ ...array_map( static fn( string $slug ): array => self::role_caps( $map, $slug ), array_values( $slugs ) ), $own ] );
+			$had   = $holds( $before );
+			$has   = $holds( $next );
+			$taken = array_filter( TranslatorRole::CAPABILITIES, static fn( string $cap ): bool => ! empty( $had[ $cap ] ) && empty( $has[ $cap ] ) );
+
+			$taken = array_flip( $taken );
+
+			foreach ( [] === $taken ? [] : $slugs as $slug ) {
+				if ( is_array( $next[ $slug ] ?? null ) ) {
+					$next[ $slug ]['capabilities'] = array_diff_key( self::role_caps( $next, $slug ), $taken ) + array_intersect_key( self::role_caps( $before, $slug ), $taken );
+				}
+			}
+		}
+
+		return $next;
+	}
+
+	/**
+	 * A role's capabilities in a role map; [] for an absent role or a damaged entry.
+	 *
+	 * @param array<mixed> $map  Role map.
+	 * @param string       $slug Role slug.
+	 * @return array<mixed>
+	 */
+	private static function role_caps( array $map, string $slug ): array {
+		$caps = is_array( $map[ $slug ] ?? null ) ? $map[ $slug ]['capabilities'] ?? null : null;
+
+		return is_array( $caps ) ? $caps : [];
+	}
+
+	/**
+	 * The roles that have a PerfLocale right in the old map and not in the new one.
+	 *
+	 * @param array<mixed> $before The stored map.
+	 * @param array<mixed> $next   The map to write.
+	 * @return array<int, array{0: string, 1: array<int, string>}> Role name, capability names.
+	 */
+	private static function removed_rights( array $before, array $next ): array {
+		$out = [];
+
+		foreach ( $next as $slug => $role ) {
+			$lost = array_filter( TranslatorRole::CAPABILITIES, static fn( string $cap ): bool => ! empty( self::role_caps( $before, (string) $slug )[ $cap ] ) && empty( self::role_caps( $next, (string) $slug )[ $cap ] ) );
+
+			if ( [] !== $lost ) {
+				$out[] = [ self::role_name( $role ), array_values( $lost ) ];
+			}
+		}
+
+		return $out;
 	}
 
 	/**
@@ -3377,13 +3721,16 @@ final class DataImporter {
 	 * Write the file's add-on settings over the committed row under the add-on settings lock, as AddonSettings writes.
 	 *
 	 * @param array<string, mixed> $incoming The file's entries, credentials redacted.
+	 * @param array<array-key, mixed> $raw    See merge_addon_settings().
+	 * @param array<array-key, mixed> $proofs See merge_addon_settings().
+	 * @param array<int, string>   $kept     Set by merge_addon_settings().
 	 * @return string '' when stored or unchanged, else 'busy', 'database' or 'unchanged' (a filter kept the stored value).
 	 */
-	private static function write_addon_settings( array $incoming ): string {
+	private static function write_addon_settings( array $incoming, array $raw, array $proofs, array &$kept ): string {
 		$cause = \PerfLocale\Concurrency\Lock::with(
 			\PerfLocale\Addon\AddonSettings::LOCK_NAME,
 			\PerfLocale\Addon\AddonSettings::LOCK_TTL,
-			static function () use ( $incoming ): string {
+			static function () use ( $incoming, $raw, $proofs, &$kept ): string {
 				// The committed row, not a cached copy or a stale `notoptions` entry.
 				wp_cache_delete( 'perflocale_addon_settings', 'options' );
 				\PerfLocale\Database\NotOptions::unlist( [ 'perflocale_addon_settings' ] );
@@ -3397,7 +3744,7 @@ final class DataImporter {
 					return 'database';
 				}
 
-				$merged = self::merge_addon_settings( $current, $incoming );
+				$merged = self::merge_addon_settings( $current, $incoming, $raw, $proofs, $kept );
 
 				// update_option() is false for an unchanged value too; only a changed one that did not commit is refused.
 				if ( update_option( 'perflocale_addon_settings', $merged, false ) || maybe_serialize( $merged ) === maybe_serialize( $current ) ) {
@@ -3417,36 +3764,137 @@ final class DataImporter {
 	}
 
 	/**
-	 * The file's add-on entries over the stored ones; an add-on the file does not name keeps its entry (absence is no
-	 * proof of deletion). A named entry's redacted credential keys keep this site's values.
+	 * Whether this site has an add-on's settings or its fields.
 	 *
-	 * @param array<array-key, mixed> $current  Stored entries.
-	 * @param array<string, mixed>    $incoming The file's entries.
+	 * @param string $addon_id Add-on ID.
+	 * @return bool
+	 */
+	private static function has_addon( string $addon_id ): bool {
+		$stored = get_option( 'perflocale_addon_settings', [] );
+
+		return ( is_array( $stored ) && isset( $stored[ $addon_id ] ) ) || null !== DataExporter::setting_fields( $addon_id );
+	}
+
+	/**
+	 * The file's add-on entries over the stored ones; an add-on the file does not name keeps its entry (absence is no
+	 * proof of deletion). A named entry keeps this site's values for what the export leaves out.
+	 *
+	 * Where it keeps one, the entry comes from the file only with a matching proof (DataExporter::entry_proof()), else it stays
+	 * whole as on this site: a kept secret must never go to an address or a provider from a file.
+	 *
+	 * @param array<array-key, mixed> $current  Stored entries, read under the lock.
+	 * @param array<string, mixed>    $incoming The file's entries, credentials redacted.
+	 * @param array<array-key, mixed> $raw      The file's entries as they are.
+	 * @param array<array-key, mixed> $proofs   The file's proofs by add-on.
+	 * @param array<int, string>      $kept     Set to the add-ons whose entry stayed although the file's differs.
 	 * @return array<array-key, mixed>
 	 */
-	private static function merge_addon_settings( array $current, array $incoming ): array {
+	private static function merge_addon_settings( array $current, array $incoming, array $raw, array $proofs, array &$kept ): array {
 		$merged = $current;
+		$kept   = [];
 
 		foreach ( $incoming as $addon => $entry ) {
-			if ( ! is_array( $entry ) ) {
-				$merged[ $addon ] = $entry;
+			$own              = $current[ $addon ] ?? null;
+			$merged[ $addon ] = $entry;
+
+			if ( ! is_array( $entry ) || ! is_array( $own ) || [] === $own ) {
 				continue;
 			}
 
-			$existing_entry = ( isset( $current[ $addon ] ) && is_array( $current[ $addon ] ) ) ? $current[ $addon ] : [];
-			$password_keys  = $existing_entry !== [] ? DataExporter::password_setting_keys( (string) $addon ) : [];
-			$base           = $entry;
+			$fields   = DataExporter::setting_fields( (string) $addon );
+			$exported = DataExporter::redact_entry( (string) $addon, $own, $fields );
 
-			foreach ( $existing_entry as $key => $value ) {
-				if ( ! array_key_exists( $key, $entry ) && ( preg_match( DataExporter::CREDENTIAL_KEY_PATTERN, (string) $key ) || in_array( (string) $key, $password_keys, true ) ) ) {
-					$base[ $key ] = $value;
+			// Unknown fields (null): any stored value the file lacks may be a password.
+			if ( ! self::lacks_secret( $own, null === $fields ? [] : $exported, $entry ) ) {
+				continue;
+			}
+
+			$left  = DataExporter::left_values( $own, $exported );
+			$given = $proofs[ $addon ] ?? null;
+			$file  = $raw[ $addon ] ?? null;
+
+			if ( null !== $fields && is_string( $given ) && is_array( $file ) ) {
+				$proof = DataExporter::entry_proof( (string) $addon, $file, $left );
+
+				if ( '' !== $proof && hash_equals( $proof, $given ) ) {
+					$merged[ $addon ] = self::put_back( $entry, $left );
+					continue;
 				}
 			}
 
-			$merged[ $addon ] = $base;
+			$merged[ $addon ] = $own;
+
+			// Of unknown fields, a key the file lacks counts as left out.
+			$expected = null === $fields ? array_intersect_key( $exported, $entry ) : $exported;
+			ksort( $expected );
+			ksort( $entry );
+
+			if ( wp_json_encode( $expected ) !== wp_json_encode( $entry ) ) {
+				$kept[] = (string) $addon;
+			}
 		}
 
 		return $merged;
+	}
+
+	/**
+	 * Whether the file lacks a secret this site has, at the same path: a list row has no other identity.
+	 *
+	 * @param mixed $own      Stored value.
+	 * @param mixed $exported What an export of it holds; null when left out. Its depth or the file's bounds this walk.
+	 * @param mixed $file     The file's value; an empty one counts as missing.
+	 * @return bool
+	 */
+	private static function lacks_secret( mixed $own, mixed $exported, mixed $file ): bool {
+		// An empty value is no secret: an add-on's key field is seeded empty.
+		if ( in_array( $own, [ null, '', [] ], true ) || $own === $exported || $own === $file ) {
+			return false;
+		}
+
+		// Neither an object nor an address with a password comes from a file: what it has there is something else.
+		if ( ! is_array( $own ) || ! ( is_array( $exported ) || is_array( $file ) ) ) {
+			return ! is_scalar( $own ) || empty( $file ) || DataExporter::redacted_value( $own );
+		}
+
+		foreach ( $own as $key => $value ) {
+			if ( self::lacks_secret( $value, is_array( $exported ) ? $exported[ $key ] ?? null : null, is_array( $file ) ? $file[ $key ] ?? null : null ) ) {
+				return true;
+			}
+		}
+
+		return false;
+	}
+
+	/**
+	 * An exported entry with the values it left out at their paths.
+	 *
+	 * @param array<array-key, mixed>                    $entry Exported entry.
+	 * @param list<array{0: list<int|string>, 1: mixed}> $left  DataExporter::left_values().
+	 * @return array<array-key, mixed>
+	 */
+	private static function put_back( array $entry, array $left ): array {
+		foreach ( $left as [ $path, $value ] ) {
+			$at   = &$entry;
+			$last = array_pop( $path );
+
+			foreach ( $path as $key ) {
+				/** @var array<array-key, mixed> $at */
+				$at = &$at[ $key ];
+			}
+
+			/** @var array<array-key, mixed> $at left_values() names paths of arrays only. */
+			$at[ $last ] = $value;
+
+			// A list row comes back between its neighbours.
+			if ( ! array_filter( array_keys( $at ), 'is_string' ) ) {
+				ksort( $at );
+			}
+
+			unset( $at );
+		}
+
+		/** @var array<array-key, mixed> $entry */
+		return $entry;
 	}
 
 	/**
@@ -3775,8 +4223,14 @@ final class DataImporter {
 			$whole_keys = ( $replace && ! isset( self::KEY_LOOKUP[ $table_name ] ) ) ? $this->taken_keys( $table_name, $full_table ) : null;
 			$size       = self::batch_size( $table_name );
 			$piece      = [];
+			$typed      = in_array( $table_name, self::STRING_SLICE_TABLES, true );
 
 			foreach ( $rows as $row ) {
+				// Routed and stored as a key: MySQL compares a type ignoring case, trailing spaces and accents, PHP does not.
+				if ( $typed && is_array( $row ) && is_string( $row['type'] ?? null ) ) {
+					$row['type'] = sanitize_key( $row['type'] );
+				}
+
 				if ( '' !== $exclude_type && is_array( $row ) && $exclude_type === ( $row['type'] ?? null ) ) {
 					++$result['skipped'];
 					$this->note_skip( 'string_slice_kept' );
@@ -3860,9 +4314,27 @@ final class DataImporter {
 		$piece_map    = [];
 		$piece_moved  = [];
 		$piece_twins  = [];
+		$string_read  = 'strings' === $table_name ? $work->get( ImportWorkTable::STRING_READ, self::column_ints( $piece, 'id' ) ) : [];
+		$piece_read   = [];
+
+		// Replace: a twin's translations and pending changes join the kept row, so they are cleaned against its original.
+		$twins = $sanitize_strings && $replace && in_array( $table_name, [ 'string_translations', 'pending_changes' ], true ) && $work->has( ImportWorkTable::TWIN )
+			? $work->get( ImportWorkTable::TWIN, self::column_ints( $piece, 'string_translations' === $table_name ? 'string_id' : 'object_id' ) )
+			: [];
 
 		foreach ( $piece as $row ) {
 			$old_id = is_array( $row ) && isset( $row['id'] ) ? (int) $row['id'] : 0;
+
+			// One row per file id, before any refusal: children, a Replace twin or a refusal act on the row by that id.
+			if ( 'strings' === $table_name && $old_id > 0 ) {
+				if ( isset( $string_read[ $old_id ] ) || isset( $piece_read[ $old_id ] ) ) {
+					++$result['skipped'];
+					$this->note_skip( 'string_duplicate_id' );
+					continue;
+				}
+
+				$piece_read[ $old_id ] = 0;
+			}
 
 			// Recorded before any refusal, so the row's children report parent_not_saved.
 			if ( $records_parents && $old_id > 0 ) {
@@ -3879,6 +4351,18 @@ final class DataImporter {
 			if ( ! is_array( $row ) ) {
 				++$result['skipped'];
 				continue;
+			}
+
+			// Replace keeps file ids: a row without one would take an auto-increment id another row's children may name.
+			if ( 'strings' === $table_name && $replace ) {
+				if ( $old_id <= 0 ) {
+					++$result['skipped'];
+					$this->note_skip( 'string_no_id' );
+					continue;
+				}
+
+				// The id stored is the id checked (the quality gate already refused a non-numeric one).
+				$row['id'] = $old_id;
 			}
 
 			$file_row = $row;
@@ -3937,6 +4421,11 @@ final class DataImporter {
 			// which in Replace would commit an emptied table.
 			$row = array_intersect_key( $row, $col_formats );
 
+			// An imported string is seen now (column default): the strings GC reads last_seen_at as this site's scan time.
+			if ( 'strings' === $table_name ) {
+				unset( $row['last_seen_at'] );
+			}
+
 			if ( $row === [] ) {
 				++$result['skipped'];
 				continue;
@@ -3962,8 +4451,9 @@ final class DataImporter {
 				++$result['skipped'];
 				$this->note_skip( 'string_separator' );
 
-				// Replace: its translations, links, pending rows and group are removed after the tables (Merge leaves them out).
-				if ( $replace && $old_id > 0 ) {
+				// Replace into a cleared table: its translations, links, pending rows and group are removed after the tables (Merge
+				// leaves them out; on a table not cleared the id may be the site's own row).
+				if ( $replace && $this->strings_cleared && $old_id > 0 ) {
 					$piece_twins[ ImportWorkTable::REFUSED ][ $old_id ] = Typed::int( $row['group_id'] ?? null );
 				}
 
@@ -3984,13 +4474,15 @@ final class DataImporter {
 				$row['original_hash'] = \PerfLocale\Database\Repository\StringRepository::compute_hash( $domain, $context, $original );
 			}
 
+			$nul_dropped = 'string_translations' === $table_name && self::strip_nul( $row );
+
 			// The row as the file has it: a language's code is judged before sanitizing could turn e/n into en.
 			$as_filed      = $row;
 			$row_sanitized = $sanitize_strings && match ( $table_name ) {
-				'string_translations' => self::sanitize_string_translation_row( $row ),
+				'string_translations' => self::sanitize_string_translation_row( $row, $twins ),
 				'languages'           => self::sanitize_language_row( $row ),
 				'slug_translations'   => self::sanitize_slug_translation_row( $row ),
-				'pending_changes'     => self::sanitize_pending_change_row( $row ),
+				'pending_changes'     => self::sanitize_pending_change_row( $row, $twins ),
 				default               => false,
 			};
 
@@ -4059,7 +4551,7 @@ final class DataImporter {
 			$prepared[] = [
 				'old_id'    => $old_id,
 				'row'       => $row,
-				'sanitized' => $row_sanitized,
+				'sanitized' => $row_sanitized || $nul_dropped,
 				'demoted'   => $demoted,
 				'file'      => $file_row,
 			];
@@ -4130,8 +4622,9 @@ final class DataImporter {
 						unset( $row['id'] );
 						$new_id = true;
 					} else {
-						// A held pair's twin (its hash taken by a row of this file): its rows join that row after the tables.
-						$kept = 'strings' === $table_name && $old_id > 0 ? ImportStringTwins::holder( $full_table, Typed::str( $row['original_hash'] ?? '' ) ) : 0;
+						// A held pair's twin (its hash taken by a row of this file): its rows join that row after the tables. On a table not
+						// cleared the holder may be the site's own row: a plain taken-key skip.
+						$kept = 'strings' === $table_name && $this->strings_cleared && $old_id > 0 ? ImportStringTwins::holder( $full_table, Typed::str( $row['original_hash'] ?? '' ) ) : 0;
 
 						if ( null === $kept ) {
 							self::stop_on_read_error( 'not confirmed', 'reading the string holding a hash', 'strings', true );
@@ -4171,6 +4664,16 @@ final class DataImporter {
 				}
 			}
 
+			// A post change would stand behind the delete-cleanup skip marker (Util\ResyncUnused); string changes never do.
+			if ( 'pending_changes' === $table_name && ! $this->resync_unused_cleared && 'string' !== ( $row['object_type'] ?? '' ) ) {
+				if ( ! \PerfLocale\Util\ResyncUnused::clear() ) {
+					/* translators: %s: table name */
+					throw new \RuntimeException( sprintf( __( 'Replace import aborted: a row of table "%s" could not be saved because of a database error; the whole import was rolled back, nothing was changed.', 'perflocale' ), $table_name ) ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Plain text for WP-CLI and the import report; the admin notice escapes it when it prints it.
+				}
+
+				$this->resync_unused_cleared = true;
+			}
+
 			// Formats from the column type, not the value: "00100" in a string column must not become 100.
 			$format = [];
 
@@ -4182,6 +4685,14 @@ final class DataImporter {
 			// stops (ImportLock::heartbeat()).
 			if ( ! $replace ) {
 				ImportLock::heartbeat();
+			}
+
+			// A post's slug: a Merge has no transaction, so the flag says so before the first one, or the row is not saved.
+			$unmarked = false;
+
+			if ( ! $this->post_slugs && 'slug_translations' === $table_name && 'post' === sanitize_key( Typed::str( $row['object_type'] ?? '' ) ) ) {
+				$unmarked         = ! $replace && ! SlugTranslationWrites::mark_post_rows( true );
+				$this->post_slugs = ! $unmarked;
 			}
 
 			// Replace writes through the guard: 0 rows without an error means a new connection, outside the transaction.
@@ -4197,7 +4708,7 @@ final class DataImporter {
 				}
 			} else {
 				// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery
-				$inserted = $wpdb->insert( $full_table, $row, $format );
+				$inserted = $unmarked ? false : $wpdb->insert( $full_table, $row, $format );
 			}
 
 			if ( $new_id && $inserted !== false && $wpdb instanceof \wpdb ) {
@@ -4249,6 +4760,10 @@ final class DataImporter {
 					if ( ! empty( $row['is_active'] ) && is_string( $row['slug'] ?? null ) ) {
 						$this->added_codes[ $row['slug'] ] = [ is_string( $row['locale'] ?? null ) ? $row['locale'] : '', is_string( $row['name'] ?? null ) && '' !== $row['name'] ? $row['name'] : $row['slug'] ];
 					}
+				} elseif ( 'slug_translations' === $table_name ) {
+					$this->slugs_changed = true;
+				} elseif ( 'translation_links' === $table_name && 'string' !== ( $row['type'] ?? '' ) ) {
+					$this->links_changed = true;
 				}
 
 				if ( $row_sanitized ) {
@@ -4272,7 +4787,7 @@ final class DataImporter {
 				// A duplicate key is an expected Merge skip; anything else (unknown column, charset, strict mode) is a real failure.
 				$last_error = (string) $wpdb->last_error;
 
-				if ( $last_error !== '' && ! Schema::is_duplicate_key_error( $last_error ) ) {
+				if ( $unmarked || ( $last_error !== '' && ! Schema::is_duplicate_key_error( $last_error ) ) ) {
 					++$result['failed'];
 
 					if ( count( $result['errors'] ) < 20 ) {
@@ -4311,6 +4826,7 @@ final class DataImporter {
 		$work->put( $work->not_saved( $table_name ), array_diff_key( $parent_rows, $piece_map ) );
 		$work->put( ImportWorkTable::MOVED_GROUP, $piece_moved );
 		$work->put( ImportWorkTable::LINKED_POST, $linked_posts );
+		$work->put( ImportWorkTable::STRING_READ, $piece_read );
 
 		foreach ( $piece_twins as $kind => $map ) {
 			$work->put( $kind, $map );
@@ -4346,6 +4862,9 @@ final class DataImporter {
 		try {
 			$done = SlugTranslationWrites::restore_term_slugs( array_column( $rows, 0 ), $replace ? Txn::CALLER : Txn::OWN, $replace ? $this->guard : null );
 		} catch ( \RuntimeException $e ) {
+			// A Merge commits per language and taxonomy: the ones before this stay.
+			$this->slugs_changed = $this->slugs_changed || ! $replace;
+
 			// The import lock lost or the Merge's connection gone (ImportLock::heartbeat()): its own message.
 			if ( in_array( $e->getMessage(), [ esc_html( ImportLock::busy_message() ), esc_html( self::merge_lost_message() ) ], true ) ) {
 				throw $e;
@@ -4369,6 +4888,7 @@ final class DataImporter {
 		$result['imported'] += $done['imported'];
 		$result['skipped']  += $done['skipped'] + $done['dropped'];
 		$result['dropped']  += $done['dropped'];
+		$this->slugs_changed = $this->slugs_changed || $done['imported'] > 0;
 
 		if ( $done['dropped'] > 0 ) {
 			$this->note_skip( 'url_slug_taken', $done['dropped'] );
@@ -4552,20 +5072,56 @@ final class DataImporter {
 	}
 
 	/**
+	 * Drop NUL bytes from an imported translation and its plural forms, whoever imports: NUL ends a plural form in the
+	 * translation files. Other values keep their bytes.
+	 *
+	 * @param array<string, mixed> $row Row, by reference.
+	 * @return bool True when the row held one.
+	 */
+	private static function strip_nul( array &$row ): bool {
+		$dropped = is_string( $row['translation'] ?? null ) && str_contains( $row['translation'], "\0" );
+
+		if ( $dropped ) {
+			$row['translation'] = str_replace( "\0", '', $row['translation'] );
+		}
+
+		// Escaped in the JSON, so the file check never sees it.
+		if ( ! is_string( $row['extra_forms'] ?? null ) || ! str_contains( $row['extra_forms'], '\\u0000' ) ) {
+			return $dropped;
+		}
+
+		$forms = json_decode( $row['extra_forms'], true );
+
+		if ( is_array( $forms ) ) {
+			$kept = map_deep( $forms, static fn( $form ) => is_string( $form ) ? str_replace( "\0", '', $form ) : $form );
+
+			if ( $kept !== $forms ) {
+				$clean              = wp_json_encode( $kept );
+				$row['extra_forms'] = is_string( $clean ) ? $clean : null;
+				$dropped            = true;
+			}
+		}
+
+		return $dropped;
+	}
+
+	/**
 	 * Sanitize one imported `string_translations` row in place: `translation` through
 	 * Strings\UntrustedTranslation::clean() against the string's stored original, each string of the decoded
 	 * `extra_forms` likewise (positions and empty forms kept). Undecodable extra_forms with a `<` becomes NULL; unchanged
 	 * values keep their bytes.
 	 *
-	 * @param array<string, mixed> $row Row, after the unknown-column filter and the id rewrite.
+	 * @param array<string, mixed> $row   Row, after the unknown-column filter and the id rewrite.
+	 * @param array<int, int>      $twins Replace: twin file id => the kept row it joins.
 	 * @return bool True when sanitizing changed the row.
 	 */
-	private static function sanitize_string_translation_row( array &$row ): bool {
+	private static function sanitize_string_translation_row( array &$row, array $twins = [] ): bool {
 		$changed  = false;
-		$original = self::untrusted_original( $row['string_id'] ?? null, $row );
+		$original = self::untrusted_original( $twins[ self::fk_int( $row['string_id'] ?? null ) ] ?? $row['string_id'] ?? null, $row );
+		$language = \PerfLocale\Util\Scalar::int( $row['language_id'] ?? 0 );
 
 		if ( isset( $row['translation'] ) && is_string( $row['translation'] ) ) {
-			$clean = \PerfLocale\Strings\UntrustedTranslation::clean( $row['translation'], $original );
+			$clean = \PerfLocale\Strings\UntrustedTranslation::clean( $row['translation'], $original, $language );
 
 			if ( $clean !== $row['translation'] ) {
 				$row['translation'] = $clean;
@@ -4579,7 +5135,7 @@ final class DataImporter {
 			if ( is_array( $forms ) ) {
 				$clean = map_deep(
 					$forms,
-					static fn( $form ) => is_string( $form ) ? \PerfLocale\Strings\UntrustedTranslation::clean( $form, $original ) : $form
+					static fn( $form ) => is_string( $form ) ? \PerfLocale\Strings\UntrustedTranslation::clean( $form, $original, $language ) : $form
 				);
 
 				if ( $clean !== $forms ) {
@@ -4598,7 +5154,7 @@ final class DataImporter {
 
 	/**
 	 * The stored original of an imported row's string (the strings table is written first), read only when a value of
-	 * the row holds a `"`; '' when not read or unreadable, which clean() takes as the strict side.
+	 * the row holds a `"` or `&`; '' when not read or unreadable, which clean() takes as the strict side.
 	 *
 	 * @param mixed        $string_id The string id, after the id rewrite.
 	 * @param array<mixed> $row       The row, for its values.
@@ -4607,7 +5163,7 @@ final class DataImporter {
 	private static function untrusted_original( mixed $string_id, array $row ): string {
 		$wpdb = $GLOBALS['wpdb'] ?? null;
 
-		if ( ! $wpdb instanceof \wpdb || ! is_numeric( $string_id ) || (int) $string_id <= 0 || ! str_contains( (string) wp_json_encode( $row ), '\\"' ) ) {
+		if ( ! $wpdb instanceof \wpdb || ! is_numeric( $string_id ) || (int) $string_id <= 0 || 1 !== preg_match( '/\\\\"|&/', (string) wp_json_encode( $row ) ) ) {
 			return '';
 		}
 
@@ -4621,11 +5177,16 @@ final class DataImporter {
 	 * Prepare one imported automation change in place, whatever the sanitising flag.
 	 * `previous` is dropped so no file can make an undo write a value of its choosing; a decided change also loses its
 	 * proposal and result hash (a restored history is read-only). Pending changes keep the proposal; approve re-checks.
+	 * No user id travels, same site or not: here the id can be another person's (privacy export and erasure go by it).
 	 *
 	 * @param array<string, mixed> $row Row, after the unknown-column filter.
 	 * @return void
 	 */
 	private static function prepare_pending_change_row( array &$row ): void {
+		$row['user_id']    = 0;
+		$row['decided_by'] = 0;
+		$row['actor']      = \PerfLocale\Automation\Policy::ACTOR_ERASED;
+
 		if ( array_key_exists( 'previous', $row ) ) {
 			$row['previous'] = null;
 		}
@@ -4665,26 +5226,37 @@ final class DataImporter {
 			$row['decided_at'] = null;
 		}
 
+		if ( 'post' !== ( $row['object_type'] ?? '' ) ) {
+			return;
+		}
+
 		// Base ids do not travel between sites: base 0 makes the next resync bootstrap. An imported parts list is not
-		// the job's own, so `parts_complete` goes and the proposal counts as source text for a viewer who cannot read it.
-		if ( 'post' === ( $row['object_type'] ?? '' ) && is_string( $row['payload'] ?? null ) && '' !== $row['payload'] ) {
+		// the job's own, so `parts_complete` goes and the proposal counts as source text for a viewer who cannot read it;
+		// `least_source` goes too, so Approve checks the source's writers here, and `seen`, which describes the exporting site's fields.
+		if ( is_string( $row['payload'] ?? null ) && '' !== $row['payload'] ) {
 			$payload = json_decode( $row['payload'], true );
 
 			if ( is_array( $payload ) ) {
-				unset( $payload['parts_complete'] );
+				unset( $payload['parts_complete'], $payload['least_source'], $payload['seen'] );
 
 				$payload['base_id'] = 0;
 				$encoded            = wp_json_encode( $payload );
 				$row['payload']     = is_string( $encoded ) ? $encoded : '';
 			}
+		}
 
-			$summary = is_string( $row['summary'] ?? null ) ? json_decode( $row['summary'], true ) : null;
+		// Nor do bulk Keep's proofs (`held_while_open`, HeldSave::KEY). Without `fields_open` the next run here
+		// completes the row, when the original has a usable revision to compare with.
+		$summary = is_string( $row['summary'] ?? null ) ? json_decode( $row['summary'], true ) : null;
 
-			if ( is_array( $summary ) && array_key_exists( 'base_id', $summary ) ) {
+		if ( is_array( $summary ) && [] !== array_intersect_key( $summary, [ 'base_id' => 0, 'held_while_open' => 0, 'person_saved' => 0, 'fields_open' => 0 ] ) ) {
+			if ( array_key_exists( 'base_id', $summary ) ) {
 				$summary['base_id'] = 0;
-				$encoded            = wp_json_encode( $summary );
-				$row['summary']     = is_string( $encoded ) ? $encoded : '';
 			}
+
+			unset( $summary['held_while_open'], $summary['person_saved'], $summary['fields_open'] );
+			$encoded        = wp_json_encode( $summary );
+			$row['summary'] = is_string( $encoded ) ? $encoded : '';
 		}
 	}
 
@@ -4695,18 +5267,25 @@ final class DataImporter {
 	 * @param array<string, mixed> $row     Row, after prepare_pending_change_row().
 	 * @param array<mixed>         $payload Its decoded payload.
 	 * @return bool True when the row was changed.
+	 * @throws \PerfLocale\Translation\KsesFailed When kses gave no whole text: the row's payload is not kept.
 	 */
 	private static function sanitize_pending_post_row( array &$row, array $payload ): bool {
 		$clean = $payload;
 
 		if ( is_string( $clean['post_title'] ?? null ) ) {
-			$clean['post_title'] = wp_kses( $clean['post_title'], 'data' );
+			$clean['post_title'] = \PerfLocale\Translation\KsesFailed::unless_cleaned( static fn( string $t ): string => wp_kses( $t, 'data' ), $clean['post_title'] );
 		}
 
-		foreach ( [ 'post_content', 'post_excerpt' ] as $field ) {
-			if ( is_string( $clean[ $field ] ?? null ) ) {
-				$clean[ $field ] = wp_kses_post( $clean[ $field ] );
-			}
+		// Core's own rules for such a person's save: another user may apply the row later.
+		require_once __DIR__ . '/../Translation/SourceTrust.php';
+		$verdict = \PerfLocale\Translation\SourceVerdict::undecided();
+
+		if ( is_string( $clean['post_content'] ?? null ) ) {
+			$clean['post_content'] = $verdict->bytes( $clean['post_content'] );
+		}
+
+		if ( is_string( $clean['post_excerpt'] ?? null ) ) {
+			$clean['post_excerpt'] = $verdict->excerpt( $clean['post_excerpt'] );
 		}
 
 		if ( is_array( $clean['meta'] ?? null ) ) {
@@ -4724,7 +5303,7 @@ final class DataImporter {
 				if ( is_string( $value ) ) {
 					/** This filter is documented in src/MachineTranslation/MetaTranslator.php */
 					$format = apply_filters( 'perflocale/mt/meta_key_format', 'html', $key, $post_type, \PerfLocale\Util\Scalar::int( $row['source_id'] ?? 0 ) );
-					$value  = 'text' === $format ? sanitize_textarea_field( $value ) : wp_kses_post( $value );
+					$value  = 'text' === $format ? sanitize_textarea_field( $value ) : \PerfLocale\Translation\KsesFailed::unless_cleaned( 'wp_kses_post', $value );
 				} elseif ( null !== $value ) {
 					continue;
 				}
@@ -4750,10 +5329,11 @@ final class DataImporter {
 	/**
 	 * Sanitize one imported pending string proposal in place, as imported string translations are.
 	 *
-	 * @param array<string, mixed> $row Row, after prepare_pending_change_row().
+	 * @param array<string, mixed> $row   Row, after prepare_pending_change_row().
+	 * @param array<int, int>      $twins Replace: twin file id => the kept row it joins.
 	 * @return bool True when the row was changed.
 	 */
-	private static function sanitize_pending_change_row( array &$row ): bool {
+	private static function sanitize_pending_change_row( array &$row, array $twins = [] ): bool {
 		if ( ! is_string( $row['payload'] ?? null ) || '' === $row['payload'] ) {
 			return false;
 		}
@@ -4766,16 +5346,28 @@ final class DataImporter {
 			return true;
 		}
 
-		if ( 'post' === ( $row['object_type'] ?? '' ) ) {
-			return self::sanitize_pending_post_row( $row, $payload );
+		// A text kses cannot clean whole is not kept in part: the row then has no data to apply, as a damaged one.
+		try {
+			if ( 'post' === ( $row['object_type'] ?? '' ) ) {
+				return self::sanitize_pending_post_row( $row, $payload );
+			}
+
+			foreach ( array_merge( [ $payload['translation'] ?? '' ], is_array( $payload['extra_forms'] ?? null ) ? $payload['extra_forms'] : [] ) as $form ) {
+				\PerfLocale\Translation\KsesFailed::unless_cleaned( 'wp_kses_post', is_string( $form ) ? $form : '' );
+			}
+		} catch ( \PerfLocale\Translation\KsesFailed ) {
+			$row['payload'] = '';
+
+			return true;
 		}
 
-		$original = self::untrusted_original( $row['object_id'] ?? null, $payload );
+		$original = self::untrusted_original( $twins[ self::fk_int( $row['object_id'] ?? null ) ] ?? $row['object_id'] ?? null, $payload );
+		$language = \PerfLocale\Util\Scalar::int( $row['language_id'] ?? 0 );
 		$clean    = [
-			'translation' => is_string( $payload['translation'] ?? null ) ? \PerfLocale\Strings\UntrustedTranslation::clean( $payload['translation'], $original ) : '',
+			'translation' => is_string( $payload['translation'] ?? null ) ? \PerfLocale\Strings\UntrustedTranslation::clean( $payload['translation'], $original, $language ) : '',
 			// null keeps the stored forms on approve; only a list is cleaned.
 			'extra_forms' => is_array( $payload['extra_forms'] ?? null ) ? array_map(
-				static fn ( $form ): string => is_string( $form ) ? \PerfLocale\Strings\UntrustedTranslation::clean( $form, $original ) : '',
+				static fn ( $form ): string => is_string( $form ) ? \PerfLocale\Strings\UntrustedTranslation::clean( $form, $original, $language ) : '',
 				array_values( $payload['extra_forms'] )
 			) : null,
 		];
@@ -5437,7 +6029,7 @@ final class DataImporter {
 		foreach ( array_chunk( array_values( array_filter( $ids ) ), 500 ) as $chunk ) {
 			$placeholders = implode( ', ', array_fill( 0, count( $chunk ), '%d' ) );
 			// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.InterpolatedNotPrepared, WordPress.DB.PreparedSQLPlaceholders.UnfinishedPrepare, WordPress.DB.PreparedSQLPlaceholders.ReplacementsWrongNumber -- Plugin table bound with %i; ids bound one %d each.
-			$rows = $wpdb->get_results( $wpdb->prepare( "SELECT id, original FROM %i WHERE id IN ({$placeholders})", Schema::table( 'strings' ), ...$chunk ) );
+			$rows = $wpdb->get_results( $wpdb->prepare( "SELECT id, domain, context, original FROM %i WHERE id IN ({$placeholders})", Schema::table( 'strings' ), ...$chunk ) );
 
 			if ( ! is_array( $rows ) || '' !== $wpdb->last_error ) {
 				$result['skipped'] += count( $prepared );
@@ -5451,13 +6043,14 @@ final class DataImporter {
 			}
 
 			foreach ( $rows as $row ) {
-				$originals[ Typed::int( $row->id ?? null ) ] = Typed::str( $row->original ?? null );
+				$originals[ Typed::int( $row->id ?? null ) ] = $row;
 			}
 		}
 
 		foreach ( $prepared as $i => $entry ) {
-			$original = $originals[ Typed::int( $entry['row']['string_id'] ?? null ) ] ?? null;
-			$why      = null === $original ? 'original' : \PerfLocale\Strings\Placeholders::refusal_forms( $original, self::stored_forms( $entry['row'] ), Typed::int( $entry['row']['language_id'] ?? null ) );
+			$id  = Typed::int( $entry['row']['string_id'] ?? null );
+			$row = $originals[ $id ] ?? null;
+			$why = null === $row ? 'original' : \PerfLocale\Strings\Placeholders::row_refusal( Typed::str( $row->domain ?? null ), Typed::str( $row->context ?? null ), Typed::str( $row->original ?? null ), self::stored_forms( $entry['row'] ), Typed::int( $entry['row']['language_id'] ?? null ), $id );
 
 			if ( '' !== $why ) {
 				unset( $prepared[ $i ] );
@@ -5488,7 +6081,7 @@ final class DataImporter {
 			// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
 			$rows = $wpdb->get_results(
 				$wpdb->prepare(
-					'SELECT st.string_id, st.language_id, st.translation, st.extra_forms, s.original FROM %i st INNER JOIN %i s ON s.id = st.string_id WHERE ( INSTR( st.translation, %s ) > 0 OR st.extra_forms IS NOT NULL ) AND ( st.string_id > %d OR ( st.string_id = %d AND st.language_id > %d ) ) ORDER BY st.string_id, st.language_id LIMIT 500',
+					'SELECT st.string_id, st.language_id, st.translation, st.extra_forms, s.domain, s.context, s.original FROM %i st INNER JOIN %i s ON s.id = st.string_id WHERE ( INSTR( st.translation, %s ) > 0 OR st.extra_forms IS NOT NULL ) AND ( st.string_id > %d OR ( st.string_id = %d AND st.language_id > %d ) ) ORDER BY st.string_id, st.language_id LIMIT 500',
 					Schema::table( 'string_translations' ),
 					Schema::table( 'strings' ),
 					'%',
@@ -5503,11 +6096,11 @@ final class DataImporter {
 			}
 
 			foreach ( $rows as $row ) {
-				$after = [ Typed::int( $row->string_id ?? null ), Typed::int( $row->language_id ?? null ) ];
-				$why   = \PerfLocale\Strings\Placeholders::refusal_forms( Typed::str( $row->original ?? null ), self::stored_forms( (array) $row ), $after[1] );
+				$after            = [ Typed::int( $row->string_id ?? null ), Typed::int( $row->language_id ?? null ) ];
+				[ $why, $plural ] = \PerfLocale\Strings\Placeholders::row_verdict( Typed::str( $row->domain ?? null ), Typed::str( $row->context ?? null ), Typed::str( $row->original ?? null ), self::stored_forms( (array) $row ), $after[1], $after[0] );
 
 				if ( '' !== $why ) {
-					$first = '' === $first ? sprintf( '"%s": %s', mb_substr( Typed::str( $row->original ?? null ), 0, 60 ), \PerfLocale\Strings\Placeholders::message( $why ) ) : $first;
+					$first = '' === $first ? sprintf( '"%s": %s', mb_substr( Typed::str( $row->original ?? null ), 0, 60 ), \PerfLocale\Strings\Placeholders::message( $why, Typed::str( $row->original ?? null ), '', $plural ) ) : $first;
 					++$refused;
 				}
 			}
@@ -5574,7 +6167,7 @@ final class DataImporter {
 					continue;
 				}
 
-				$type       = is_string( $row['type'] ?? null ) ? $row['type'] : '';
+				$type       = is_string( $row['type'] ?? null ) ? sanitize_key( $row['type'] ) : '';
 				$object     = is_numeric( $row['object_id'] ?? null ) ? (int) $row['object_id'] : 0;
 				$file_group = is_numeric( $row['group_id'] ?? null ) ? (int) $row['group_id'] : 0;
 				$language   = is_numeric( $row['language_id'] ?? null ) ? (int) $row['language_id'] : 0;
@@ -5835,6 +6428,20 @@ final class DataImporter {
 					$notes[] = sprintf(
 						/* translators: %d: number of string translations */
 						_n( '%d string translation was not imported because the pages that show it could not print it (for example a percent sign not written as %%%%, or a placeholder the original does not have).', '%d string translations were not imported because the pages that show them could not print them (for example a percent sign not written as %%%%, or a placeholder the original does not have).', $count, 'perflocale' ),
+						$count
+					);
+					break;
+				case 'string_no_id':
+					$notes[] = sprintf(
+						/* translators: %d: number of strings */
+						_n( '%d string was not imported because its row in the file has no export ID (Replace keeps each string\'s ID).', '%d strings were not imported because their rows in the file have no export ID (Replace keeps each string\'s ID).', $count, 'perflocale' ),
+						$count
+					);
+					break;
+				case 'string_duplicate_id':
+					$notes[] = sprintf(
+						/* translators: %d: number of strings */
+						_n( '%d string was not imported because another string in the file has the same export ID.', '%d strings were not imported because other strings in the file have the same export ID.', $count, 'perflocale' ),
 						$count
 					);
 					break;

@@ -20,17 +20,12 @@ require_once __DIR__ . '/StockChangeLock.php';
 
 /**
  * "Check stock" (StockCheckJob), "Align" one group and "Align all" (StockAlignJob), inline or as polled jobs.
- * Loaded only on its own ajax actions and the settings tab. Every action checks the
- * nonce first, then the capability; no stock value comes from a request (`expected` is only a precondition).
+ * Loaded only on its own ajax actions and the settings tab. Every action checks the capability first, then
+ * its nonce (Align: bound to the group or the all-groups job); no stock value comes from a request.
  *
  * @internal Internal to PerfLocale; not a public API.
  */
 final class StockAlignScreen {
-
-	/**
-	 * Nonce action.
-	 */
-	public const NONCE = 'perflocale_wc_stock';
 
 	/**
 	 * Capability of every action.
@@ -48,9 +43,20 @@ final class StockAlignScreen {
 	 * @return void
 	 */
 	public static function register(): void {
-		add_action( 'wp_ajax_perflocale_wc_stock_check', [ self::class, 'ajax_check' ] );
-		add_action( 'wp_ajax_perflocale_wc_stock_status', [ self::class, 'ajax_status' ] );
-		add_action( 'wp_ajax_perflocale_wc_stock_align', [ self::class, 'ajax_align' ] );
+		// The check starts a job: POST only, nonce in the body.
+		if ( \PerfLocale\BootstrapAjax::posts( 'perflocale_wc_stock_check', '_nonce' ) ) {
+			add_action( 'wp_ajax_perflocale_wc_stock_check', [ self::class, 'ajax_check' ] );
+		}
+
+		// Its only client POSTs (wc-stock.js): core's POST list shape for the read too.
+		if ( \PerfLocale\BootstrapAjax::posts( 'perflocale_wc_stock_status', '_nonce' ) ) {
+			add_action( 'wp_ajax_perflocale_wc_stock_status', [ self::class, 'ajax_status' ] );
+		}
+
+		// Writes stock: POST only, nonce in the body.
+		if ( \PerfLocale\BootstrapAjax::posts( 'perflocale_wc_stock_align', '_nonce' ) ) {
+			add_action( 'wp_ajax_perflocale_wc_stock_align', [ self::class, 'ajax_align' ] );
+		}
 	}
 
 	/**
@@ -103,14 +109,18 @@ final class StockAlignScreen {
 	}
 
 	/**
-	 * What the script needs: the ajax URL, the nonce, the texts it shows.
+	 * What the script needs: the ajax URL, the nonces, the texts it shows (Align nonces come in the check view).
 	 *
 	 * @return array<string, mixed>
 	 */
 	private static function client_data(): array {
 		return [
 			'ajax'  => admin_url( 'admin-ajax.php' ),
-			'nonce' => wp_create_nonce( self::NONCE ),
+			// One nonce per operation, each bound to this site.
+			'nonces' => [
+				'perflocale_wc_stock_check'  => \PerfLocale\Admin\PostGate::ajax_nonce( 'perflocale_wc_stock_check' ),
+				'perflocale_wc_stock_status' => \PerfLocale\Admin\PostGate::ajax_nonce( 'perflocale_wc_stock_status' ),
+			],
 			'i18n'  => [
 				'checking'    => __( 'Checking stock...', 'perflocale' ),
 				'aligning'    => __( 'Aligning stock...', 'perflocale' ),
@@ -137,7 +147,7 @@ final class StockAlignScreen {
 	 * @return void
 	 */
 	public static function ajax_check(): void {
-		self::guard();
+		self::guard( 'perflocale_wc_stock_check' );
 
 		if ( self::job_running() ) {
 			self::fail( __( 'A stock check or alignment is already running. Wait until it finishes, then try again.', 'perflocale' ), 409 );
@@ -152,18 +162,20 @@ final class StockAlignScreen {
 	 * @return void
 	 */
 	public static function ajax_align(): void {
-		$sync     = self::guard();
+		// The target picks the nonce action, so a nonce acts only on the group (or job) it was minted for.
+		// phpcs:disable WordPress.Security.NonceVerification.Missing -- Verified in guard(), bound to this target.
+		$scope  = isset( $_POST['scope'] ) && is_string( $_POST['scope'] ) ? sanitize_key( wp_unslash( $_POST['scope'] ) ) : '';
+		$group  = isset( $_POST['group'] ) && is_string( $_POST['group'] ) ? sanitize_text_field( wp_unslash( $_POST['group'] ) ) : '';
+		$anchor = 'group' === $scope && \PerfLocale\Helper::is_ascii_digits( $group ) ? (int) $group : 0;
+		$sync   = self::guard( self::align_base( $scope, $anchor ) );
+		$raw    = isset( $_POST['expected'] ) && is_string( $_POST['expected'] ) ? wp_unslash( $_POST['expected'] ) : ''; // phpcs:ignore WordPress.Security.ValidatedSanitizedInput.InputNotSanitized -- JSON, decoded and validated by StockAlignJob::expected() (positive ids, finite numbers, bounded counts).
+		// phpcs:enable WordPress.Security.NonceVerification.Missing
+
 		$no_locks = Api::lock_unavailable();
 
 		if ( null !== $no_locks ) {
 			self::fail( $no_locks->get_error_message(), 409 );
 		}
-
-		// phpcs:disable WordPress.Security.NonceVerification.Missing -- Nonce checked in guard().
-		$scope = isset( $_POST['scope'] ) && is_string( $_POST['scope'] ) ? sanitize_key( wp_unslash( $_POST['scope'] ) ) : '';
-		$raw   = isset( $_POST['expected'] ) && is_string( $_POST['expected'] ) ? wp_unslash( $_POST['expected'] ) : ''; // phpcs:ignore WordPress.Security.ValidatedSanitizedInput.InputNotSanitized -- JSON, decoded and validated by StockAlignJob::expected() (positive ids, finite numbers, bounded counts).
-		$group = isset( $_POST['group'] ) && is_string( $_POST['group'] ) ? sanitize_text_field( wp_unslash( $_POST['group'] ) ) : '';
-		// phpcs:enable WordPress.Security.NonceVerification.Missing
 
 		$expected = strlen( $raw ) <= self::MAX_EXPECTED_BYTES ? StockAlignJob::expected( json_decode( $raw, true, 3 ) ) : null;
 
@@ -187,8 +199,6 @@ final class StockAlignScreen {
 				'align'
 			);
 		}
-
-		$anchor = \PerfLocale\Helper::is_ascii_digits( $group ) ? (int) $group : 0;
 
 		if ( $anchor < 1 || [ $anchor ] !== array_keys( $expected ) ) {
 			self::fail( __( 'The request failed. Check your connection and try again.', 'perflocale' ), 400 );
@@ -250,7 +260,7 @@ final class StockAlignScreen {
 	 * @return void
 	 */
 	public static function ajax_status(): void {
-		self::guard();
+		self::guard( 'perflocale_wc_stock_status' );
 
 		// phpcs:ignore WordPress.Security.NonceVerification.Missing -- Nonce checked in guard().
 		$job_id = isset( $_POST['job'] ) && is_string( $_POST['job'] ) ? sanitize_key( wp_unslash( $_POST['job'] ) ) : '';
@@ -297,16 +307,13 @@ final class StockAlignScreen {
 	}
 
 	/**
-	 * The checks every action runs first: nonce (a bad one ends the request), capability (403), API (409).
+	 * The checks every action runs first: capability (403), the body nonce of this operation (403), API (409).
 	 *
+	 * @param string $op The ajax action, its nonce action base.
 	 * @return InventorySync
 	 */
-	private static function guard(): InventorySync {
-		check_ajax_referer( self::NONCE, '_nonce' );
-
-		if ( ! current_user_can( self::CAPABILITY ) ) {
-			self::fail( __( 'You do not have permission to change WooCommerce stock.', 'perflocale' ), 403 );
-		}
+	private static function guard( string $op ): InventorySync {
+		\PerfLocale\Admin\PostGate::require_ajax( $op, current_user_can( self::CAPABILITY ) );
 
 		$sync = Api::ready();
 
@@ -315,6 +322,32 @@ final class StockAlignScreen {
 		}
 
 		return $sync;
+	}
+
+	/**
+	 * The Align nonce base of one target: the all-groups job, or one group (group 0: never minted).
+	 *
+	 * @param string $scope  all or group.
+	 * @param int    $anchor The group's anchor id (scope group).
+	 * @return string
+	 */
+	private static function align_base( string $scope, int $anchor ): string {
+		return 'all' === $scope ? 'perflocale_wc_stock_align_all' : 'perflocale_wc_stock_align_group_' . $anchor;
+	}
+
+	/**
+	 * The current user's Align nonce of one target ('' for a user who may not align).
+	 *
+	 * @param string $scope  all or group.
+	 * @param int    $anchor The group's anchor id (scope group).
+	 * @return string
+	 */
+	private static function align_nonce( string $scope, int $anchor ): string {
+		if ( ! current_user_can( self::CAPABILITY ) || ( 'all' !== $scope && $anchor < 1 ) ) {
+			return '';
+		}
+
+		return \PerfLocale\Admin\PostGate::ajax_nonce( self::align_base( $scope, $anchor ) );
 	}
 
 	/**
@@ -399,11 +432,24 @@ final class StockAlignScreen {
 		[ $names, $default ] = self::languages();
 
 		$refreshed = array_values( array_filter( array_map( [ self::class, 'int_of' ], is_array( $result['refreshed'] ?? null ) ? $result['refreshed'] : [] ) ) );
+		$shown     = array_values( array_filter( array_map( [ self::class, 'int_of' ], is_array( $result['shown_ids'] ?? null ) ? $result['shown_ids'] : [] ) ) );
+		$unlisted  = max( 0, self::int_of( $result['shown'] ?? null ) - count( $shown ) );
+		$refreshed = array_values( array_unique( array_merge( $refreshed, $shown ) ) );
 		$refresh   = [] === $refreshed ? '' : ' ' . sprintf(
 			/* translators: 1: number of products and variations, 2: their ids. */
-			_n( 'Stock status and shop data refreshed for %1$d copy: %2$s.', 'Stock status and shop data refreshed for %1$d copies: %2$s.', count( $refreshed ), 'perflocale' ),
-			count( $refreshed ),
-			'#' . implode( ', #', $refreshed )
+			_n( 'Stock status and shop data refreshed for %1$d copy: %2$s.', 'Stock status and shop data refreshed for %1$d copies: %2$s.', count( $refreshed ) + $unlisted, 'perflocale' ),
+			count( $refreshed ) + $unlisted,
+			'#' . implode( ', #', $refreshed ) . ( $unlisted > 0 ? ', ...' : '' )
+		);
+		// The sentence's own full stop.
+		$refresh = str_replace( '....', '...', $refresh );
+
+		// Tax copies a save could not reach: listed apart, as Check stock does not compare tax.
+		$tax_ids  = array_values( array_filter( array_map( [ self::class, 'int_of' ], is_array( $result['tax'] ?? null ) ? $result['tax'] : [] ) ) );
+		$refresh .= [] === $tax_ids ? '' : ' ' . sprintf(
+			/* translators: %s: product and variation ids. */
+			__( 'Tax status, tax class or "Sold individually" may differ from the other languages on: %s. Save the product again in the default language to copy them.', 'perflocale' ),
+			'#' . implode( ', #', $tax_ids )
 		);
 
 		if ( 0 === $drifting ) {
@@ -446,14 +492,16 @@ final class StockAlignScreen {
 			$rows[] = self::check_row( $group, array_keys( $names ) );
 		}
 
+		$can_align = $aligning > 0 && StockChangeLock::available();
+
 		return [
-			'kind'     => 'check',
-			'summary'  => sprintf(
+			'kind'       => 'check',
+			'summary'    => sprintf(
 				/* translators: %d: number of products and variations. */
 				_n( '%d product or variation has language copies with different stock.', '%d products or variations have language copies with different stock.', $drifting, 'perflocale' ),
 				$drifting
 			) . $refresh,
-			'more'     => $drifting > count( $groups )
+			'more'       => $drifting > count( $groups )
 				? sprintf(
 					/* translators: 1: number listed, 2: number found. */
 					__( 'Showing the first %1$d of %2$d. "Align all" includes every one of them. For the full list, run wp perflocale stock-drift.', 'perflocale' ),
@@ -461,15 +509,16 @@ final class StockAlignScreen {
 					$drifting
 				)
 				: '',
-			'confirm'  => sprintf(
+			'confirm'    => sprintf(
 				/* translators: 1: number of products and variations, 2: number of copies. */
 				_n( 'This aligns %1$d product or variation to its default-language copy (copies to change: %2$d). Orders placed meanwhile are kept.', 'This aligns %1$d products or variations to their default-language copies (copies to change: %2$d). Orders placed meanwhile are kept.', $aligning, 'perflocale' ),
 				$aligning,
 				$copies
 			),
-			'canAlign' => $aligning > 0 && StockChangeLock::available(),
-			'columns'  => $columns,
-			'groups'   => $rows,
+			'canAlign'   => $can_align,
+			'alignNonce' => $can_align ? self::align_nonce( 'all', 0 ) : '',
+			'columns'    => $columns,
+			'groups'     => $rows,
 		];
 	}
 
@@ -530,6 +579,7 @@ final class StockAlignScreen {
 				'' !== $name ? $name : '#' . $anchor
 			),
 			'alignable'  => '' === $code,
+			'nonce'      => '' === $code ? self::align_nonce( 'group', $anchor ) : '',
 			'reason'     => '' === $code ? '' : StockDriftAlign::reason( $code ),
 		];
 	}

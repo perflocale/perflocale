@@ -17,6 +17,7 @@ if ( ! defined( 'ABSPATH' ) ) {
  * Handler of `perflocale_resume_jobs` (scheduled by Activator::activate(), run once the container is ready):
  * deactivation unschedules worker events but keeps job rows, so queued and running rows get their event again.
  * A running row with a held lock waits for a follow-up sweep after the lock expires (schedule_followup()).
+ * A started data import whose worker is gone ends failed: only a person's Retry may write it over newer data.
  */
 final class Resumer {
 
@@ -94,55 +95,14 @@ final class Resumer {
 				continue;
 			}
 
-			// Skip a job whose worker event exists: probe both engines (the setting may have changed while deactivated) and
-			// both args shapes (with and without the blog-id sentinel), or the job is duplicated.
+			// Skip a job that has an event in either engine (the setting may have changed while deactivated), or whose store
+			// gives no answer: a second event would run it twice, and the watchdog schedules a job that has none.
 			$stored_engine = (string) ( $state['engine'] ?? 'wp_cron' );
 			$blog_id       = (int) ( $state['blog_id'] ?? 0 );
 
-			$probe_shapes = [ $args ];
-			if ( $blog_id > 0 ) {
-				$with_sentinel                         = $args;
-				$with_sentinel['__perflocale_blog_id'] = $blog_id;
-				$probe_shapes[]                        = $with_sentinel;
-			}
-
-			// Type-busy retry shapes (`__perflocale_type_busy_count`), or the job is scheduled twice.
-			for ( $n = 1; $n <= 10; $n++ ) {
-				$with_busy                                 = $args;
-				$with_busy['__perflocale_type_busy_count'] = $n;
-				$probe_shapes[]                            = $with_busy;
-
-				if ( $blog_id > 0 ) {
-					$with_busy_blog                         = $with_busy;
-					$with_busy_blog['__perflocale_blog_id'] = $blog_id;
-					$probe_shapes[]                         = $with_busy_blog;
-				}
-			}
-
-			// Lock-busy retry shapes, up to the `lock_busy_max_retries` cap (20).
-			for ( $n = 1; $n <= 20; $n++ ) {
-				$with_lock_busy                                 = $args;
-				$with_lock_busy['__perflocale_lock_busy_count'] = $n;
-				$probe_shapes[]                                 = $with_lock_busy;
-
-				if ( $blog_id > 0 ) {
-					$with_lock_busy_blog                         = $with_lock_busy;
-					$with_lock_busy_blog['__perflocale_blog_id'] = $blog_id;
-					$probe_shapes[]                              = $with_lock_busy_blog;
-				}
-			}
-
-			$already_scheduled = false;
-			foreach ( $probe_shapes as $probe_args ) {
-				if ( self::is_already_scheduled( 'wp_cron', $hook, (string) $job_id, $probe_args )
-					|| self::is_already_scheduled( 'action_scheduler', $hook, (string) $job_id, $probe_args )
-				) {
-					$already_scheduled = true;
-					break;
-				}
-			}
-
-			if ( $already_scheduled ) {
+			if ( false !== JobRunnerFactory::probe_with( new WpCronRunner(), (string) $job_id, $state )
+				|| ( JobRunnerFactory::action_scheduler_available() && false !== JobRunnerFactory::probe_with( new ActionSchedulerRunner(), (string) $job_id, $state ) )
+			) {
 				continue;
 			}
 
@@ -154,6 +114,11 @@ final class Resumer {
 				if ( $expiry > 0 && ( 0 === $followup_at || $expiry < $followup_at ) ) {
 					$followup_at = $expiry;
 				}
+				continue;
+			}
+
+			if ( $status === 'running' && 'data_import' === ( $state['type'] ?? null ) ) {
+				self::fail_import( (string) $job_id );
 				continue;
 			}
 
@@ -187,6 +152,26 @@ final class Resumer {
 		}
 
 		return $resumed;
+	}
+
+	/**
+	 * End a started import as failed, under its lock: a live worker, or a lock that cannot be read, keeps the row.
+	 *
+	 * @param string $job_id Job id.
+	 * @return void
+	 */
+	private static function fail_import( string $job_id ): void {
+		if ( ! JobLock::acquire( $job_id, 60 ) ) {
+			return;
+		}
+
+		$message = __( 'This import stopped before it finished. It was not started again by itself, because it could overwrite newer changes. Check the site, then retry the import if you still need it.', 'perflocale' );
+		$failed  = JobState::mark_failed( $job_id, $message );
+		JobLock::release( $job_id );
+
+		if ( $failed ) {
+			JobState::fire_failed( $job_id, $message );
+		}
 	}
 
 	/**
@@ -277,24 +262,5 @@ final class Resumer {
 		}
 
 		return false !== wp_next_scheduled( self::HOOK );
-	}
-
-	/**
-	 * Whether a worker event for (engine, hook, job_id, args) is already scheduled, for example by a dispatch made
-	 * before the sweep ran.
-	 *
-	 * @param string               $engine 'wp_cron' or 'action_scheduler'.
-	 * @param string               $hook
-	 * @param string               $job_id
-	 * @param array<string, mixed> $args
-	 * @return bool
-	 */
-	private static function is_already_scheduled( string $engine, string $hook, string $job_id, array $args ): bool {
-		if ( $engine === 'action_scheduler' && function_exists( 'as_next_scheduled_action' ) ) {
-			$next = as_next_scheduled_action( $hook, [ $job_id, $args ], ActionSchedulerRunner::GROUP );
-			return $next !== false && $next !== null;
-		}
-
-		return (bool) wp_next_scheduled( $hook, [ $job_id, $args ] );
 	}
 }

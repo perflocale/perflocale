@@ -115,12 +115,27 @@ final class PerfLocaleYoast implements \PerfLocale\Addon\AddonInterface {
 		// post's seed-cleared marker, which machine translation and the seed honour.
 		\PerfLocale\Translation\SyncMeta::track_seed_clears( $this->add_meta_keys( [], '' ) );
 
+		// A custom canonical or redirect names one address: a new translation does not take it. A term's noindex it does.
+		add_filter( 'perflocale/translation/excluded_meta_keys', [ \PerfLocale\Seo\NewTranslationSeo::class, 'exclude_yoast' ] );
+		add_action( 'perflocale/translation/created', [ \PerfLocale\Seo\NewTranslationSeo::class, 'term_noindex_yoast' ], 10, 5 );
+		add_action( 'perflocale/translation/created', [ \PerfLocale\Seo\NewTranslationSeo::class, 'map_primary_terms' ], 10, 3 );
+
 		// og:locale needs no handling: PerfLocale filters WordPress's `locale`,
 		// so Yoast's own og:locale already reflects the current language.
 
 		// Yoast removes core's rel_canonical, so the missing-translation canonical guard
 		// rides Yoast's filter; HreflangTags leaves a `_yoast_wpseo_canonical` override alone.
 		add_filter( 'wpseo_canonical', [ $this, 'pin_fallback_canonical' ] );
+
+		// Query mode: og:url comes from the clean home URL too, and follows the canonical.
+		if ( 'query' === $plugin->settings()->get_url_mode() ) {
+			add_filter( 'wpseo_opengraph_url', [ $this, 'pin_fallback_canonical' ] );
+		}
+
+		// Yoast stores one address per page, built in the language of the request that wrote it: use the address of now.
+		add_filter( 'wpseo_dynamic_permalinks_enabled', [ $this, 'use_live_address' ] );
+		add_filter( 'wpseo_breadcrumb_indexables', [ $this, 'refresh_breadcrumb_addresses' ] );
+		add_filter( 'wpseo_frontend_presentation', [ $this, 'use_live_tagline' ] );
 
 		if ( $plugin->settings()->get( 'seo_sitemap_enabled', true ) ) {
 			// PHP_INT_MAX: capture after every URL rewriter, so the map key is the final URL
@@ -134,6 +149,12 @@ final class PerfLocaleYoast implements \PerfLocale\Addon\AddonInterface {
 			// because get_terms_args runs on every term query.
 			if ( $this->is_sitemap_request() ) {
 				add_filter( 'get_terms_args', [ $this, 'include_all_languages_in_sitemap' ] );
+				add_filter( 'get_terms', [ \PerfLocale\Seo\SitemapPage::class, 'prime_term_links' ], 20, 3 );
+
+				// Yoast lists and counts posts with its own statements.
+				add_filter( 'wpseo_posts_where', [ $this, 'exclude_inactive_language_posts' ], 10, 2 );
+				add_filter( 'update_post_metadata_cache', [ $this, 'prime_links' ], PHP_INT_MAX, 2 );
+				add_filter( 'wpseo_typecount_where', [ $this, 'exclude_inactive_language_posts' ], 10, 2 );
 			}
 
 			// Add xhtml namespace to Yoast sitemap urlset.
@@ -159,6 +180,61 @@ final class PerfLocaleYoast implements \PerfLocale\Addon\AddonInterface {
 		$hreflang = $this->hreflang();
 
 		return $hreflang ? $hreflang->filter_seo_plugin_canonical( $canonical ) : $canonical;
+	}
+
+	/**
+	 * Let Yoast build the page's address live, except where it cannot: null on a date archive, the file on an attachment page.
+	 *
+	 * @param mixed $enabled Yoast's own option.
+	 * @return bool
+	 */
+	public function use_live_address( $enabled ): bool {
+		return $enabled || ! ( is_date() || is_attachment() );
+	}
+
+	/**
+	 * Give each breadcrumb row its address of now; a row without one keeps the stored address.
+	 *
+	 * @param mixed $rows Yoast's rows for the trail.
+	 * @return mixed
+	 */
+	public function refresh_breadcrumb_addresses( $rows ) {
+		foreach ( is_array( $rows ) ? $rows : [] as $row ) {
+			if ( ! is_object( $row ) || 'attachment' === $row->object_sub_type ) {
+				continue;
+			}
+
+			$url = match ( $row->object_type ) {
+				'home-page'         => home_url( '/' ),
+				'post'              => get_permalink( (int) $row->object_id ),
+				'term'              => get_term_link( (int) $row->object_id ),
+				'post-type-archive' => get_post_type_archive_link( (string) $row->object_sub_type ),
+				'user'              => get_author_posts_url( (int) $row->object_id ),
+				default             => '',
+			};
+
+			if ( is_string( $url ) && '' !== $url ) {
+				$row->permalink = $url;
+			}
+		}
+
+		return $rows;
+	}
+
+	/**
+	 * Describe the latest-posts home page by the tagline of now, where Yoast stored the tagline because its own field is empty.
+	 *
+	 * @param mixed $presentation Yoast's data for the page's meta tags.
+	 * @return mixed
+	 */
+	public function use_live_tagline( $presentation ) {
+		$row = is_object( $presentation ) ? $presentation->model ?? null : null;
+
+		if ( is_object( $row ) && 'home-page' === $row->object_type && ! \WPSEO_Options::get( 'metadesc-home-wpseo' ) ) {
+			$row->description = get_bloginfo( 'description' );
+		}
+
+		return $presentation;
 	}
 
 	/**
@@ -254,17 +330,41 @@ final class PerfLocaleYoast implements \PerfLocale\Addon\AddonInterface {
 	 * @return array<string, mixed>
 	 */
 	public function include_all_languages_in_sitemap( array $args ): array {
-		if ( $this->is_sitemap_request() ) {
-			$args['perflocale_all_languages'] = true;
+		$sitemap = $this->is_sitemap_request() ? \PerfLocale\Plugin::get_instance()->get( 'seo_sitemap' ) : null;
+
+		return $sitemap instanceof \PerfLocale\Seo\SitemapIntegration ? $sitemap->include_all_languages_taxonomies( $args ) : $args;
+	}
+
+	/**
+	 * Leave the posts of an inactive language out of Yoast's post sitemap and its page count.
+	 *
+	 * @param mixed $where     Conditions so far: '' or false, or a string starting with AND.
+	 * @param mixed $post_type Post type listed.
+	 * @return mixed
+	 */
+	public function exclude_inactive_language_posts( $where, $post_type = '' ) {
+		return $this->sitemap()->exclude_inactive_language_posts( $where, $post_type );
+	}
+
+	/**
+	 * Load the links of a batch of sitemap posts at once: Yoast asks for each one's address next.
+	 *
+	 * @param mixed $check Another callback's answer, or null.
+	 * @param mixed $ids   Post IDs.
+	 * @return mixed Unchanged.
+	 */
+	public function prime_links( $check, $ids = [] ) {
+		if ( null === $check && is_array( $ids ) && \PerfLocale\Seo\SitemapPage::loads_page_of( 'WPSEO_Post_Type_Sitemap_Provider' ) ) {
+			$this->sitemap()->prime_links( $ids );
 		}
 
-		return $args;
+		return $check;
 	}
 
 	/**
 	 * Whether the current request renders an XML sitemap.
 	 *
-	 * Memoised: REQUEST_URI is fixed before plugins_loaded.
+	 * Memoised: the request is fixed before plugins_loaded.
 	 *
 	 * @return bool
 	 */
@@ -275,7 +375,10 @@ final class PerfLocaleYoast implements \PerfLocale\Addon\AddonInterface {
 			$request_uri = isset( $_SERVER['REQUEST_URI'] )
 				? sanitize_text_field( wp_unslash( $_SERVER['REQUEST_URI'] ) )
 				: '';
-			$is_sitemap  = \PerfLocale\Helper::is_sitemap_uri( $request_uri );
+			// Yoast reads the type from the query var alone, as with plain permalinks. Core takes it from either array.
+			$type        = $_GET['sitemap'] ?? $_POST['sitemap'] ?? ''; // phpcs:ignore WordPress.Security.NonceVerification, WordPress.Security.ValidatedSanitizedInput -- Compared only.
+			$is_sitemap  = \PerfLocale\Helper::is_sitemap_uri( $request_uri )
+				|| ( is_string( $type ) && '' !== $type && ! is_admin() && ! \PerfLocale\Helper::is_rest_request() );
 		}
 
 		return $is_sitemap;

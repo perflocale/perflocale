@@ -17,7 +17,10 @@
 
 	var cfg = window.perflocaleBlockToolbar || {};
 
-	if ( ! wp || ! wp.hooks || ! wp.blockEditor || ! wp.components ) {
+	// Which types take the "Do not translate" marker, and where their text is (block-marker.js).
+	var marker = window.perflocaleBlockMarker;
+
+	if ( ! wp || ! wp.hooks || ! wp.blockEditor || ! wp.components || ! marker ) {
 		return;
 	}
 
@@ -45,12 +48,6 @@
 	// ---------------------------------------------------------------
 	// Config + helpers
 	// ---------------------------------------------------------------
-
-	var SUPPORTED_BLOCKS = cfg.supportedBlocks || [
-		'core/paragraph', 'core/heading', 'core/list-item',
-		'core/quote', 'core/pullquote', 'core/button',
-		'core/preformatted', 'core/verse', 'core/code'
-	];
 
 	var LANGUAGES = cfg.languages || [];
 	var CURRENT_LANG = cfg.currentLang || '';
@@ -105,7 +102,7 @@
 		return MT_PROVIDER.charAt( 0 ).toUpperCase() + MT_PROVIDER.slice( 1 );
 	}
 	// Canonical block attribute that marks a block as "do not translate."
-	var SKIP_ATTR = 'perflocaleSkipTranslation';
+	var SKIP_ATTR = marker.ATTRIBUTE;
 
 	// Sibling-detection. When IS_SIBLING is true, the open post
 	// is a translation (e.g. /fr/about) of a source-language sibling
@@ -115,6 +112,9 @@
 	var SOURCE_LANG    = cfg.sourceLang    || '';
 	var SOURCE_POST_ID = Number( cfg.sourcePostId ) || 0;
 	var TARGET_POST_ID = Number( cfg.targetPostId ) || 0;
+
+	// X-PerfLocale-Intent of /block-translate and /block-translate/from-source, bound to TARGET_POST_ID: { slug: nonce }.
+	var INTENT = cfg.intent || {};
 	// Editor-canvas-only class applied via the BlockListBlock HOC so the
 	// user's own "Additional CSS classes" field is never touched.
 	var SKIP_VISUAL_CLASS = 'has-perflocale-skip-translation';
@@ -287,111 +287,10 @@
 	 * third-party block opt in by returning an extended array - cleanest
 	 * extension surface that doesn't require a code change here.
 	 */
-	/**
-	 * Schema-driven text-attribute discovery.
-	 *
-	 * Reads the block's registered attribute schema (set by the block author
-	 * in registerBlockType) and returns the names of attributes that hold
-	 * actual translatable content - filtering out config / metadata strings
-	 * like className, anchor, alignment, etc.
-	 *
-	 * Used as a 2nd-priority fallback in textAttrChain() so blocks that
-	 * follow Gutenberg conventions get auto-discovered without needing
-	 * either a manual entry in the per_block map or a JS hook registration.
-	 *
-	 * Result memoized per blockName because the registered schema is
-	 * effectively immutable for the lifetime of the page.
-	 *
-	 * Inclusion rules (conservative - false positives on text translation
-	 * are worse than false negatives):
-	 *   - type: 'rich-text' (RichTextData)               → include
-	 *   - type: 'string' AND source: 'html'              → include (HTML body)
-	 *   - type: 'string' AND source: 'rich-text'         → include
-	 *   - type: 'string' AND source: 'children'          → include (legacy rich text)
-	 *   - type: 'string' AND source: 'attribute'         → SKIP (URL / class / id)
-	 *   - type: 'string' with no source                  → SKIP unless name suggests text
-	 *   - type: anything else                            → SKIP
-	 *
-	 * Names matching IGNORE_NAMES are always skipped even if the type/source
-	 * looks right (covers a few common stored-string cases).
-	 */
 	var SCHEMA_DISCOVERY_CACHE = {};
-	var IGNORE_ATTR_NAMES = /^(class|className|anchor|id|url|href|src|target|rel|tagName|level|align|orientation|direction|mode|style|color|backgroundColor|fontSize|fontFamily|borderRadius|borderColor|width|height|gap)$/i;
-
-	// Attribute NAMES that are translatable user-facing text even when the
-	// schema marks them `source: 'attribute'` (i.e. they map to an HTML
-	// attribute rather than HTML body content).
-	//
-	// Rationale: `source: 'attribute'` covers two very different cases -
-	//   - URL-like values (href, src, target, rel) → must NOT translate
-	//   - User-visible accessibility text (alt, title, placeholder,
-	//     aria-label, caption summary) → SHOULD translate
-	// The distinction is the attribute NAME, not the source. We allowlist
-	// the second group; everything else with source:'attribute' is skipped
-	// by default, preserving the conservative "don't translate URLs" rule.
-	var TRANSLATABLE_ATTR_NAMES = /^(alt|title|placeholder|ariaLabel|aria-label|description|summary|tooltip)$/i;
 
 	/**
-	 * Inspect an attributes-schema object (the raw shape from registerBlockType)
-	 * and return the names of attributes that hold real translatable content.
-	 *
-	 * Inclusion rules - conservative; false positives on text translation are
-	 * worse than false negatives:
-	 *   - type: 'rich-text'                              → include (RichTextData)
-	 *   - type: 'string' AND source: 'html'              → include (HTML body)
-	 *   - type: 'string' AND source: 'rich-text'         → include
-	 *   - type: 'string' AND source: 'children'          → include (legacy rich text)
-	 *   - type: 'string' AND source: 'attribute'         → skip (URL / class / id)
-	 *   - type: 'string' with no source                  → skip (stored config string)
-	 *   - any other type                                 → skip
-	 *
-	 * Plus a small name-based blocklist (className, anchor, alignment, …)
-	 * that catches a few known-config strings that CMS authors might still
-	 * mark as `source: 'html'` by mistake.
-	 *
-	 * @param {object} attributes - attribute schema map (`name -> def`)
-	 * @return {string[]} attribute names containing translatable text
-	 */
-	function findTextAttrsInSchema( attributes ) {
-		var found = [];
-
-		if ( ! attributes || typeof attributes !== 'object' ) { return found; }
-
-		for ( var attr in attributes ) {
-			if ( ! Object.prototype.hasOwnProperty.call( attributes, attr ) ) { continue; }
-			if ( IGNORE_ATTR_NAMES.test( attr ) ) { continue; }
-
-			var def = attributes[ attr ];
-			if ( ! def || typeof def !== 'object' ) { continue; }
-
-			var include = false;
-
-			if ( def.type === 'rich-text' ) {
-				include = true;
-			} else if ( def.type === 'string' ) {
-				if ( def.source === 'html' || def.source === 'rich-text' || def.source === 'children' ) {
-					include = true;
-				} else if ( def.source === 'attribute' && TRANSLATABLE_ATTR_NAMES.test( attr ) ) {
-					// Allowlisted accessibility attributes: alt, title,
-					// placeholder, aria-label, etc. are user-visible text
-					// even though they map to HTML attributes.
-					include = true;
-				}
-			}
-
-			if ( include ) {
-				found.push( attr );
-			}
-		}
-
-		return found;
-	}
-
-	/**
-	 * Memoized variant that looks the block up in the WP registry by name.
-	 * Used at runtime AFTER block registration is done. For the
-	 * blocks.registerBlockType filter (where the block isn't yet registered),
-	 * call findTextAttrsInSchema(settings.attributes) directly instead.
+	 * The text attributes of a registered block type's schema (marker.textAttributes), kept per type.
 	 *
 	 * Empty results are NOT cached: third-party blocks sometimes register
 	 * via `domReady`, after our first lookup. Caching an empty result would
@@ -408,7 +307,7 @@
 			? wp.blocks.getBlockType( blockName )
 			: null;
 
-		var found = findTextAttrsInSchema( blockType ? blockType.attributes : null );
+		var found = marker.textAttributes( blockType ? blockType.attributes : null );
 
 		if ( found.length > 0 ) {
 			SCHEMA_DISCOVERY_CACHE[ blockName ] = found;
@@ -418,29 +317,13 @@
 	}
 
 	/**
-	 * Whether this block type is eligible for the Translate toolbar.
-	 *
-	 * Combines the explicit allowlist (cfg.supportedBlocks - the safe known
-	 * set) with schema-driven discovery (any block whose registered attribute
-	 * schema declares at least one rich-text or html-sourced text attribute).
-	 *
-	 * The optional `attributes` parameter lets the blocks.registerBlockType
-	 * filter pass settings.attributes directly - at that lifecycle moment,
-	 * `getBlockType(name)` returns null because the block isn't yet
-	 * registered, but the caller already holds the attribute schema.
+	 * Whether this block type gets the Translate toolbar: a known text block, or a type with a text attribute.
 	 *
 	 * @param {string} blockName
-	 * @param {object|undefined} attributes - optional attribute schema
 	 * @return {boolean}
 	 */
-	function isTranslatableBlock( blockName, attributes ) {
-		if ( SUPPORTED_BLOCKS.indexOf( blockName ) !== -1 ) { return true; }
-
-		if ( attributes ) {
-			return findTextAttrsInSchema( attributes ).length > 0;
-		}
-
-		return discoverTextAttrsFromSchema( blockName ).length > 0;
+	function isTranslatableBlock( blockName ) {
+		return marker.TEXT_BLOCKS.indexOf( blockName ) !== -1 || discoverTextAttrsFromSchema( blockName ).length > 0;
 	}
 
 	function textAttrChain( blockName ) {
@@ -738,33 +621,35 @@
 	}
 
 	/**
-	 * Apply a batch of translations back to the editor in one undo step.
+	 * What happened to a collected text: 'gone' (its block is not in the editor), 'left' (edited, or marked "Do not
+	 * translate"), '' when it is as collected.
 	 *
-	 * Wraps the per-leaf updateBlockAttributes calls in a single edit
-	 * transaction so the user's Cmd+Z reverses the whole batch instead of
-	 * each individual block change. Falls back to per-leaf dispatch when
-	 * the editor doesn't expose the transaction API (older WP versions).
-	 *
-	 * The leaves of one block are merged into ONE updateBlockAttributes call
-	 * (an image's alt and caption land together).
-	 *
-	 * @param {Array<{clientId: string, writeAttr: string}>} leaves - same shape collectTranslatableBlocks returns
-	 * @param {Array<string>} translations - parallel array; translations[i] applied to leaves[i]
-	 * @return {number} number of blocks written
+	 * @param {{clientId: string, writeAttr: string, text: string}} leaf
+	 * @return {string}
 	 */
-	function applyBatchTranslations( leaves, translations ) {
+	function changedSince( leaf ) {
+		var block = wp.data.select( 'core/block-editor' ).getBlock( leaf.clientId );
+
+		if ( ! block ) { return 'gone'; }
+
+		return attrToString( block.attributes[ leaf.writeAttr ] ) !== leaf.text || isSkipMarkedInTree( leaf.clientId ) ? 'left' : '';
+	}
+
+	/**
+	 * Write one answer to the editor as one change, so one undo takes it back.
+	 *
+	 * @param {Array<{clientId: string, writeAttr: string, text: string}>} leaves - as sent, the shape collectTranslatableBlocks returns
+	 * @param {Array<string>} translations - parallel array; translations[i] applied to leaves[i]
+	 * @param {string} targetLang - language of the translations
+	 * @param {function} isAsSent - whether a leaf may be written; asked once per answered leaf, before the write
+	 * @return {number} blocks translated, those with an answer equal to their text included
+	 */
+	function applyBatchTranslations( leaves, translations, targetLang, isAsSent ) {
 		var dispatch = wp.data.dispatch( 'core/block-editor' );
-		var select = wp.data.select( 'core/block-editor' );
 		var updates = {};
 		var order = [];
+		var translated = [];
 
-		// __unstableMarkNextChangeAsNotPersistent / mergeUndoableChanges
-		// aren't part of the public API. Writes issued back-to-back in one
-		// tick coalesce in the editor's undo window; exact granularity is
-		// Gutenberg's per-block undo semantics, not a hard one-step
-		// guarantee. Blocks removed while a request was in flight are
-		// skipped (a write to a gone clientId would be a silent no-op
-		// anyway) so the returned count reflects real writes.
 		for ( var i = 0; i < leaves.length; i++ ) {
 			if ( typeof translations[ i ] !== 'string' ) { continue; }
 			// An empty translation for a leaf that had text is a provider
@@ -772,9 +657,16 @@
 			// content. Skip it; the applied count (and the toast built from
 			// it) then reflects only real writes.
 			if ( translations[ i ] === '' ) { continue; }
-			if ( select && ! select.getBlock( leaves[ i ].clientId ) ) { continue; }
+			if ( ! isAsSent( leaves[ i ] ) ) { continue; }
 
 			var id = leaves[ i ].clientId;
+
+			translated.push( leaves[ i ] );
+			mtWritten[ mtKey( leaves[ i ], targetLang ) ] = translations[ i ];
+			mtKnown[ mtKey( leaves[ i ], '' ) ] = ( mtKnown[ mtKey( leaves[ i ], '' ) ] || [] ).concat( leaves[ i ].text, translations[ i ] );
+
+			// The same text again would be an undo step and an unsaved change on WordPress 7.2.
+			if ( translations[ i ] === leaves[ i ].text ) { continue; }
 
 			if ( ! updates[ id ] ) {
 				updates[ id ] = {};
@@ -784,11 +676,57 @@
 			updates[ id ][ leaves[ i ].writeAttr ] = translations[ i ];
 		}
 
-		for ( var j = 0; j < order.length; j++ ) {
-			dispatch.updateBlockAttributes( order[ j ], updates[ order[ j ] ] );
+		if ( order.length ) {
+			// true: `updates` holds each block's own attributes, keyed by its id.
+			dispatch.updateBlockAttributes( order, updates, true );
+
+			// Else WordPress 7.2 joins two runs over the same blocks into one undo step, as core's own callers avoid.
+			if ( dispatch.__unstableMarkLastChangeAsPersistent ) {
+				dispatch.__unstableMarkLastChangeAsPersistent();
+			}
 		}
 
-		return order.length;
+		return countBlocks( translated );
+	}
+
+	/**
+	 * The notice sentence for texts applyBatchTranslations left as they are. It names the block's toolbar: after a reload a
+	 * whole-post run sends the translated blocks again as source text.
+	 *
+	 * @param {number} left
+	 * @return {string}
+	 */
+	function leftNotice( left ) {
+		return sprintf(
+			/* translators: %d: number of texts */
+			_n(
+				'%d text was left as it is, because it was changed or marked "Do not translate" after it was sent for translation. To translate it, use the toolbar of its block.',
+				'%d texts were left as they are, because they were changed or marked "Do not translate" after they were sent for translation. To translate them, use the toolbar of each block.',
+				left,
+				'perflocale'
+			),
+			left
+		);
+	}
+
+	/**
+	 * The notice sentence for blocks that were in the editor when they were sent and are not any more (removed, grouped or
+	 * transformed: a copy has another id).
+	 *
+	 * @param {number} count
+	 * @return {string}
+	 */
+	function goneNotice( count ) {
+		return sprintf(
+			/* translators: %d: number of blocks */
+			_n(
+				'%d block was removed or replaced during the translation, so it was not translated.',
+				'%d blocks were removed or replaced during the translation, so they were not translated.',
+				count,
+				'perflocale'
+			),
+			count
+		);
 	}
 
 	function isSkipMarked( attrs ) {
@@ -841,7 +779,8 @@
 	 */
 	function toggleSkipAttribute( block, clientId ) {
 		var update = {};
-		update[ SKIP_ATTR ] = ! isSkipMarked( block.attributes || {} );
+		// undefined, not false: the saved comment then holds nothing.
+		update[ SKIP_ATTR ] = isSkipMarked( block.attributes ) ? undefined : true;
 		wp.data.dispatch( 'core/block-editor' ).updateBlockAttributes( clientId, update );
 	}
 
@@ -935,6 +874,15 @@
 		return update;
 	}
 
+	// One fill from source at a time, toolbar and sidebar fill-all alike:
+	// each request is a paid provider call.
+	var fillInFlight = false;
+
+	function fillBusyRefused( done ) {
+		notice( __( 'A fill from the source is already running. Wait for it to finish.', 'perflocale' ), 'warning' );
+		done && done();
+	}
+
 	/**
 	 * Sibling-aware fill: fetch the corresponding block from the source
 	 * post, MT-translate its text attributes from source-lang to
@@ -950,6 +898,11 @@
 	 * @param {function|null} onClose
 	 */
 	function fillFromSource( clientId, onClose ) {
+		if ( fillInFlight ) {
+			fillBusyRefused( onClose );
+			return;
+		}
+
 		if ( ! TARGET_POST_ID || ! SOURCE_POST_ID || ! SOURCE_LANG ) {
 			notice( __( 'No source post detected for this sibling.', 'perflocale' ), 'error' );
 			onClose && onClose();
@@ -977,9 +930,11 @@
 
 		notice( i18n.translating || __( 'Translating…', 'perflocale' ), 'info' );
 
+		fillInFlight = true;
 		wp.apiFetch( {
 			path: '/perflocale/v1/block-translate/from-source',
 			method: 'POST',
+			headers: { 'X-PerfLocale-Intent': ( INTENT.fromSource || {} )[ targetLang ] || '' },
 			data: {
 				target_post_id: TARGET_POST_ID,
 				block_path:     path,
@@ -1070,7 +1025,10 @@
 				var msg = ( err && err.message ) || __( 'Source-fill failed.', 'perflocale' );
 				notice( msg, 'error' );
 			} )
-			.finally( function () { onClose && onClose(); } );
+			.finally( function () {
+				fillInFlight = false;
+				onClose && onClose();
+			} );
 	}
 
 	// ---------------------------------------------------------------
@@ -1102,6 +1060,7 @@
 		wp.apiFetch( {
 			path: '/perflocale/v1/block-translate',
 			method: 'POST',
+			headers: { 'X-PerfLocale-Intent': ( INTENT.translate || {} )[ targetLang ] || '' },
 			// post_id: the post being edited, so the server can apply
 			// perflocale/mt/send_password_protected to it.
 			data: { text: text, source_lang: sourceLang, target_lang: targetLang, post_id: TARGET_POST_ID }
@@ -1161,8 +1120,7 @@
 	 *   - 2.1: "Translate this section" on container blocks
 	 *   - 2.2: "Translate entire post" sidebar button
 	 *
-	 * On success, applies all translations atomically (best-effort: same
-	 * Gutenberg dispatch tick → coalesces into one undo step in modern WP).
+	 * Each answer is written as one change (applyBatchTranslations).
 	 *
 	 * @param {Array} leaves - output of collectTranslatableBlocks()
 	 * @param {string} targetLang - target language slug
@@ -1213,6 +1171,17 @@
 	// it back through MT (double-translated garbage, double quota spend).
 	var mtBatchInFlight = false;
 
+	// The translation this page wrote per block, attribute and language: while the text is still that one, a second run
+	// does not send, and pay for, it again.
+	var mtWritten = {};
+
+	// The texts sent and written per block and attribute. Another text there is the user's: a correction, or new source text.
+	var mtKnown = {};
+
+	function mtKey( leaf, lang ) {
+		return leaf.clientId + ' ' + leaf.writeAttr + ' ' + lang;
+	}
+
 	// `run`: { scope: 'block', clientId } from the toolbar, { scope: 'post' }
 	// from the sidebar; without it the run reports scope 'post'.
 	function translateBlocksWithMt( leaves, targetLang, onClose, run ) {
@@ -1235,7 +1204,53 @@
 			onClose && onClose();
 			return;
 		}
+
+		var runScope = run && run.scope === 'block' ? 'block' : 'post';
+		var leftCount = 0;
+
+		leaves = leaves.filter( function ( l ) {
+			var known = mtKnown[ mtKey( l, '' ) ];
+
+			// Only the block's own button overwrites what the user wrote over a translation, not that of a group around it.
+			if ( ! ( runScope === 'block' && l.clientId === run.clientId ) && known && known.indexOf( l.text ) === -1 ) {
+				leftCount++;
+				return false;
+			}
+
+			return mtWritten[ mtKey( l, targetLang ) ] !== l.text;
+		} );
+
+		if ( leaves.length === 0 ) {
+			notice(
+				leftCount > 0 ? leftNotice( leftCount ) : sprintf(
+					/* translators: %s: target language label */
+					__( 'Nothing to translate: this text is already translated to %s.', 'perflocale' ),
+					formatLangLabel( targetLang )
+				),
+				leftCount > 0 ? 'warning' : 'info'
+			);
+			onClose && onClose();
+			return;
+		}
+
 		mtBatchInFlight = true;
+
+		var gone = [];
+
+		// Counts a text that is not as collected any more, for the notice.
+		function isAsSent( leaf ) {
+			var why = changedSince( leaf );
+
+			if ( why === 'left' ) { leftCount++; }
+			if ( why === 'gone' ) { gone.push( leaf ); }
+
+			return why === '';
+		}
+
+		// The sentences for what the run did not translate, '' when there is nothing to say.
+		function notTranslated() {
+			return ( leftCount > 0 ? ' ' + leftNotice( leftCount ) : '' ) + ( gone.length > 0 ? ' ' + goneNotice( countBlocks( gone ) ) : '' );
+		}
 
 		var chunks = chunkLeaves( leaves );
 		// Counts shown to the user are blocks, not leaves: an image with alt
@@ -1246,7 +1261,6 @@
 		var doneLeaves = 0;
 		var lastData = null;
 		var PROGRESS_ID = 'perflocale-batch-progress';
-		var runScope = run && run.scope === 'block' ? 'block' : 'post';
 		var runClientId = runScope === 'block' && run.clientId ? String( run.clientId ) : null;
 		var runSources = {};
 
@@ -1290,12 +1304,20 @@
 
 		// Sequential chunk chain, each pass applied to the editor as soon as
 		// it returns, so a failure mid-way keeps the work already done and
-		// says so instead of discarding everything. (Undo granularity
-		// follows the editor's own per-block semantics.)
+		// says so instead of discarding everything.
 		var chain = Promise.resolve();
 
 		chunks.forEach( function ( pass ) {
 			chain = chain.then( function () {
+				// Checked again just before each request: a text changed during an earlier one is not paid for.
+				var asked = pass.filter( isAsSent );
+
+				if ( asked.length === 0 ) {
+					doneLeaves += pass.length;
+					doneCount = countBlocks( leaves.slice( 0, doneLeaves ) );
+					return undefined;
+				}
+
 				if ( chunks.length > 1 ) {
 					var passLast = countBlocks( leaves.slice( 0, doneLeaves + pass.length ) );
 
@@ -1315,11 +1337,12 @@
 				return wp.apiFetch( {
 					path: '/perflocale/v1/block-translate',
 					method: 'POST',
+					headers: { 'X-PerfLocale-Intent': ( INTENT.translate || {} )[ targetLang ] || '' },
 					data: {
-						texts: pass.map( function ( l ) { return l.text; } ),
+						texts: asked.map( function ( l ) { return l.text; } ),
 						// Plain-text attributes (alt, title) go through the
 						// text sanitiser so '&' stays '&'.
-						formats: pass.map( function ( l ) { return l.format === 'text' ? 'text' : 'html'; } ),
+						formats: asked.map( function ( l ) { return l.format === 'text' ? 'text' : 'html'; } ),
 						source_lang: sourceLang,
 						target_lang: targetLang,
 						// The post being edited (see translateWithMt()).
@@ -1332,16 +1355,16 @@
 						throw new Error( __( 'Batch translation returned unexpected data.', 'perflocale' ) );
 					}
 
-					if ( data.translated.length !== pass.length ) {
+					if ( data.translated.length !== asked.length ) {
 						throw new Error( sprintf(
 							/* translators: 1: expected count, 2: received count */
 							__( 'Batch size mismatch: expected %1$d, got %2$d.', 'perflocale' ),
-							pass.length,
+							asked.length,
 							data.translated.length
 						) );
 					}
 
-					appliedCount += applyBatchTranslations( pass, data.translated );
+					appliedCount += applyBatchTranslations( asked, data.translated, targetLang, isAsSent );
 					doneLeaves += pass.length;
 					doneCount = countBlocks( leaves.slice( 0, doneLeaves ) );
 					lastData = data;
@@ -1369,7 +1392,13 @@
 				);
 				if ( srcLabel ) { fullToast += ' · ' + srcLabel; }
 
-				notice( fullToast, 'success', PROGRESS_ID );
+				var rest = notTranslated();
+
+				if ( rest ) {
+					fullToast = ( appliedCount > 0 ? fullToast + '.' + rest : rest.trim() );
+				}
+
+				notice( fullToast, rest ? 'warning' : 'success', PROGRESS_ID );
 
 				/**
 				 * @hook perflocale.machineTranslate.completed
@@ -1412,6 +1441,8 @@
 						total
 					);
 				}
+
+				msg += notTranslated();
 
 				notice( msg, 'error', PROGRESS_ID );
 
@@ -1546,17 +1577,22 @@
 
 	var withPerfLocaleToolbar = createHOC( function ( BlockEdit ) {
 		return function ( props ) {
+			// The key keeps the block's editor mounted when the toolbar appears beside it.
+			var edit = el( BlockEdit, Object.assign( { key: 'edit' }, props ) );
+
 			if ( ! isTranslatableBlock( props.name ) ) {
-				return el( BlockEdit, props );
+				return edit;
 			}
 
 			if ( ! props.isSelected ) {
-				return el( BlockEdit, props );
+				return edit;
 			}
 
 			var wrapOpen = useState( false );
 			var showWrap = wrapOpen[0];
 			var setShowWrap = wrapOpen[1];
+			// Re-renders the open menu so the fill item shows as disabled.
+			var rerender = useState( 0 )[1];
 
 			// After the component's own state hooks, so the answer never
 			// changes React's hook order.
@@ -1628,8 +1664,11 @@
 						items.push( el( MenuItem, {
 							key: 'mt-from-source',
 							icon: 'translation',
+							disabled: fillInFlight,
+							__experimentalIsFocusable: true, // Keeps keyboard focus while disabled.
 							onClick: function () {
 								fillFromSource( props.clientId, onClose );
+								rerender( {} );
 							}
 						}, sprintf(
 							/* translators: %s: source language label e.g. "English (EN)" */
@@ -1770,7 +1809,7 @@
 
 			return el( Fragment, null,
 				toolbar,
-				el( BlockEdit, props ),
+				edit,
 				showWrap && el( WrapInConditionModal, {
 					block: { name: props.name, attributes: props.attributes },
 					clientId: props.clientId,
@@ -1782,58 +1821,7 @@
 
 	addFilter( 'editor.BlockEdit', 'perflocale/block-toolbar', withPerfLocaleToolbar );
 
-	// ---------------------------------------------------------------
-	// Skip-translation marker: attribute + save-time data attr + editor
-	// visual class. Only applied to blocks in SUPPORTED_BLOCKS so we
-	// don't bloat the schema of every core block unnecessarily.
-	// ---------------------------------------------------------------
-
-	// 1. Register `perflocaleSkipTranslation` as a real block attribute
-	// on every supported block. Gutenberg persists boolean attrs in
-	// the block-comment delimiter, so saved posts look like
-	// <!-- wp:paragraph {"perflocaleSkipTranslation":true} -->.
-	addFilter(
-		'blocks.registerBlockType',
-		'perflocale/register-skip-attribute',
-		function ( settings, name ) {
-			// settings.attributes is passed explicitly because this filter
-			// fires DURING block registration - at this moment
-			// wp.blocks.getBlockType(name) still returns null, so the
-			// schema-discovery branch of isTranslatableBlock would fail to
-			// pick up custom blocks without the manual attribute pass-in.
-			if ( ! isTranslatableBlock( name, settings && settings.attributes ) ) {
-				return settings;
-			}
-
-			var extra = {};
-			extra[ SKIP_ATTR ] = { type: 'boolean', default: false };
-
-			settings.attributes = Object.assign( {}, settings.attributes || {}, extra );
-
-			return settings;
-		}
-	);
-
-	// 2. Emit `data-perflocale-skip="1"` into the saved HTML when the
-	// attribute is true. This is the public contract server-side
-	// code (and any third-party integration) can match against.
-	addFilter(
-		'blocks.getSaveContent.extraProps',
-		'perflocale/emit-skip-data-attr',
-		function ( extraProps, blockType, attributes ) {
-			if ( ! isTranslatableBlock( blockType.name ) ) {
-				return extraProps;
-			}
-
-			if ( attributes && attributes[ SKIP_ATTR ] === true ) {
-				extraProps[ 'data-perflocale-skip' ] = '1';
-			}
-
-			return extraProps;
-		}
-	);
-
-	// 3. Editor-canvas visual marker. Applied as a wrapper class on the
+	// Editor-canvas look of a marked block: a wrapper class on the
 	// BlockListBlock so the amber outline + "Do not translate" label
 	// pseudo-element show up, WITHOUT writing into the user's
 	// className attribute. Users can still freely edit the
@@ -1872,6 +1860,11 @@
 	 * @param {function|null} onDone - invoked on completion (success or fail)
 	 */
 	function fillAllFromSource( leaves, onDone ) {
+		if ( fillInFlight ) {
+			fillBusyRefused( onDone );
+			return;
+		}
+
 		if ( ! TARGET_POST_ID || ! SOURCE_POST_ID || ! SOURCE_LANG ) {
 			notice( __( 'No source post detected for this sibling.', 'perflocale' ), 'error' );
 			onDone && onDone();
@@ -1909,6 +1902,9 @@
 		var kept = 0;
 		var dispatch = wp.data.dispatch( 'core/block-editor' );
 		var blockSelect = wp.data.select( 'core/block-editor' );
+
+		// Taken before the first request: a block added or moved during the run must not shift the others onto another source block.
+		var paths = blocks.map( function ( block ) { return computeBlockPath( block.clientId ); } );
 
 		function processNext( i ) {
 			if ( i >= blocks.length ) {
@@ -1963,12 +1959,13 @@
 					failedCount:    failed
 				} ) );
 
+				fillInFlight = false;
 				onDone && onDone();
 				return;
 			}
 
 			var leaf = blocks[ i ];
-			var path = computeBlockPath( leaf.clientId );
+			var path = blockSelect.getBlock( leaf.clientId ) ? paths[ i ] : null; // No paid request for a block removed meanwhile.
 
 			if ( ! path ) {
 				failed++;
@@ -1979,6 +1976,7 @@
 			wp.apiFetch( {
 				path: '/perflocale/v1/block-translate/from-source',
 				method: 'POST',
+				headers: { 'X-PerfLocale-Intent': ( INTENT.fromSource || {} )[ targetLang ] || '' },
 				data: {
 					target_post_id: TARGET_POST_ID,
 					block_path:     path,
@@ -2010,6 +2008,7 @@
 				} );
 		}
 
+		fillInFlight = true;
 		processNext( 0 );
 	}
 

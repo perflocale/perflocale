@@ -14,7 +14,7 @@ if ( ! defined( 'ABSPATH' ) ) {
 }
 
 /**
- * Loaded only when the query-stripped request path names the REST prefix or wc/store/ (the callers' prefilters).
+ * Loaded only on a PATH_INFO request or when the query-stripped path names the REST prefix or wc/store/ (callers' prefilters).
  *
  * @since 1.0.8.1
  */

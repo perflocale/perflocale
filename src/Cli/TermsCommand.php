@@ -162,6 +162,14 @@ final class TermsCommand {
 
 		self::table( $table, [ 'taxonomy', 'created', 'existed', 'failed' ] );
 
+		if ( $out['kept'] > 0 ) {
+			self::say( 'warning', $out['kept'] . ' x ' . __( 'Not saved: someone edited the translation while the provider was translating it, so their edit was kept. Review it, then translate again if you still want machine text.', 'perflocale' ) );
+		}
+
+		if ( $out['lost'] > 0 ) {
+			self::say( 'warning', $out['lost'] . ' x ' . __( 'A row could not be saved because of a database error.', 'perflocale' ) );
+		}
+
 		if ( $out['stopped'] ) {
 			self::fail( sprintf( 'Stopped: the run lost its lock after %d creation(s). Run it again to finish.', $totals['created'] ) );
 		}

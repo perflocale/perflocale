@@ -22,7 +22,7 @@ if ( ! defined( 'ABSPATH' ) ) {
  * marked `parts_complete` only when its parts account for everything it adds, so it holds no source text beyond
  * what its parts show (PostPayload::holds_source_text()). Rules: docs-ai (ChangeBuilder parts_complete).
  *
- * @phpstan-type Part array{role: string, block: string, status: string, source: string, current: string, proposed: string, person?: true, machine?: true}
+ * @phpstan-type Part array{role: string, block: string, status: string, source: string, current: string, proposed: string, person?: true, machine?: true, origin?: string}
  * @phpstan-type Structure array{prefixes: list<string>, attributes: array<string, array<string, array<string, true>>>}
  */
 final class ChangeBuilder {
@@ -188,7 +188,7 @@ final class ChangeBuilder {
 	 * The change row and payload of a proposal.
 	 *
 	 * @param Proposal             $proposal The proposal.
-	 * @param array<string, mixed> $facts    translation_id, source_id, language_id, post_status, live_title, live_excerpt, live_content, live_hash, live_digest, source_hash, source_fields, base_id, base_quality, base_fields, keys, options_hash, trigger, job_id, user_id, actor, flags, parts, mt_chars, open_before.
+	 * @param array<string, mixed> $facts    translation_id, source_id, language_id, post_status, live_title, live_excerpt, live_content, live_hash, live_digest, source_hash, source_fields, base_id, base_quality, base_fields, keys, options_hash, trigger, job_id, user_id, actor, flags, parts, mt_chars, open_before, least_source, fields_left (changed fields off the list, FieldDrift::left_keys()), seen (FieldDrift::held_seen()).
 	 * @return array{change: array<string, mixed>, payload: array<string, mixed>, summary: array<string, mixed>}
 	 */
 	public static function build( Proposal $proposal, array $facts ): array {
@@ -223,6 +223,7 @@ final class ChangeBuilder {
 			'base_fields_hash'      => Scalar::str( $facts['base_fields'] ?? '' ),
 			'fields_unknown'        => self::unknown_keys( $proposal ),
 			'edited_fields'         => $proposal->edited_fields,
+			'fields_open'           => array_values( array_unique( array_merge( $proposal->fields_open, Scalar::strings( $facts['fields_left'] ?? [] ) ) ) ),
 			'mt_chars'              => Scalar::int( $facts['mt_chars'] ?? 0 ),
 			'source_echo'           => count( array_filter( $all, [ PostPayload::class, 'echoes_source' ] ) ),
 			'unplaced'              => max( 0, $count( 'unplaced' ) ),
@@ -265,9 +266,15 @@ final class ChangeBuilder {
 		$payload['block_map'] = $proposal->block_map;
 		// Origins follow B' (text a guessed or positional pair carried has none): Keep takes a donor only from a marked payload.
 		$payload['proven_origins'] = true;
+		// Only when the run read the source through least trust: Approve then needs no trusted writers.
+		$payload['least_source'] = true === ( $facts['least_source'] ?? null );
 
 		// In payload and summary, 0 included: Apply refuses a row whose two counts are missing or differ ({@see OwnershipProof::guard()}).
 		$payload['unplaced'] = $summary['unplaced'];
+
+		if ( is_array( $facts['seen'] ?? null ) ) {
+			$payload['seen'] = $facts['seen'];
+		}
 
 		$change = [
 			'area'         => self::area( Scalar::str( $facts['post_status'] ?? '' ) ),
@@ -762,6 +769,10 @@ final class ChangeBuilder {
 
 			if ( true === ( $part['machine'] ?? null ) ) {
 				$clean['machine'] = true;
+			}
+
+			if ( is_string( $part['origin'] ?? null ) && 1 === preg_match( '/^\d+(?:\.\d+)*$/', $part['origin'] ) ) {
+				$clean['origin'] = $part['origin'];
 			}
 
 			$out[] = $clean;

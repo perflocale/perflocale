@@ -16,6 +16,8 @@
  *   5. Extra inputs of one action (data-perflocale-bulk-extra="<action>",
  *      e.g. the "Missing translations" choice of Update translations) show
  *      only while that action is selected.
+ *   6. An action with a confirm box (data-perflocale-bulk-confirm="<action>")
+ *      opens it on Apply; its own button submits with the box's nonce.
  *
  * Loaded only on the Translations list view via Assets.php.
  */
@@ -45,6 +47,7 @@
 			mt_translate:        '[data-perflocale-bulk-value-target-lang]',
 			mark_needs_update:   '[data-perflocale-bulk-value-target-lang]',
 			update_translations: '[data-perflocale-bulk-value-target-lang]',
+			resync_keep:         '[data-perflocale-bulk-value-target-lang]',
 		};
 		var extraEls = document.querySelectorAll( '[data-perflocale-bulk-extra]' );
 
@@ -74,6 +77,30 @@
 			extraEls.forEach( function ( extra ) {
 				extra.hidden = extra.getAttribute( 'data-perflocale-bulk-extra' ) !== action;
 			} );
+
+			closeConfirms();
+		}
+
+		var confirmEls = document.querySelectorAll( '[data-perflocale-bulk-confirm]' );
+
+		function closeConfirms() {
+			confirmEls.forEach( function ( box ) {
+				box.hidden = true;
+				var nonce = box.querySelector( '[data-perflocale-bulk-confirm-nonce]' );
+				if ( nonce ) {
+					nonce.disabled = true;
+				}
+			} );
+		}
+
+		function confirmFor( action ) {
+			var found = null;
+			confirmEls.forEach( function ( box ) {
+				if ( box.getAttribute( 'data-perflocale-bulk-confirm' ) === action ) {
+					found = box;
+				}
+			} );
+			return found;
 		}
 
 		function syncDropdowns( source ) {
@@ -149,15 +176,61 @@
 					return;
 				}
 
+				var box = confirmFor( action );
+				if ( box ) {
+					ev.preventDefault();
+					box.hidden = false;
+					var yes = box.querySelector( '[data-perflocale-bulk-confirm-yes]' );
+					if ( yes ) {
+						yes.focus();
+					}
+					return;
+				}
+
 				if ( action === 'delete' ) {
 					var prompt = btn.getAttribute( 'data-confirm-delete' ) || ( window.perflocaleBulk && perflocaleBulk.confirmDelete );
-					if ( prompt && ! window.confirm( prompt ) ) {
+					if ( prompt && btn.getAttribute( 'data-perflocale-answered' ) !== '1' ) {
 						ev.preventDefault();
+						if ( typeof window.perflocaleConfirm === 'function' ) {
+							window.perflocaleConfirm( prompt, { danger: true } ).then( function ( yes ) {
+								if ( yes ) {
+									btn.setAttribute( 'data-perflocale-answered', '1' );
+									btn.click();
+								}
+							} );
+						}
+						return;
 					}
+					btn.removeAttribute( 'data-perflocale-answered' );
 				}
 			} );
 		} );
 	}
+
+	// The confirm box's buttons: Yes sends the box's nonce, Cancel closes it.
+	document.addEventListener( 'click', function ( ev ) {
+		var yes = ev.target.closest( '[data-perflocale-bulk-confirm-yes]' );
+		var no  = ev.target.closest( '[data-perflocale-bulk-confirm-no]' );
+		var box = ( yes || no ) ? ( yes || no ).closest( '[data-perflocale-bulk-confirm]' ) : null;
+
+		if ( ! box ) {
+			return;
+		}
+
+		var nonce = box.querySelector( '[data-perflocale-bulk-confirm-nonce]' );
+
+		if ( no ) {
+			box.hidden = true;
+			if ( nonce ) {
+				nonce.disabled = true;
+			}
+			return;
+		}
+
+		if ( nonce ) {
+			nonce.disabled = false;
+		}
+	} );
 
 	if ( document.readyState === 'loading' ) {
 		document.addEventListener( 'DOMContentLoaded', init );

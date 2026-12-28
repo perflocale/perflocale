@@ -88,34 +88,68 @@ final class LanguageRouter {
 	}
 
 	/**
+	 * The folder the site lives in: '/shop', or '' at the root. The raw `home` option, home_url()'s own base: the
+	 * filtered home_url() may already carry a language prefix.
+	 *
+	 * @return string
+	 */
+	public static function home_path(): string {
+		return rtrim( '/' . trim( (string) wp_parse_url( (string) get_option( 'home' ), PHP_URL_PATH ), '/' ), '/' );
+	}
+
+	/**
+	 * A request path without the site's folder; a path outside the folder comes back as it is.
+	 *
+	 * Case-blind as WP::parse_request(), but cut at a slash (or the query) only: /shopping is not in /shop.
+	 *
+	 * @param string      $path Path with its leading slash, with or without a query.
+	 * @param string|null $home home_path() kept by a caller that asks often.
+	 * @return string
+	 */
+	public static function below_home( string $path, ?string $home = null ): string {
+		$home ??= self::home_path();
+		$rest = substr( $path, strlen( $home ) );
+
+		if ( '' === $home || 0 !== stripos( $path, $home ) || ! in_array( $rest[0] ?? '/', [ '/', '?' ], true ) ) {
+			return $path;
+		}
+
+		return str_starts_with( $rest, '/' ) ? $rest : '/' . $rest;
+	}
+
+	/**
+	 * Whether a REST route answers in the page's language and currency, so its address names the language: the root on a page
+	 * (WordPress and block scripts append their route to it) and the routes below, each with a test.
+	 *
+	 * Any other route stays as released: a payment webhook with a page's language reads the order with that language's price
+	 * decimals, and the paid order stays unpaid until WooCommerce's hourly check. The root outside index.php too: a comment
+	 * (wp-comments-post.php) prints no page, and cache plugins build the addresses they purge on it.
+	 *
+	 * @since 1.0.8.3
+	 *
+	 * @param mixed $route Route, as get_rest_url() passes it.
+	 * @return bool
+	 */
+	public static function language_route( mixed $route ): bool {
+		if ( '/' === $route ) {
+			return ! \PerfLocale\Bootstrap::$rest && ! ( defined( 'REST_REQUEST' ) && REST_REQUEST ) && 'index.php' === self::front_script();
+		}
+
+		// The groups mark callbacks of a payment service.
+		return is_string( $route ) && 1 === preg_match( '#^/?(?:wc/store|perflocale|(p)aypal/v1/shipping-callback|wc/v3/(p)aypal-standard/update-shipping)(?:[/?]|$)#i', $route, $m )
+			&& ( ! isset( $m[1] ) || PaymentAddress::names_language() );
+	}
+
+	/**
 	 * The current request rebuilt as an absolute URL on this site.
 	 *
-	 * Strips the home path off REQUEST_URI because home_url() adds it back. The path comes from the raw `home`
-	 * option: home_url() may carry the default prefix, and HTTP_HOST would make a redirect target an open
-	 * redirect. See docs-ai/11-code-rationale.md, "LanguageRouter: current request URL".
+	 * Strips the home path off REQUEST_URI because home_url() adds it back; HTTP_HOST would make a redirect
+	 * target an open redirect. See docs-ai/11-code-rationale.md, "LanguageRouter: current request URL".
 	 *
 	 * @return string Absolute URL of the current request.
 	 */
 	public static function current_request_url(): string {
-		$request = (string) add_query_arg( [] );
-
-		// A `home` without a path casts to '', which normalizes to '/' (root install: no-op).
-		$home_path = (string) wp_parse_url( (string) get_option( 'home' ), PHP_URL_PATH );
-		$home_path = '/' . trim( $home_path, '/' );
-
-		if ( $home_path !== '/'
-			&& ( $request === $home_path
-				|| str_starts_with( $request, $home_path . '/' )
-				|| str_starts_with( $request, $home_path . '?' ) )
-		) {
-			$request = substr( $request, strlen( $home_path ) );
-
-			if ( $request === '' || $request[0] !== '/' ) {
-				$request = '/' . $request;
-			}
-		}
-
-		return home_url( $request );
+		return home_url( self::below_home( (string) add_query_arg( [] ) ) );
 	}
 
 	/**
@@ -145,6 +179,21 @@ final class LanguageRouter {
 	 * @var string
 	 */
 	private static string $detection = '';
+
+	/**
+	 * Where the language came from: 'url' (a URL matcher), 'bare' (the default of a bare non-admin URL), '' (a fallback).
+	 *
+	 * @var string
+	 */
+	private static string $source = '';
+
+	/**
+	 * The default language nobody asked for (EndpointLanguage::assumed()): it prices a cart, a list drops no row for it.
+	 * A copy of the row, so the same language set by code (with_language()) is not it.
+	 *
+	 * @var object|null
+	 */
+	private static ?object $assumed = null;
 
 	/**
 	 * Prefix → slug lookup cached inside detect_from_path().
@@ -276,6 +325,13 @@ final class LanguageRouter {
 		// language's page must accept that language's host.
 		if ( in_array( $this->settings->get_url_mode(), [ 'domain', 'subdomain' ], true ) ) {
 			add_filter( 'allowed_redirect_hosts', [ $this, 'filter_allowed_redirect_hosts' ] );
+
+			// Protected pages, comments and logout need the cookies of the page's host. Exactly these three: an address with a key
+			// in it (password reset, privacy request) never follows the visitor's host.
+			is_admin() || add_filter( 'site_url', static fn( $url, $path = '', $scheme = null, $blog_id = null ) => in_array( $path, [ 'wp-login.php?action=postpass', '/wp-comments-post.php', 'wp-login.php?action=logout' ], true ) ? RestHost::form( $url, $blog_id ) : $url, 10, 4 );
+
+			// Script modules too. Last: a module a CDN filter moved is no longer on the home host and stays.
+			add_filter( 'script_module_loader_src', [ RestHost::class, 'script_module_src' ], PHP_INT_MAX );
 		}
 
 		// Language add/rename/delete mid-request (WP-CLI, REST, AJAX) must not route with a stale slug map.
@@ -335,19 +391,7 @@ final class LanguageRouter {
 			return;
 		}
 
-		// Strip a subfolder home path, read from the raw `home` option: our home_url filter adds a prefix.
-		$home_path = (string) ( wp_parse_url( (string) get_option( 'home' ), PHP_URL_PATH ) ?: '/' );
-		$home_path = '/' . trim( $home_path, '/' );
-
-		if ( $home_path !== '/' && str_starts_with( $path, $home_path ) ) {
-			$relative = substr( $path, strlen( $home_path ) );
-
-			if ( $relative === '' || $relative[0] !== '/' ) {
-				$relative = '/' . $relative;
-			}
-		} else {
-			$relative = $path;
-		}
+		$relative = self::below_home( $path );
 
 		$trimmed = trim( $relative, '/' );
 
@@ -444,20 +488,7 @@ final class LanguageRouter {
 			$path = '/';
 		}
 
-		// Strip a subfolder home path, read from the raw `home` option: the home_url filter adds the default
-		// prefix, which would be stripped as a sub-install and loop-redirect /fr/ to itself.
-		$home_path = (string) ( wp_parse_url( (string) get_option( 'home' ), PHP_URL_PATH ) ?: '/' );
-		$home_path = '/' . trim( $home_path, '/' );
-
-		if ( $home_path !== '/' && str_starts_with( $path, $home_path ) ) {
-			$relative = substr( $path, strlen( $home_path ) );
-
-			if ( $relative === '' || $relative[0] !== '/' ) {
-				$relative = '/' . $relative;
-			}
-		} else {
-			$relative = $path;
-		}
+		$relative = self::below_home( $path );
 
 		// Extract the first path segment to check against active-language
 		// prefixes. `/en/contact/` → `en`, `/` → ``, `/contact/` → `contact`.
@@ -566,20 +597,7 @@ final class LanguageRouter {
 			$path = '/';
 		}
 
-		// Strip any WP-in-subfolder home path so we compare the site-relative
-		// segment only. Raw `home` option, NOT home_url() (our filter).
-		$home_path = (string) ( wp_parse_url( (string) get_option( 'home' ), PHP_URL_PATH ) ?: '/' );
-		$home_path = '/' . trim( $home_path, '/' );
-
-		if ( $home_path !== '/' && str_starts_with( $path, $home_path ) ) {
-			$relative = substr( $path, strlen( $home_path ) );
-
-			if ( $relative === '' || $relative[0] !== '/' ) {
-				$relative = '/' . $relative;
-			}
-		} else {
-			$relative = $path;
-		}
+		$relative = self::below_home( $path );
 
 		// Home only: EXACTLY the default slug (`/en/`) or, in locale mode, its canonical locale form
 		// (`/en-us/`); otherwise that twin stays an un-redirected duplicate of `/`.
@@ -641,11 +659,18 @@ final class LanguageRouter {
 		$detected_slug    = $url_slug;
 		$detection_method = $url_slug !== null ? 'url' : 'default';
 
+		// A REST call whose address names no language is not a visit and keeps the cookie. Read from the early detection:
+		// core has already cut our prefix off $wp->request, and a hidden default prefix also answers 'url' here.
+		$is_visit = empty( $wp->query_vars['rest_route'] ) || 'url' === self::$source;
+
 		// If language was already resolved by detect_locale_early(),
 		// just set the cookie and fire the action.
 		if ( $already_detected ) {
 			self::$detection = $detection_method;
-			$this->set_language_cookie( self::$current_language->slug );
+
+			if ( $is_visit ) {
+				$this->set_language_cookie( self::$current_language->slug );
+			}
 
 			/** @hook perflocale/language/detected Fires after the current language is detected. */
 			do_action( 'perflocale/language/detected', self::$current_language->slug, $detection_method );
@@ -703,6 +728,7 @@ final class LanguageRouter {
 		if ( $detected_slug !== null && isset( $slug_map[ $detected_slug ] ) ) {
 			self::$current_language = $slug_map[ $detected_slug ];
 			self::$detection        = $detection_method;
+			self::$source           = 'url' === $detection_method ? 'url' : '';
 
 			// A visitor-specific source (cookie, Accept-Language, edge hint) varies the body at a shared URL, so a
 			// URL-keyed page cache must not store it. URL-detected requests stay cacheable.
@@ -714,7 +740,9 @@ final class LanguageRouter {
 				Redirect\CacheHeaders::require_no_store();
 			}
 
-			$this->set_language_cookie( $detected_slug );
+			if ( $is_visit ) {
+				$this->set_language_cookie( $detected_slug );
+			}
 
 			/** @hook perflocale/language/detected Fires after the current language is detected. */
 			do_action( 'perflocale/language/detected', $detected_slug, $detection_method );
@@ -745,21 +773,7 @@ final class LanguageRouter {
 			$path = '/';
 		}
 
-		// Strip a subfolder home path via the raw `home` option (not the filtered home_url()).
-		$home_path = (string) ( wp_parse_url( (string) get_option( 'home' ), PHP_URL_PATH ) ?: '/' );
-		$home_path = '/' . trim( $home_path, '/' );
-
-		if ( $home_path !== '/' && str_starts_with( $path, $home_path ) ) {
-			$relative = substr( $path, strlen( $home_path ) );
-
-			if ( $relative === '' || $relative[0] !== '/' ) {
-				$relative = '/' . $relative;
-			}
-		} else {
-			$relative = $path;
-		}
-
-		return Helper::path_matches_excluded( $relative, $excluded_paths );
+		return Helper::path_matches_excluded( self::below_home( $path ), $excluded_paths );
 	}
 
 	/**
@@ -1064,43 +1078,9 @@ final class LanguageRouter {
 			return $hosts;
 		}
 
-		$url_mode  = $this->settings->get_url_mode();
-		$base_host = self::normalize_host( (string) ( wp_parse_url( (string) get_option( 'home' ), PHP_URL_HOST ) ?? '' ) );
-		$slug_map  = $this->get_language_slug_map();
-		$add       = $base_host !== '' ? [ $base_host ] : [];
+		require_once __DIR__ . '/RedirectHosts.php';
 
-		if ( $url_mode === 'domain' ) {
-			foreach ( $this->settings->get_language_domains() as $slug => $domain ) {
-				$domain = trim( (string) $domain );
-
-				if ( ! isset( $slug_map[ $slug ] ) || $domain === '' ) {
-					continue;
-				}
-
-				// A stored value may carry a scheme, a path or a port.
-				$host = (string) wp_parse_url( str_contains( $domain, '//' ) ? $domain : '//' . $domain, PHP_URL_HOST );
-
-				if ( $host === '' ) {
-					continue;
-				}
-
-				// Core compares the target host case-sensitively; add the host
-				// as a converted URL spells it and in its normalised form.
-				$add[] = $host;
-				$add[] = self::normalize_host( $host );
-			}
-		} elseif ( $url_mode === 'subdomain' && $base_host !== '' ) {
-			$default      = $this->get_default_language();
-			$default_slug = $default !== null ? (string) $default->slug : '';
-
-			foreach ( array_keys( $slug_map ) as $slug ) {
-				if ( (string) $slug !== $default_slug ) {
-					$add[] = $slug . '.' . $base_host;
-				}
-			}
-		}
-
-		return array_values( array_unique( array_merge( $hosts, array_filter( $add ) ) ) );
+		return array_values( array_unique( array_merge( $hosts, RedirectHosts::of( $this->get_language_slug_map(), $this, $this->settings ) ) ) );
 	}
 
 	/**
@@ -1137,32 +1117,55 @@ final class LanguageRouter {
 
 		$url_mode = $this->settings->get_url_mode();
 		$slug     = null;
+		// WP-Cron has no visitor: the URL, host and cookie of a wp-cron.php request do not pick its jobs' language.
+		$visitor = ! wp_doing_cron();
 
-		if ( $url_mode === 'subdomain' ) {
-			$slug = $this->detect_from_subdomain( $slug_map );
-		} elseif ( $url_mode === 'domain' ) {
-			$slug = $this->detect_from_domain();
-		} elseif ( $url_mode === 'query' ) {
+		// admin-ajax (the only admin request here): its query var, which UrlConverter::filter_admin_url() appends.
+		if ( $visitor && is_admin() ) {
+			require_once __DIR__ . '/EndpointLanguage.php';
+			EndpointLanguage::repair_ajax_query();
 			$slug = $this->detect_from_query_param( $slug_map );
-		} else {
-			// Path mode: parse REQUEST_URI directly since $wp is not available yet.
-			$slug = $this->detect_slug_from_request_uri( $slug_map );
 		}
 
-		if ( $slug === null ) {
+		$asked = null !== $slug;
+
+		if ( $visitor ) {
+			// Path mode parses REQUEST_URI directly: $wp is not available yet.
+			$slug ??= match ( $url_mode ) {
+				'subdomain' => $this->detect_from_subdomain( $slug_map ),
+				'domain'    => $this->detect_from_domain(),
+				'query'     => $this->detect_from_query_param( $slug_map ),
+				default     => $this->detect_slug_from_request_uri( $slug_map ),
+			};
+		}
+
+		self::$source = null === $slug ? '' : 'url';
+
+		if ( $slug === null && $visitor ) {
 			$slug = $this->detect_store_api_cookie_language( $slug_map, $url_mode );
 		}
 
-		// No prefix: the bare host is the default in subdomain/domain mode; in subdirectory mode an
-		// un-prefixed path is the default only when the default prefix is hidden.
+		// No prefix: the bare host is the default in subdomain/domain mode; in subdirectory mode an un-prefixed path is
+		// the default when the default prefix is hidden, or when the entry script never reaches WP::main() (no loop runs).
+		// The entry rule is cold. Only a hidden-prefix or query-mode clean URL names the default; an unknown host does not.
 		if ( $slug === null && self::$default_language !== null ) {
-			if ( $url_mode !== 'subdirectory' || $this->settings->hide_default_prefix() ) {
-				$slug = self::$default_language->slug;
+			$bare = 'query' === $url_mode || ( 'subdirectory' === $url_mode && $this->settings->hide_default_prefix() );
+
+			if ( $bare || 'subdirectory' !== $url_mode
+				|| ( 'index.php' !== self::front_script() && ( require_once __DIR__ . '/EndpointLanguage.php' ) && EndpointLanguage::default_entry() ) ) {
+				$slug         = self::$default_language->slug;
+				self::$source = $bare && $visitor && ! is_admin() ? 'bare' : '';
 			}
 		}
 
 		if ( $slug !== null && isset( $slug_map[ $slug ] ) ) {
-			self::$current_language = $slug_map[ $slug ];
+			$named                  = $slug_map[ $slug ];
+			self::$current_language = $named;
+
+			if ( ! $asked && 'index.php' !== self::front_script() && $this->is_default_language() && ( require_once __DIR__ . '/EndpointLanguage.php' ) && EndpointLanguage::assumed( $this->settings ) ) {
+				self::$assumed          = clone $named;
+				self::$current_language = self::$assumed;
+			}
 		}
 	}
 
@@ -1170,28 +1173,18 @@ final class LanguageRouter {
 	 * Language of a WooCommerce Store API request whose URL carries none.
 	 *
 	 * The block cart and checkout use the unprefixed /wp-json/wc/store/ base, so the language cookie decides;
-	 * a non-default cookie marks a GET/HEAD uncacheable. Not on a path-prefixed subsite in subdirectory mode,
-	 * where it made every Store API call a 404. See docs-ai/11-code-rationale.md, "LanguageRouter: Store API cookie language".
+	 * a non-default cookie marks a GET/HEAD uncacheable. Below an install path core parses the request on the
+	 * plain home URL, or it would not find the REST route. See docs-ai/11-code-rationale.md, "LanguageRouter: Store API cookie language".
 	 *
 	 * @param array<string, object> $slug_map Language slug map.
 	 * @param string                $url_mode Configured URL mode.
 	 * @return string|null Cookie language slug, or null when the branch does not apply.
 	 */
 	private function detect_store_api_cookie_language( array $slug_map, string $url_mode ): ?string {
-		$blog_path = '/';
-
-		if ( is_multisite() && isset( $GLOBALS['current_blog']->path ) ) {
-			$blog_path = (string) $GLOBALS['current_blog']->path;
-		}
-
-		if ( $url_mode === 'subdirectory' && '/' !== $blog_path ) {
-			return null;
-		}
-
 		// A Store API response on this request may follow the cookie. The
 		// callback runs only when a REST response is served and checks the route
 		// there, so a page view pays for the registration alone.
-		add_filter( 'rest_pre_serve_request', [ $this, 'vary_store_api_response_on_cookie' ], 20, 3 );
+		add_filter( 'rest_pre_serve_request', [ StoreApiNoStore::class, 'vary_store_api_response_on_cookie' ], 20, 3 );
 
 		if ( ! isset( $_COOKIE['perflocale_lang'] ) ) {
 			return null;
@@ -1217,44 +1210,14 @@ final class LanguageRouter {
 				StoreApiNoStore::mark();
 			}
 
+			if ( 'subdirectory' === $url_mode ) {
+				StoreApiNoStore::parse_on_plain_home();
+			}
+
 			return $cookie_slug;
 		}
 
 		return null;
-	}
-
-	/**
-	 * Send `Vary: Cookie` on a Store API response that may follow the language cookie (opt-in).
-	 *
-	 * Priority 20: after WooCommerce's CORS callback, which replaces `Vary`; it appends so `Vary: Origin`
-	 * survives. Responses already `no-store` (cart, checkout, a cookie-language GET) are skipped.
-	 *
-	 * @param mixed $served  Whether the request has already been served.
-	 * @param mixed $result  Response about to be sent.
-	 * @param mixed $request Request being served.
-	 * @return mixed $served, unchanged.
-	 */
-	public function vary_store_api_response_on_cookie( mixed $served, mixed $result = null, mixed $request = null ): mixed {
-		if ( $served || ! $request instanceof \WP_REST_Request || ! str_starts_with( $request->get_route(), '/wc/store/' ) || StoreApiNoStore::already_no_store( $result ) ) {
-			return $served;
-		}
-
-		/**
-		 * Whether to send `Vary: Cookie` on Store API responses whose language may come from the cookie.
-		 *
-		 * Turn it on only when your page or edge cache honours `Vary`; otherwise key that path on `perflocale_lang`.
-		 *
-		 * @hook perflocale/router/store_api_vary_cookie
-		 * @param bool             $vary    Whether to send the header. Default false.
-		 * @param \WP_REST_Request $request Store API request being served.
-		 */
-		if ( ! (bool) apply_filters( 'perflocale/router/store_api_vary_cookie', false, $request ) || headers_sent() ) {
-			return $served;
-		}
-
-		header( 'Vary: Cookie', false );
-
-		return $served;
 	}
 
 	/**
@@ -1269,21 +1232,16 @@ final class LanguageRouter {
 		// esc_url_raw preserves percent-encoded bytes - wp_parse_url() needs
 		// the original form to extract a structurally-correct path component.
 		$request_uri = esc_url_raw( wp_unslash( (string) ( $_SERVER['REQUEST_URI'] ?? '' ) ) );
-		$path        = wp_parse_url( $request_uri, PHP_URL_PATH );
+		// PATHINFO permalinks: as WP::parse_request(), a non-empty PATH_INFO is the path ('/index.php/ja/' names ja).
+		$path = empty( $_SERVER['PATH_INFO'] ) ? wp_parse_url( $request_uri, PHP_URL_PATH ) : CorePath::request_path();
 
 		if ( ! is_string( $path ) ) {
 			return null;
 		}
 
-		// Strip the WordPress installation subdirectory if present.
-		$home_path = wp_parse_url( home_url(), PHP_URL_PATH );
-
-		if ( is_string( $home_path ) && $home_path !== '' && $home_path !== '/' ) {
-			if ( str_starts_with( $path, $home_path ) ) {
-				$path = substr( $path, strlen( $home_path ) );
-			}
-		}
-
+		// CorePath's answer (PATH_INFO) has no leading slash and no folder: unchanged here.
+		// The filtered home URL (our own prefix is not on it yet): core routes by it, another plugin's folder included.
+		$path = self::below_home( $path, rtrim( (string) wp_parse_url( home_url(), PHP_URL_PATH ), '/' ) );
 		$path = ltrim( $path, '/' );
 
 		if ( $path === '' ) {
@@ -1291,8 +1249,7 @@ final class LanguageRouter {
 		}
 
 		// Extract the first path segment.
-		$slash_pos = strpos( $path, '/' );
-		$first_seg = $slash_pos !== false ? substr( $path, 0, $slash_pos ) : $path;
+		$first_seg = explode( '/', $path, 2 )[0];
 
 		// Direct slug match; decode only for the lookup (see detect_from_path()).
 		if ( ! isset( $slug_map[ $first_seg ] ) && strpos( $first_seg, '%' ) !== false ) {
@@ -1602,17 +1559,18 @@ final class LanguageRouter {
 
 			// No rule matched the prefixed URL: drop query vars WordPress derived from the full path.
 			if ( empty( $wp->matched_rule ) ) {
-				unset( $wp->query_vars['error'] );
+				// A bare language root is no miss; with a path left, core's 404 stands.
+				if ( $wp->request === '' ) {
+					unset( $wp->query_vars['error'] );
+				}
 
-				if ( ! empty( $wp->query_vars['pagename'] ) ) {
-					$pn     = $wp->query_vars['pagename'];
-					$prefix = $first_seg . '/';
+				$pn     = $wp->query_vars['pagename'] ?? '';
+				$prefix = $first_seg . '/';
 
-					if ( str_starts_with( $pn, $prefix ) ) {
-						$wp->query_vars['pagename'] = substr( $pn, strlen( $prefix ) );
-					} elseif ( $pn === $first_seg ) {
-						unset( $wp->query_vars['pagename'] );
-					}
+				if ( str_starts_with( $pn, $prefix ) ) {
+					$wp->query_vars['pagename'] = substr( $pn, strlen( $prefix ) );
+				} elseif ( $pn === $first_seg ) {
+					unset( $wp->query_vars['pagename'] );
 				}
 
 				if ( ! empty( $wp->query_vars['name'] ) && $wp->query_vars['name'] === $first_seg ) {
@@ -1709,7 +1667,7 @@ final class LanguageRouter {
 	private function detect_from_domain(): ?string {
 		require_once __DIR__ . '/HostMap.php';
 
-		return HostMap::hosts()[ self::normalize_host( sanitize_text_field( wp_unslash( $_SERVER['HTTP_HOST'] ?? '' ) ) ) ] ?? null;
+		return HostMap::slug( self::normalize_host( sanitize_text_field( wp_unslash( $_SERVER['HTTP_HOST'] ?? '' ) ) ) );
 	}
 
 	/**
@@ -2221,12 +2179,82 @@ final class LanguageRouter {
 	}
 
 	/**
+	 * Whether the request's URL named its language. A bare default counts only outside REST: another plugin's route keeps an
+	 * untagged address on every page (language_route()).
+	 *
+	 * @return bool
+	 */
+	public static function url_named(): bool {
+		return 'url' === self::$source || ( 'bare' === self::$source && ! ( defined( 'REST_REQUEST' ) && REST_REQUEST ) );
+	}
+
+	/**
+	 * The entry script as vars.php names it on the front end; $pagenow is unset while network-activated plugins load.
+	 *
+	 * @return string
+	 */
+	public static function front_script(): string {
+		// phpcs:ignore WordPress.Security.ValidatedSanitizedInput -- Matched against fixed names only.
+		return \PerfLocale\Util\Scalar::str( $GLOBALS['pagenow'] ?? ( 1 === preg_match( '#([^/]+\.php)([?/].*?)?$#i', \PerfLocale\Util\Scalar::str( $_SERVER['PHP_SELF'] ?? '' ), $m ) ? strtolower( $m[1] ) : 'index.php' ) );
+	}
+
+	/**
 	 * Get the current language ID.
 	 *
 	 * @return int 0 if no language is set.
 	 */
 	public function get_current_language_id(): int {
 		return (int) ( self::$current_language?->id ?? 0 );
+	}
+
+	/**
+	 * Whether the current language is only assumed: nobody asked for it.
+	 *
+	 * @return bool
+	 */
+	public static function assumed(): bool {
+		return null !== self::$assumed && self::$assumed === self::$current_language;
+	}
+
+	/**
+	 * The language id a list is limited to.
+	 *
+	 * @return int 0 for every language.
+	 */
+	public function get_list_language_id(): int {
+		return self::assumed() ? 0 : $this->get_current_language_id();
+	}
+
+	/**
+	 * Whether this request edits content: wp-admin, or an editor's REST read that names no other language. Its lists hold
+	 * every language, whatever the current one is.
+	 *
+	 * @return bool
+	 */
+	public function edits(): bool {
+		return is_admin()
+			? ! wp_doing_ajax()
+			: defined( 'REST_REQUEST' ) && REST_REQUEST && ( 'url' !== self::detection() || $this->is_default_language() ) && current_user_can( 'edit_posts' );
+	}
+
+	/**
+	 * What a cache key adds to the language for anything that holds a list.
+	 *
+	 * @return string '+all' when the lists of this request hold every language (no slug has a '+'), else ''.
+	 */
+	public function list_mark(): string {
+		return self::assumed() || $this->edits() ? '+all' : '';
+	}
+
+	/**
+	 * The language part of a cache key for anything that holds a list.
+	 *
+	 * @return string The current slug with list_mark(); '' for no language.
+	 */
+	public function get_list_language_key(): string {
+		$slug = $this->get_current_slug();
+
+		return '' === $slug ? '' : $slug . $this->list_mark();
 	}
 
 	/**

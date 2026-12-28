@@ -364,7 +364,7 @@ final class SiteTranslateJob extends AbstractJob {
 			$next_args['trigger'] = 'cli_all';
 		}
 
-		$next = null === $this->dispatch ? Dispatcher::dispatch( $this, $next_args ) : ( $this->dispatch )( $this, $next_args );
+		$next = null === $this->dispatch ? Dispatcher::dispatch( $this, $next_args, unattended: true ) : ( $this->dispatch )( $this, $next_args );
 
 		// The chain goes on only through a queued successor (or an identical one in flight): else this chunk fails, so
 		// Retry runs it again (done pairs skip without a provider call) and queues the next one, never a cut chain.

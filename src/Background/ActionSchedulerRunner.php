@@ -38,7 +38,7 @@ final class ActionSchedulerRunner implements JobRunnerInterface {
 	public function enqueue( string $hook, array $args, string $job_id ): string {
 		// 0 means AS reported no action: throw, so the caller logs it or fails the row instead of trusting an action
 		// that may not exist (WpCronRunner does the same).
-		$action_id = as_enqueue_async_action( $hook, [ $job_id, $args ], self::GROUP );
+		$action_id = as_enqueue_async_action( $hook, [ $job_id, JobRunnerFactory::queued_args( $args, $hook ) ], self::GROUP );
 
 		if ( (int) $action_id <= 0 ) {
 			throw new \RuntimeException(
@@ -56,7 +56,7 @@ final class ActionSchedulerRunner implements JobRunnerInterface {
 	 */
 	public function schedule( int $timestamp, string $hook, array $args, string $job_id ): string {
 		// Same as enqueue(): the retry, resume and busy-reschedule path must not lose the job silently.
-		$action_id = as_schedule_single_action( max( time(), $timestamp ), $hook, [ $job_id, $args ], self::GROUP );
+		$action_id = as_schedule_single_action( max( time(), $timestamp ), $hook, [ $job_id, JobRunnerFactory::queued_args( $args, $hook ) ], self::GROUP );
 
 		if ( (int) $action_id <= 0 ) {
 			throw new \RuntimeException(
@@ -69,50 +69,22 @@ final class ActionSchedulerRunner implements JobRunnerInterface {
 
 	/**
 	 * {@inheritDoc}
-	 *
-	 * AS matches (hook, args, group) exactly: every args shape is unscheduled, then any action left for the job id.
 	 */
 	public function cancel( string $job_id ): bool {
 		$state = JobState::get( $job_id );
 
-		if ( ! $state || empty( $state['hook'] ) ) {
-			return false;
-		}
-
-		$hook      = (string) $state['hook'];
-		$base_args = (array) ( $state['args'] ?? [] );
-		$cancelled = false;
-
-		// Single-site shape first.
-		foreach ( $this->candidate_arg_shapes( $job_id, $base_args, $state ) as $args ) {
-			// Removes every matching action, not only the next one.
-			as_unschedule_all_actions( $hook, $args, self::GROUP );
-			$cancelled = true;
-		}
-
-		// The enumeration cannot predict every arg shape: also clear each pending action of this hook and group whose
-		// first arg is this job id, so a cancel leaves no live action.
-		foreach ( $this->pending_args_for_job( $hook, $job_id ) as $action_args ) {
-			as_unschedule_all_actions( $hook, $action_args, self::GROUP );
-			$cancelled = true;
-		}
-
-		return $cancelled;
+		return is_array( $state ) && is_string( $state['hook'] ?? null ) && '' !== $state['hook'] && $this->cancel_pending( $state['hook'], $job_id );
 	}
 
 	/**
-	 * Cancel the job's pending actions under $hook from one scan (every arg shape), without the shape enumeration.
+	 * Cancel the job's pending actions under $hook, found by its id: Action Scheduler matches args exactly, and an
+	 * action queued before 1.0.8.3 holds the full args.
 	 *
 	 * @param string $hook   Worker hook.
 	 * @param string $job_id Job UUID.
-	 * @return void
+	 * @return bool Whether one was found.
 	 */
-	public function cancel_pending( string $hook, string $job_id ): void {
-		if ( ! function_exists( 'as_get_scheduled_actions' ) || ! function_exists( 'as_unschedule_all_actions' ) ) {
-			$this->cancel( $job_id );
-			return;
-		}
-
+	public function cancel_pending( string $hook, string $job_id ): bool {
 		$seen = [];
 
 		foreach ( $this->pending_args_for_job( $hook, $job_id ) as $action_args ) {
@@ -123,6 +95,8 @@ final class ActionSchedulerRunner implements JobRunnerInterface {
 				as_unschedule_all_actions( $hook, $action_args, self::GROUP );
 			}
 		}
+
+		return [] !== $seen;
 	}
 
 	/**
@@ -194,19 +168,10 @@ final class ActionSchedulerRunner implements JobRunnerInterface {
 			return null;
 		}
 
-		$hook      = (string) $state['hook'];
-		$base_args = (array) ( $state['args'] ?? [] );
-		$own       = $own_run ? self::running_action() : 0;
+		$hook = (string) $state['hook'];
+		$own  = $own_run ? self::running_action() : 0;
 
-		foreach ( $this->candidate_arg_shapes( $job_id, $base_args, $state ) as $args ) {
-			$found = $this->has_action( $hook, $args, $own );
-
-			if ( false !== $found ) {
-				return $found;
-			}
-		}
-
-		// Arg shapes the enumeration cannot predict (see cancel()): every live action whose first argument is the job id.
+		// Found by the job id, whatever else the action holds.
 		$actions = self::scheduled_actions(
 			[
 				'hook'     => $hook,
@@ -241,34 +206,6 @@ final class ActionSchedulerRunner implements JobRunnerInterface {
 	}
 
 	/**
-	 * Whether a running or pending action other than this process's own has exactly these args; null when a store query failed.
-	 * Both statuses in one query: an action that starts between two reads is seen in one of them.
-	 *
-	 * @param string            $hook Worker hook.
-	 * @param array<int, mixed> $args Action args.
-	 * @param int               $own  The action this process runs ({@see running_action()}).
-	 * @return bool|null
-	 */
-	private function has_action( string $hook, array $args, int $own ): ?bool {
-		$ids = self::scheduled_actions(
-			[
-				'hook'     => $hook,
-				'args'     => $args,
-				'group'    => self::GROUP,
-				'status'   => self::LIVE,
-				'per_page' => 2,
-			],
-			'ids'
-		);
-
-		if ( null === $ids || JobState::last_read_failed() ) {
-			return null;
-		}
-
-		return [] !== array_diff( array_map( static fn( mixed $id ): int => is_numeric( $id ) ? (int) $id : 0, $ids ), [ $own ] );
-	}
-
-	/**
 	 * The id of the action this process runs (0: none, or another site's store is active), from Action Scheduler's
 	 * process_action() frame, which every runner calls: no listener loads on other requests. Probes skip it, as
 	 * wp-cron.php unschedules an event before running it.
@@ -299,52 +236,6 @@ final class ActionSchedulerRunner implements JobRunnerInterface {
 	 */
 	private static function scheduled_actions( array $query, string $format ): ?array {
 		return function_exists( 'as_get_scheduled_actions' ) ? (array) as_get_scheduled_actions( $query, $format ) : null;
-	}
-
-	/**
-	 * Each args shape the job could be scheduled under: single-site, blog-id sentinel, busy-count sentinels.
-	 *
-	 * @param string               $job_id
-	 * @param array<string, mixed> $base_args
-	 * @param array<string, mixed> $state
-	 * @return iterable<array<int, mixed>>
-	 */
-	private function candidate_arg_shapes( string $job_id, array $base_args, array $state ): iterable {
-		yield [ $job_id, $base_args ];
-
-		$has_blog = ! empty( $state['blog_id'] );
-
-		if ( $has_blog ) {
-			$with_blog                         = $base_args;
-			$with_blog['__perflocale_blog_id'] = (int) $state['blog_id'];
-			yield [ $job_id, $with_blog ];
-		}
-
-		// Type-busy retries add `__perflocale_type_busy_count`; 1..10 covers any chain (its delay saturates sooner).
-		for ( $n = 1; $n <= 10; $n++ ) {
-			$with_busy                                 = $base_args;
-			$with_busy['__perflocale_type_busy_count'] = $n;
-			yield [ $job_id, $with_busy ];
-
-			if ( $has_blog ) {
-				$with_busy_blog                         = $with_busy;
-				$with_busy_blog['__perflocale_blog_id'] = (int) $state['blog_id'];
-				yield [ $job_id, $with_busy_blog ];
-			}
-		}
-
-		// Lock-busy retries add `__perflocale_lock_busy_count`; 1..20 matches the lock_busy_max_retries cap.
-		for ( $n = 1; $n <= 20; $n++ ) {
-			$with_lock_busy                                 = $base_args;
-			$with_lock_busy['__perflocale_lock_busy_count'] = $n;
-			yield [ $job_id, $with_lock_busy ];
-
-			if ( $has_blog ) {
-				$with_lock_busy_blog                         = $with_lock_busy;
-				$with_lock_busy_blog['__perflocale_blog_id'] = (int) $state['blog_id'];
-				yield [ $job_id, $with_lock_busy_blog ];
-			}
-		}
 	}
 
 	/**

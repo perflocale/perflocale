@@ -25,6 +25,11 @@
 ( function () {
 	'use strict';
 
+	// The plugin's dialog (confirm-dialog.js); without it nothing runs.
+	function ask( message ) {
+		return typeof window.perflocaleConfirm === 'function' ? window.perflocaleConfirm( message ) : Promise.resolve( false );
+	}
+
 	if ( ! ( wp && wp.plugins && wp.element && wp.i18n ) ) {
 		return;
 	}
@@ -160,14 +165,16 @@
 					langName( SIBLING_SOURCE_LANG )
 				);
 
-				if ( ! window.confirm( confirmMsg ) ) {
-					return;
-				}
+				ask( confirmMsg ).then( function ( yes ) {
+					if ( ! yes ) {
+						return;
+					}
 
-				setBusy( 'sibling' );
+					setBusy( 'sibling' );
 
-				window.perflocaleBlockTranslate.fillAllFromSource( leaves, function () {
-					setBusy( null );
+					window.perflocaleBlockTranslate.fillAllFromSource( leaves, function () {
+						setBusy( null );
+					} );
 				} );
 			}
 
@@ -222,7 +229,7 @@
 			}
 
 			// Confirm - destructive, applies translations IN-PLACE in the
-			// open editor. Cmd+Z still reverses each block individually.
+			// open editor. One undo takes one answer (up to 400 texts) back.
 			// Resolve the BCP 47 form (e.g. en-GB) of the target slug from the
 			// payload shipped via wp_localize_script - falls back to the
 			// uppercased slug if this language isn't in LANGUAGES (stale ID).
@@ -235,15 +242,17 @@
 				targetTag
 			);
 
-			if ( ! window.confirm( confirmMsg ) ) {
-				return;
-			}
+			ask( confirmMsg ).then( function ( yes ) {
+				if ( ! yes ) {
+					return;
+				}
 
-			setBusy( targetSlug );
+				setBusy( targetSlug );
 
-			window.perflocaleBlockTranslate.translate( leaves, targetSlug, function () {
-				setBusy( null );
-			}, { scope: 'post' } );
+				window.perflocaleBlockTranslate.translate( leaves, targetSlug, function () {
+					setBusy( null );
+				}, { scope: 'post' } );
+			} );
 		}
 
 		return el( PluginDocumentSettingPanel, {
@@ -266,7 +275,7 @@
 						key: lang.slug,
 						className: 'components-button is-secondary',
 						style: { justifyContent: 'flex-start', textAlign: 'left' },
-						disabled: busyKey === lang.slug,
+						disabled: busyKey !== null,
 						onClick: function () { handleClick( lang.slug ); }
 					}, busyKey === lang.slug ? __( 'Translating…', 'perflocale' ) : label );
 				} )

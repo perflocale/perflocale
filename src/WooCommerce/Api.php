@@ -50,6 +50,24 @@ final class Api {
 	}
 
 	/**
+	 * A store-currency amount in the active currency, rounded like a price; unchanged when both are the same, in wp-admin,
+	 * while an existing order is paid and without per-language currencies.
+	 *
+	 *     // A fee of 2 % plus 0.30 in the store currency.
+	 *     $cart->add_fee( 'Card fee', $cart->get_subtotal() * 0.02 + \PerfLocale\WooCommerce\Api::to_active_currency( 0.30 ) );
+	 *
+	 * @since 1.0.8.3
+	 *
+	 * @param float $amount Amount in the store currency.
+	 * @return float
+	 */
+	public static function to_active_currency( float $amount ): float {
+		$rate = StoreCurrencyAmounts::rate();
+
+		return 1.0 === $rate ? $amount : MultiCurrency::convert_amount( $amount, $rate );
+	}
+
+	/**
 	 * The copy groups whose stock differs. Reads only.
 	 *
 	 *     perflocale()->woocommerce()->stock_drift( [ 'product_ids' => [ 123 ], 'limit' => 10 ] );

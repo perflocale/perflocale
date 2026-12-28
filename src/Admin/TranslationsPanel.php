@@ -347,14 +347,13 @@ final class TranslationsPanel {
 			// A disabled pill: the action would refuse this user, but the language is still missing.
 			$html .= '<span class="perflocale-mb-pill perflocale-mb-pill--disabled" title="' . esc_attr__( 'You do not have permission to create translations of this content.', 'perflocale' ) . '">+ ' . esc_html__( 'Create', 'perflocale' ) . '</span>';
 		} else {
-			$create_url = add_query_arg(
+			// The editor's form is open around this panel: Create goes through its confirm page, which posts.
+			$create_url = Pages\ConfirmPage::url(
+				'create_translation',
 				[
-					'action'      => 'perflocale_create_translation',
 					'source_id'   => $source_id,
-					'target_lang' => (string) ( $row['slug'] ?? '' ),
-					'_wpnonce'    => wp_create_nonce( 'perflocale_create_' . $source_id ),
-				],
-				admin_url( 'admin-post.php' )
+					'target_lang' => sanitize_key( self::row_text( $row, 'slug' ) ),
+				]
 			);
 
 			$html .= '<a href="' . esc_url( $create_url ) . '" class="perflocale-mb-pill perflocale-mb-pill--create">+ ' . esc_html__( 'Create', 'perflocale' ) . '</a>';

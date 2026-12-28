@@ -37,62 +37,8 @@
 	// The most strings one dispatch translates (the server's cap).
 	var maxPerDispatch    = parseInt( cfg.runCap, 10 ) > 0 ? parseInt( cfg.runCap, 10 ) : 5000;
 
-	// ─── Unsaved-edit protection ──────────────────────────────────────
-	// Hand-typed translations live in .perflocale-str-input fields until
-	// "Save Translations" posts them. This file's own MT flow reloads or
-	// navigates away - silently destroying those edits - and pagination/
-	// sort links do the same. defaultValue is the server-rendered value,
-	// so value !== defaultValue is exactly "typed but unsaved".
-	function hasDirtyEdits() {
-		var inputs = document.querySelectorAll( '.perflocale-str-input' );
-		for ( var i = 0; i < inputs.length; i++ ) {
-			if ( inputs[ i ].value !== inputs[ i ].defaultValue ) {
-				return true;
-			}
-		}
-		return false;
-	}
-
-	var suppressUnloadGuard = false;
-
-	window.addEventListener( 'beforeunload', function ( ev ) {
-		if ( suppressUnloadGuard || ! hasDirtyEdits() ) {
-			return;
-		}
-		ev.preventDefault();
-		ev.returnValue = ''; // Required by Chrome for the native prompt.
-	} );
-
-	// The GET forms on this screen (search, filter) navigate away and discard
-	// the typed edits with no server-side persistence - exactly the loss the
-	// pagination links already warn about, so let the guard fire for them.
-	// Of the POST forms only the ones that actually LEAVE the page may disarm
-	// the guard: Save persists the edits and Import is a deliberate replace.
-	// Export streams a .po download and the page stays put, so suppressing on
-	// it would disarm the guard for the rest of the page's life - nothing
-	// re-arms it, since pageshow only fires on a real load / bfcache restore -
-	// and the next pagination click would then discard typed edits silently.
-	document.addEventListener( 'submit', function ( ev ) {
-		var form = ev.target;
-
-		if ( ! form || ! form.method || form.method.toLowerCase() === 'get' ) {
-			return;
-		}
-
-		var action = form.querySelector( '[name="perflocale_strings_action"]' );
-
-		if ( action && action.value === 'po_export' ) {
-			return;
-		}
-
-		suppressUnloadGuard = true;
-	}, true );
-
-	// A submit that never completes its navigation (a "Stay" on the prompt, a
-	// bfcache restore) must not leave the guard permanently disarmed.
-	window.addEventListener( 'pageshow', function () {
-		suppressUnloadGuard = false;
-	} );
+	// Typed but unsaved translations (strings-unsaved.js asks before the page is left).
+	var hasDirtyEdits     = window.perflocaleStrEdits.dirty;
 	var statusEl          = toolbar.querySelector( '[data-perflocale-mt-status]' );
 	var countEl           = toolbar.querySelector( '[data-perflocale-mt-count]' );
 	var btnIds            = toolbar.querySelector( '[data-perflocale-mt-action="ids"]' );
@@ -141,6 +87,11 @@
 	}
 
 	// ─── Helpers ──────────────────────────────────────────────────────
+
+	// The plugin's dialog (confirm-dialog.js); without it nothing runs.
+	function ask( message, options ) {
+		return typeof window.perflocaleConfirm === 'function' ? window.perflocaleConfirm( message, options ) : Promise.resolve( false );
+	}
 
 	function format( tpl, parts ) {
 		return tpl.replace( /%(\d+)\$[sd]/g, function ( _m, n ) {
@@ -259,6 +210,16 @@
 		}
 	}
 
+	// One intent nonce per target language, ascending ids, each bound to the mode and the overwrite choice.
+	function intentFor( payload ) {
+		var key  = payload.mode + ':' + ( payload.overwrite ? '1' : '0' );
+		var ids  = payload.target_lang_ids.map( Number ).filter( function ( id, i, all ) { return id !== 0 && all.indexOf( id ) === i; } );
+
+		return ids.sort( function ( a, b ) { return a - b; } ).map( function ( id ) {
+			return ( ( cfg.intents || {} )[ id ] || {} )[ key ] || '';
+		} ).join( ',' );
+	}
+
 	function dispatch( payload ) {
 		setBusy( true );
 		setStatus( '', '' );
@@ -291,7 +252,7 @@
 		fetch( cfg.restUrl, {
 			method:      'POST',
 			credentials: 'same-origin',
-			headers:     { 'X-WP-Nonce': cfg.nonce },
+			headers:     { 'X-WP-Nonce': cfg.nonce, 'X-PerfLocale-Intent': intentFor( payload ) },
 			body:        body
 		} ).then( function ( res ) {
 			return res.json().then( function ( json ) {
@@ -354,7 +315,6 @@
 					setBusy( false );
 					return;
 				}
-				suppressUnloadGuard = true;
 				window.location.href = cfg.jobsUrl;
 				return;
 			}
@@ -424,7 +384,6 @@
 				}
 				// Soft reload after a short pause so the user sees the toast.
 				window.setTimeout( function () {
-					suppressUnloadGuard = true;
 					window.location.reload();
 				}, 1200 );
 			}
@@ -444,18 +403,20 @@
 		if ( ids.length === 0 ) { setStatus( i18n.pickStrings, 'error' ); return; }
 
 		// The server caps a run at maxPerDispatch strings, whatever the number of languages.
-		if ( ids.length > maxPerDispatch ) { setStatus( i18n.maxExceeded, 'error' ); return; }
+		if ( ids.length > maxPerDispatch ) { setStatus( overwriteInput && overwriteInput.checked ? i18n.overwriteCapped : i18n.maxExceeded, 'error' ); return; }
 
 		var prompt = format( i18n.confirmSelected || '', [ ids.length, collectTargetNames().join( ', ' ) ] );
-		if ( ! window.confirm( prompt ) ) { return; }
+		ask( prompt ).then( function ( yes ) {
+			if ( ! yes ) { return; }
 
-		dispatch( {
-			mode:            'ids',
-			requested:       ids.length,
-			string_ids:      ids,
-			target_lang_ids: targets,
-			overwrite:       overwriteInput && overwriteInput.checked,
-			provider_id:     cfg.provider || ''
+			dispatch( {
+				mode:            'ids',
+				requested:       ids.length,
+				string_ids:      ids,
+				target_lang_ids: targets,
+				overwrite:       overwriteInput && overwriteInput.checked,
+				provider_id:     cfg.provider || ''
+			} );
 		} );
 	}
 
@@ -467,21 +428,26 @@
 		var filterRaw = toolbar.getAttribute( 'data-perflocale-filter' ) || '{}';
 		var filter;
 		try { filter = JSON.parse( filterRaw ); } catch ( e ) { filter = {}; }
+		// As BulkStringTranslateJob::overwrite_refusal(), which decides.
+		var goesOn = ( filter.status === 'untranslated' || filter.status === 'needs_update' ) && targets.length === 1 && targets[0] === filter.language_id;
+		if ( total > maxPerDispatch && ! goesOn && overwriteInput && overwriteInput.checked ) { setStatus( i18n.overwriteCapped, 'error' ); return; }
 
 		// A run translates at most maxPerDispatch strings; say so when the
 		// filter matches more.
 		var prompt = total > maxPerDispatch && i18n.filteredCapped
 			? format( i18n.filteredCapped, [ maxPerDispatch, total, collectTargetNames().join( ', ' ) ] )
 			: format( i18n.confirmFiltered || '', [ total, collectTargetNames().join( ', ' ) ] );
-		if ( ! window.confirm( prompt ) ) { return; }
+		ask( prompt ).then( function ( yes ) {
+			if ( ! yes ) { return; }
 
-		dispatch( {
-			mode:            'filter',
-			requested:       Math.min( total, maxPerDispatch ),
-			filter:          filter,
-			target_lang_ids: targets,
-			overwrite:       overwriteInput && overwriteInput.checked,
-			provider_id:     cfg.provider || ''
+			dispatch( {
+				mode:            'filter',
+				requested:       Math.min( total, maxPerDispatch ),
+				filter:          filter,
+				target_lang_ids: targets,
+				overwrite:       overwriteInput && overwriteInput.checked,
+				provider_id:     cfg.provider || ''
+			} );
 		} );
 	}
 
@@ -492,17 +458,20 @@
 		// Whole-table count, not the filtered subset - Translate-all
 		// ignores any active filter on purpose.
 		var total  = parseInt( toolbar.getAttribute( 'data-perflocale-grand-total' ) || toolbar.getAttribute( 'data-perflocale-total' ) || '0', 10 );
+		if ( total > maxPerDispatch && overwriteInput && overwriteInput.checked ) { setStatus( i18n.overwriteCapped, 'error' ); return; }
 		var prompt = total > maxPerDispatch && i18n.allCapped
 			? format( i18n.allCapped, [ maxPerDispatch, total, collectTargetNames().join( ', ' ) ] )
 			: format( i18n.confirmAll || '', [ total, collectTargetNames().join( ', ' ) ] );
-		if ( ! window.confirm( prompt ) ) { return; }
+		ask( prompt ).then( function ( yes ) {
+			if ( ! yes ) { return; }
 
-		dispatch( {
-			mode:            'all',
-			requested:       Math.min( total, maxPerDispatch ),
-			target_lang_ids: targets,
-			overwrite:       overwriteInput && overwriteInput.checked,
-			provider_id:     cfg.provider || ''
+			dispatch( {
+				mode:            'all',
+				requested:       Math.min( total, maxPerDispatch ),
+				target_lang_ids: targets,
+				overwrite:       overwriteInput && overwriteInput.checked,
+				provider_id:     cfg.provider || ''
+			} );
 		} );
 	}
 

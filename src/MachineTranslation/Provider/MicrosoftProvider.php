@@ -123,6 +123,15 @@ final class MicrosoftProvider extends AbstractProvider {
 	}
 
 	/**
+	 * {@inheritDoc}
+	 *
+	 * @internal TranslationService::send().
+	 */
+	public function request_groups( array $texts ): array {
+		return self::chunk_sizes( $texts, self::BATCH_MAX_ITEMS, self::BATCH_MAX_CHARS );
+	}
+
+	/**
 	 * One request for a list of texts that are not whitespace.
 	 *
 	 * @param array<int, string> $texts       Texts.
@@ -157,25 +166,12 @@ final class MicrosoftProvider extends AbstractProvider {
 			. '&textType=' . ( 'text' === $format ? 'plain' : 'html' );
 
 		// Chunks keep each text's index; an oversized text gets a chunk of its own (it fails on any path).
-		$chunks      = [];
-		$current     = [];
-		$current_len = 0;
+		$chunks = [];
+		$from   = 0;
 
-		foreach ( $filtered as $i => $text ) {
-			$len = \PerfLocale\Util\Utf8::length( $text );
-
-			if ( $current !== [] && ( count( $current ) >= self::BATCH_MAX_ITEMS || ( $current_len + $len ) > self::BATCH_MAX_CHARS ) ) {
-				$chunks[]    = $current;
-				$current     = [];
-				$current_len = 0;
-			}
-
-			$current[ $i ] = $text;
-			$current_len  += $len;
-		}
-
-		if ( $current !== [] ) {
-			$chunks[] = $current;
+		foreach ( self::chunk_sizes( $filtered, self::BATCH_MAX_ITEMS, self::BATCH_MAX_CHARS ) as $size ) {
+			$chunks[] = array_slice( $filtered, $from, $size, true );
+			$from    += $size;
 		}
 
 		$results = [];

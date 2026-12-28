@@ -52,6 +52,11 @@ final class RestRead {
 
 		Bootstrap::$rest = true;
 
+		// Before WooCommerce's init. Only the address counts; a pretty one holds the prefix WooCommerce looks for.
+		if ( isset( $_GET['rest_route'] ) ) { // phpcs:ignore WordPress.Security.NonceVerification.Recommended -- Presence only; is_rest() read the route.
+			add_action( 'plugins_loaded', [ self::class, 'tell_woocommerce' ], PHP_INT_MIN );
+		}
+
 		// The first points where core has decided (WP::main), then the first page output outside it.
 		add_action( 'parse_request', [ self::class, 'boot_unless_rest' ], PHP_INT_MIN );
 		add_action( 'send_headers', [ self::class, 'boot_page_services' ], PHP_INT_MIN );
@@ -59,6 +64,80 @@ final class RestRead {
 		add_action( 'wp_head', [ self::class, 'boot_page_services' ], PHP_INT_MIN );
 
 		return ! self::is_read();
+	}
+
+	/**
+	 * Whether the address names a route of WooCommerce's Store API (cart, checkout). A wrong yes costs nothing: the write
+	 * services then boot when the real route starts ({@see self::boot_on_store_signals()}).
+	 *
+	 * @return bool
+	 */
+	public static function is_store(): bool {
+		// phpcs:ignore WordPress.Security.NonceVerification.Recommended, WordPress.Security.NonceVerification.Missing, WordPress.Security.ValidatedSanitizedInput -- Matched against a fixed pattern only.
+		$route = $_POST['rest_route'] ?? $_GET['rest_route'] ?? $_SERVER['REQUEST_URI'] ?? '';
+
+		return is_string( $route ) && 1 === preg_match( '#(?:^|/)wc/store(?:/|$)#', explode( '?', $route, 2 )[0] );
+	}
+
+	/**
+	 * What boots the write services in a Store API write besides a first write: a post's deletion they must note before it starts,
+	 * a meta write by row id (core asks no other filter then), a write route of another API, and machine translation, which must
+	 * hold "Do not translate" blocks back.
+	 *
+	 * @param \Closure $boot   Boots them (Bootstrap::boot_write_services_on_first_write()).
+	 * @param Plugin   $plugin Service container.
+	 * @return void
+	 */
+	public static function boot_on_store_signals( \Closure $boot, Plugin $plugin ): void {
+		$boots = static function ( mixed $check = null, mixed $post = null ) use ( $boot ): mixed {
+			$boot( $post );
+
+			return $check;
+		};
+
+		// Filters ahead of before_delete_post and delete_attachment, where ContentSync notes the deletion at PHP_INT_MIN.
+		add_filter( 'pre_delete_post', $boots, PHP_INT_MIN, 2 );
+		add_filter( 'pre_delete_attachment', $boots, PHP_INT_MIN, 2 );
+		add_filter( 'update_post_metadata_by_mid', $boots, PHP_INT_MIN, 2 );
+		add_filter( 'delete_post_metadata_by_mid', $boots, PHP_INT_MIN, 2 );
+		add_filter(
+			'rest_request_before_callbacks',
+			static function ( mixed $response = null, mixed $handler = null, mixed $request = null ) use ( $boot ): mixed {
+				if ( ! $request instanceof \WP_REST_Request || ( 'GET' !== $request->get_method() && ! preg_match( '#^/wc/store(?:/|$)#', $request->get_route() ) ) ) {
+					$boot();
+				}
+
+				return $response;
+			},
+			PHP_INT_MIN,
+			3
+		);
+		add_filter(
+			'perflocale/mt/pre_translate',
+			static function ( mixed $texts ) use ( $plugin ): mixed {
+				$filter = $plugin->get( 'block_skip_filter' );
+
+				if ( method_exists( $filter, 'register_hooks' ) ) {
+					$filter->register_hooks();
+				}
+
+				return $texts;
+			},
+			PHP_INT_MIN
+		);
+	}
+
+	/**
+	 * Name a rest_route request REST for WooCommerce before 11.1, which looks in the path only and would start the
+	 * cookie's session, so a Cart-Token is ignored.
+	 *
+	 * @since 1.0.8.3
+	 * @return void
+	 */
+	public static function tell_woocommerce(): void {
+		if ( defined( 'WC_VERSION' ) && is_string( WC_VERSION ) && version_compare( WC_VERSION, '11.1', '<' ) ) {
+			add_filter( 'woocommerce_is_rest_api_request', '__return_true' );
+		}
 	}
 
 	/**

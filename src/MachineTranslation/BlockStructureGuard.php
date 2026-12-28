@@ -31,6 +31,16 @@ final class BlockStructureGuard {
 	private const STRAY = '/(?:<|&lt;|&#0*60;|&#x0*3c;)!--\s*\/?wp:/i';
 
 	/**
+	 * Where decoded text starts delimiter text (`<!-- wp:` or `<!-- /wp:`, any case), in order.
+	 *
+	 * @param string $text Text with its references decoded.
+	 * @return list<int> Byte offsets.
+	 */
+	public static function stray_starts( string $text ): array {
+		return preg_match_all( '/<!--\s*+\/?wp:/i', $text, $m, PREG_OFFSET_CAPTURE ) ? array_column( $m[0], 1 ) : [];
+	}
+
+	/**
 	 * Why a machine translation may not be saved over block content.
 	 *
 	 * @param string $source Source content (the post as stored).
@@ -477,6 +487,23 @@ final class BlockStructureGuard {
 		}
 
 		return $tokens;
+	}
+
+	/**
+	 * How many delimiters() finds, reading one at a time (their settings stay out of memory); 0 when the regex failed.
+	 *
+	 * @param string $html Text.
+	 * @return int
+	 */
+	public static function count( string $html ): int {
+		$walk  = BlockGrammar::each( $html );
+		$count = 0;
+
+		foreach ( $walk as $_ ) {
+			++$count;
+		}
+
+		return $walk->getReturn() ? $count : 0;
 	}
 
 	/**

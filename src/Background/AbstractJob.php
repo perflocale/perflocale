@@ -34,6 +34,20 @@ abstract class AbstractJob {
 	public const SIZE_UNKNOWN = PHP_INT_MAX;
 
 	/**
+	 * Arg key: the dispatcher lacked `unfiltered_html`. Set by the server only; any value but false, or none, reads as true.
+	 *
+	 * @since 1.0.8.3
+	 */
+	public const PAYLOAD_LEAST = 'payload_least';
+
+	/**
+	 * Arg key: what the dispatcher might set through the file (payload_rights()). Set by the server only.
+	 *
+	 * @since 1.0.8.3
+	 */
+	public const PAYLOAD_RIGHTS = 'payload_rights';
+
+	/**
 	 * Type slug, `[a-z0-9_]{1,40}`: part of the worker hook `perflocale_job_run_<type>` and of option names.
 	 *
 	 * @return string
@@ -219,6 +233,33 @@ abstract class AbstractJob {
 	}
 
 	/**
+	 * The args an in-flight twin must share for a dispatch to join it: all of them, unless the job leaves out one that
+	 * only limits the same work (a ReSync run's approved ceiling: two approvals of one run are one run).
+	 *
+	 * @since 1.0.8.3
+	 * @param array<mixed> $args Job args.
+	 * @return array<mixed>
+	 */
+	public function admission_args( array $args ): array {
+		return $args;
+	}
+
+	/**
+	 * Called once when Dispatcher::enqueue() created the job row, before its worker is scheduled: false fails the job
+	 * (nothing runs). A job that holds an approval makes its state here, never in its worker.
+	 *
+	 * @since 1.0.8.3
+	 * @param string       $job_id Job id.
+	 * @param array<mixed> $args   Job args.
+	 * @return bool
+	 */
+	public function admitted( string $job_id, array $args ): bool {
+		unset( $job_id, $args );
+
+		return true;
+	}
+
+	/**
 	 * Whether a row with no user (created_by 0) runs as no user instead of failing; needs a capability every user has
 	 * (`exist`).
 	 *
@@ -227,6 +268,73 @@ abstract class AbstractJob {
 	 */
 	public function runs_without_user(): bool {
 		return false;
+	}
+
+	/**
+	 * Whether the args carry a user's file, stored at most at its dispatcher's trust (payload_least()).
+	 *
+	 * @since 1.0.8.3
+	 * @return bool
+	 */
+	public function carries_payload(): bool {
+		return false;
+	}
+
+	/**
+	 * What the current user may set through the file beyond its content, by name; the run needs the dispatcher's too.
+	 *
+	 * @since 1.0.8.3
+	 * @return array<string, bool>
+	 */
+	protected function payload_rights(): array {
+		return [];
+	}
+
+	/**
+	 * The args with the current user's trust recorded as the dispatcher's, for a carries_payload() job.
+	 *
+	 * @since 1.0.8.3
+	 * @param array<string, mixed> $args Worker args.
+	 * @return array<string, mixed>
+	 */
+	final public function stamp_payload( array $args ): array {
+		if ( $this->carries_payload() ) {
+			$rights                      = $this->payload_rights();
+			$args[ self::PAYLOAD_LEAST ] = ! current_user_can( 'unfiltered_html' );
+			unset( $args[ self::PAYLOAD_RIGHTS ] );
+
+			if ( [] !== $rights ) {
+				$args[ self::PAYLOAD_RIGHTS ] = $rights;
+			}
+		}
+
+		return $args;
+	}
+
+	/**
+	 * Whether the run stores the payload untrusted: the least of its dispatcher and the user it runs as (a Retry by
+	 * another user changes only the second).
+	 *
+	 * @since 1.0.8.3
+	 * @param array<string, mixed> $args Worker args.
+	 * @return bool
+	 */
+	final protected static function payload_least( array $args ): bool {
+		return false !== ( $args[ self::PAYLOAD_LEAST ] ?? true ) || ! current_user_can( 'unfiltered_html' );
+	}
+
+	/**
+	 * Whether the dispatcher held a payload right; a row without the record: only on a single site, where Retry gains none.
+	 *
+	 * @since 1.0.8.3
+	 * @param array<string, mixed> $args  Worker args.
+	 * @param string               $right Name in payload_rights().
+	 * @return bool
+	 */
+	final protected static function payload_right( array $args, string $right ): bool {
+		$rights = $args[ self::PAYLOAD_RIGHTS ] ?? null;
+
+		return null === $rights ? ! is_multisite() : is_array( $rights ) && true === ( $rights[ $right ] ?? null );
 	}
 
 	/**

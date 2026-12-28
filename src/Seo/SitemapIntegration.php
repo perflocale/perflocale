@@ -27,11 +27,18 @@ final class SitemapIntegration {
 	private readonly Settings $settings;
 
 	/**
-	 * The sitemap-request work, built on the first sitemap callback.
+	 * The sitemap-request work, built on the first sitemap callback: 1 with alternates, 0 without.
 	 *
-	 * @var SitemapRequest|null
+	 * @var array<int, SitemapRequest>
 	 */
-	private ?SitemapRequest $request = null;
+	private array $requests = [];
+
+	/**
+	 * Whether core's sitemaps get alternates; without them only the reads of the entries' own addresses are grouped.
+	 *
+	 * @var bool
+	 */
+	private bool $alternates = true;
 
 	/**
 	 * Core's sitemap server, kept for the renderer swap on a sitemap request.
@@ -66,22 +73,15 @@ final class SitemapIntegration {
 	 * @return void
 	 */
 	public function register_hooks(): void {
-		if ( ! $this->settings->get( 'seo_sitemap_enabled', true ) ) {
-			return;
-		}
-
 		/**
 		 * Filter whether PerfLocale adds hreflang alternates to WP core sitemaps; they get them only while core sitemaps run.
+		 * Not asked while the Multilingual Sitemap setting is off.
 		 *
 		 * @hook perflocale/sitemap/inject_into_core
 		 * @param bool $decision True (default) = add xhtml:link alternates to core sitemap entries; false = leave core
 		 *                       sitemaps unchanged.
 		 */
-		$decision = (bool) apply_filters( 'perflocale/sitemap/inject_into_core', true );
-
-		if ( ! $decision ) {
-			return;
-		}
+		$this->alternates = $this->settings->get( 'seo_sitemap_enabled', true ) && (bool) apply_filters( 'perflocale/sitemap/inject_into_core', true );
 
 		add_action( 'wp_sitemaps_init', [ $this, 'hook_core_sitemaps' ] );
 	}
@@ -98,13 +98,17 @@ final class SitemapIntegration {
 			return;
 		}
 
-		// Include all languages in WordPress core sitemaps.
+		// Include all languages in WordPress core sitemaps, or only group their reads (SitemapRequest::group_page_query()).
 		add_filter( 'wp_sitemaps_posts_query_args', [ $this, 'include_all_languages' ] );
 		add_filter( 'wp_sitemaps_taxonomies_query_args', [ $this, 'include_all_languages_taxonomies' ] );
 
 		// Add xhtml:link alternate elements to each sitemap entry.
 		add_filter( 'wp_sitemaps_posts_entry', [ $this, 'add_alternate_links' ], 10, 3 );
 		add_filter( 'wp_sitemaps_taxonomies_entry', [ $this, 'add_taxonomy_alternate_links' ], 10, 4 );
+
+		if ( ! $this->alternates ) {
+			return;
+		}
 
 		// Core builds the blog-home entry outside wp_sitemaps_posts_entry; only this filter sees it.
 		add_filter( 'wp_sitemaps_posts_show_on_front_entry', [ $this, 'add_home_alternate_links' ] );
@@ -136,12 +140,14 @@ final class SitemapIntegration {
 	}
 
 	/**
-	 * The sitemap-request work.
+	 * The sitemap-request work; an SEO add-on, which asks through other filters, always gets the one with alternates.
 	 *
 	 * @return SitemapRequest
 	 */
 	private function request(): SitemapRequest {
-		return $this->request ??= new SitemapRequest( $this->settings );
+		$alternates = $this->alternates || ! str_starts_with( (string) current_filter(), 'wp_sitemaps_' );
+
+		return $this->requests[ (int) $alternates ] ??= new SitemapRequest( $this->settings, $alternates );
 	}
 
 	/**
@@ -166,25 +172,17 @@ final class SitemapIntegration {
 	}
 
 	/**
-	 * Include terms in all languages in taxonomy sitemaps.
+	 * Include the terms of every active language in a taxonomy sitemap (SitemapRequest).
 	 *
 	 * @param array<string, mixed> $args Term query arguments.
 	 * @return array<string, mixed>
 	 */
 	public function include_all_languages_taxonomies( array $args ): array {
-		$args['perflocale_all_languages']       = true;
-		$args[ SitemapRequest::PAGE_QUERY_VAR ] = true;
-
-		// Only sitemap requests gain a pre_get_terms callback; re-adding it is a no-op.
-		add_action( 'pre_get_terms', [ $this, 'capture_page_term_query' ] );
-
-		return $args;
+		return $this->request()->include_all_languages_taxonomies( $args );
 	}
 
 	/**
-	 * Record the term query a core taxonomy sitemap page runs (marked, whole-term query only).
-	 *
-	 * Over the bulk-prime cap, the page's first entry primes the siblings of exactly these terms.
+	 * Kept for direct callers of 1.0.8: forwards to SitemapRequest, which now registers its own callback.
 	 *
 	 * @param mixed $query The term query.
 	 * @return void
@@ -208,7 +206,7 @@ final class SitemapIntegration {
 	/**
 	 * Add xhtml:link alternate entries to a sitemap post entry.
 	 *
-	 * The page's first entry loads all its translation links in one query.
+	 * Entries are prepared in groups: links and sibling posts load in batches (SitemapRequest::prime_next_group()).
 	 *
 	 * @param array<string, mixed> $entry Sitemap entry data.
 	 * @param object               $post Post object (WP_Post or stdClass).

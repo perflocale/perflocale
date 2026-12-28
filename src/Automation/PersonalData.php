@@ -219,7 +219,8 @@ final class PersonalData {
 	}
 
 	/**
-	 * Remove a deleted user's ids from this blog's automation tables, in batches until none remain, and their export cursor.
+	 * Remove a deleted user's ids from this blog's automation tables, in batches until none remain, their export cursor and
+	 * their staged Replace PO import (its file goes by its cleanup event).
 	 *
 	 * @param int $user_id User id.
 	 * @return void
@@ -230,6 +231,7 @@ final class PersonalData {
 		}
 
 		delete_option( self::CURSOR_PREFIX . $user_id );
+		delete_transient( 'perflocale_po_replace_' . $user_id );
 
 		if ( ! ChangeService::available() ) {
 			return;

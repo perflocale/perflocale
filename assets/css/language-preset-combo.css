@@ -31,21 +31,24 @@
 	top: calc(100% + 4px);
 	left: 0;
 	right: 0;
-	max-height: 320px;
+	max-height: var(--perflocale-combo-room, 320px);
 	overflow-y: auto;
 	margin: 0;
 	padding: 4px 0;
 	list-style: none;
 	background: #fff;
 	border: 1px solid #c3c4c7;
+	box-sizing: border-box;
 	border-radius: 4px;
 	box-shadow: 0 6px 16px rgba(0, 0, 0, 0.08), 0 1px 3px rgba(0, 0, 0, 0.05);
 	z-index: 100;
 }
 
-.perflocale-combo.is-open .perflocale-combo__input {
-	border-bottom-left-radius: 0;
-	border-bottom-right-radius: 0;
+/* language-preset-combo.js: more room above the field than below. */
+.perflocale-combo.is-above .perflocale-combo__list {
+	top: auto;
+	bottom: calc(100% + 4px);
+	box-shadow: 0 -6px 16px rgba(0, 0, 0, 0.08), 0 -1px 3px rgba(0, 0, 0, 0.05);
 }
 
 .perflocale-combo__option {

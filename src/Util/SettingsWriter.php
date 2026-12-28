@@ -25,7 +25,7 @@ final class SettingsWriter {
 	private const OPTION_KEY = 'perflocale_settings';
 
 	/**
-	 * Writes update() tries; each lost compare-and-set re-reads the row.
+	 * Writes save() tries; each lost compare-and-set re-reads the row.
 	 */
 	private const WRITE_ATTEMPTS = 5;
 
@@ -35,11 +35,16 @@ final class SettingsWriter {
 	private const NESTED_MAPS = [ 'wc_currencies', 'language_fallbacks' ];
 
 	/**
-	 * Rows the last wc_currencies sanitize refused, as "slug (CODE)", for the settings notice.
-	 *
-	 * @var array<int, string>
+	 * Keys that decide a price together, sanitized in each write attempt: resolved against, and kept as, the row that attempt read.
 	 */
-	private static array $refused_rates = [];
+	public const AT_WRITE = [ 'wc_currencies', 'wc_exchange_rate_auto', 'wc_currency_per_lang', 'wc_exchange_rate_provider', 'wc_exchange_rate_interval' ];
+
+	/**
+	 * The currency edit's refusal in the last update(): [ whole ('', 'store-currency' or 'stored-map'), refused rows ] (CurrencyRows).
+	 *
+	 * @var array{0: string, 1: array<string, array{0: string, 1: string, 2: string}>}
+	 */
+	private static array $currency = [ '', [] ];
 
 	/**
 	 * Why the last update() left out url_mode and language_domains (DomainGuard reasons); [] when it did not.
@@ -49,14 +54,21 @@ final class SettingsWriter {
 	private static array $domain_refusal = [];
 
 	/**
-	 * Auto-sync state the sanitized wc_currencies rows are judged by: this update's value, else the stored one.
+	 * Whether the last update() saved nothing because the stored settings could not be read.
 	 *
 	 * @var bool
 	 */
-	private bool $auto_sync = false;
+	private static bool $unread = false;
 
 	/**
-	 * The URL mode and domain map the last write stored after the filters; null when it settled none.
+	 * Whether a save is at one of its writes or hooks now: a save made there is inside it.
+	 *
+	 * @var bool
+	 */
+	private static bool $writing = false;
+
+	/**
+	 * The URL mode and domain map the last write_row() stored after the filters; null when it settled none.
 	 *
 	 * @var array<string, mixed>|null
 	 */
@@ -74,19 +86,27 @@ final class SettingsWriter {
 	public function __construct( private Settings $settings, private \Closure $load, private \Closure $remember ) {}
 
 	/**
-	 * Merge sanitized values onto the stored row and save under the settings lock.
+	 * Sanitize values, merge them onto the stored row and save under the settings lock.
 	 *
-	 * @param array<string, mixed> $sanitized Values from sanitize().
+	 * Not named update(): an older Settings or writer file left behind by a copy then stops with an error, storing nothing.
+	 * A \Closure value is built in each write attempt, while Settings::get() answers from the row that attempt read.
+	 *
+	 * @param array<string, mixed> $values Raw values; a \Closure value is composed from the stored settings.
 	 * @return array{ok: bool, noop: bool, merged: array<string, mixed>, current: array<string, mixed>, refused: array<int, string>}|null Null when another save held the lock.
 	 */
-	public function update( array $sanitized ): ?array {
+	public function save( array $values ): ?array {
 		self::$domain_refusal = [];
+		self::$unread         = false;
+		self::$currency       = [ '', [] ];
+
+		$late      = array_filter( $values, static fn( mixed $value, int|string $key ): bool => $value instanceof \Closure || in_array( $key, self::AT_WRITE, true ), ARRAY_FILTER_USE_BOTH );
+		$sanitized = $this->sanitize( array_diff_key( $values, $late ) );
 
 		// Locked read-modify-write: concurrent saves would overwrite each other's keys.
 		$result = \PerfLocale\Concurrency\Lock::with(
 			'settings_update',
 			10,
-			function () use ( $sanitized ): array {
+			function () use ( $sanitized, $late ): array {
 				// A save refused before its first write reports no reason an earlier save left.
 				\PerfLocale\Database\OptionWriter::clear_failure( self::OPTION_KEY );
 
@@ -96,7 +116,7 @@ final class SettingsWriter {
 					wp_cache_delete( self::OPTION_KEY, 'options' );
 					wp_cache_delete( 'alloptions', 'options' );
 
-					$pending              = class_exists( \PerfLocale\Admin\DomainRows::class, false ) ? \PerfLocale\Admin\DomainRows::pending() : [];
+					$pending              = ! self::$writing && class_exists( \PerfLocale\Admin\DomainRows::class, false ) ? \PerfLocale\Admin\DomainRows::pending() : [];
 					self::$domain_refusal = [];
 
 					// The merge and comparison must use the same read, including after a lost write.
@@ -106,7 +126,11 @@ final class SettingsWriter {
 					// A row that reads but is no array is overwritten, as update_option() does.
 					$row = is_array( $stored ) ? $stored : [];
 
+					self::$currency = [ '', [] ];
+
 					if ( $read->failed ) {
+						self::$unread = true;
+
 						if ( isset( $sanitized['url_mode'] ) || isset( $sanitized['language_domains'] ) || [] !== $pending ) {
 							self::$domain_refusal = [ 'busy' ];
 						}
@@ -122,7 +146,47 @@ final class SettingsWriter {
 
 					$current = $this->from_row( $row );
 
-					[ $applied, $refused ] = \PerfLocale\Util\OutboundUrl::provider_address_rules( $this->settings, $current, $sanitized );
+					$values = [] === $late ? $sanitized : array_merge( $sanitized, $this->at_write( $late, $current ) );
+					$edit   = $values['wc_currencies'] ?? null;
+
+					// Currency rows over bytes that do not decode prove nothing (rule 23): the whole save is unread.
+					if ( $edit instanceof \PerfLocale\WooCommerce\CurrencyRows && null !== $read->bytes && ! is_array( $stored ) ) {
+						self::$unread = true;
+
+						return [
+							'ok'      => false,
+							'noop'    => false,
+							'merged'  => [],
+							'current' => [],
+							'refused' => [],
+						];
+					}
+
+					// The currency table is judged on the row read here (CurrencyRows): the form's auto-sync goes with it, and
+					// a table refused whole keeps the stored auto-sync of any caller (the two decide the price together).
+					if ( $edit instanceof \PerfLocale\WooCommerce\CurrencyRows ) {
+						unset( $values['wc_currencies'] );
+						$patch = $edit->resolve( $current );
+						$bad   = '' !== $edit->whole() || [] !== $edit->refused();
+
+						// The form's patch carries its own; a refused map keeps the stored one.
+						if ( 'form' === $edit->origin || $bad ) {
+							unset( $values['wc_exchange_rate_auto'] );
+						}
+
+						// Over kept rows nothing may start to price: a file's switch, provider and interval go with its table, and a
+						// form does not switch on what is off.
+						if ( $bad && 'form' !== $edit->origin ) {
+							$values = array_diff_key( $values, array_flip( self::AT_WRITE ) );
+						} elseif ( $bad && empty( $current['wc_currency_per_lang'] ) ) {
+							unset( $values['wc_currency_per_lang'] );
+						}
+
+						$values        += $patch;
+						self::$currency = [ $edit->whole(), $edit->refused() ];
+					}
+
+					[ $applied, $refused ] = \PerfLocale\Util\OutboundUrl::provider_address_rules( $this->settings, $current, $values );
 
 					// A new GeoIP database path is checked again here: its file may have changed since the caller's check.
 					if ( isset( $applied['geo_database_path'] ) && $applied['geo_database_path'] !== ( $current['geo_database_path'] ?? '' ) ) {
@@ -161,7 +225,7 @@ final class SettingsWriter {
 
 				// Flush rewrite rules only when a URL-affecting setting changed.
 				if ( (bool) $saved && $this->url_affecting_change( $current, $merged ) ) {
-					update_option( 'perflocale_flush_rules', 1, true );
+					self::around( static fn() => update_option( 'perflocale_flush_rules', 1, true ) );
 				}
 
 				return [
@@ -174,8 +238,8 @@ final class SettingsWriter {
 			}
 		);
 
-		// The form's domain rows apply to this write only: a later update in the request keeps its own map.
-		if ( class_exists( \PerfLocale\Admin\DomainRows::class, false ) ) {
+		// The form's domain rows apply to this write only: a later update in the request keeps its own map, one inside it leaves them.
+		if ( ! self::$writing && class_exists( \PerfLocale\Admin\DomainRows::class, false ) ) {
 			\PerfLocale\Admin\DomainRows::written( self::$domain_refusal );
 		}
 
@@ -192,15 +256,43 @@ final class SettingsWriter {
 			 * @param array<string, string> $old  Slug => domain before.
 			 * @param string                $mode URL mode now stored.
 			 */
-			do_action( 'perflocale/language_domains/changed', self::domains( $result['merged'] ), self::domains( $result['current'] ), is_string( $mode ) ? $mode : '' );
+			self::around( static fn() => do_action( 'perflocale/language_domains/changed', self::domains( $result['merged'] ), self::domains( $result['current'] ), is_string( $mode ) ? $mode : '' ) );
 		}
 
 		// Content ReSync stored on by this write: its starting points are queued after the lock is released.
 		if ( is_array( $result ) && true === $result['ok'] && is_array( $result['current'] ) && empty( $result['current']['resync_enabled'] ) && is_array( $result['merged'] ) && ! empty( $result['merged']['resync_enabled'] ) ) {
-			\PerfLocale\Resync\StartPoints::after_switch_on( $result['current'] );
+			self::around( static fn() => \PerfLocale\Resync\StartPoints::after_switch_on( $result['current'] ) );
 		}
 
+		/** @var array{ok: bool, noop: bool, merged: array<string, mixed>, current: array<string, mixed>, refused: array<int, string>}|null $result */
 		return $result;
+	}
+
+	/**
+	 * The late values built and sanitized on this attempt's row: get() answers from it, then forgets it (memos derived
+	 * from it must not outlive the write).
+	 *
+	 * @param array<string, mixed> $late    Closures and AT_WRITE values.
+	 * @param array<string, mixed> $current Settings the attempt read.
+	 * @return array<string, mixed>
+	 */
+	private function at_write( array $late, array $current ): array {
+		( $this->remember )( $current );
+
+		try {
+			return $this->sanitize( array_map( static fn( mixed $value ): mixed => $value instanceof \Closure ? $value() : $value, $late ) );
+		} finally {
+			$this->settings->reset_cache();
+		}
+	}
+
+	/**
+	 * Whether the last update() saved nothing because the stored settings could not be read.
+	 *
+	 * @return bool
+	 */
+	public static function last_update_unread(): bool {
+		return self::$unread;
 	}
 
 	/**
@@ -248,6 +340,8 @@ final class SettingsWriter {
 	/**
 	 * Apply the option filter as get_option() does, keeping the stored host settings for DomainGuard.
 	 *
+	 * The currency group stays as the row holds it too: its rows are judged on the bytes the write compares.
+	 *
 	 * @param array<mixed> $row Stored settings.
 	 * @return array<string, mixed>
 	 */
@@ -256,7 +350,14 @@ final class SettingsWriter {
 		$filtered = apply_filters( 'option_perflocale_settings', $row, self::OPTION_KEY );
 		$values   = \PerfLocale\Admin\Typed::map( is_array( $filtered ) ? array_replace( $row, $filtered ) : $row );
 
-		return ( $this->load )( array_replace( $values, $this->host_pair( $row ) ) );
+		$defaults = $this->settings->get_defaults();
+		$raw      = $this->host_pair( $row );
+
+		foreach ( self::AT_WRITE as $key ) {
+			$raw[ $key ] = array_key_exists( $key, $row ) ? $row[ $key ] : ( $defaults[ $key ] ?? null );
+		}
+
+		return ( $this->load )( array_replace( $values, $raw ) );
 	}
 
 	/**
@@ -270,8 +371,68 @@ final class SettingsWriter {
 	 */
 	private function write_row( array $merged, ?string $expected, mixed $stored, array $current ): ?bool {
 		$this->settled = null;
+		$own           = self::answers();
 
-		return \PerfLocale\Database\OptionWriter::compare_and_set( self::OPTION_KEY, $merged, $stored, $expected, true, false, '', fn( mixed $value ): ?array => $this->settle( $value, $merged, $current ) );
+		// Filters run before settle(), the option's hooks after it: a save made by either keeps its answers to itself.
+		$settle = function ( mixed $value ) use ( $merged, $current, &$own ): ?array {
+			self::answers( $own );
+			$value = $this->settle( $value, $merged, $current );
+			$own   = self::answers();
+
+			return $value;
+		};
+
+		$inside        = self::$writing; // Itself inside another save's write (on another site).
+		self::$writing = true;
+
+		try {
+			return \PerfLocale\Database\OptionWriter::compare_and_set( self::OPTION_KEY, $merged, $stored, $expected, true, false, '', $settle );
+		} finally {
+			self::$writing = $inside;
+			self::answers( $own );
+		}
+	}
+
+	/**
+	 * What the last save left for its caller (refusals, cleared keys, unread), as one set; puts $set back when given.
+	 *
+	 * @param array<int, mixed>|null $set An earlier answer of this method.
+	 * @phpstan-param array{array{string, array<string, array{string, string, string}>}, array<int, string>, bool, array{array<int, string>, bool, list<string>}, bool}|null $set
+	 * @phpstan-return array{array{string, array<string, array{string, string, string}>}, array<int, string>, bool, array{array<int, string>, bool, list<string>}, bool}
+	 * @return array<int, mixed>
+	 */
+	private static function answers( ?array $set = null ): array {
+		if ( null !== $set ) {
+			[ self::$currency, self::$domain_refusal, self::$unread ] = $set;
+		}
+
+		$unfit = class_exists( \PerfLocale\MachineTranslation\MtAddressMark::class, false ) && \PerfLocale\MachineTranslation\MtAddressMark::box_unfit( $set[4] ?? null );
+
+		return [ self::$currency, self::$domain_refusal, self::$unread, OutboundUrl::answers( $set[3] ?? null ), $unfit ];
+	}
+
+	/**
+	 * Run what a save fires or writes beside its own row: a save made by a listener does not replace this one's answers.
+	 *
+	 * @internal
+	 *
+	 * @param \Closure $hooks Does it.
+	 * @return void
+	 */
+	public static function around( \Closure $hooks ): void {
+		$own     = self::answers();
+		$failure = \PerfLocale\Database\OptionWriter::last_failure( self::OPTION_KEY );
+		$inside  = self::$writing;
+
+		self::$writing = true;
+
+		try {
+			$hooks();
+		} finally {
+			self::$writing = $inside;
+			self::answers( $own );
+			\PerfLocale\Database\OptionWriter::clear_failure( self::OPTION_KEY, $failure );
+		}
 	}
 
 	/**
@@ -362,14 +523,18 @@ final class SettingsWriter {
 	 * @return array<string, mixed> Sanitized values.
 	 */
 	public function sanitize( array $values ): array {
-		$sanitized       = [];
-		$defaults        = $this->settings->get_defaults();
-		$this->auto_sync = (bool) ( array_key_exists( 'wc_exchange_rate_auto', $values ) && is_scalar( $values['wc_exchange_rate_auto'] ) ? $values['wc_exchange_rate_auto'] : $this->settings->get( 'wc_exchange_rate_auto', false ) );
+		$sanitized = [];
+		$defaults  = $this->settings->get_defaults();
 
 		// Form intent only. The locked address rules consume it before the merge.
 		if ( true === ( $values['_mt_microsoft_unchanged'] ?? false ) ) {
 			$sanitized['_mt_microsoft_unchanged'] = true;
 			unset( $values['_mt_microsoft_unchanged'] );
+		}
+
+		if ( is_array( $values['_mt_address_allow'] ?? null ) ) {
+			$sanitized['_mt_address_allow'] = $values['_mt_address_allow'];
+			unset( $values['_mt_address_allow'] );
 		}
 
 		foreach ( $values as $key => $value ) {
@@ -400,8 +565,20 @@ final class SettingsWriter {
 				continue;
 			}
 
+			if ( $value instanceof \PerfLocale\WooCommerce\CurrencyRows && 'wc_currencies' === $key ) {
+				$sanitized[ $key ] = $value;
+				continue;
+			}
+
 			// A value of the wrong shape keeps the stored one: a cast would store "Array" or a coerced number.
 			if ( ! self::fits_shape( $key, $value, $defaults[ $key ] ) ) {
+				continue;
+			}
+
+			// Any other caller's map is checked row by row against the stored map inside the lock.
+			if ( 'wc_currencies' === $key && is_array( $value ) ) {
+				require_once __DIR__ . '/../WooCommerce/CurrencyRows.php';
+				$sanitized[ $key ] = \PerfLocale\WooCommerce\CurrencyRows::map( $value, 'file' );
 				continue;
 			}
 
@@ -529,10 +706,6 @@ final class SettingsWriter {
 	 * @return array<string, mixed> Sanitized array.
 	 */
 	private function sanitize_nested_array( string $key, array $value ): array {
-		if ( $key === 'wc_currencies' ) {
-			return $this->sanitize_wc_currencies( $value );
-		}
-
 		if ( $key === 'language_fallbacks' ) {
 			return $this->sanitize_language_fallbacks( $value );
 		}
@@ -589,84 +762,11 @@ final class SettingsWriter {
 	}
 
 	/**
-	 * Currency rows the last wc_currencies sanitize refused for an unusable rate, as "slug (CODE)".
+	 * The currency edit's refusal in the last update(): [ '', 'store-currency' or 'stored-map', slug => [ reason, shown code, code ] ].
 	 *
-	 * @return array<int, string>
+	 * @return array{0: string, 1: array<string, array{0: string, 1: string, 2: string}>}
 	 */
-	public static function last_refused_rates(): array {
-		return self::$refused_rates;
-	}
-
-	/**
-	 * Sanitize the per-language currency configuration array.
-	 *
-	 * Expected input: `[ 'de' => [ 'currency_code' => 'EUR', 'exchange_rate' => '1.2' ], ... ]`
-	 *
-	 * @param array<string, mixed> $raw Raw input.
-	 * @return array<string, array<mixed>> Sanitized currencies; a refused manual row keeps its stored row as stored.
-	 */
-	private function sanitize_wc_currencies( array $raw ): array {
-		$out                 = [];
-		self::$refused_rates = [];
-
-		// The stored rows: a refused rate keeps the stored rate of its row.
-		$stored = (array) $this->settings->get( 'wc_currencies', [] );
-		$base   = strtoupper( \PerfLocale\Util\Scalar::str( get_option( 'woocommerce_currency', '' ) ) );
-
-		foreach ( $raw as $slug => $data ) {
-			$slug = sanitize_key( (string) $slug );
-
-			if ( $slug === '' || ! is_array( $data ) ) {
-				continue;
-			}
-
-			// Validated, never byte-truncated: half a UTF-8 character makes wpdb refuse the whole settings write.
-			$raw_code = sanitize_text_field( (string) ( $data['currency_code'] ?? '' ) );
-			$code     = preg_match( '/^[A-Za-z]{3}$/', $raw_code ) === 1 ? strtoupper( $raw_code ) : '';
-
-			if ( $code === '' ) {
-				continue;
-			}
-
-			$display  = sanitize_key( (string) ( $data['display'] ?? 'symbol' ) );
-			$position = sanitize_key( (string) ( $data['position'] ?? 'default' ) );
-			$manual   = ! empty( $data['manual_rate'] );
-			$rate     = \PerfLocale\WooCommerce\MultiCurrency::rate_to_store( $data['exchange_rate'] ?? 1.0, $stored[ $slug ] ?? null, $code );
-			// The store currency needs no rate.
-			$rate = null === $rate && $code === $base ? 1.0 : $rate;
-
-			// No usable rate, and none will come (manual, or auto-sync off): refused whole, as 1.0 would price 100 USD as 100 AED.
-			// So is a changed row of another currency at 1 without Manual; a row kept as stored is not refused again.
-			$kept = isset( $stored[ $slug ] ) && $stored[ $slug ] === $data;
-
-			if ( ( null === $rate && ( $manual || ! $this->auto_sync ) ) || ( ! $kept && ! \PerfLocale\WooCommerce\MultiCurrency::meant_rate( $rate, $manual, $this->auto_sync, $code, $base ) ) ) {
-				self::$refused_rates[] = $slug . ' (' . $code . ')';
-
-				if ( isset( $stored[ $slug ] ) && is_array( $stored[ $slug ] ) ) {
-					$out[ $slug ] = $stored[ $slug ];
-				}
-
-				continue;
-			}
-
-			$out[ $slug ] = [
-				'currency_code' => $code,
-				// The 1.0 placeholder is never priced without Manual (MultiCurrency::load_currencies()).
-				'exchange_rate' => $rate ?? 1.0,
-				// Pins this currency's rate against auto-sync.
-				'manual_rate'   => $manual,
-				'display'       => in_array( $display, [ 'symbol', 'code' ], true ) ? $display : 'symbol',
-				'position'      => in_array( $position, [ 'default', 'left', 'left_space', 'right', 'right_space' ], true ) ? $position : 'default',
-			];
-
-			// The store currency the rate is for: a given one (a stored or imported row), else the store currency now.
-			$row_base = isset( $data['base_currency'] ) && is_string( $data['base_currency'] ) && 1 === preg_match( '/^[A-Z]{3}$/', $data['base_currency'] ) ? $data['base_currency'] : $base;
-
-			if ( '' !== $row_base ) {
-				$out[ $slug ]['base_currency'] = $row_base;
-			}
-		}
-
-		return $out;
+	public static function currency_refusal(): array {
+		return self::$currency;
 	}
 }

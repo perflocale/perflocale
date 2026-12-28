@@ -286,17 +286,9 @@ final class PerfLocaleWPForms implements \PerfLocale\Addon\AddonInterface {
 				}
 			}
 
-			// Choices (select / radio / checkbox), matched by choice id.
-			if ( ! empty( $field['choices'] ) && is_array( $field['choices'] )
-				&& ! empty( $tf['choices'] ) && is_array( $tf['choices'] ) ) {
-				foreach ( $field['choices'] as $choice_id => &$choice ) {
-					if ( is_array( $choice ) && ! empty( $choice['label'] )
-						&& ! empty( $tf['choices'][ $choice_id ]['label'] ) ) {
-						$choice['label'] = $tf['choices'][ $choice_id ]['label'];
-					}
-				}
-
-				unset( $choice );
+			if ( ! empty( $field['choices'] ) && is_array( $field['choices'] ) && ! empty( $tf['choices'] ) && is_array( $tf['choices'] ) ) {
+				require_once __DIR__ . '/PerfLocaleWPFormsChoices.php';
+				$field = \PerfLocaleWPFormsChoices::translate( $field, $tf['choices'] );
 			}
 		}
 
@@ -395,11 +387,8 @@ final class PerfLocaleWPForms implements \PerfLocale\Addon\AddonInterface {
 			return '';
 		}
 
-		$manager  = new \PerfLocale\Translation\PostTranslationManager( $plugin->get( 'cache' ), $plugin->get( 'settings' ) );
-		$language = $manager->detect_post_language( $post_id );
-
-		// detect_post_language() returns the language ROW, or null.
-		$slug = is_object( $language ) && isset( $language->slug ) ? (string) $language->slug : '';
+		$language = \PerfLocale\Translation\ActivePostLanguage::of( $post_id );
+		$slug     = isset( $language->slug ) ? (string) $language->slug : '';
 
 		return ( $slug === '' || ( $default && $slug === $default->slug ) ) ? '' : $slug;
 	}

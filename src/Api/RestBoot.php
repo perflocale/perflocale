@@ -30,7 +30,7 @@ final class RestBoot {
 	private static ?\WeakMap $routed = null;
 
 	/**
-	 * Routes and fields on rest_api_init; an HTTP REST request to another namespace skips the routes.
+	 * Routes and fields on rest_api_init; a page or an HTTP REST request to another namespace skips the routes.
 	 *
 	 * @return void
 	 */
@@ -39,7 +39,14 @@ final class RestBoot {
 		$wp    = $GLOBALS['wp'] ?? null;
 		$route = $wp instanceof \WP ? ( $wp->query_vars['rest_route'] ?? '' ) : '';
 
-		if ( is_string( $route ) && '' !== $route && ! self::needs_routes( $route ) ) {
+		// A page whose block or plugin started the server: core serves REST before `wp`, and wp-admin lists fire it too.
+		$page = ! is_admin() && did_action( 'wp' ) > 0;
+
+		if ( $page ) {
+			add_filter( 'rest_pre_get_setting', [ self::class, 'stored_title' ], 10, 3 );
+		}
+
+		if ( $page || ( is_string( $route ) && '' !== $route && ! self::needs_routes( $route ) ) ) {
 			// A nested request (rest_do_request, _embed, preload) to perflocale/v1 still finds the routes.
 			add_filter( 'rest_pre_dispatch', [ self::class, 'routes_on_dispatch' ], PHP_INT_MIN, 3 );
 		} else {
@@ -53,6 +60,12 @@ final class RestBoot {
 		}
 
 		$fields = true;
+
+		add_filter( 'rest_request_from_url', [ self::class, 'request_from_url' ], 10, 2 );
+
+		// A PerfLocale write: physical write method before the permission callback, intent nonce after it.
+		add_filter( 'rest_request_before_callbacks', [ self::class, 'guard_method' ], PHP_INT_MIN, 3 );
+		add_filter( 'rest_dispatch_request', [ self::class, 'guard_intent' ], PHP_INT_MIN, 4 );
 
 		// The language of each navigation menu in the Site Editor's edit-context data.
 		( new NavigationLanguageField() )->register();
@@ -90,6 +103,59 @@ final class RestBoot {
 	}
 
 	/**
+	 * A link of this site that WP_REST_Request::from_url() did not take: it wants the REST root as the link's start, but only
+	 * LanguageRouter::language_route()s and the root on a page name the language, so `_embed` lost the others.
+	 *
+	 * Core reads it again with our rest_url() filter off: the plain root of this blog decides, never another host or path.
+	 *
+	 * @since 1.0.8.3
+	 *
+	 * @param mixed $request Request, or false.
+	 * @param mixed $url     Link.
+	 * @return mixed
+	 */
+	public static function request_from_url( mixed $request, mixed $url ): mixed {
+		if ( false !== $request || ! is_string( $url ) ) {
+			return $request;
+		}
+
+		$ours = [ Plugin::get_instance()->url_converter(), 'preserve_rest_language_prefix' ];
+		$root = substr( rest_url( '/wc/store' ), 0, -8 );
+
+		// The filter is off already: core's second reading failed too.
+		if ( ! remove_filter( 'rest_url', $ours ) ) {
+			return $request;
+		}
+
+		try {
+			// A language route's own link goes on the plain root first.
+			return \WP_REST_Request::from_url( str_starts_with( $url, $root ) ? rest_url() . substr( $url, strlen( $root ) ) : $url );
+		} finally {
+			add_filter( 'rest_url', $ours, 10, 3 );
+		}
+	}
+
+	/**
+	 * `rest_pre_get_setting` on a page: the stored site title and tagline, as an HTTP REST request reads them. An editor on
+	 * the page would save the translation over them.
+	 *
+	 * @since 1.0.8.3
+	 *
+	 * @param mixed $value Value so far, null for the option's.
+	 * @param mixed $name  Setting name.
+	 * @param mixed $args  Setting arguments.
+	 * @return mixed
+	 */
+	public static function stored_title( mixed $value, mixed $name = '', mixed $args = [] ): mixed {
+		unset( $name );
+
+		$option  = is_array( $args ) ? $args['option_name'] ?? '' : '';
+		$strings = Plugin::get_instance()->get( 'option_strings' );
+
+		return null === $value && $strings instanceof \PerfLocale\Frontend\OptionStrings && ( 'blogname' === $option || 'blogdescription' === $option ) ? $strings->raw_option( $option ) : $value;
+	}
+
+	/**
 	 * Whether a request to this route can reach perflocale/v1: the index, the namespace, or batch/v1 (it matches its
 	 * items before rest_pre_dispatch). Case-insensitive and newline-trimmed, as core's `$@i` route match is.
 	 *
@@ -118,6 +184,112 @@ final class RestBoot {
 		unset( $server );
 
 		return $result;
+	}
+
+	/**
+	 * `rest_request_before_callbacks`: a write sent as GET or HEAD (method override) answers 405 when it is a PerfLocale
+	 * write or carries a PerfLocale input on any route; before callbacks, as core writes its own fields first.
+	 *
+	 * @param mixed $response Response so far.
+	 * @param mixed $handler  Matched handler.
+	 * @param mixed $request  Request.
+	 * @return mixed
+	 */
+	public static function guard_method( mixed $response, mixed $handler = null, mixed $request = null ): mixed {
+		if ( ! defined( 'REST_REQUEST' ) || ! REST_REQUEST || ! $request instanceof \WP_REST_Request
+			|| in_array( $request->get_method(), [ 'GET', 'HEAD', 'OPTIONS' ], true ) || self::physical_write() ) {
+			return $response;
+		}
+
+		if ( ! self::guarded_write( $handler, $request ) && ! self::carries_input( $request ) ) {
+			return $response;
+		}
+
+		require_once __DIR__ . '/RestIntent.php';
+
+		return RestIntent::physical_method( $response );
+	}
+
+	/**
+	 * Whether the physical HTTP method is a write method (unreadable: no).
+	 *
+	 * @return bool
+	 */
+	private static function physical_write(): bool {
+		$physical = $_SERVER['REQUEST_METHOD'] ?? null; // phpcs:ignore WordPress.Security.ValidatedSanitizedInput -- Compared only.
+
+		return is_string( $physical ) && in_array( strtoupper( $physical ), [ 'POST', 'PUT', 'PATCH', 'DELETE' ], true );
+	}
+
+	/**
+	 * Whether a request carries a PerfLocale input: a `perflocale_*` param or a `_perflocale_*` meta key (prefix, so a
+	 * later field is covered).
+	 *
+	 * @param \WP_REST_Request $request Request.
+	 * @return bool
+	 */
+	private static function carries_input( \WP_REST_Request $request ): bool {
+		foreach ( array_keys( $request->get_params() ) as $key ) {
+			if ( str_starts_with( strtolower( (string) $key ), 'perflocale_' ) ) {
+				return true;
+			}
+		}
+
+		$meta = $request->get_param( 'meta' );
+
+		foreach ( is_array( $meta ) ? array_keys( $meta ) : [] as $key ) {
+			if ( str_starts_with( strtolower( (string) $key ), '_perflocale_' ) ) {
+				return true;
+			}
+		}
+
+		return false;
+	}
+
+	/**
+	 * `rest_dispatch_request`: a cookie-authenticated PerfLocale write without its bound intent nonce is refused.
+	 *
+	 * @param mixed $result  Dispatch result so far.
+	 * @param mixed $request Request.
+	 * @param mixed $route   Matched route.
+	 * @param mixed $handler Matched handler.
+	 * @return mixed
+	 */
+	public static function guard_intent( mixed $result, mixed $request = null, mixed $route = null, mixed $handler = null ): mixed {
+		unset( $route );
+
+		if ( ! is_array( $handler ) || ! $request instanceof \WP_REST_Request || ! self::guarded_write( $handler, $request ) ) {
+			return $result;
+		}
+
+		require_once __DIR__ . '/RestIntent.php';
+
+		return RestIntent::verify( $request, $handler ) ?? $result;
+	}
+
+	/**
+	 * A write-method match, inside an HTTP REST request, of a perflocale/v1 handler or a `perflocale/` ability run.
+	 *
+	 * @param mixed $handler Matched handler.
+	 * @param mixed $request Request.
+	 * @return bool
+	 */
+	private static function guarded_write( mixed $handler, mixed $request ): bool {
+		// PHP's own rest_do_request() calls outside an HTTP REST request (admin pages, CLI, cron) are not judged.
+		if ( ! defined( 'REST_REQUEST' ) || ! REST_REQUEST || ! $request instanceof \WP_REST_Request || ! is_array( $handler )
+			|| in_array( $request->get_method(), [ 'GET', 'HEAD', 'OPTIONS' ], true ) ) {
+			return false;
+		}
+
+		$owner = is_array( $handler['callback'] ?? null ) ? ( $handler['callback'][0] ?? null ) : null;
+
+		if ( $owner instanceof RestController ) {
+			return true;
+		}
+
+		$name = $request->get_param( 'name' );
+
+		return $owner instanceof \WP_REST_Abilities_V1_Run_Controller && is_string( $name ) && str_starts_with( strtolower( $name ), 'perflocale/' );
 	}
 
 	/**

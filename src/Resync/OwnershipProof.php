@@ -28,6 +28,9 @@ final class OwnershipProof {
 	/** The seal entry `[SEAL, h]`. */
 	public const SEAL = 's';
 
+	/** The writer seal's extra input: an older version reads such a map as unsealed (held). */
+	private const WRITER = 'written';
+
 	/** Block nesting parallel_origins() walks; a deeper document gets no origin. */
 	private const DEPTH = 16;
 
@@ -54,7 +57,7 @@ final class OwnershipProof {
 			return self::unknown( $parts, $decoded ?? [], $segment, $source, $seg, false );
 		}
 
-		$entries = $unsealed;
+		[ $entries, $written ] = $unsealed;
 
 		$same    = $recorded === Scalar::str( $live['hash'] ?? '' );
 		$doc     = $parts;
@@ -81,7 +84,36 @@ final class OwnershipProof {
 		$marks = $same ? PersonBlocks::carry( $entries ) : PersonMarks::judge( $parts, $entries, $doc, $segment, $source, $seg );
 		$flag  = PersonBlocks::flag( $marks );
 
-		return new Proof( Proof::PROVEN, $entries, $marks, $doc, false, $same, '1' === $flag );
+		return new Proof( Proof::PROVEN, $entries, $marks, $doc, false, $same, '1' === $flag, $written );
+	}
+
+	/**
+	 * Whether a state row proves the live translation is the text a machine write recorded ({@see Proof::grants()}).
+	 *
+	 * @param array<string, mixed>|null $row         The state row; null for none.
+	 * @param int                       $language_id The pair's language.
+	 * @param array<string, mixed>      $live        {@see self::live()}.
+	 * @return bool
+	 */
+	public static function grants( ?array $row, int $language_id, array $live ): bool {
+		if ( null === $row || Scalar::str( $row['translation_hash'] ?? '' ) !== Scalar::str( $live['hash'] ?? '' ) ) {
+			return false;
+		}
+
+		// Equal hashes never walk the history.
+		return self::prove( $row, $language_id, $live, static fn(): array => [ null, false, true ] )->grants();
+	}
+
+	/**
+	 * A state row's map with the plain seal in place of the writer seal, as stored; null when it carries none.
+	 *
+	 * @param array<mixed> $row The state row.
+	 * @return string|null
+	 */
+	public static function plain_map( array $row ): ?string {
+		$sealed = self::sealed( $row, Scalar::int( $row['language_id'] ?? 0 ), PendingChangeRepository::decode_strict( $row['block_map'] ?? null ) );
+
+		return null === $sealed || ! $sealed[1] ? null : Scalar::str( wp_json_encode( self::seal( $sealed[0], Scalar::str( $row['translation_hash'] ?? '' ) ), JSON_UNESCAPED_SLASHES ) );
 	}
 
 	/**
@@ -230,17 +262,17 @@ final class OwnershipProof {
 	public static function anchors( ?array $row, int $language_id ): array {
 		$entries = self::sealed( $row, $language_id, null === $row ? null : PendingChangeRepository::decode_strict( $row['block_map'] ?? null ) );
 
-		return null === $entries ? [] : array_values( array_filter( $entries, static fn( mixed $entry ): bool => is_array( $entry ) && count( $entry ) >= 3 ) );
+		return null === $entries ? [] : array_values( array_filter( $entries[0], static fn( mixed $entry ): bool => is_array( $entry ) && count( $entry ) >= 3 ) );
 	}
 
 	/**
 	 * A decoded map's entries without its seal when the map is a list recorded for this language under a current hash and
 	 * its one seal verifies; else null (prove()'s static gate).
 	 *
-	 * @param array<string, mixed>|null $row         The state row; null for none.
-	 * @param int                       $language_id The pair's language.
-	 * @param array<mixed>|null         $decoded     The row's map, decoded once by the caller.
-	 * @return list<mixed>|null
+	 * @param array<mixed>|null $row         The state row; null for none.
+	 * @param int               $language_id The pair's language.
+	 * @param array<mixed>|null $decoded     The row's map, decoded once by the caller.
+	 * @return array{0: list<mixed>, 1: bool}|null The entries and whether they carry the writer seal.
 	 */
 	private static function sealed( ?array $row, int $language_id, ?array $decoded ): ?array {
 		$recorded = null === $row ? '' : Scalar::str( $row['translation_hash'] ?? '' );
@@ -255,13 +287,14 @@ final class OwnershipProof {
 	/**
 	 * A map with its seal for the hash of the translation it describes (one seal, last).
 	 *
-	 * @param array<mixed> $map  A block map.
-	 * @param string       $hash The recorded translation hash.
+	 * @param array<mixed> $map    A block map.
+	 * @param string       $hash   The recorded translation hash.
+	 * @param bool         $writer The writer seal: only for bytes a machine write handed to the save and the row still holds.
 	 * @return list<mixed>
 	 */
-	public static function seal( array $map, string $hash ): array {
+	public static function seal( array $map, string $hash, bool $writer = false ): array {
 		$entries   = array_values( array_filter( $map, static fn( mixed $entry ): bool => ! self::is_seal( $entry ) ) );
-		$entries[] = [ self::SEAL, self::seal_of( $entries, $hash ) ];
+		$entries[] = [ self::SEAL, self::seal_of( $entries, $hash, $writer ) ];
 
 		return $entries;
 	}
@@ -517,7 +550,7 @@ final class OwnershipProof {
 	 *
 	 * @param array<mixed> $decoded  The decoded map.
 	 * @param string       $recorded The recorded translation hash.
-	 * @return list<mixed>|null
+	 * @return array{0: list<mixed>, 1: bool}|null The entries and whether they carry the writer seal.
 	 */
 	private static function unseal( array $decoded, string $recorded ): ?array {
 		$seals   = [];
@@ -531,7 +564,13 @@ final class OwnershipProof {
 			}
 		}
 
-		return 1 === count( $seals ) && is_string( $seals[0] ) && hash_equals( self::seal_of( $entries, $recorded ), $seals[0] ) ? $entries : null;
+		if ( 1 !== count( $seals ) || ! is_string( $seals[0] ) ) {
+			return null;
+		}
+
+		$written = hash_equals( self::seal_of( $entries, $recorded, true ), $seals[0] );
+
+		return $written || hash_equals( self::seal_of( $entries, $recorded ), $seals[0] ) ? [ $entries, $written ] : null;
 	}
 
 	/**
@@ -684,11 +723,14 @@ final class OwnershipProof {
 	 *
 	 * @param list<mixed> $entries The entries, seal removed, in order.
 	 * @param string      $hash    The recorded translation hash.
+	 * @param bool        $writer  The writer seal ({@see self::seal()}).
 	 * @return string
 	 */
-	private static function seal_of( array $entries, string $hash ): string {
+	private static function seal_of( array $entries, string $hash, bool $writer = false ): string {
 		// Plain json_encode: the canonical form must not depend on a filter.
-		return substr( StateHash::plain( $hash, (string) json_encode( $entries, JSON_UNESCAPED_SLASHES ) ), 0, 16 ); // phpcs:ignore WordPress.WP.AlternativeFunctions.json_encode_json_encode
+		$json = (string) json_encode( $entries, JSON_UNESCAPED_SLASHES ); // phpcs:ignore WordPress.WP.AlternativeFunctions.json_encode_json_encode
+
+		return substr( $writer ? StateHash::plain( $hash, $json, self::WRITER ) : StateHash::plain( $hash, $json ), 0, 16 );
 	}
 
 	/**

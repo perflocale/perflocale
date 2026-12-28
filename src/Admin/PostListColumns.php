@@ -12,6 +12,7 @@ namespace PerfLocale\Admin;
 use PerfLocale\Cache\CacheManager;
 use PerfLocale\Settings;
 use PerfLocale\Translation\PostTranslationManager;
+use PerfLocale\Util\Scalar;
 
 if ( ! defined( 'ABSPATH' ) ) {
 	exit;
@@ -74,6 +75,9 @@ final class PostListColumns {
 		// short list for the request. See docs-ai/11-code-rationale.md, "PostListColumns: deferred type hooks".
 		add_action( 'admin_init', [ $this, 'register_post_type_column_hooks' ] );
 
+		// The remembered language of a post list; the class loads on that screen only.
+		add_action( 'load-edit.php', [ $this, 'load_list_language' ] );
+
 		// Language filter dropdown on post list screens.
 		add_action( 'restrict_manage_posts', [ $this, 'render_language_filter' ] );
 		add_action( 'pre_get_posts', [ $this, 'apply_language_filter' ] );
@@ -108,11 +112,17 @@ final class PostListColumns {
 	}
 
 	/**
-	 * Render the language filter dropdown on post list screens.
+	 * `load-edit.php`: the language row and the remembered choice of a translatable type's list.
 	 *
-	 * @param string $post_type Current post type.
 	 * @return void
 	 */
+	public function load_list_language(): void {
+		$post_type = (string) ( get_current_screen()->post_type ?? '' );
+
+		if ( in_array( $post_type, $this->settings->get_translatable_post_types(), true ) ) {
+			ListLanguage::on_load( $post_type );
+		}
+	}
 
 	/**
 	 * Append the active language filter parameter to status view links.
@@ -121,12 +131,14 @@ final class PostListColumns {
 	 * @return array<string, string>
 	 */
 	public function append_lang_to_views( array $views ): array {
+		// Absent = the remembered choice, which needs no argument; empty = all languages this once.
 		// phpcs:ignore WordPress.Security.NonceVerification.Recommended
-		$lang_filter = isset( $_GET['perflocale_lang'] ) ? sanitize_key( $_GET['perflocale_lang'] ) : '';
-
-		if ( $lang_filter === '' ) {
+		if ( ! isset( $_GET['perflocale_lang'] ) ) {
 			return $views;
 		}
+
+		// phpcs:ignore WordPress.Security.NonceVerification.Recommended
+		$lang_filter = sanitize_key( $_GET['perflocale_lang'] );
 
 		foreach ( $views as $key => $link ) {
 			// Decode first: core's view links hold &amp; in their hrefs.
@@ -144,18 +156,43 @@ final class PostListColumns {
 		return $views;
 	}
 
+	/**
+	 * Render the language menu of the filter row, or with a language row only the language of this address.
+	 *
+	 * @param string $post_type Current post type.
+	 * @return void
+	 */
 	public function render_language_filter( string $post_type ): void {
 		if ( ! in_array( $post_type, $this->settings->get_translatable_post_types(), true ) ) {
 			return;
 		}
 
-		$languages = $this->get_languages();
+		// The Trash shows all languages.
+		if ( ListLanguage::is_trash() ) {
+			return;
+		}
 
-		// phpcs:ignore WordPress.Security.NonceVerification.Recommended
-		$current = isset( $_GET['perflocale_lang'] ) ? sanitize_key( $_GET['perflocale_lang'] ) : '';
+		if ( ListLanguage::has_links( $post_type ) ) {
+			// phpcs:ignore WordPress.Security.NonceVerification.Recommended
+			if ( isset( $_GET['perflocale_lang'] ) ) {
+				// phpcs:ignore WordPress.Security.NonceVerification.Recommended
+				echo '<input type="hidden" name="perflocale_lang" value="' . esc_attr( sanitize_key( $_GET['perflocale_lang'] ) ) . '">';
+			}
+
+			return;
+		}
+
+		$languages = $this->get_languages();
+		$current   = Scalar::str( Scalar::prop( ListLanguage::shown( $post_type ), 'slug' ) );
 
 		echo '<label for="perflocale-filter-by-language" class="screen-reader-text">' . esc_html__( 'Filter by language', 'perflocale' ) . '</label>';
-		echo '<select name="perflocale_lang" id="perflocale-filter-by-language">';
+		// What the menu showed: ListLanguage saves only a changed one.
+		echo '<input type="hidden" name="perflocale_lang_was" value="' . esc_attr( $current ) . '">';
+		ListLanguage::menu_nonce_field();
+
+		// Core hides this row on narrow screens; a filtered list without the admin bar item keeps it.
+		$class = '' !== $current && ! (bool) $this->settings->get( 'admin_bar_switcher' ) ? ' class="perflocale-filter-shown"' : '';
+		echo '<select name="perflocale_lang" id="perflocale-filter-by-language"' . $class . '>'; // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped -- A literal.
 		echo '<option value="">' . esc_html__( 'All Languages', 'perflocale' ) . '</option>';
 
 		$option_allowed = [
@@ -198,22 +235,14 @@ final class PostListColumns {
 			return;
 		}
 
-		// phpcs:ignore WordPress.Security.NonceVerification.Recommended
-		$lang_filter = isset( $_GET['perflocale_lang'] ) ? sanitize_key( $_GET['perflocale_lang'] ) : '';
-
-		if ( $lang_filter === '' ) {
-			return;
-		}
-
-		$lang_repo = \PerfLocale\Plugin::get_instance()->get( 'lang_repo' );
-		$lang      = $lang_repo->find_by_slug( $lang_filter );
+		$lang = ListLanguage::shown( $screen->post_type );
 
 		if ( ! $lang ) {
 			return;
 		}
 
 		// Read by filter_posts_by_language().
-		$query->set( 'perflocale_admin_lang_filter', (int) $lang->id );
+		$query->set( 'perflocale_admin_lang_filter', Scalar::int( Scalar::prop( $lang, 'id' ) ) );
 
 		if ( ! has_filter( 'posts_clauses', [ $this, 'filter_posts_by_language' ] ) ) {
 			add_filter( 'posts_clauses', [ $this, 'filter_posts_by_language' ], 10, 2 );
@@ -524,7 +553,11 @@ final class PostListColumns {
 			return;
 		}
 
-		if ( ! current_user_can( 'edit_post', $post_id ) ) {
+		if ( ! \PerfLocale\Util\ObjectPermission::edit_narrowed( $post_id ) ) {
+			// The slug may have been decided for the form's language while the save was still allowed.
+			require_once __DIR__ . '/../Translation/PostSlugCheck.php';
+			\PerfLocale\Translation\PostSlugCheck::recheck( $post_id, null );
+
 			return;
 		}
 

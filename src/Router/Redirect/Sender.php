@@ -81,6 +81,8 @@ final class Sender {
 		'reset-token',
 		'show-reset-form',
 		'wc-resend-set-password',
+		'wc_verify_email_key',
+		'wc_verify_email_user',
 		'add-to-cart',
 		'remove_item',
 		'undo_item',
@@ -551,11 +553,14 @@ final class Sender {
 	}
 
 	/**
-	 * Remove a queued `perflocale_lang` Set-Cookie and keep every other cookie.
+	 * Remove a queued `perflocale_lang` Set-Cookie, or cut it to $max_age seconds; every other cookie stays.
 	 *
+	 * @internal Also called by GeoRedirect after a failed lookup.
+	 *
+	 * @param int $max_age Longest lifetime to leave it, 0 to remove it. A shorter one stays as it is.
 	 * @return void
 	 */
-	private static function forget_language_cookie(): void {
+	public static function forget_language_cookie( int $max_age = 0 ): void {
 		if ( headers_sent() ) {
 			return;
 		}
@@ -566,9 +571,22 @@ final class Sender {
 		foreach ( self::queued( 'set-cookie' ) as $cookie ) {
 			if ( str_starts_with( $cookie, 'perflocale_lang=' ) ) {
 				$found = true;
-			} else {
-				$keep[] = $cookie;
+
+				if ( $max_age <= 0 ) {
+					continue;
+				}
+
+				// setcookie() writes both, and a browser prefers Max-Age.
+				if ( preg_match( '/; Max-Age=(\d+)/i', $cookie, $m ) === 1 && (int) $m[1] > $max_age ) {
+					$cookie = (string) preg_replace(
+						[ '/(; expires=)[^;]*/i', '/(; Max-Age=)\d+/i' ],
+						[ '${1}' . gmdate( 'D, d M Y H:i:s', time() + $max_age ) . ' GMT', '${1}' . $max_age ],
+						$cookie
+					);
+				}
 			}
+
+			$keep[] = $cookie;
 		}
 
 		if ( ! $found ) {
@@ -1486,11 +1504,15 @@ final class Sender {
 		/** @var array<string, mixed> $domains The stored option: a value is not always a string. */
 		$domains = $settings->get_language_domains();
 
+		if ( $mode === 'domain' ) {
+			require_once __DIR__ . '/../BrowserUrl.php';
+		}
+
 		foreach ( $router->get_active_languages() as $language ) {
 			$slug   = self::slug_of( $language );
 			$value  = $domains[ $slug ] ?? '';
 			$domain = $mode === 'domain'
-				? LanguageRouter::normalize_host( (string) wp_parse_url( '//' . (string) preg_replace( '#^[a-z]+://#i', '', is_string( $value ) ? $value : '' ), PHP_URL_HOST ) )
+				? LanguageRouter::normalize_host( \PerfLocale\Router\BrowserUrl::authority( $value ) )
 				: $slug . '.' . LanguageRouter::normalize_host( self::home()['host'] ?? '' );
 
 			if ( $slug !== '' && $slug !== $default && $domain === $host ) {

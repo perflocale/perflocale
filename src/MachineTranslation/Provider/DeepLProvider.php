@@ -30,6 +30,16 @@ final class DeepLProvider extends AbstractProvider implements ContextAwareProvid
 	private const API_URL_FREE = 'https://api-free.deepl.com/v2';
 
 	/**
+	 * Most texts DeepL accepts in one request.
+	 */
+	private const BATCH_MAX_ITEMS = 50;
+
+	/**
+	 * Most bytes of a request's texts: DeepL refuses a body over 128 KiB.
+	 */
+	private const BATCH_MAX_BYTES = 120000;
+
+	/**
 	 * {@inheritDoc}
 	 */
 	public function get_name(): string {
@@ -235,7 +245,16 @@ final class DeepLProvider extends AbstractProvider implements ContextAwareProvid
 	}
 
 	/**
-	 * One request for a list of texts that are not whitespace.
+	 * {@inheritDoc}
+	 *
+	 * @internal TranslationService::send().
+	 */
+	public function request_groups( array $texts ): array {
+		return self::chunk_sizes( $texts, self::BATCH_MAX_ITEMS, self::BATCH_MAX_BYTES, true );
+	}
+
+	/**
+	 * One request per group of texts that are not whitespace.
 	 *
 	 * @param array<int, string> $texts       Texts to translate.
 	 * @param string             $source_lang Source language code.
@@ -252,16 +271,44 @@ final class DeepLProvider extends AbstractProvider implements ContextAwareProvid
 			return [];
 		}
 
+		$values   = array_values( $texts );
 		$filtered = [];
 
-		foreach ( array_values( $texts ) as $text ) {
+		foreach ( $values as $text ) {
 			/** This filter is documented in DeepLProvider::translate() above. */
 			$filtered[] = (string) $this->before_send( (string) $text, 'deepl', $target_lang );
 		}
 
-		$chars = (int) array_sum( array_map( [ \PerfLocale\Util\Utf8::class, 'length' ], $filtered ) );
-		$this->guard_send( $chars );
+		$this->guard_send( (int) array_sum( array_map( [ \PerfLocale\Util\Utf8::class, 'length' ], $filtered ) ) );
 
+		$results = [];
+
+		// Grouped before text_before_send, as TranslationService groups them: one of its groups is one request here.
+		foreach ( $this->request_groups( $values ) as $size ) {
+			$from = count( $results );
+
+			array_push( $results, ...$this->send_group( array_slice( $filtered, $from, $size ), array_slice( $values, $from, $size ), $source_lang, $target_lang, $fast_fail, $format, $context ) );
+		}
+
+		return $results;
+	}
+
+	/**
+	 * One request, its usage counted.
+	 *
+	 * @param list<string>       $filtered    Texts as sent.
+	 * @param array<int, string> $originals   The same texts before text_before_send.
+	 * @param string             $source_lang Source language code.
+	 * @param string             $target_lang Target language code.
+	 * @param bool               $fast_fail   Cap retries and timeout.
+	 * @param string             $format      'html' or 'text'.
+	 * @param string             $context     Context already filtered, '' for none.
+	 * @return list<string>
+	 *
+	 * @throws \RuntimeException When DeepL returns an unexpected response or all retries fail.
+	 */
+	private function send_group( array $filtered, array $originals, string $source_lang, string $target_lang, bool $fast_fail, string $format, string $context ): array {
+		$chars   = (int) array_sum( array_map( [ \PerfLocale\Util\Utf8::class, 'length' ], $filtered ) );
 		$is_html = 'text' !== $format;
 
 		// The parent-tag wrap of translate(), only for the tag-handling path.
@@ -311,8 +358,7 @@ final class DeepLProvider extends AbstractProvider implements ContextAwareProvid
 
 		$this->accept_response();
 
-		$results   = [];
-		$originals = array_values( $texts );
+		$results = [];
 
 		foreach ( $data['translations'] as $i => $translation ) {
 			$translated = $is_html
@@ -327,12 +373,8 @@ final class DeepLProvider extends AbstractProvider implements ContextAwareProvid
 			);
 		}
 
-		// Usage counts the filtered texts: what was sent.
-		$total_chars = 0;
-		foreach ( $filtered as $text ) {
-			$total_chars += \PerfLocale\Util\Utf8::length( (string) $text );
-		}
-		$this->track_usage_chars( $total_chars );
+		// Usage per completed request: DeepL charged for it even when a later one fails.
+		$this->track_usage_chars( $chars );
 
 		return $results;
 	}

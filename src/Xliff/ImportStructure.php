@@ -108,6 +108,35 @@ final class ImportStructure {
 			}
 		}
 
+		return self::adds_shortcode_anywhere( $source, $text, $src, $out );
+	}
+
+	/**
+	 * Whether a rebuilt text adds, removes or reorders blocks, or adds a registered shortcode; block attributes may change
+	 * (a failed read counts as adding).
+	 *
+	 * @param string $source The source text.
+	 * @param string $text   The text rebuilt from it.
+	 * @return bool
+	 */
+	public static function adds_block_or_shortcode( string $source, string $text ): bool {
+		$src   = BlockStructureGuard::delimiters( $source );
+		$out   = BlockStructureGuard::delimiters( $text );
+		$names = static fn( array $d ): array => [ $d['kind'], $d['name'] ];
+
+		return null === $src || null === $out || array_map( $names, $src ) !== array_map( $names, $out ) || self::adds_shortcode_anywhere( $source, $text, $src, $out );
+	}
+
+	/**
+	 * Whether the text adds a registered shortcode: as stored, outside the delimiters, or as the page reads it.
+	 *
+	 * @param string                $source Source text.
+	 * @param string                $text   Imported text.
+	 * @param array<int, Delimiter> $src    The source's delimiters.
+	 * @param array<int, Delimiter> $out    The text's delimiters.
+	 * @return bool
+	 */
+	private static function adds_shortcode_anywhere( string $source, string $text, array $src, array $out ): bool {
 		// Delimiters are inert comments: a shortcode moved out of one, or JSON-escaped in an attribute a block renders, would run.
 		return self::adds_shortcode( $source, $text )
 			|| self::adds_shortcode( MarkupRemoval::decode( self::outside( $source, $src ) ), MarkupRemoval::decode( self::outside( $text, $out ) ) )

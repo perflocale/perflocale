@@ -368,23 +368,56 @@ final class ResyncRepository {
 	 * @param string $source_hash Content hash.
 	 * @param string $fields_hash Field digest ('' when fields were not read).
 	 * @param bool   $latest      A locking read on MySQL and MariaDB: the latest committed row, also inside a transaction that has read before.
+	 * @param bool   $empty       Set to whether the row only names a revision ({@see self::fill_base()}).
 	 * @return int
 	 */
-	public function find_base( int $source_id, string $source_hash, string $fields_hash, bool $latest = false ): int {
+	public function find_base( int $source_id, string $source_hash, string $fields_hash, bool $latest = false, bool &$empty = false ): int {
 		// phpcs:disable WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, PluginCheck.Security.DirectDB.UnescapedDBParameter, WordPress.DB.PreparedSQL.NotPrepared
-		$id = $this->wpdb->get_var(
+		$row = (array) $this->wpdb->get_row(
 			$this->wpdb->prepare(
-				'SELECT id FROM %i WHERE source_id = %d AND source_hash = %s AND fields_hash = %s AND object_type = %s LIMIT 1' . ( $latest && self::locking_reads() ? ' LOCK IN SHARE MODE' : '' ),
+				'SELECT id, revision_id FROM %i WHERE source_id = %d AND source_hash = %s AND fields_hash = %s AND object_type = %s LIMIT 1' . ( $latest && self::locking_reads() ? ' LOCK IN SHARE MODE' : '' ),
 				self::base_table(),
 				$source_id,
 				$source_hash,
 				$fields_hash,
 				self::OBJECT_TYPE
-			)
+			),
+			ARRAY_A
 		);
 		// phpcs:enable WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, PluginCheck.Security.DirectDB.UnescapedDBParameter, WordPress.DB.PreparedSQL.NotPrepared
 
-		return Scalar::int( $id );
+		$empty = '' !== $fields_hash && Scalar::int( $row['revision_id'] ?? 0 ) > 0;
+
+		return Scalar::int( $row['id'] ?? 0 );
+	}
+
+	/**
+	 * Store the text of a base that only names a revision, as 1.0.8 to 1.0.8.2 wrote them; its hash was compared. May run twice.
+	 *
+	 * @param int      $id   Base id.
+	 * @param \WP_Post $post The source or the revision, whichever holds the base's text.
+	 * @return bool False when the statement failed.
+	 */
+	public function fill_base( int $id, \WP_Post $post ): bool {
+		// phpcs:disable WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, PluginCheck.Security.DirectDB.UnescapedDBParameter, WordPress.DB.PreparedSQL.NotPrepared -- The marker is a checked literal.
+		$sql = $this->wpdb->prepare( "UPDATE %i SET revision_id = 0, title = %s, content = %s, excerpt = %s WHERE id = %d AND origin = 'live' AND revision_id > 0", self::base_table(), $post->post_title, $post->post_content, $post->post_excerpt, $id );
+		// phpcs:enable WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, PluginCheck.Security.DirectDB.UnescapedDBParameter, WordPress.DB.PreparedSQL.NotPrepared
+
+		return false !== $this->run( null === $sql ? null : $sql . self::guarded() );
+	}
+
+	/**
+	 * The bases of these sources that only name a revision ({@see self::fill_base()}).
+	 *
+	 * @param array<int> $source_ids Source ids, at least one.
+	 * @return array<mixed>|null Rows of id, source_id, source_hash, revision_id; null when the read failed.
+	 */
+	public function empty_bases( array $source_ids ): ?array {
+		// phpcs:disable WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, PluginCheck.Security.DirectDB.UnescapedDBParameter, WordPress.DB.PreparedSQL.NotPrepared, WordPress.DB.PreparedSQL.InterpolatedNotPrepared, WordPress.DB.PreparedSQLPlaceholders -- The IN list is placeholders only.
+		$rows = $this->wpdb->get_results( $this->wpdb->prepare( 'SELECT id, source_id, source_hash, revision_id FROM %i WHERE source_id IN (' . implode( ', ', array_fill( 0, count( $source_ids ), '%d' ) ) . ") AND object_type = %s AND origin = 'live' AND revision_id > 0", array_merge( [ self::base_table() ], $source_ids, [ self::OBJECT_TYPE ] ) ), ARRAY_A );
+		// phpcs:enable WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, PluginCheck.Security.DirectDB.UnescapedDBParameter, WordPress.DB.PreparedSQL.NotPrepared, WordPress.DB.PreparedSQL.InterpolatedNotPrepared, WordPress.DB.PreparedSQLPlaceholders
+
+		return is_array( $rows ) && '' === $this->wpdb->last_error ? $rows : null;
 	}
 
 	/**
@@ -397,6 +430,11 @@ final class ResyncRepository {
 	 * @return int The id of the new or the existing row, or 0 on failure.
 	 */
 	public function insert_base( array $row ): int {
+		// Before the row: while the marker stands a permanent delete skips this cleanup.
+		if ( ! \PerfLocale\Util\ResyncUnused::clear() ) {
+			return 0;
+		}
+
 		$now         = self::now();
 		$source_id   = max( 0, Scalar::int( $row['source_id'] ?? 0 ) );
 		$source_hash = Scalar::str( $row['source_hash'] ?? '' );
@@ -609,12 +647,24 @@ final class ResyncRepository {
 	}
 
 	/**
-	 * The key list and `seen` map of a base's field snapshot: the `fields` column alone, never the content.
+	 * The key list and `seen` map of a base's field snapshot.
 	 *
 	 * @param int $id Base id.
 	 * @return array{keys: list<string>, seen: array<string, string>|null}|null Null when the row does not exist.
 	 */
 	public function base_keys( int $id ): ?array {
+		$fields = $this->base_fields( $id );
+
+		return null === $fields ? null : \PerfLocale\Resync\Store::base_keys( $fields );
+	}
+
+	/**
+	 * A base's field snapshot as stored: the `fields` column alone, never the content.
+	 *
+	 * @param int $id Base id.
+	 * @return string|null Null when the row does not exist or the read failed.
+	 */
+	public function base_fields( int $id ): ?string {
 		if ( $id <= 0 ) {
 			return null;
 		}
@@ -623,11 +673,7 @@ final class ResyncRepository {
 		$fields = $this->wpdb->get_var( $this->wpdb->prepare( 'SELECT fields FROM %i WHERE id = %d AND object_type = %s', self::base_table(), $id, self::OBJECT_TYPE ) );
 		// phpcs:enable WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, PluginCheck.Security.DirectDB.UnescapedDBParameter, WordPress.DB.PreparedSQL.NotPrepared
 
-		if ( ! is_string( $fields ) ) {
-			return null;
-		}
-
-		return \PerfLocale\Resync\Store::base_keys( $fields );
+		return is_string( $fields ) ? $fields : null;
 	}
 
 	/**
@@ -719,7 +765,7 @@ final class ResyncRepository {
 
 		$hex = $rows[0]['intent_hex'] ?? null;
 
-		return is_string( $hex ) && 1 === preg_match( '/^(?:[0-9A-F]{2})*$/D', $hex ) ? [ self::shape_state( $rows[0] ), $hex ] : false;
+		return is_string( $hex ) && self::is_hex( $hex ) ? [ self::shape_state( $rows[0] ), $hex ] : false;
 	}
 
 	/**
@@ -848,6 +894,11 @@ final class ResyncRepository {
 		$intent = Scalar::str( $values['intent'] ?? '' );
 
 		if ( $only_without_intent && '' === $intent ) {
+			return 0;
+		}
+
+		// Before the row: while the marker stands a permanent delete skips this cleanup.
+		if ( ! \PerfLocale\Util\ResyncUnused::clear() ) {
 			return 0;
 		}
 
@@ -1237,6 +1288,16 @@ final class ResyncRepository {
 	}
 
 	/**
+	 * Whether $hex is a HEX() answer ('' included). No PCRE: its JIT stack ends at about 24 KB of intent, a post's text.
+	 *
+	 * @param string $hex Text.
+	 * @return bool
+	 */
+	private static function is_hex( string $hex ): bool {
+		return 0 === strlen( $hex ) % 2 && strspn( $hex, '0123456789ABCDEF' ) === strlen( $hex );
+	}
+
+	/**
 	 * The predicate that holds only while the intent holds $bytes: byte length and MD5, no collation. Length via HEX():
 	 * SQLite LENGTH() counts characters, OCTET_LENGTH() is missing before 3.43 and the drivers map CAST() differently.
 	 *
@@ -1313,6 +1374,46 @@ final class ResyncRepository {
 	}
 
 	/**
+	 * Replace a state row's block map while it holds the map read; safe to run twice.
+	 *
+	 * @param int    $translation_id Translation post id.
+	 * @param string $from           The map as read.
+	 * @param string $to             The new map.
+	 * @return bool Whether the statement ran.
+	 */
+	public function replace_map( int $translation_id, string $from, string $to ): bool {
+		// phpcs:disable WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, PluginCheck.Security.DirectDB.UnescapedDBParameter, WordPress.DB.PreparedSQL.NotPrepared
+		$result = $this->run( $this->wpdb->prepare( 'UPDATE %i SET block_map = %s WHERE translation_id = %d AND object_type = %s AND block_map = %s', self::state_table(), $to, $translation_id, self::OBJECT_TYPE, $from ) );
+		// phpcs:enable WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, PluginCheck.Security.DirectDB.UnescapedDBParameter, WordPress.DB.PreparedSQL.NotPrepared
+
+		return false !== $result;
+	}
+
+	/**
+	 * Make an update's incomplete row a recording while it holds the base and field list read; a second run matches nothing.
+	 *
+	 * @param int    $translation_id Translation post id.
+	 * @param int    $base_id        The base as read.
+	 * @param string $listed         The field list as read.
+	 * @param array  $keep           Its fields that stay listed.
+	 * @phpstan-param list<string> $keep
+	 * @return bool Whether the statement ran.
+	 */
+	public function confirm_listed( int $translation_id, int $base_id, string $listed, array $keep ): bool {
+		$json = [] === $keep ? '' : wp_json_encode( $keep, JSON_UNESCAPED_SLASHES );
+
+		if ( ! is_string( $json ) ) {
+			return false;
+		}
+
+		// phpcs:disable WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, PluginCheck.Security.DirectDB.UnescapedDBParameter, WordPress.DB.PreparedSQL.NotPrepared
+		$result = $this->run( $this->wpdb->prepare( 'UPDATE %i SET how = %s, prev_base_id = 0, fields_unknown = %s WHERE translation_id = %d AND object_type = %s AND how = %s AND complete = 0 AND base_id = %d AND fields_unknown = %s AND intent = %s', self::state_table(), 'confirmed', $json, $translation_id, self::OBJECT_TYPE, 'applied', $base_id, $listed, '' ) );
+		// phpcs:enable WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, PluginCheck.Security.DirectDB.UnescapedDBParameter, WordPress.DB.PreparedSQL.NotPrepared
+
+		return false !== $result;
+	}
+
+	/**
 	 * Clear one intent of a translation's state row by its id, so one another writer began since stands ('' is refused).
 	 *
 	 * @param int    $translation_id Translation post id.
@@ -1347,7 +1448,7 @@ final class ResyncRepository {
 	 * @return string cleared (the intent is gone) | changed (another intent stands) | not_owner | unknown
 	 */
 	public function clear_read( int $translation_id, string $hex, CasOwner $owner ): string {
-		$bytes = 1 === preg_match( '/^(?:[0-9A-F]{2})+$/D', $hex ) ? hex2bin( $hex ) : false;
+		$bytes = '' !== $hex && self::is_hex( $hex ) ? hex2bin( $hex ) : false;
 
 		if ( false === $bytes ) {
 			return 'unknown';
@@ -1483,7 +1584,16 @@ final class ResyncRepository {
 		$row['translation_id'] = $translation_id;
 		$row['object_type']    = self::OBJECT_TYPE;
 
-		return $translation_id > 0 ? RowCas::insert( CasTable::state(), $owner, $row ) : new CasResult( CasResult::REFUSED, 'translation' );
+		if ( $translation_id <= 0 ) {
+			return new CasResult( CasResult::REFUSED, 'translation' );
+		}
+
+		// Before the row: while the marker stands a permanent delete skips this cleanup.
+		if ( ! \PerfLocale\Util\ResyncUnused::clear() ) {
+			return new CasResult( CasResult::REFUSED, 'marker' );
+		}
+
+		return RowCas::insert( CasTable::state(), $owner, $row );
 	}
 
 	/**

@@ -26,9 +26,9 @@ final class ImportUpload {
 	public const ACTION = 'perflocale_import_upload';
 
 	/**
-	 * Nonce action (the import form's own).
+	 * Nonce action, the upload's own (the form posts perflocale_import_data); printed as the form's data-upload-nonce.
 	 */
-	public const NONCE = 'perflocale_import_data';
+	public const NONCE = 'perflocale_import_upload';
 
 	/**
 	 * Token shape: user ID, announced size, random part.
@@ -127,11 +127,14 @@ final class ImportUpload {
 	 * @return void Sends JSON and ends the request.
 	 */
 	public static function handle_ajax(): void {
-		check_ajax_referer( self::NONCE, '_wpnonce' );
+		// As the import form: before any file exists.
+		if ( ! BackupAccess::may_import() ) {
+			$why = BackupAccess::domain_refusal( 'import' );
 
-		if ( ! current_user_can( 'manage_options' ) || ! current_user_can( 'perflocale_import_export' ) ) {
-			wp_send_json_error( [ 'message' => __( 'Insufficient permissions.', 'perflocale' ) ], 403 );
+			wp_send_json_error( [ 'message' => '' !== $why ? $why : __( 'Insufficient permissions.', 'perflocale' ) ], 403 );
 		}
+
+		check_ajax_referer( self::NONCE, '_wpnonce' );
 
 		$step = isset( $_POST['step'] ) && is_string( $_POST['step'] ) ? sanitize_key( wp_unslash( $_POST['step'] ) ) : '';
 
@@ -212,19 +215,20 @@ final class ImportUpload {
 			wp_send_json_error( [ 'message' => $refusal[1] ], $refusal[0] );
 		}
 
-		// phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fopen -- 'xb' refuses an existing node; WP_Filesystem cannot.
-		$handle = fopen( $path, 'xb' );
+		$handle = \PerfLocale\Util\OwnerOnlyFile::create( $path );
 
 		if ( ! $handle ) {
+			$refused = \PerfLocale\Util\OwnerOnlyFile::refusal();
+
 			self::release( $token );
-			wp_send_json_error( [ 'message' => __( 'Could not stage uploaded file.', 'perflocale' ) ], 500 );
+			wp_send_json_error( [ 'message' => '' !== $refused ? $refused : __( 'Could not stage uploaded file.', 'perflocale' ) ], 500 );
 		}
 
-		// phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fclose -- Paired with the fopen above.
+		// phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fclose -- Paired with create() above.
 		fclose( $handle );
 
 		// A never-finished upload is deleted by this event, as a one-request upload is.
-		\PerfLocale\Background\BackgroundEvents::enqueue( 'perflocale_cleanup_temp_import', [ $path ], DAY_IN_SECONDS );
+		\PerfLocale\Background\Jobs\DataImportJob::arm_cleanup( $path, DAY_IN_SECONDS );
 
 		wp_send_json_success(
 			[
@@ -576,8 +580,12 @@ final class ImportUpload {
 			return $space;
 		}
 
+		\PerfLocale\Util\OwnerOnlyFile::forget();
+
 		if ( ! $stage() ) {
-			return __( 'Could not stage uploaded file.', 'perflocale' );
+			$refused = \PerfLocale\Util\OwnerOnlyFile::refusal();
+
+			return '' !== $refused ? $refused : __( 'Could not stage uploaded file.', 'perflocale' );
 		}
 
 		self::clean_space_cache();
@@ -638,22 +646,23 @@ final class ImportUpload {
 	/**
 	 * Create $path for writing at its full $size, so the next staging count sees it before the copy ends.
 	 *
-	 * @param string $path File to create ('xb': never an existing one).
+	 * @param string $path File to create, owner-only (never an existing one).
 	 * @param int    $size Bytes it will hold.
-	 * @return resource|false Handle at offset 0; false (nothing left behind) when it could not be created.
+	 * @return resource|false Handle at offset 0; false (nothing left behind) when it could not be created or was refused
+	 *                        (OwnerOnlyFile::refusal()).
 	 */
 	public static function open_reserved( string $path, int $size ) {
 		if ( $size < 0 ) {
 			return false;
 		}
 
-		// phpcs:disable WordPress.WP.AlternativeFunctions.file_system_operations_fopen, WordPress.WP.AlternativeFunctions.file_system_operations_fclose, WordPress.PHP.NoSilencedErrors.Discouraged -- Exclusive create; WP_Filesystem cannot. Failures are handled.
-		$handle = @fopen( $path, 'xb' );
+		$handle = \PerfLocale\Util\OwnerOnlyFile::create( $path );
 
 		if ( false === $handle ) {
 			return false;
 		}
 
+		// phpcs:disable WordPress.WP.AlternativeFunctions.file_system_operations_fclose -- Paired with create().
 		if ( ! ftruncate( $handle, $size ) ) {
 			fclose( $handle );
 			wp_delete_file( $path );
@@ -678,7 +687,18 @@ final class ImportUpload {
 			return __( 'Import refused: the list of import jobs could not be read. Import the file again in a moment.', 'perflocale' );
 		}
 
-		return $live ? __( 'Import refused: another import of this site is queued or running. Wait for it to finish, or cancel it on the PerfLocale Jobs screen, then import the file again.', 'perflocale' ) : '';
+		if ( ! $live ) {
+			return '';
+		}
+
+		// Another person's import is not on this user's Jobs screen: say who can cancel it, never whose it is.
+		if ( ! \PerfLocale\Background\Jobs\DataImportJob::may_cancel_live() ) {
+			return is_multisite()
+				? __( 'Import refused: another import of this site is queued or running. Wait for it to finish, or ask the person who started it, or a network administrator, to cancel it. Then import the file again.', 'perflocale' )
+				: __( 'Import refused: another import of this site is queued or running. Wait for it to finish, or ask the person who started it, or a site administrator, to cancel it. Then import the file again.', 'perflocale' );
+		}
+
+		return __( 'Import refused: another import of this site is queued or running. Wait for it to finish, or cancel it on the PerfLocale Jobs screen, then import the file again.', 'perflocale' );
 	}
 
 	/**
@@ -748,8 +768,8 @@ final class ImportUpload {
 		}
 		// phpcs:enable WordPress.WP.AlternativeFunctions.rename_rename, WordPress.WP.AlternativeFunctions.file_system_operations_fopen, WordPress.WP.AlternativeFunctions.file_system_operations_fclose, WordPress.PHP.NoSilencedErrors.Discouraged
 
-		// The upload's cleanup event names the old path; the import schedules its own.
-		\PerfLocale\Background\BackgroundEvents::unschedule( 'perflocale_cleanup_temp_import', [ $path ] );
+		// The upload's cleanup event is keyed on the old name; the import arms its own.
+		\PerfLocale\Background\Jobs\DataImportJob::disarm_cleanup( $path );
 
 		if ( ! $whole ) {
 			wp_delete_file( $claimed );
@@ -776,6 +796,26 @@ final class ImportUpload {
 				self::release( $token );
 			}
 		}
+	}
+
+	/**
+	 * Release the reservation whose upload file has this cleanup key (DataImportJob::cleanup_key()), when the file is gone.
+	 *
+	 * @param string $key Cleanup key.
+	 * @return void
+	 */
+	public static function release_key( string $key ): void {
+		self::with_reservations(
+			static function ( array $held ) use ( $key ): array {
+				foreach ( array_keys( $held ) as $token ) {
+					if ( \PerfLocale\Background\Jobs\DataImportJob::cleanup_key( 'import-' . $token . '.json' ) === $key ) {
+						unset( $held[ $token ] );
+					}
+				}
+
+				return [ $held, null ];
+			}
+		);
 	}
 
 	/**
@@ -1199,7 +1239,7 @@ final class ImportUpload {
 			wp_delete_file( $path );
 		}
 
-		\PerfLocale\Background\BackgroundEvents::unschedule( 'perflocale_cleanup_temp_import', [ $path ] );
+		\PerfLocale\Background\Jobs\DataImportJob::disarm_cleanup( $path );
 
 		if ( $release ) {
 			self::release_path( $path );

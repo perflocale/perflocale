@@ -30,6 +30,13 @@ final class SlugTranslationRepository implements RepositoryInterface {
 	private static ?bool $has_any_slugs_memo = null;
 
 	/**
+	 * Whether the stored flag says that no row is a post's; false also when that is not known.
+	 *
+	 * @var bool
+	 */
+	private static bool $no_post_rows = false;
+
+	/**
 	 * @var \wpdb
 	 */
 	private readonly \wpdb $wpdb;
@@ -58,23 +65,35 @@ final class SlugTranslationRepository implements RepositoryInterface {
 	 */
 	public static function reset_static_caches(): void {
 		self::$has_any_slugs_memo = null;
+		self::$no_post_rows       = false;
 	}
 
 	/**
-	 * Whether any translated slug exists on this blog, so SlugManager skips its cold-path queries on sites without one.
+	 * Whether any translated slug can exist on this blog (of a post, with 'post'), so readers skip queries that find nothing.
 	 * Only true is cached; false is checked again each request, so a first slug shows without invalidation.
 	 *
+	 * @param string $object_type 'post' to ask for posts only; any other type asks for any row.
 	 * @return bool
 	 */
-	public function has_any_slugs(): bool {
-		if ( self::$has_any_slugs_memo !== null ) {
-			return self::$has_any_slugs_memo;
-		}
+	public function has_any_slugs( string $object_type = '' ): bool {
+		self::$has_any_slugs_memo ??= $this->find_any_slugs();
+
+		return false !== self::$has_any_slugs_memo && ! ( self::$no_post_rows && 'post' === $object_type );
+	}
+
+	/**
+	 * Read the stored flag, else the table. The flag's values: SlugTranslationWrites::count_post_rows().
+	 *
+	 * @return bool|null Null when the table could not be read.
+	 */
+	private function find_any_slugs(): ?bool {
+		$flag = get_option( 'perflocale_has_any_slugs', '' );
+
+		self::$no_post_rows = 'term' === $flag;
 
 		// L0: an autoloaded option, free across requests without Redis (as has_any_groups()); then L1, which only ever holds 1.
-		if ( get_option( 'perflocale_has_any_slugs', '' ) === '1' || 1 === $this->cache->get_static( 'has_any_slugs', 'perflocale_trans' ) ) {
-			self::$has_any_slugs_memo = true;
-			return self::$has_any_slugs_memo;
+		if ( in_array( $flag, [ '1', 'post', 'term' ], true ) || 1 === $this->cache->get_static( 'has_any_slugs', 'perflocale_trans' ) ) {
+			return true;
 		}
 
 		if ( $this->cache->l2_enabled() ) {
@@ -83,8 +102,7 @@ final class SlugTranslationRepository implements RepositoryInterface {
 
 			if ( $found && (bool) $value ) {
 				$this->cache->set_static( 'has_any_slugs', 1, 'perflocale_trans' );
-				self::$has_any_slugs_memo = true;
-				return self::$has_any_slugs_memo;
+				return true;
 			}
 		}
 
@@ -99,7 +117,7 @@ final class SlugTranslationRepository implements RepositoryInterface {
 
 		// A failed read is unknown, not "none": nothing memoised or stored (as has_any_groups()).
 		if ( '' !== $this->wpdb->last_error ) {
-			return true;
+			return null;
 		}
 
 		if ( $exists ) {
@@ -108,13 +126,14 @@ final class SlugTranslationRepository implements RepositoryInterface {
 			if ( $this->cache->l2_enabled() ) {
 				wp_cache_set( 'has_any_slugs', 1, 'perflocale_trans', 0 );
 			}
+
+			self::$no_post_rows = SlugTranslationWrites::count_post_rows( $this->wpdb );
+		} else {
+			// '' when none (still "check the table"): a missing row is a query per request. A no-op when stored.
+			update_option( 'perflocale_has_any_slugs', '', true );
 		}
 
-		// '' when none (still "check the table"): a missing row is a query per request. A no-op when stored.
-		update_option( 'perflocale_has_any_slugs', $exists ? '1' : '', true );
-
-		self::$has_any_slugs_memo = $exists;
-		return self::$has_any_slugs_memo;
+		return $exists;
 	}
 
 	/**
@@ -138,15 +157,8 @@ final class SlugTranslationRepository implements RepositoryInterface {
 		// phpcs:disable WordPress.DB.PreparedSQL.NotPrepared, WordPress.DB.PreparedSQLPlaceholders, PluginCheck.Security.DirectDB.UnescapedDBParameter
 		$cache_key = "slug_{$object_type}_{$object_id}_{$language_id}";
 
-		// No slug translations on this blog: the answer is null, cached without a query.
-		if ( ! $this->has_any_slugs() ) {
-			$cached = $this->cache->get_static( $cache_key, 'perflocale_slugs' );
-
-			if ( $cached !== null ) {
-				return is_string( $cached ) ? $cached : null;
-			}
-
-			$this->cache->set_static( $cache_key, '', 'perflocale_slugs' );
+		// No slug of this type on this blog: null without a query.
+		if ( ! $this->has_any_slugs( $object_type ) ) {
 			return null;
 		}
 

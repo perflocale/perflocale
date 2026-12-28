@@ -232,9 +232,17 @@ final class AdminBarSwitcher {
 			}
 		}
 
+		// A post list of a translatable type: also the remembered language, and a click is remembered.
+		$post_type = 'post' === $context ? (string) ( get_current_screen()->post_type ?? '' ) : '';
+		$remember  = '' !== $post_type && in_array( $post_type, $this->settings->get_translatable_post_types(), true );
+
+		if ( $remember ) {
+			$active_lang = ListLanguage::shown( $post_type );
+		}
+
 		// Parent node: show filtered language or "All Languages".
 		if ( $active_lang ) {
-			$this->add_parent_node( $wp_admin_bar, $active_lang );
+			$this->add_parent_node( $wp_admin_bar, $active_lang, 'perflocale-ab-active' );
 		} else {
 			$wp_admin_bar->add_node(
 				[
@@ -250,13 +258,13 @@ final class AdminBarSwitcher {
 		$base_url = remove_query_arg( [ 'perflocale_lang', 'paged' ] );
 
 		// "All Languages" option (clears the filter).
-		if ( $active_filter !== '' ) {
+		if ( $active_filter !== '' || $active_lang ) {
 			$wp_admin_bar->add_node(
 				[
 					'parent' => 'perflocale-lang',
 					'id'     => 'perflocale-lang-all',
 					'title'  => '<span class="perflocale-ab-flag">🌐</span> ' . esc_html__( 'All Languages', 'perflocale' ),
-					'href'   => esc_url( $base_url ),
+					'href'   => esc_url( $remember ? ListLanguage::url( null ) : $base_url ),
 					'meta'   => [ 'title' => __( 'Show all languages', 'perflocale' ) ],
 				]
 			);
@@ -268,7 +276,7 @@ final class AdminBarSwitcher {
 				continue;
 			}
 
-			$filter_url = add_query_arg( 'perflocale_lang', $lang->slug, $base_url );
+			$filter_url = $remember ? ListLanguage::url( $lang ) : add_query_arg( 'perflocale_lang', $lang->slug, $base_url );
 
 			$this->add_language_node(
 				$wp_admin_bar,
@@ -382,9 +390,10 @@ final class AdminBarSwitcher {
 	 *
 	 * @param \WP_Admin_Bar $wp_admin_bar Admin bar.
 	 * @param object        $lang Language object.
+	 * @param string        $css_class Class of the item.
 	 * @return void
 	 */
-	private function add_parent_node( \WP_Admin_Bar $wp_admin_bar, object $lang ): void {
+	private function add_parent_node( \WP_Admin_Bar $wp_admin_bar, object $lang, string $css_class = '' ): void {
 		$flag = Helper::get_flag_emoji( $lang );
 		$name = $lang->native_name ?: $lang->name;
 
@@ -392,8 +401,11 @@ final class AdminBarSwitcher {
 			[
 				'id'    => 'perflocale-lang',
 				'title' => '<span class="perflocale-ab-flag">' . esc_html( $flag ) . '</span> ' . esc_html( $name ),
-				'href'  => false,
-				'meta'  => [ 'title' => __( 'Current Language', 'perflocale' ) ],
+				'href'  => '',
+				'meta'  => [
+					'title' => __( 'Current Language', 'perflocale' ),
+					'class' => $css_class,
+				],
 			]
 		);
 	}

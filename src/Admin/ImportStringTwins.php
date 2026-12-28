@@ -38,15 +38,20 @@ final class ImportStringTwins {
 	/**
 	 * Settle both kinds, a work-table page at a time.
 	 *
-	 * @param ImportWorkTable $work   The import's work table.
-	 * @param string          $guard  The transaction's connection-guard condition ('' outside one).
-	 * @param string          $failed What a failed statement throws.
+	 * @param ImportWorkTable $work    The import's work table.
+	 * @param bool            $cleared Whether this import deleted the whole strings table (else an id may be a site row).
+	 * @param string          $guard   The transaction's connection-guard condition ('' outside one).
+	 * @param string          $failed  What a failed statement throws.
 	 * @return void
-	 * @throws \RuntimeException When a statement fails.
+	 * @throws \RuntimeException When the table was not cleared, or a statement fails.
 	 */
-	public static function settle( ImportWorkTable $work, string $guard, string $failed ): void {
+	public static function settle( ImportWorkTable $work, bool $cleared, string $guard, string $failed ): void {
 		self::$guarded = '' === $guard ? '' : ' AND ' . $guard;
 		self::$failed  = $failed;
+
+		if ( ! $cleared ) {
+			throw new \RuntimeException( 'Import string twins: the strings table was not cleared by this import, so nothing was joined or removed.' );
+		}
 
 		foreach ( $work->pages( ImportWorkTable::TWIN ) as $page ) {
 			$served = $work->get( ImportWorkTable::TWIN_SERVED, $page );

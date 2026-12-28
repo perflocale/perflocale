@@ -22,6 +22,8 @@ if ( ! defined( 'ABSPATH' ) ) {
  * Built on first use, so a request that writes no product (cart, checkout, Store API read) never loads it.
  *
  * @internal Internal to PerfLocale; not a public API.
+ *
+ * @phpstan-type SaveRecord array{savers: array<string, int>, changed: array<string, true>, variation: bool, parent: int, claimed: bool, waiting?: bool}
  */
 final class InventoryFieldSync {
 
@@ -53,6 +55,10 @@ final class InventoryFieldSync {
 		// Product nature.
 		'_virtual',
 		'_downloadable',
+		// Tax and cart quantity rule: one product fact in every language.
+		'_tax_status',
+		'_tax_class',
+		'_sold_individually',
 		// Not total_sales: a copy would overwrite each variant's own count, not add to it.
 	];
 
@@ -61,6 +67,21 @@ final class InventoryFieldSync {
 	 * `_price` and may clear `_sale_price` itself when one of them changes.
 	 */
 	private const PRICE_KEYS = [ '_price', '_regular_price', '_sale_price', '_sale_price_dates_from', '_sale_price_dates_to' ];
+
+	/**
+	 * WooCommerce price prop => its own meta key (`_price` is derived from them).
+	 */
+	private const PRICE_PROP_KEYS = [
+		'regular_price'     => '_regular_price',
+		'sale_price'        => '_sale_price',
+		'date_on_sale_from' => '_sale_price_dates_from',
+		'date_on_sale_to'   => '_sale_price_dates_to',
+	];
+
+	/**
+	 * Tax and the cart quantity rule: shared whatever Inventory Sync and Price Sync say (owner L-9919).
+	 */
+	private const TAX_KEYS = [ '_tax_status', '_tax_class', '_sold_individually' ];
 
 	/**
 	 * WooCommerce props a save can change => the shared meta keys their change mirrors.
@@ -83,6 +104,9 @@ final class InventoryFieldSync {
 		'manage_stock'      => [ '_manage_stock', '_stock_status' ],
 		'backorders'        => [ '_backorders', '_stock_status' ],
 		'stock_status'      => [ '_stock_status' ],
+		'tax_status'        => [ '_tax_status' ],
+		'tax_class'         => [ '_tax_class' ],
+		'sold_individually' => [ '_sold_individually' ],
 	];
 
 	/**
@@ -119,7 +143,19 @@ final class InventoryFieldSync {
 		'_height',
 		'_virtual',
 		'_downloadable',
+		// Tax status and sold individually come from the parent (WooCommerce's variation store).
+		'_tax_class',
 	];
+
+	/**
+	 * A variation meta key with no row, as WooCommerce reads it: no `_tax_class` is "Same as parent", '' the standard class.
+	 */
+	private const VARIATION_ABSENT = [ '_tax_class' => 'parent' ];
+
+	/**
+	 * Fields a person types a value into: tell_replaced() names no default WooCommerce filled in.
+	 */
+	private const TYPED_KEYS = [ '_stock', '_regular_price', '_sale_price', '_sku', '_global_unique_id', '_weight', '_length', '_width', '_height' ];
 
 	/**
 	 * One shared quantity: copied whoever saves (the saver-rights hold leaves them out).
@@ -149,11 +185,29 @@ final class InventoryFieldSync {
 	}
 
 	/**
-	 * Pending saves by blog and product. Each field belongs to its last saver (0 for an ungated save).
+	 * Pending saves by blog and product. Each field belongs to its last saver (0 for an ungated save); `changed` holds the
+	 * keys the save itself changed, `claimed` that a REST or import flow copies it.
 	 *
-	 * @var array<int, array<int, array{savers: array<string, int>, variation: bool, parent: int, waiting?: bool}>>
+	 * @var array<int, array<int, SaveRecord>>
 	 */
 	private array $crud_pending = [];
+
+	/**
+	 * Bit of save_notices(): a copy's prices were left alone (holds_prices()).
+	 */
+	public const NOTICE_PRICE = 1;
+
+	/**
+	 * Bit of save_notices(): a change missed a copy another save was writing.
+	 */
+	public const NOTICE_MISSED = 2;
+
+	/**
+	 * What the current user's saves did not copy; "blog:product" => NOTICE_* bits.
+	 *
+	 * @var array<string, int>
+	 */
+	private static array $notices = [];
 
 	/**
 	 * Whether flush_crud_updates() is hooked to `shutdown` yet.
@@ -179,11 +233,24 @@ final class InventoryFieldSync {
 	private array $deferred_rollups = [];
 
 	/**
+	 * Parents of $deferred_rollups held by the Variations tab, until settle_tab_parents() rolled them up; parent id => true.
+	 *
+	 * @var array<int, true>
+	 */
+	private array $tab_parents = [];
+
+	/**
 	 * Whether run_deferred_rollups() is hooked to `shutdown` yet.
 	 *
 	 * @var bool
 	 */
 	private bool $rollups_hooked = false;
+
+	/**
+	 * Waits for busy parents per queue, and their length in microseconds: one second in all.
+	 */
+	private const ROLLUP_WAITS   = 10;
+	private const ROLLUP_WAIT_US = 100000;
 
 	/**
 	 * Variations whose stock status a products-list Quick/Bulk Edit just changed; blog id => parent id => variation id.
@@ -213,8 +280,44 @@ final class InventoryFieldSync {
 		}
 
 		if ( $touched !== [] ) {
-			$this->rollup_sibling_parents( array_keys( $touched ) );
+			$this->rollup_now( array_keys( $touched ) );
 		}
+	}
+
+	/**
+	 * Copy products and variations whose prices and SKU were stored straight to post meta: no save listed them, so they are
+	 * named here as its own changes, or a translation would send nothing.
+	 *
+	 * @internal For SquareFieldSync.
+	 * @since 1.0.8.3
+	 *
+	 * @param array<int> $products   Product IDs.
+	 * @param array<int> $variations Variation IDs.
+	 * @return void
+	 */
+	public function sync_stored( array $products, array $variations ): void {
+		$record = static fn( int $id, int $parent ): array => [
+			'savers'    => array_fill_keys( self::SHARED_FIELDS, self::gate_user( $parent > 0 ? $parent : $id ) ),
+			'changed'   => array_fill_keys( [ ...self::PRICE_KEYS, '_sku' ], true ),
+			'variation' => $parent > 0,
+			'parent'    => $parent,
+			'claimed'   => false,
+		];
+
+		foreach ( $products as $id ) {
+			// Named fields: a copy that already agrees is left alone, lookup row included.
+			$this->sync_product_fields( $id, self::SHARED_FIELDS, $record( $id, 0 ) );
+		}
+
+		foreach ( $variations as $id ) {
+			$parent = wp_get_post_parent_id( $id );
+
+			if ( is_int( $parent ) && $parent > 0 ) {
+				$this->crud_pending[ get_current_blog_id() ][ $id ] = $record( $id, $parent );
+			}
+		}
+
+		$this->sync_after_bulk_variation_edit( '', [], 0, $variations );
 	}
 
 	/**
@@ -239,20 +342,29 @@ final class InventoryFieldSync {
 
 		$product_id = (int) $product->get_id();
 
-		// A captured, unreplayed relative stock statement: the save inside wc_update_product_stock(), owned by the stock hooks.
-		if ( $product_id <= 0 || $this->sync->has_stock_op( $product_id ) ) {
+		if ( $product_id <= 0 ) {
 			return;
 		}
 
-		if ( isset( $this->flow_claims[ $product ] ) ) {
-			unset( $this->flow_claims[ $product ] );
+		// A captured, unreplayed relative stock statement: the save inside wc_update_product_stock(). The stock hooks own
+		// its stock props; whatever else the same object changed (a tax class set before the call) syncs as usual.
+		if ( $this->sync->has_stock_op( $product_id ) ) {
+			$changed = array_diff_key( $changed, array_flip( InventorySync::STOCK_OP_PROPS ) );
 
-			return;
+			if ( [] === $changed ) {
+				return;
+			}
 		}
+
+		$claimed = isset( $this->flow_claims[ $product ] );
+
+		unset( $this->flow_claims[ $product ] );
 
 		// Derived state never pushes: variable/grouped prices and status come from children, a managed status from its quantity.
 		// get_manage_stock() is WooCommerce's own test and reads 'parent' for a variation whose parent manages the stock.
+		// Scheduled sales start and end on each copy by its own dates (WooCommerce below 10.5 clears dates and sale price).
 		$derived_type = $product->is_type( [ 'variable', 'grouped' ] );
+		$scheduled    = doing_action( 'woocommerce_scheduled_sales' );
 		$keys         = [];
 
 		foreach ( $changed as $prop => $prop_keys ) {
@@ -261,7 +373,9 @@ final class InventoryFieldSync {
 			}
 
 			foreach ( $prop_keys as $key ) {
-				if ( $derived_type && ( '_stock_status' === $key || in_array( $key, self::PRICE_KEYS, true ) ) ) {
+				$price = in_array( $key, self::PRICE_KEYS, true );
+
+				if ( ( $scheduled && $price ) || ( $derived_type && ( $price || '_stock_status' === $key ) ) ) {
 					continue;
 				}
 
@@ -278,6 +392,7 @@ final class InventoryFieldSync {
 		$parent    = (int) $product->get_parent_id();
 		$saver     = self::gate_user( $variation ? $parent : $product_id );
 		$savers    = $this->crud_pending[ $blog ][ $product_id ]['savers'] ?? [];
+		$own       = array_intersect_key( self::own_changes( $product, $changed ), $keys );
 
 		foreach ( $keys as $key => $_ ) {
 			$savers[ $key ] = $saver;
@@ -285,9 +400,34 @@ final class InventoryFieldSync {
 
 		$this->crud_pending[ $blog ][ $product_id ] = [
 			'savers'    => $savers,
+			'changed'   => $own + ( $this->crud_pending[ $blog ][ $product_id ]['changed'] ?? [] ),
 			'variation' => $variation,
 			'parent'    => $parent,
+			'claimed'   => $claimed,
 		];
+	}
+
+	/**
+	 * The shared keys a save changed itself. WooCommerce also reports a default it wrote for a missing row (not among the
+	 * object's changes), and does not report the sale price it clears when a new regular price makes it invalid.
+	 *
+	 * @param \WC_Product                 $product Product or variation, its changes not yet applied.
+	 * @param array<string, list<string>> $changed Reported prop => its keys.
+	 * @return array<string, true>
+	 */
+	private static function own_changes( \WC_Product $product, array $changed ): array { // @phpstan-ignore class.notFound, class.notFound (WooCommerce is not stubbed for PHPStan.)
+		$changes = (array) $product->get_changes(); // @phpstan-ignore class.notFound (WooCommerce is not stubbed for PHPStan.)
+		$own     = [];
+
+		foreach ( array_intersect_key( $changed, $changes ) as $prop => $keys ) {
+			$own += array_fill_keys( isset( self::PRICE_PROP_KEYS[ $prop ] ) ? [ self::PRICE_PROP_KEYS[ $prop ], '_price' ] : $keys, true );
+		}
+
+		if ( isset( $own['_regular_price'] ) && '' === ( $changes['sale_price'] ?? null ) && '' !== ( ( (array) $product->get_data() )['sale_price'] ?? '' ) ) { // @phpstan-ignore class.notFound (WooCommerce is not stubbed for PHPStan.)
+			$own['_sale_price'] = true;
+		}
+
+		return $own;
 	}
 
 	/**
@@ -307,7 +447,8 @@ final class InventoryFieldSync {
 		// set_stock action to consume the note.
 		$this->sync->forget_stock_announcement( $product_id );
 
-		if ( ! isset( $this->crud_pending[ $blog ][ $product_id ] ) ) {
+		// Nothing recorded, or the REST or import flow that claimed the save copies it.
+		if ( $this->crud_pending[ $blog ][ $product_id ]['claimed'] ?? true ) {
 			return;
 		}
 
@@ -334,15 +475,12 @@ final class InventoryFieldSync {
 	/**
 	 * Copy what one finished save recorded to the translation siblings.
 	 *
-	 * @param int                                                                             $product_id Saved product or variation ID.
-	 * @param array{savers: array<string, int>, variation: bool, parent: int, waiting?: bool} $pending    Its record.
+	 * @param int          $product_id Saved product or variation ID.
+	 * @param array<mixed> $pending    Its record.
+	 * @phpstan-param SaveRecord $pending
 	 * @return void
 	 */
 	private function apply_crud_record( int $product_id, array $pending ): void {
-		if ( ! $this->sync->sync_enabled() ) {
-			return;
-		}
-
 		$keys = array_keys( $pending['savers'] );
 
 		// Both checks run before sync_*_fields() takes its first lock.
@@ -350,24 +488,28 @@ final class InventoryFieldSync {
 			$keys = array_values( array_diff( $keys, self::PRICE_KEYS ) );
 		}
 
+		if ( ! $this->sync->sync_enabled() ) {
+			$keys = array_values( array_intersect( $keys, self::TAX_KEYS ) );
+		}
+
 		if ( [] === $keys ) {
 			return;
 		}
 
 		$anchor = $pending['variation'] ? $pending['parent'] : $product_id;
-		$repo   = \PerfLocale\Plugin::get_instance()->get( 'group_repo' );
+		$repo   = \PerfLocale\Plugin::get_instance()->group_repo();
 
 		if ( $anchor <= 0 || count( $repo->get_translations( $anchor, ObjectType::Post ) ) <= 1 ) {
 			return;
 		}
 
 		if ( ! $pending['variation'] ) {
-			$this->sync_product_fields( $product_id, $keys, $pending['savers'] );
+			$this->sync_product_fields( $product_id, $keys, $pending );
 
 			return;
 		}
 
-		$touched = $this->sync_variation_fields( $product_id, false, $keys, $pending['savers'] );
+		$touched = $this->sync_variation_fields( $product_id, false, $keys, $pending );
 
 		if ( [] !== $touched ) {
 			$this->queue_sibling_rollups( array_keys( $touched ) );
@@ -384,6 +526,491 @@ final class InventoryFieldSync {
 	 */
 	public function forget_crud_update( $product_id ): void {
 		$this->forget_record( get_current_blog_id(), (int) $product_id );
+	}
+
+	/**
+	 * Take a product's save record off the list.
+	 *
+	 * @param int $product_id Product or variation ID.
+	 * @return SaveRecord|null
+	 */
+	private function take_record( int $product_id ): ?array {
+		$blog   = get_current_blog_id();
+		$record = $this->crud_pending[ $blog ][ $product_id ] ?? null;
+
+		$this->forget_record( $blog, $product_id );
+
+		return $record;
+	}
+
+	/**
+	 * The group's default-language product, 0 when it has none or the default language is unknown.
+	 *
+	 * @internal Also ProductCsv's rule.
+	 *
+	 * @param array<mixed> $links The group's links.
+	 * @return int
+	 */
+	public static function original( array $links ): int {
+		$plugin  = \PerfLocale\Plugin::get_instance();
+		$default = $plugin->has( 'lang_repo' ) ? $plugin->lang_repo()->get_default() : null;
+		$slug    = $default->slug ?? null;
+
+		foreach ( is_string( $slug ) && '' !== $slug ? $links : [] as $link ) {
+			if ( is_object( $link ) && ( $link->language_slug ?? null ) === $slug ) {
+				return \PerfLocale\Util\Scalar::int( $link->object_id ?? 0 );
+			}
+		}
+
+		return 0;
+	}
+
+	/**
+	 * The fields a translation's save copies: those it changed itself (prices as one group) and the shared stock, so a
+	 * value an earlier saver's rights held back never travels with a later save.
+	 *
+	 * @param array<string>        $fields  Synced meta keys.
+	 * @param array<string, mixed> $changed Keys the save changed itself.
+	 * @return list<string>
+	 */
+	private static function changed_fields( array $fields, array $changed ): array {
+		$keys   = array_keys( $changed );
+		$prices = [] === array_intersect( $keys, self::PRICE_KEYS ) ? [] : self::PRICE_KEYS;
+
+		return array_values( array_intersect( $fields, array_merge( self::STOCK_KEYS, $prices, $keys ) ) );
+	}
+
+	/**
+	 * Whether a translation's save leaves a copy's price group alone: a price key it did not change differs there, so the
+	 * group would carry an older, maybe held, value.
+	 *
+	 * @param array<string, mixed>     $values  The saved product's values.
+	 * @param array<string, mixed>     $current The copy's values.
+	 * @param array<string, true>|null $changed Keys the save changed itself; null for the original, which copies every field.
+	 * @return bool
+	 */
+	private static function holds_prices( array $values, array $current, ?array $changed ): bool {
+		if ( null === $changed ) {
+			return false;
+		}
+
+		foreach ( self::PRICE_PROP_KEYS as $key ) {
+			if ( ! isset( $changed[ $key ] ) && array_key_exists( $key, $values ) && self::differs( $current[ $key ] ?? null, $values[ $key ] ) ) {
+				return true;
+			}
+		}
+
+		return false;
+	}
+
+	/**
+	 * Whether one of two products has only its children's prices (variable, grouped): update_post_meta() would replace those
+	 * rows by one. Null when not read; the term cache is not asked, as a failed read there makes a product look simple.
+	 *
+	 * @param int $source_id Saved product.
+	 * @param int $copy_id   Copy.
+	 * @return bool|null
+	 */
+	private static function derives_price( int $source_id, int $copy_id ): ?bool {
+		/** @var \wpdb $wpdb */
+		global $wpdb;
+
+		$sql  = $wpdb->prepare( "SELECT tr.object_id, t.name FROM %i tr INNER JOIN %i tt ON tt.term_taxonomy_id = tr.term_taxonomy_id AND tt.taxonomy = 'product_type' INNER JOIN %i t ON t.term_id = tt.term_id WHERE tr.object_id IN (%d, %d)", $wpdb->term_relationships, $wpdb->term_taxonomy, $wpdb->terms, $source_id, $copy_id );
+		$rows = \PerfLocale\Database\Readback::select( $wpdb, is_string( $sql ) ? $sql : null );
+
+		foreach ( $rows ?? [] as $row ) {
+			if ( ! class_exists( \WC_Product_Factory::class ) ) {
+				return null;
+			}
+
+			$class = \WC_Product_Factory::get_product_classname( \PerfLocale\Util\Scalar::int( $row['object_id'] ?? 0 ), sanitize_title( \PerfLocale\Util\Scalar::str( $row['name'] ?? '' ) ) );
+
+			if ( is_string( $class ) && ( is_a( $class, 'WC_Product_Variable', true ) || is_a( $class, 'WC_Product_Grouped', true ) ) ) {
+				return true;
+			}
+		}
+
+		return null === $rows ? null : false;
+	}
+
+	/**
+	 * Note a changed price a copy did not get, for the notice of the person who changed it.
+	 *
+	 * @param int                      $product_id Saved product (a variation's parent).
+	 * @param string                   $field      Price key that differs on the copy.
+	 * @param array<string, true>|null $changed    Keys the save changed itself.
+	 * @param array<string, int>       $savers     Last saver per key.
+	 * @return void
+	 */
+	private static function note_price_held( int $product_id, string $field, ?array $changed, array $savers ): void {
+		$user = get_current_user_id();
+
+		if ( $user > 0 && '_price' !== $field && isset( $changed[ $field ] ) && $user === ( $savers[ $field ] ?? 0 ) ) {
+			self::notice( $product_id, self::NOTICE_PRICE );
+		}
+	}
+
+	/**
+	 * Add a save notice.
+	 *
+	 * @param int $product_id Saved product (a variation's parent).
+	 * @param int $bit        One NOTICE_* bit.
+	 * @return void
+	 */
+	private static function notice( int $product_id, int $bit ): void {
+		$key = get_current_blog_id() . ':' . $product_id;
+
+		self::$notices[ $key ] = ( self::$notices[ $key ] ?? 0 ) | $bit;
+	}
+
+	/**
+	 * The hash a missed change is recorded with: another value there later, maybe a held one, is not that change.
+	 *
+	 * @param mixed $value Meta value.
+	 * @return string
+	 */
+	private static function value_hash( mixed $value ): string {
+		return md5( null === $value || is_scalar( $value ) ? (string) $value : serialize( $value ) ); // phpcs:ignore WordPress.PHP.DiscouragedPHPFunctions.serialize_serialize -- Comparison only.
+	}
+
+	/**
+	 * The recorded missed changes whose value is still the stored one.
+	 *
+	 * @param array<string, string> $missed Meta key => hash.
+	 * @param array<string, mixed>  $values Stored values.
+	 * @return array<string, true>
+	 */
+	private static function still_missed( array $missed, array $values ): array {
+		$out = [];
+
+		foreach ( $missed as $key => $hash ) {
+			if ( array_key_exists( $key, $values ) && self::value_hash( $values[ $key ] ) === $hash ) {
+				$out[ $key ] = true;
+			}
+		}
+
+		return $out;
+	}
+
+	/**
+	 * The fields of a missed change to record: tracking switched off, and non-stock ones, whose saver may edit the copy and the original. A change
+	 * held back by rights is not recorded, so the original's next save aligns it.
+	 *
+	 * @param array<string, mixed> $values  Values that did not reach a copy.
+	 * @param array<string, int>   $savers  Last saver per key.
+	 * @param int                  $product Saved product (a variation's parent), for the notice.
+	 * @param array<int, int>      $targets The missed copy and the original (0: none).
+	 * @return array<string, string> Meta key => hash.
+	 */
+	private static function to_record( array $values, array $savers, int $product, array $targets ): array {
+		$out = [];
+		$may = [ 0 => true ];
+
+		$skip = array_flip( self::STOCK_KEYS ) + [ '_price' => true ];
+
+		if ( 'no' === ( $values['_manage_stock'] ?? '' ) ) {
+			unset( $skip['_manage_stock'] );
+		}
+
+		foreach ( array_diff_key( $values, $skip ) as $key => $value ) {
+			$saver         = $savers[ $key ] ?? -1;
+			$may[ $saver ] = $may[ $saver ] ?? ( $saver > 0 && [] === array_filter( $targets, static fn( int $target ): bool => $target > 0 && ! \PerfLocale\Helper::user_can_edit_object( $target, $saver ) ) );
+
+			if ( ! $may[ $saver ] ) {
+				continue;
+			}
+
+			$out[ $key ] = self::value_hash( $value );
+
+			if ( $saver > 0 && get_current_user_id() === $saver ) {
+				self::notice( $product, self::NOTICE_MISSED );
+			}
+		}
+
+		return $out;
+	}
+
+	/**
+	 * What a save would have written to a copy another save holds the lock of; every field when its read fails.
+	 *
+	 * @param int                      $copy    Copy product or variation ID.
+	 * @param array<string, mixed>     $values  The saved product's values.
+	 * @param array<string, string>    $absent  Values of fields with no row.
+	 * @param array<string, true>|null $changed Keys the save changed itself; null for the original.
+	 * @return array<string, mixed>
+	 */
+	private static function unwritten( int $copy, array $values, array $absent, ?array $changed ): array {
+		$current = self::stored_meta( $copy, array_keys( $values ), $absent );
+
+		if ( null === $current ) {
+			return $values;
+		}
+
+		if ( self::holds_prices( $values, $current, $changed ) ) {
+			$values = array_diff_key( $values, array_flip( self::PRICE_KEYS ) );
+		}
+
+		return array_filter( $values, static fn( mixed $value, string $key ): bool => self::differs( $current[ $key ] ?? null, $value ), ARRAY_FILTER_USE_BOTH );
+	}
+
+	/**
+	 * The recorded missed changes a save of the original leaves on a translation: not what the save changed itself, prices
+	 * as one group, and never the end of stock tracking.
+	 *
+	 * @param array<string, string> $missed  The translation's record: meta key => hash.
+	 * @param array<string, mixed>  $current The translation's values.
+	 * @param array<string, true>   $own     Keys the original's save changed itself.
+	 * @return array<string, true>
+	 */
+	private static function protects( array $missed, array $current, array $own ): array {
+		$kept = self::still_missed( $missed, $current );
+
+		// Stock tracking follows the original: a translation that stayed untracked would sell without limit and end it everywhere.
+		unset( $kept['_manage_stock'] );
+
+		$prices = array_fill_keys( self::PRICE_KEYS, true );
+
+		if ( [] !== array_intersect_key( $prices, $own ) ) {
+			$kept = array_diff_key( $kept, $prices );
+		} elseif ( [] !== array_intersect_key( $prices, $kept ) ) {
+			$kept += $prices;
+		}
+
+		return array_diff_key( $kept, $own );
+	}
+
+	/**
+	 * After a product's copies: record its changes that missed one, drop the recorded ones that reached them or are no
+	 * longer its values. One held back by the saver's rights, or that failed, stays recorded.
+	 *
+	 * @param int                   $id     Saved product or variation ID.
+	 * @param array<string, string> $was    Its record as read before the copies.
+	 * @param array<string, mixed>  $values The values copied.
+	 * @param array<string, mixed>  $held   Fields (keys) held back or failed on a copy.
+	 * @param array<string, string> $lost   to_record() of the copies missed.
+	 * @return void
+	 */
+	private static function settle( int $id, array $was, array $values, array $held, array $lost ): void {
+		require_once __DIR__ . '/StockDriftFlag.php';
+		StockDriftFlag::missed( $id, $lost, array_diff_key( $was, array_intersect_key( self::still_missed( $was, $values ), $held ) ) );
+	}
+
+	/**
+	 * The meta keys a product save shares.
+	 *
+	 * @param int $product_id Saved product.
+	 * @return list<string>
+	 */
+	private function product_fields( int $product_id ): array {
+		$base_fields = self::SHARED_FIELDS;
+		$price_keys  = self::PRICE_KEYS;
+
+		// Exclude price fields if wc_sync_prices is disabled.
+		if ( ! $this->prices_synced() ) {
+			$base_fields = array_diff( $base_fields, $price_keys );
+		}
+
+		if ( ! $this->sync->sync_enabled() ) {
+			$base_fields = array_intersect( $base_fields, self::TAX_KEYS );
+		}
+
+		// Not on a variable parent: WC keeps one _price row per child price there, and update_post_meta() would
+		// collapse that min/max index. WC rebuilds them from the sibling's own variations.
+		$product = wc_get_product( $product_id );
+
+		if ( $product instanceof \WC_Product && $product->is_type( 'variable' ) ) {
+			$base_fields = array_diff( $base_fields, $price_keys );
+		}
+
+		/**
+		 * Filter which meta keys are synced; one that is no WooCommerce product field is copied from the original only.
+		 *
+		 * @hook perflocale/woocommerce/synced_product_fields
+		 */
+		return \PerfLocale\Util\Scalar::strings( (array) apply_filters( 'perflocale/woocommerce/synced_product_fields', $base_fields, $product_id ) );
+	}
+
+	/**
+	 * The meta keys a variation save shares.
+	 *
+	 * @param int $variation_id Saved variation.
+	 * @return list<string>
+	 */
+	private function variation_fields( int $variation_id ): array {
+		$fields = self::VARIATION_FIELDS;
+
+		// The same wc_sync_prices opt-out as the product flow.
+		if ( ! $this->prices_synced() ) {
+			$fields = array_diff( $fields, self::PRICE_KEYS );
+		}
+
+		if ( ! $this->sync->sync_enabled() ) {
+			$fields = array_intersect( $fields, self::TAX_KEYS );
+		}
+
+		/**
+		 * Filter which variation meta keys are synced; one that is no WooCommerce product field is copied from the original only.
+		 *
+		 * @hook perflocale/woocommerce/synced_variation_fields
+		 */
+		return \PerfLocale\Util\Scalar::strings( (array) apply_filters( 'perflocale/woocommerce/synced_variation_fields', $fields, $variation_id ) );
+	}
+
+	/**
+	 * Give a downloadable copy that has no files the source's files, limit and expiry: with the flag alone a customer pays
+	 * and gets nothing. A copy's own files are never replaced.
+	 *
+	 * @param int                $source  Saved product or variation.
+	 * @param int                $copy    Copy, under its lock.
+	 * @param array<string, int> $savers  Last saver per key.
+	 * @param int                $target  Copy product or variation parent.
+	 * @param bool               $skipped Whether this user's change was held on this copy.
+	 * @param array<int, bool>   $rights  As held_for().
+	 * @return bool Whether files were written.
+	 */
+	private static function fill_downloads( int $source, int $copy, array $savers, int $target, bool &$skipped, array &$rights ): bool {
+		$keys  = [ '_download_limit', '_download_expiry', '_downloadable_files' ];
+		$own   = self::stored_meta( $copy, $keys );
+		$files = null === $own || ! empty( $own['_downloadable_files'] ) ? null : self::stored_meta( $source, $keys );
+
+		if ( empty( $files['_downloadable_files'] ) || self::held_for( '_downloadable', $savers, $target, $skipped, $rights ) ) {
+			return false;
+		}
+
+		// The files last: without a stored limit or expiry they would sell without it, and until they are there the next copy
+		// tries again. update_post_meta() is false for an equal value too.
+		foreach ( $files as $key => $value ) {
+			if ( self::differs( $own[ $key ] ?? null, $value ) && false === update_post_meta( $copy, $key, \PerfLocale\Helper::deep_slash( $value ) ) ) {
+				self::skipped( [ $copy ], [ $key ] );
+
+				return false;
+			}
+		}
+
+		return true;
+	}
+
+	/**
+	 * An import row without the values every language of its product shares under the current settings and filters.
+	 *
+	 * @param array<mixed> $data      Parsed row.
+	 * @param int          $id        Product or variation.
+	 * @param bool         $variation Whether it is a variation.
+	 * @param int          $source    The original it follows.
+	 * @param bool         $files     Whether the import has file columns; without them the row's limits are meant.
+	 * @return array<mixed>
+	 * @throws \RuntimeException When the files cannot be read.
+	 */
+	public function without_shared( array $data, int $id, bool $variation, int $source, bool $files = false ): array {
+		$fields = $variation ? $this->variation_fields( $id ) : $this->product_fields( $id );
+
+		// The stock hooks share the quantity whatever the field filters say.
+		if ( $this->sync->sync_enabled() ) {
+			unset( $data['stock_quantity'] );
+		}
+
+		foreach ( self::CRUD_PROP_KEYS as $prop => $keys ) {
+			if ( in_array( self::PRICE_PROP_KEYS[ $prop ] ?? $keys[0], $fields, true ) ) {
+				unset( $data[ $prop ] );
+			}
+		}
+
+		if ( $files && in_array( '_downloadable', $fields, true ) && ! isset( $data['downloads'] ) ) {
+			$data = self::without_lost_limits( $data, $id, $source );
+		}
+
+		// "Meta: _price" columns: WooCommerce hands an internal key to the prop's setter.
+		if ( is_array( $data['meta_data'] ?? null ) ) {
+			$data['meta_data'] = array_values( array_filter( $data['meta_data'], static fn( mixed $meta ): bool => ! is_array( $meta ) || ! in_array( $meta['key'] ?? null, $fields, true ) ) );
+		}
+
+		return $data;
+	}
+
+	/**
+	 * A row with empty file cells and without a limit or expiry, for a translation that sells the original's files: it keeps
+	 * the ones it has when the original has one too. The file can be older than fill_downloads().
+	 *
+	 * @param array<mixed> $data   Parsed row.
+	 * @param int          $id     Product or variation.
+	 * @param int          $source The original it follows.
+	 * @return array<mixed>
+	 * @throws \RuntimeException When the files cannot be read.
+	 */
+	private static function without_lost_limits( array $data, int $id, int $source ): array {
+		// As set_download_limit() reads "unlimited".
+		$unlimited = static fn( mixed $value ): bool => '' === $value || ( is_scalar( $value ) && -1 === (int) $value );
+		$empty     = array_filter( [ 'download_limit', 'download_expiry' ], static fn( string $prop ): bool => $unlimited( $data[ $prop ] ?? null ) );
+
+		if ( [] === $empty ) {
+			return $data;
+		}
+
+		$keys = [ '_download_limit', '_download_expiry', '_downloadable_files' ];
+		$own  = self::stored_meta( $id, $keys ) ?? ProductCsv::refuse_unread();
+
+		if ( empty( $own['_downloadable_files'] ) ) {
+			return $data;
+		}
+
+		$from = self::stored_meta( $source, $keys ) ?? ProductCsv::refuse_unread();
+		// By URL: an import without file IDs gives the original's files new ones.
+		$urls = static fn( mixed $files ): array => \PerfLocale\Util\Scalar::strings( array_column( (array) $files, 'file' ) );
+
+		if ( [] !== array_diff( $urls( $own['_downloadable_files'] ), $urls( $from['_downloadable_files'] ) ) ) {
+			return $data;
+		}
+
+		foreach ( $empty as $prop ) {
+			if ( ! $unlimited( $from[ '_' . $prop ] ) ) {
+				unset( $data[ $prop ] );
+			}
+		}
+
+		return $data;
+	}
+
+	/**
+	 * Record what a save changed itself when it could not start: another save holds the product's own lock.
+	 *
+	 * @param int                   $id     Saved product or variation ID.
+	 * @param int                   $owner  Its product (a variation's parent, else itself).
+	 * @param array<mixed>          $fields Synced meta keys.
+	 * @param array<string, string> $absent Values of fields with no row.
+	 * @param SaveRecord|null       $record The save's record.
+	 * @return void
+	 */
+	private function note_missed_save( int $id, int $owner, array $fields, array $absent, ?array $record ): void {
+		$keys = array_values( array_diff( array_intersect( array_keys( $record['changed'] ?? [] ), array_filter( $fields, 'is_string' ) ), self::STOCK_KEYS, [ '_price' ] ) );
+
+		if ( null === $record || [] === $keys ) {
+			return;
+		}
+
+		$links = \PerfLocale\Plugin::get_instance()->group_repo()->get_translations( $owner, ObjectType::Post );
+
+		if ( count( $links ) <= 1 || $this->sync->is_sync_opted_out( $id, $id === $owner ? 0 : $owner ) ) {
+			return;
+		}
+
+		$values = self::stored_meta( $id, $keys, $absent );
+
+		if ( null !== $values ) {
+			require_once __DIR__ . '/StockDriftFlag.php';
+			StockDriftFlag::missed( $id, self::to_record( $values, $record['savers'], $owner, [ self::original( $links ) ] ) );
+		}
+	}
+
+	/**
+	 * What the current user's saves in this request did not copy, for the save notice.
+	 *
+	 * @param int $product_id Saved product, or 0 for any (Bulk Edit).
+	 * @return int NOTICE_* bits.
+	 */
+	public static function save_notices( int $product_id = 0 ): int {
+		$found = 0 === $product_id ? self::$notices : [ self::$notices[ get_current_blog_id() . ':' . $product_id ] ?? 0 ];
+
+		return array_reduce( $found, static fn( int $bits, int $more ): int => $bits | $more, 0 );
 	}
 
 	/**
@@ -513,6 +1140,7 @@ final class InventoryFieldSync {
 	public function run_deferred_rollups(): void {
 		$queue                  = $this->deferred_rollups;
 		$this->deferred_rollups = [];
+		$waits                  = self::ROLLUP_WAITS;
 
 		foreach ( $queue as $blog_id => $parents ) {
 			$switch = is_multisite() && (int) $blog_id !== get_current_blog_id();
@@ -522,12 +1150,47 @@ final class InventoryFieldSync {
 			}
 
 			try {
-				$this->rollup_sibling_parents( array_keys( $parents ) );
+				$busy = $this->rollup_sibling_parents( array_keys( $parents ) );
+
+				// Another request's rollup may have read the variations before this one's sale: no later save repairs that.
+				while ( [] !== $busy && $waits > 0 ) {
+					if ( self::ROLLUP_WAITS === $waits-- ) {
+						self::finish_response();
+					}
+
+					usleep( self::ROLLUP_WAIT_US );
+
+					$busy = $this->rollup_sibling_parents( $busy );
+				}
+
+				if ( [] !== $busy && defined( 'WP_DEBUG' ) && WP_DEBUG ) {
+					error_log( sprintf( 'PerfLocale InventorySync: stock status of parents #%s not rolled up, another request held them', implode( ', #', $busy ) ) ); // phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log -- WP_DEBUG only.
+				}
 			} finally {
 				if ( $switch ) {
 					restore_current_blog();
 				}
 			}
+		}
+	}
+
+	/**
+	 * Send the response before a wait on `shutdown` (core flushed its buffers at priority 1), as wp-cron.php does.
+	 *
+	 * @return void
+	 */
+	private static function finish_response(): void {
+		if ( ! doing_action( 'shutdown' ) ) {
+			return;
+		}
+
+		// Later shutdown work (WooCommerce's session save) must not end with the closed connection.
+		ignore_user_abort( true );
+
+		if ( function_exists( 'fastcgi_finish_request' ) ) {
+			fastcgi_finish_request();
+		} elseif ( function_exists( 'litespeed_finish_request' ) ) {
+			litespeed_finish_request();
 		}
 	}
 
@@ -539,7 +1202,7 @@ final class InventoryFieldSync {
 	 * @param array<int, int> $parent_ids Sibling parent IDs.
 	 * @return void
 	 */
-	private function queue_sibling_rollups( array $parent_ids ): void {
+	public function queue_sibling_rollups( array $parent_ids ): void {
 		if ( ( is_multisite() && ms_is_switched() ) || doing_action( 'shutdown' ) ) {
 			$this->rollup_sibling_parents( $parent_ids );
 
@@ -555,6 +1218,95 @@ final class InventoryFieldSync {
 		if ( ! $this->rollups_hooked ) {
 			add_action( 'shutdown', [ $this, 'run_deferred_rollups' ], 5 );
 			$this->rollups_hooked = true;
+		}
+	}
+
+	/**
+	 * Whether WooCommerce's own request of the Variations tab saves one variation after another now.
+	 *
+	 * Not while anyone listens to the notice sent per variation, or to this action after the sync: the parent is rolled up
+	 * before they read it.
+	 *
+	 * @return bool
+	 */
+	private static function in_variations_tab(): bool {
+		$hooks = $GLOBALS['wp_filter'] ?? null;
+		$hook  = is_array( $hooks ) ? $hooks['woocommerce_save_product_variation'] ?? null : null;
+		$now   = $hook instanceof \WP_Hook ? (int) $hook->current_priority() : 0;
+
+		// WP_Hook keeps its priorities sorted.
+		if ( $hook instanceof \WP_Hook && ( (int) array_key_last( $hook->callbacks ) > $now || count( $hook->callbacks[ $now ] ?? [] ) > 1 ) ) {
+			return false;
+		}
+
+		return doing_action( 'wp_ajax_woocommerce_save_variations' ) && doing_action( 'woocommerce_save_product_variation' )
+			&& ! has_action( 'perflocale/woocommerce/inventory_synced' ) && ! ( is_multisite() && ms_is_switched() );
+	}
+
+	/**
+	 * Hold parents back until the action after WooCommerce's save loop; a loop that ends early leaves them to `shutdown`.
+	 *
+	 * @param array<int, int> $parent_ids Sibling parent IDs.
+	 * @return void
+	 */
+	private function hold_tab_parents( array $parent_ids ): void {
+		$this->queue_sibling_rollups( $parent_ids );
+		$this->tab_parents += array_fill_keys( $parent_ids, true );
+
+		// First, so that whoever exports a parent there reads the new one.
+		add_action( 'woocommerce_ajax_save_product_variations', [ $this, 'settle_tab_parents' ], PHP_INT_MIN, 0 );
+	}
+
+	/**
+	 * Have the rollup read this parent as stored: against an older copy WooCommerce sees no change and skips the write.
+	 * Called under the parent's lock, as another request's rollup may have ended just before.
+	 *
+	 * @param int $parent_id Sibling parent ID.
+	 * @return void
+	 */
+	private static function read_parent_again( int $parent_id ): void {
+		wp_cache_delete( $parent_id, 'post_meta' );
+
+		require_once __DIR__ . '/OptOutMemo.php';
+		OptOutMemo::forget_objects( [ $parent_id ] );
+	}
+
+	/**
+	 * Roll each held parent up once; a busy or failed one stays queued for `shutdown`.
+	 *
+	 * @internal
+	 *
+	 * @throws \Throwable The first one a rollup threw, after the other parents.
+	 * @return void
+	 */
+	public function settle_tab_parents(): void {
+		$blog    = get_current_blog_id();
+		$parents = array_keys( $this->tab_parents );
+		$thrown  = null;
+
+		foreach ( $parents as $parent_id ) {
+			try {
+				if ( [] === $this->rollup_sibling_parents( [ $parent_id ] ) ) {
+					unset( $this->deferred_rollups[ $blog ][ $parent_id ], $this->tab_parents[ $parent_id ] );
+				}
+			} catch ( \Throwable $e ) {
+				$thrown ??= $e;
+			}
+		}
+
+		if ( null !== $thrown ) {
+			throw $thrown;
+		}
+	}
+
+	/**
+	 * The catalog terms of the statuses this sync changed; the class is loaded only when one was.
+	 *
+	 * @return void
+	 */
+	private static function write_terms(): void {
+		if ( class_exists( StockStatusTerm::class, false ) ) {
+			StockStatusTerm::drain();
 		}
 	}
 
@@ -575,13 +1327,14 @@ final class InventoryFieldSync {
 	 * When a copy re-derives stock status, `_stock_status` comes last, so
 	 * keeps_own_status() sees the sibling's `_manage_stock` as just copied.
 	 *
-	 * @param int               $source_id Source product or variation ID.
-	 * @param array<int, mixed> $fields    Meta keys to copy.
-	 * @param bool              $derive    Whether the copy re-derives stock status.
+	 * @param int                   $source_id Source product or variation ID.
+	 * @param array<int, mixed>     $fields    Meta keys to copy.
+	 * @param bool                  $derive    Whether the copy re-derives stock status.
+	 * @param array<string, string> $absent    Key => value it reads as when the source has no row.
 	 * @return array<string, mixed>|null Meta key => value.
 	 */
-	private function read_source_values( int $source_id, array $fields, bool $derive ): ?array {
-		$values = self::stored_meta( $source_id, \PerfLocale\Util\Scalar::strings( $fields ) );
+	private function read_source_values( int $source_id, array $fields, bool $derive, array $absent = [] ): ?array {
+		$values = self::stored_meta( $source_id, \PerfLocale\Util\Scalar::strings( $fields ), $absent );
 
 		if ( null !== $values && $derive && array_key_exists( '_stock_status', $values ) ) {
 			$status = $values['_stock_status'];
@@ -599,12 +1352,15 @@ final class InventoryFieldSync {
 	 * cache: after a failed SELECT core caches no meta for the post (meta.php update_meta_cache()), which reads as ''.
 	 * Null when the read failed.
 	 *
-	 * @param int      $post_id Post ID.
-	 * @param string[] $keys    Meta keys (at least one).
+	 * @param int                   $post_id Post ID.
+	 * @param string[]              $keys    Meta keys (at least one).
+	 * @param array<string, string> $absent  Key => value it reads as when the post has no row (else the metadata default).
+	 * @param array<string, true>   $present Set to the keys the post has a row for.
 	 * @phpstan-param list<string> $keys
+	 * @param-out array<string, true> $present
 	 * @return array<string, mixed>|null Key => value, in $keys order.
 	 */
-	private static function stored_meta( int $post_id, array $keys ): ?array {
+	private static function stored_meta( int $post_id, array $keys, array $absent = [], ?array &$present = [] ): ?array {
 		$wpdb   = $GLOBALS['wpdb'] ?? null;
 		$values = array_fill_keys( $keys, '' );
 
@@ -632,11 +1388,13 @@ final class InventoryFieldSync {
 			}
 		}
 
-		// As get_metadata(): the short-circuit filter first, then the stored value, then the metadata default for null.
+		$present = array_fill_keys( array_keys( $stored ), true );
+
+		// As get_metadata(): the short-circuit filter first, then the stored value (or $absent), then the metadata default for null.
 		foreach ( $keys as $key ) {
 			// phpcs:ignore WordPress.NamingConventions.PrefixAllGlobals.NonPrefixedHooknameFound -- Core filter (get_metadata_raw()).
 			$check = apply_filters( 'get_post_metadata', null, $post_id, $key, true, 'post' );
-			$value = null !== $check ? ( is_array( $check ) ? ( $check[0] ?? null ) : $check ) : ( $stored[ $key ] ?? null );
+			$value = null !== $check ? ( is_array( $check ) ? ( $check[0] ?? null ) : $check ) : ( array_key_exists( $key, $stored ) ? $stored[ $key ] : ( $absent[ $key ] ?? null ) );
 
 			$values[ $key ] = $value ?? get_metadata_default( 'post', $post_id, $key, true );
 		}
@@ -690,22 +1448,42 @@ final class InventoryFieldSync {
 	}
 
 	/**
-	 * Mark the copies of a save whose source could not be read for Check stock, as OptOutMemo::read() does.
+	 * Mark the copies of a save whose source could not be read, as OptOutMemo::read() does: for Check stock, and on the
+	 * tax list when the save shares tax fields.
 	 *
 	 * @param array<mixed> $ids       Group members.
 	 * @param int          $source_id The saved product or variation.
+	 * @param array<mixed> $fields    The save's fields.
 	 * @return void
 	 */
-	private static function note_unread( array $ids, int $source_id ): void {
+	private static function note_unread( array $ids, int $source_id, array $fields ): void {
 		$copies = array_values( array_diff( array_map( static fn( mixed $id ): int => is_numeric( $id ) ? (int) $id : 0, $ids ), [ 0, $source_id ] ) );
 
-		require_once __DIR__ . '/StockDriftFlag.php';
-		StockDriftFlag::note( $copies );
+		self::skipped( $copies, $fields );
 	}
 
 	/**
-	 * Whether a save writes only to the copies its saver may edit, and that user: a non-cron save by a logged-in user who
-	 * may edit the saved product. Orders, checkout, cron and WP-CLI without a user update every copy (owner L-7863 Q8).
+	 * Mark copies a save could not bring in step on $fields: for Check stock for other fields, on the tax list for tax ones.
+	 *
+	 * @param list<int>    $copies Copy product or variation IDs.
+	 * @param array<mixed> $fields The fields not copied.
+	 * @return void
+	 */
+	private static function skipped( array $copies, array $fields ): void {
+		$fields = array_filter( $fields, 'is_string' );
+
+		if ( [] === $copies || [] === $fields ) {
+			return;
+		}
+
+		require_once __DIR__ . '/StockDriftFlag.php';
+		StockDriftFlag::note( [] === array_diff( $fields, self::TAX_KEYS ) ? [] : $copies );
+		self::mark( $copies, $fields );
+	}
+
+	/**
+	 * Whether a save writes only to the copies its saver may edit, and that saver (negated: the host refuses the saved
+	 * product, so no copy). Orders, checkout, cron and WP-CLI without a user update every copy (owner L-7863 Q8).
 	 *
 	 * @internal Also CatalogTermSync's rule.
 	 *
@@ -713,21 +1491,19 @@ final class InventoryFieldSync {
 	 * @return array{0: bool, 1: int}
 	 */
 	public static function rights_gate( int $product_id ): array {
-		$user = get_current_user_id();
+		$saver = \PerfLocale\Util\ObjectPermission::saver( $product_id );
 
-		return [ ! wp_doing_cron() && $user > 0 && \PerfLocale\Helper::user_can_edit_object( $product_id, $user ), $user ];
+		return [ 0 !== $saver, $saver ];
 	}
 
 	/**
-	 * The saver whose rights apply, or zero for an ungated save.
+	 * The saver whose rights apply (negated: no copy), or zero for an ungated save.
 	 *
 	 * @param int $product_id Saved product (a variation's parent).
 	 * @return int
 	 */
 	private static function gate_user( int $product_id ): int {
-		[ $gated, $user ] = self::rights_gate( $product_id );
-
-		return $gated ? $user : 0;
+		return self::rights_gate( $product_id )[1];
 	}
 
 	/**
@@ -753,6 +1529,13 @@ final class InventoryFieldSync {
 
 		if ( 0 === $user ) {
 			return false;
+		}
+
+		// The host refused the saved product: no copy (ObjectPermission::saver()).
+		if ( $user < 0 ) {
+			$skipped = $skipped || get_current_user_id() === -$user;
+
+			return true;
 		}
 
 		$rights[ $user ] ??= \PerfLocale\Helper::user_can_edit_object( $target_parent, $user );
@@ -782,53 +1565,106 @@ final class InventoryFieldSync {
 	}
 
 	/**
-	 * Copy shared physical fields to all language variants of a product.
+	 * Mark copies a save could not bring in step on tax fields, for Site Health and Check stock (StockDriftFlag's tax list).
+	 *
+	 * @param list<int>         $copies Copy product or variation IDs.
+	 * @param array<int|string> $fields The fields it could not copy.
+	 * @return void
+	 */
+	private static function mark( array $copies, array $fields ): void {
+		if ( [] === $copies || [] === array_intersect( $fields, self::TAX_KEYS ) ) {
+			return;
+		}
+
+		require_once __DIR__ . '/StockDriftFlag.php';
+		StockDriftFlag::note( [], [], $copies );
+	}
+
+	/**
+	 * Clear a copy from StockDriftFlag's tax list once this save copied every tax field in $need to it (none failed or held).
+	 * Before the lookup refresh, which marks it again when it fails; true when it was listed, so its row is rebuilt.
+	 *
+	 * @param int                                          $copy   Copy product or variation ID.
+	 * @param array<string,mixed>                          $values The save's source values.
+	 * @param list<string>                                 $failed Fields whose write failed.
+	 * @param array<string,true>                           $held   Fields the saver's rights held back.
+	 * @param list<string>                                 $need   The tax fields this kind of product shares.
+	 * @param array{count: int, last: int, tax: list<int>} $seen   tax_seen() before the copy lock.
+	 * @return bool
+	 */
+	private static function unmark( int $copy, array $values, array $failed, array $held, array $need, array $seen ): bool {
+		if ( [] !== array_diff( $need, array_keys( $values ) ) || [] !== array_intersect( $need, $failed ) || [] !== array_intersect_key( $held, array_flip( $need ) ) ) {
+			return false;
+		}
+
+		require_once __DIR__ . '/StockDriftFlag.php';
+
+		return StockDriftFlag::clear_tax( [ $copy ], $seen );
+	}
+
+	/**
+	 * The drift flag, read before a copy's lock: a mark from a request that misses that lock comes later, so unmark() keeps it.
+	 *
+	 * @return array{count: int, last: int, ids: list<int>, refresh: list<int>, tax: list<int>, missed: array<int, array<string, string>>}
+	 */
+	private static function tax_seen(): array {
+		require_once __DIR__ . '/StockDriftFlag.php';
+
+		return StockDriftFlag::read();
+	}
+
+	/**
+	 * A copy's values of $fields, read checked under its lock, or null (the copy is then marked, skipped(), and left alone): the meta
+	 * cache can hold '' after a failed SELECT, and update_post_meta() compares against it. Drops that cache for the writes.
+	 *
+	 * @param int                   $copy    Copy product or variation ID.
+	 * @param list<string>          $fields  Meta keys.
+	 * @param array<string, string> $absent  Values of fields with no row (VARIATION_ABSENT).
+	 * @param array<string, true>   $present Set to the fields the copy has a row for.
+	 * @param-out array<string, true> $present
+	 * @return array<string, mixed>|null
+	 */
+	private static function copy_values( int $copy, array $fields, array $absent, ?array &$present = [] ): ?array {
+		$present = [];
+		$current = [] === $fields ? [] : self::stored_meta( $copy, $fields, $absent, $present );
+
+		if ( null === $current ) {
+			self::skipped( [ $copy ], $fields );
+
+			return null;
+		}
+
+		wp_cache_delete( $copy, 'post_meta' );
+
+		return $current;
+	}
+
+	/**
+	 * Copy shared physical fields to all language variants of a product: every field from the original, from a translation
+	 * only what its save changed itself, and the shared stock.
 	 *
 	 * @param int                     $product_id Post ID of the saved product.
 	 * @param array<int, string>|null $only_keys  Copy only these synced fields (a code save passes its changed keys); null: all.
-	 * @param array<string, int>|null $savers     Last saver per key, or null for a direct sync.
+	 * @param SaveRecord|null         $record     The save's record; a full copy takes the pending one.
 	 * @return void
 	 */
-	public function sync_product_fields( int $product_id, ?array $only_keys = null, ?array $savers = null ): void {
+	public function sync_product_fields( int $product_id, ?array $only_keys = null, ?array $record = null ): void {
 		// A full copy covers whatever a save of this product recorded.
 		if ( null === $only_keys ) {
-			$this->forget_record( get_current_blog_id(), $product_id );
-		}
-
-		if ( ! $this->sync->sync_enabled() ) {
-			return;
+			$record = $this->take_record( $product_id );
 		}
 
 		// Cross-request lock: one INSERT on the UNIQUE option_name wins, the other request returns.
 		if ( ! Lock::acquire( $this->sync->lock_name( $product_id ), InventorySync::LOCK_TTL_OUTER ) ) {
+			$this->note_missed_save( $product_id, $product_id, $this->product_fields( $product_id ), [], $record );
+
 			return;
 		}
 
 		$this->sync->begin_writes();
 
 		try {
-			$base_fields = self::SHARED_FIELDS;
-			$price_keys  = self::PRICE_KEYS;
-
-			// Exclude price fields if wc_sync_prices is disabled.
-			if ( ! $this->prices_synced() ) {
-				$base_fields = array_diff( $base_fields, $price_keys );
-			}
-
-			// Not on a variable parent: WC keeps one _price row per child price there, and update_post_meta() would
-			// collapse that min/max index. WC rebuilds them from the sibling's own variations.
-			$product = wc_get_product( $product_id );
-
-			if ( $product instanceof \WC_Product && $product->is_type( 'variable' ) ) {
-				$base_fields = array_diff( $base_fields, $price_keys );
-			}
-
-			/**
-			 * Filter which meta keys are synced.
-			 *
-			 * @hook perflocale/woocommerce/synced_product_fields
-			 */
-			$fields = (array) apply_filters( 'perflocale/woocommerce/synced_product_fields', $base_fields, $product_id );
+			$fields = $this->product_fields( $product_id );
 
 			if ( null !== $only_keys ) {
 				$fields = array_values( array_intersect( $fields, $only_keys ) );
@@ -842,7 +1678,7 @@ final class InventoryFieldSync {
 			// A full copy re-derives only where a stock field differs, so an in-sync sibling costs no query.
 			$derive = [] !== array_intersect( $fields, [ '_manage_stock', '_backorders', '_stock_status' ] );
 
-			$repo         = \PerfLocale\Plugin::get_instance()->get( 'group_repo' );
+			$repo         = \PerfLocale\Plugin::get_instance()->group_repo();
 			$translations = $repo->get_translations( $product_id, ObjectType::Post );
 
 			// No sibling translations - nothing to sync.
@@ -850,9 +1686,21 @@ final class InventoryFieldSync {
 				return;
 			}
 
+			$original     = self::original( $translations );
+			$changed_keys = $product_id === $original ? null : ( $record['changed'] ?? [] );
+
+			// A full copy also sends this translation's earlier changes that missed a copy.
+			$flag   = null === $changed_keys || null !== $only_keys ? null : self::tax_seen();
+			$missed = $flag['missed'][ $product_id ] ?? [];
+			$fields = null === $changed_keys ? $fields : self::changed_fields( $fields, $changed_keys + $missed );
+
+			if ( [] === $fields ) {
+				return;
+			}
+
 			// The saved product's and the copies' flags as stored now, right before the writes (never a kept one).
 			require_once __DIR__ . '/OptOutMemo.php';
-			$stored = OptOutMemo::read( is_array( $translations ) ? array_column( $translations, 'object_id' ) : [] );
+			$stored = OptOutMemo::read( array_column( $translations, 'object_id' ) );
 
 			if ( null === $stored || $this->sync->is_sync_opted_out( $product_id, 0, $stored ) ) {
 				return;
@@ -862,13 +1710,28 @@ final class InventoryFieldSync {
 			$values = $this->read_source_values( $product_id, $fields, $derive );
 
 			if ( null === $values ) {
-				self::note_unread( is_array( $translations ) ? array_column( $translations, 'object_id' ) : [], $product_id );
+				self::note_unread( array_column( $translations, 'object_id' ), $product_id, $fields );
 
 				return;
 			}
 
 			$synced_ids = [];
+			$savers     = null === $only_keys && null === $changed_keys ? null : ( $record['savers'] ?? null );
 			$savers   ??= array_fill_keys( array_keys( $values ), self::gate_user( $product_id ) );
+			$lost       = [];
+			$held_any   = [];
+
+			if ( null !== $changed_keys && [] !== $missed ) {
+				$changed_keys += self::still_missed( $missed, $values );
+				$values        = array_intersect_key( $values, array_fill_keys( self::changed_fields( array_keys( $values ), $changed_keys ), true ) );
+				$savers       += array_fill_keys( array_keys( $values ), self::gate_user( $product_id ) );
+
+				if ( [] === $values ) {
+					self::settle( $product_id, $missed, [], [], [] );
+
+					return;
+				}
+			}
 
 			foreach ( $translations as $link ) {
 				$sibling_id = (int) $link->object_id;
@@ -877,13 +1740,35 @@ final class InventoryFieldSync {
 					continue;
 				}
 
-				// The sibling lock stops hooks fired by these writes from re-entering; a held one means another request syncs it.
+				$seen   = null !== $flag && [] === array_intersect( self::TAX_KEYS, array_keys( $values ) ) ? $flag : self::tax_seen();
+				$flag ??= $seen;
+
+				// The sibling lock stops hooks fired by these writes from re-entering; a held one means another request syncs it,
+				// maybe from another copy: marked, as this save's values may not reach it.
 				if ( ! Lock::acquire( $this->sync->lock_name( $sibling_id ), InventorySync::LOCK_TTL_INNER ) ) {
+					$own       = ( $changed_keys ?? [] ) + ( $record['changed'] ?? [] ) + self::still_missed( $seen['missed'][ $product_id ] ?? [], $values );
+					$unwritten = self::recordable( self::unwritten( $sibling_id, $values, [], $changed_keys ), $own );
+
+					// The tax list tells to save the original, which would undo a change that missed the original.
+					if ( $sibling_id !== $original ) {
+						self::mark( [ $sibling_id ], array_keys( $values ) );
+						$unwritten = array_diff_key( $unwritten, array_flip( self::TAX_KEYS ) );
+					}
+
+					$lost += self::to_record( $unwritten, $savers, $product_id, [ $sibling_id, $original ] );
 					continue;
 				}
 
 				try {
 					$changed = false;
+					$failed  = [];
+					$present = [];
+					$current = self::copy_values( $sibling_id, array_keys( $values ), [], $present );
+
+					if ( null === $current ) {
+						$held_any += $values;
+						continue;
+					}
 
 					// A sibling that manages its stock, before and after this copy, owns `_stock`: only the stock hooks write it.
 					// An absolute copy would overwrite an order's decrement not yet relayed to the source, losing that sale.
@@ -897,14 +1782,36 @@ final class InventoryFieldSync {
 					$manage_written = false;
 					$skipped        = false;
 					$rights         = [];
+					$held           = [];
+					$priced         = array_filter( array_intersect( self::PRICE_KEYS, array_keys( $values ) ), static fn( string $key ): bool => self::differs( $current[ $key ] ?? null, $values[ $key ] ) );
+					$derives        = [] === $priced ? false : self::derives_price( $product_id, $sibling_id );
+					$hold_prices    = self::holds_prices( $values, $current, $changed_keys );
+					$kept           = null === $changed_keys ? self::protects( $seen['missed'][ $sibling_id ] ?? [], $current, $record['changed'] ?? [] ) : [];
+					$kept          += self::never_set( $values, $current, ( $changed_keys ?? [] ) + ( $record['changed'] ?? [] ) + self::still_missed( $seen['missed'][ $product_id ] ?? [], $values ) );
 
 					foreach ( $values as $field => $value ) {
 						if ( ( $owned && '_stock' === $field ) || self::ownership_unknown( $manages, (string) $field, $sibling_id ) ) {
 							continue;
 						}
 
-						if ( ! self::differs( get_post_meta( $sibling_id, $field, true ), $value )
-							|| self::held_for( (string) $field, $savers, $sibling_id, $skipped, $rights ) ) {
+						// Skip equal values (update_post_meta() returns false for them too); a missing `_tax_class` row is written,
+						// as WooCommerce stores one for every product (must_exist_meta_keys).
+						if ( ! self::differs( $current[ $field ] ?? null, $value ) && ( '_tax_class' !== $field || isset( $present[ $field ] ) ) ) {
+							continue;
+						}
+
+						if ( isset( $kept[ $field ] ) || self::held_for( (string) $field, $savers, $sibling_id, $skipped, $rights ) ) {
+							$held[ (string) $field ] = true;
+							continue;
+						}
+
+						if ( false !== $derives && in_array( $field, $priced, true ) ) {
+							$failed = null === $derives ? [ ...$failed, $field ] : $failed;
+							continue;
+						}
+
+						if ( $hold_prices && in_array( $field, self::PRICE_KEYS, true ) ) {
+							self::note_price_held( $product_id, (string) $field, $changed_keys, $savers );
 							continue;
 						}
 
@@ -918,30 +1825,46 @@ final class InventoryFieldSync {
 
 						// update_post_meta() unslashes; the value read from the
 						// source is unslashed, so it is slashed for the write.
-						$result  = update_post_meta( $sibling_id, $field, \PerfLocale\Helper::deep_slash( $value ) );
+						// The value differs in the database, so false is a failed write.
+						if ( false === update_post_meta( $sibling_id, $field, \PerfLocale\Helper::deep_slash( $value ) ) ) {
+							$failed[] = $field;
+							continue;
+						}
+
 						$changed = true;
 
 						if ( '_stock' === $field ) {
 							$stock_written = true;
 						} elseif ( '_manage_stock' === $field ) {
 							$manage_written = true;
+						} elseif ( '_stock_status' === $field ) {
+							StockStatusTerm::later( $sibling_id );
 						}
+					}
 
-						if ( $result === false && defined( 'WP_DEBUG' ) && WP_DEBUG ) {
-							error_log( sprintf( 'PerfLocale InventorySync: update_post_meta failed for sibling %d field %s', $sibling_id, $field ) ); // phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log
-						}
+					if ( 'yes' === ( $values['_downloadable'] ?? '' ) && ! isset( $held['_downloadable'] ) && ! in_array( '_downloadable', $failed, true ) && self::fill_downloads( $product_id, $sibling_id, $savers, $sibling_id, $skipped, $rights ) ) {
+						$changed = true;
 					}
 
 					if ( $skipped && \PerfLocale\Helper::user_can_view_object( $sibling_id ) ) {
 						\PerfLocale\Translation\ContentSync::note_rights_skip( $product_id, $sibling_id );
 					}
 
+					self::skipped( [ $sibling_id ], $failed );
+					$held_any += $held + array_flip( $failed );
+
+					if ( null === $changed_keys && isset( $seen['missed'][ $sibling_id ] ) ) {
+						self::settle( $sibling_id, array_diff_key( array_intersect_key( $seen['missed'][ $sibling_id ], $values ), array_flip( $failed ) ), $current, $held, [] );
+					}
+
+					$listed = self::unmark( $sibling_id, $values, $failed, $held, self::TAX_KEYS, $seen );
+
 					if ( $derive && $rederive && $this->sync->refresh_derived_stock_status( $sibling_id ) ) {
 						$changed = true;
 					}
 
-					// A partial copy counts a sibling only when it wrote something.
-					if ( null !== $only_keys && ! $changed ) {
+					// A partial copy counts a sibling only when it wrote something or it was on the tax list.
+					if ( null !== $only_keys && ! $changed && ! $listed ) {
 						continue;
 					}
 
@@ -955,10 +1878,17 @@ final class InventoryFieldSync {
 						$this->sync->refresh_stock_lookup_columns( $sibling_id );
 					}
 
-					$synced_ids[] = $sibling_id;
+					if ( [] === $failed ) {
+						$synced_ids[] = $sibling_id;
+					}
 				} finally {
 					Lock::release( $this->sync->lock_name( $sibling_id ) );
 				}
+			}
+
+			if ( null !== $flag ) {
+				$was = $flag['missed'][ $product_id ] ?? [];
+				self::settle( $product_id, null === $only_keys ? $was : array_intersect_key( $was, $changed_keys ?? $values ), $values, $held_any, $lost );
 			}
 
 			if ( ! empty( $synced_ids ) ) {
@@ -972,6 +1902,7 @@ final class InventoryFieldSync {
 		} finally {
 			$this->sync->end_writes();
 			Lock::release( $this->sync->lock_name( $product_id ) );
+			self::write_terms();
 		}
 	}
 
@@ -1025,9 +1956,9 @@ final class InventoryFieldSync {
 
 		// An untranslated product has no sibling variations. Checking here
 		// keeps each child's sync from taking its lock only to find that out.
-		$repo = \PerfLocale\Plugin::get_instance()->get( 'group_repo' );
+		$repo = \PerfLocale\Plugin::get_instance()->group_repo();
 
-		if ( count( $repo->get_translations( $product_id, ObjectType::Post ) ) <= 1 ) {
+		if ( count( $repo->get_translations( \PerfLocale\Util\Scalar::int( $product_id ), ObjectType::Post ) ) <= 1 ) {
 			return;
 		}
 
@@ -1038,12 +1969,13 @@ final class InventoryFieldSync {
 		}
 
 		if ( [] !== $touched ) {
-			$this->rollup_sibling_parents( array_keys( $touched ) );
+			$this->rollup_now( array_keys( $touched ) );
 		}
 	}
 
 	/**
 	 * Record a variation whose stock status a Quick/Bulk Edit of its parent changed, for sync_on_quick_or_bulk_edit().
+	 * InventorySync::note_quick_edit_child() calls it inside those edits only.
 	 *
 	 * Only one that does not manage stock: a managed variation's status follows its quantity, which the stock hooks sync.
 	 *
@@ -1054,11 +1986,6 @@ final class InventoryFieldSync {
 	 */
 	public function note_quick_edit_child( $variation_id, $status = '', $variation = null ): void {
 		unset( $status );
-
-		// WooCommerce's wrapper action around both edits; every other variation save, orders included, returns here.
-		if ( ! doing_action( 'woocommerce_product_bulk_and_quick_edit' ) ) {
-			return;
-		}
 
 		if ( ! $variation instanceof \WC_Product_Variation ) {
 			$variation = function_exists( 'wc_get_product' ) ? wc_get_product( (int) $variation_id ) : null;
@@ -1083,33 +2010,71 @@ final class InventoryFieldSync {
 	 * A translated catalog syncs siblings per row; perflocale/woocommerce/sync_on_import can skip that for a later resync.
 	 *
 	 * @param \WC_Product          $product Imported product object.
-	 * @param array<string, mixed> $data    Raw row data (unused).
+	 * @param array<string, mixed> $data    Row data (ProductCsv's decision travels in it).
 	 * @return void
 	 */
 	public function sync_on_import( $product, $data = [] ): void {
-		unset( $data );
-
 		if ( ! $product instanceof \WC_Product ) {
 			return;
 		}
 
+		$id = (int) $product->get_id();
 		unset( $this->flow_claims[ $product ] );
 
+		if ( ! self::syncs_import( $product ) ) {
+			$this->forget_record( get_current_blog_id(), $id );
+
+			return;
+		}
+
+		// A row of an importer that skips WooCommerce's own row filters has no ProductCsv.
+		$csv = class_exists( ProductCsv::class, false );
+
+		if ( $csv && ProductCsv::settle_row( $this->sync, $product, $data ) ) {
+			$this->forget_record( get_current_blog_id(), $id );
+		} elseif ( $product instanceof \WC_Product_Variation ) {
+			$this->sync_variation_fields( $id );
+		} else {
+			$this->sync_product_fields( $id );
+		}
+
+		if ( $csv ) {
+			ProductCsv::settle_freed( $this->sync, $product );
+		}
+	}
+
+	/**
+	 * A variation's own attributes.
+	 *
+	 * @internal Also ProductCsv's.
+	 *
+	 * @param object $variation Variation.
+	 * @return array<string, string>
+	 */
+	public static function attributes( object $variation ): array {
+		$out = [];
+
+		foreach ( method_exists( $variation, 'get_attributes' ) ? (array) $variation->get_attributes() : [] as $name => $value ) {
+			$out[ (string) $name ] = \PerfLocale\Util\Scalar::str( $value );
+		}
+
+		return $out;
+	}
+
+	/**
+	 * Whether a CSV import row of this product takes part in the sync.
+	 *
+	 * @param \WC_Product $product Product or variation.
+	 * @return bool
+	 */
+	public static function syncs_import( \WC_Product $product ): bool { // @phpstan-ignore class.notFound, class.notFound (WooCommerce is not stubbed for PHPStan.)
 		/**
-		 * Return false to skip sibling sync during CSV imports.
+		 * Return false to skip sibling sync during CSV imports; a translation's row then keeps its own prices and stock too.
+		 * Asked before the save with the stored product (a translation's row only) and after it with the imported one.
 		 *
 		 * @hook perflocale/woocommerce/sync_on_import
 		 */
-		if ( ! (bool) apply_filters( 'perflocale/woocommerce/sync_on_import', true, $product ) ) {
-			return;
-		}
-
-		if ( $product instanceof \WC_Product_Variation ) {
-			$this->sync_variation_fields( $product->get_id() );
-			return;
-		}
-
-		$this->sync_product_fields( $product->get_id() );
+		return (bool) apply_filters( 'perflocale/woocommerce/sync_on_import', true, $product );
 	}
 
 	/**
@@ -1121,13 +2086,19 @@ final class InventoryFieldSync {
 	 * @param int                     $variation_id   Saved variation ID.
 	 * @param bool                    $rollup_parents Roll touched sibling parents up inline (bulk edit passes false, rolls up once).
 	 * @param array<int, string>|null $only_keys      Copy only these synced fields (a code save passes its changed keys); null: all.
-	 * @param array<string, int>|null $savers         Last saver per key, or null for a direct sync.
+	 * @param SaveRecord|null         $record         The save's record; a full copy takes the pending one.
+	 * @param int                     $only_copy      Write this copy only, its own stock quantity too (take_from()); 0: every copy.
+	 * @param bool                    $keep_stock     With $only_copy: leave its own stock quantity, as in a copy to all.
 	 * @return array<int, true> Touched sibling parent IDs (keys).
 	 */
-	public function sync_variation_fields( int $variation_id, bool $rollup_parents = true, ?array $only_keys = null, ?array $savers = null ): array {
+	public function sync_variation_fields( int $variation_id, bool $rollup_parents = true, ?array $only_keys = null, ?array $record = null, int $only_copy = 0, bool $keep_stock = false ): array {
+		if ( null === $only_keys && 0 === $only_copy && class_exists( ProductCsv::class, false ) && ProductCsv::take_settled( $variation_id ) ) {
+			return [];
+		}
+
 		// A full copy covers whatever a save of this variation recorded.
-		if ( null === $only_keys ) {
-			$this->forget_record( get_current_blog_id(), $variation_id );
+		if ( null === $only_keys && 0 === $only_copy ) {
+			$record = $this->take_record( $variation_id );
 		}
 
 		if ( ! function_exists( 'wc_get_product' ) ) {
@@ -1146,30 +2117,16 @@ final class InventoryFieldSync {
 			return [];
 		}
 
-		if ( ! $this->sync->sync_enabled() ) {
-			return [];
-		}
-
 		if ( ! Lock::acquire( $this->sync->lock_name( $variation_id ), InventorySync::LOCK_TTL_OUTER ) ) {
+			$this->note_missed_save( $variation_id, \PerfLocale\Util\Scalar::int( $parent_id ), $this->variation_fields( $variation_id ), self::VARIATION_ABSENT, $record );
+
 			return [];
 		}
 
 		$this->sync->begin_writes();
 
 		try {
-			$fields = self::VARIATION_FIELDS;
-
-			// The same wc_sync_prices opt-out as the product flow.
-			if ( ! $this->prices_synced() ) {
-				$fields = array_diff( $fields, self::PRICE_KEYS );
-			}
-
-			/**
-			 * Filter which variation meta keys are synced.
-			 *
-			 * @hook perflocale/woocommerce/synced_variation_fields
-			 */
-			$fields = (array) apply_filters( 'perflocale/woocommerce/synced_variation_fields', $fields, $variation_id );
+			$fields = 0 === $only_copy ? $this->variation_fields( $variation_id ) : $this->filled_fields( $variation_id ) ?? $this->variation_fields( $variation_id );
 
 			if ( null !== $only_keys ) {
 				$fields = array_values( array_intersect( $fields, $only_keys ) );
@@ -1181,65 +2138,121 @@ final class InventoryFieldSync {
 
 			// See sync_product_fields(): a stock-managed sibling keeps the
 			// status its own quantity gives it.
-			$derive = [] !== array_intersect( $fields, [ '_manage_stock', '_backorders', '_stock_status' ] );
+			$derive = 0 !== $only_copy || [] !== array_intersect( $fields, [ '_manage_stock', '_backorders', '_stock_status' ] );
 
-			$repo        = \PerfLocale\Plugin::get_instance()->get( 'group_repo' );
-			$parent_sibs = $repo->get_translations( $parent_id, ObjectType::Post );
+			$repo        = \PerfLocale\Plugin::get_instance()->group_repo();
+			$parent_sibs = $repo->get_translations( \PerfLocale\Util\Scalar::int( $parent_id ), ObjectType::Post );
 
 			if ( count( $parent_sibs ) <= 1 ) {
 				return [];
 			}
 
-			$src_attrs       = $this->sync->normalise_variation_attrs( $variation->get_attributes(), (int) $parent_id );
+			$original     = self::original( $parent_sibs );
+			$changed_keys = 0 !== $only_copy || \PerfLocale\Util\Scalar::int( $parent_id ) === $original ? null : ( $record['changed'] ?? [] );
+
+			// A full copy also sends this translation's earlier changes that missed a copy.
+			$flag   = null === $changed_keys || null !== $only_keys ? null : self::tax_seen();
+			$missed = $flag['missed'][ $variation_id ] ?? [];
+			$fields = null === $changed_keys ? $fields : self::changed_fields( $fields, $changed_keys + $missed );
+
+			if ( [] === $fields ) {
+				return [];
+			}
+
+			$saved_parent    = \PerfLocale\Util\Scalar::int( $parent_id );
 			$synced_ids      = [];
 			$touched_parents = [];
-			$copy_parents    = [];
+			$in_tab          = $rollup_parents && self::in_variations_tab();
+			$copy_parents    = array_values( array_diff( array_map( static fn( mixed $link ): int => is_object( $link ) ? \PerfLocale\Util\Scalar::int( $link->object_id ?? 0 ) : 0, $parent_sibs ), [ $saved_parent ] ) );
 
-			foreach ( $parent_sibs as $link ) {
-				$sib_parent_id = (int) $link->object_id;
-
-				if ( $sib_parent_id !== $parent_id ) {
-					$copy_parents[] = $sib_parent_id;
-				}
-			}
+			// Before anything is matched, as in the stock path: another process may have changed the kept matches.
+			require_once __DIR__ . '/OptOutMemo.php';
+			$this->sync->match_with_current_epochs( [ $saved_parent, ...$copy_parents ], null, $variation_id );
+			$src_attrs = $this->sync->normalise_variation_attrs( self::attributes( $variation ), $saved_parent );
 
 			// As in sync_variation_stock(): the copy parents matched and the flags as stored now. A variation opt-out
 			// blocks incoming writes too.
-			require_once __DIR__ . '/OptOutMemo.php';
-			[ $stored, $matched ] = OptOutMemo::match( $this->sync, $copy_parents, $src_attrs, [], [ $variation_id, $parent_id ] );
+			[ $stored, $matched, $src_attrs, $unsure ] = OptOutMemo::match( $this->sync, $copy_parents, $src_attrs, [], $variation_id, $saved_parent );
 
 			if ( null === $stored || $this->sync->is_sync_opted_out( $variation_id, is_int( $parent_id ) ? $parent_id : null, $stored ) ) {
 				return [];
 			}
 
-			$values = $this->read_source_values( $variation_id, $fields, $derive );
+			// Not written: a translation's own change is on record, and the original's next save sends every value.
+			if ( [] !== $unsure ) {
+				self::skipped( $unsure, $fields );
+				$this->note_missed_save( $variation_id, $saved_parent, $fields, self::VARIATION_ABSENT, $record );
+			}
+
+			$values = $this->read_source_values( $variation_id, $fields, $derive, self::VARIATION_ABSENT );
 
 			if ( null === $values ) {
-				self::note_unread( array_values( $matched ), $variation_id );
+				self::note_unread( array_values( $matched ), $variation_id, $fields );
 
 				return [];
 			}
 
 			// A variation is edited through its product: the rights are the copy product's (as WooCommerce's screen).
-			$saved_parent = \PerfLocale\Util\Scalar::int( $parent_id );
-			$savers     ??= array_fill_keys( array_keys( $values ), self::gate_user( $saved_parent ) );
+			$savers       = null === $only_keys && null === $changed_keys ? null : ( $record['savers'] ?? null );
+			$savers     ??= array_fill_keys( array_keys( $values ), 0 === $only_copy ? self::gate_user( $saved_parent ) : 0 );
+			$lost         = [];
+			$held_any     = [];
+
+			if ( null !== $changed_keys && [] !== $missed ) {
+				$changed_keys += self::still_missed( $missed, $values );
+				$values        = array_intersect_key( $values, array_fill_keys( self::changed_fields( array_keys( $values ), $changed_keys ), true ) );
+				$savers       += array_fill_keys( array_keys( $values ), self::gate_user( $saved_parent ) );
+
+				if ( [] === $values ) {
+					self::settle( $variation_id, $missed, [], [], [] );
+
+					return [];
+				}
+			}
+
+			$sends = $this->drives( $variation );
 
 			foreach ( $matched as $sib_parent_id => $sib_variation_id ) {
-				if ( $sib_variation_id <= 0 || $sib_variation_id === $variation_id || $this->sync->is_sync_opted_out( $sib_parent_id, 0, $stored ) || $this->sync->is_sync_opted_out( $sib_variation_id, $sib_parent_id, $stored ) ) {
+				if ( $sib_variation_id <= 0 || $sib_variation_id === $variation_id || ( 0 !== $only_copy && $sib_variation_id !== $only_copy ) || $this->sync->is_sync_opted_out( $sib_parent_id, 0, $stored ) || $this->sync->is_sync_opted_out( $sib_variation_id, $sib_parent_id, $stored ) ) {
 					continue;
 				}
 
+				if ( ! $sends ) {
+					self::mark( [ $sib_variation_id ], array_keys( $values ) );
+					continue;
+				}
+
+				$seen   = null !== $flag && [] === array_intersect( self::TAX_KEYS, array_keys( $values ) ) ? $flag : self::tax_seen();
+				$flag ??= $seen;
+
 				if ( ! Lock::acquire( $this->sync->lock_name( $sib_variation_id ), InventorySync::LOCK_TTL_INNER ) ) {
+					$own       = ( $changed_keys ?? [] ) + ( $record['changed'] ?? [] ) + self::still_missed( $seen['missed'][ $variation_id ] ?? [], $values );
+					$unwritten = self::recordable( self::unwritten( $sib_variation_id, $values, self::VARIATION_ABSENT, $changed_keys ), $own );
+
+					// The tax list tells to save the original, which would undo a change that missed the original.
+					if ( $sib_parent_id !== $original ) {
+						self::mark( [ $sib_variation_id ], array_keys( $values ) );
+						$unwritten = array_diff_key( $unwritten, array_flip( self::TAX_KEYS ) );
+					}
+
+					$lost += self::to_record( $unwritten, $savers, $saved_parent, [ $sib_parent_id, $original ] );
 					continue;
 				}
 
 				try {
 					$changed = false;
+					$failed  = [];
+					$current = self::copy_values( $sib_variation_id, array_keys( $values ), self::VARIATION_ABSENT );
+
+					if ( null === $current ) {
+						$held_any += $values;
+						continue;
+					}
 
 					// See sync_product_fields(): a sibling that manages its stock owns `_stock`.
 					// A parent-managed variation stores 'no' here and takes the source's value.
 					$manages = self::manages_stock( $sib_variation_id );
-					$owned   = true === $manages
+					$owned   = ( 0 === $only_copy || $keep_stock ) && true === $manages
 						&& ( ! array_key_exists( '_manage_stock', $values ) || 'yes' === $values['_manage_stock'] );
 
 					$rederive       = null !== $only_keys;
@@ -1247,14 +2260,29 @@ final class InventoryFieldSync {
 					$manage_written = false;
 					$skipped        = false;
 					$rights         = [];
+					$held           = [];
+					$hold_prices    = self::holds_prices( $values, $current, $changed_keys );
+					$kept           = null === $changed_keys && 0 === $only_copy ? self::protects( $seen['missed'][ $sib_variation_id ] ?? [], $current, $record['changed'] ?? [] ) : [];
+					// What an earlier save emptied counts as emptied too, when it is on record as missed.
+					$kept += self::never_set( $values, $current, ( $changed_keys ?? [] ) + ( $record['changed'] ?? [] ) + ( 0 === $only_copy ? self::still_missed( $seen['missed'][ $variation_id ] ?? [], $values ) : [] ) );
 
 					foreach ( $values as $field => $value ) {
 						if ( ( $owned && '_stock' === $field ) || self::ownership_unknown( $manages, (string) $field, $sib_variation_id ) ) {
 							continue;
 						}
 
-						if ( ! self::differs( get_post_meta( $sib_variation_id, $field, true ), $value )
-							|| self::held_for( (string) $field, $savers, $sib_parent_id, $skipped, $rights ) ) {
+						// Skip equal values: update_post_meta() returns false for them too.
+						if ( ! self::differs( $current[ $field ] ?? null, $value ) ) {
+							continue;
+						}
+
+						if ( isset( $kept[ $field ] ) || self::held_for( (string) $field, $savers, $sib_parent_id, $skipped, $rights ) ) {
+							$held[ (string) $field ] = true;
+							continue;
+						}
+
+						if ( $hold_prices && in_array( $field, self::PRICE_KEYS, true ) ) {
+							self::note_price_held( $saved_parent, (string) $field, $changed_keys, $savers );
 							continue;
 						}
 
@@ -1268,29 +2296,45 @@ final class InventoryFieldSync {
 
 						// update_post_meta() unslashes; the value read from the
 						// source is unslashed, so it is slashed for the write.
-						$result  = update_post_meta( $sib_variation_id, $field, \PerfLocale\Helper::deep_slash( $value ) );
+						// The value differs in the database, so false is a failed write.
+						if ( false === update_post_meta( $sib_variation_id, $field, \PerfLocale\Helper::deep_slash( $value ) ) ) {
+							$failed[] = $field;
+							continue;
+						}
+
 						$changed = true;
 
 						if ( '_stock' === $field ) {
 							$stock_written = true;
 						} elseif ( '_manage_stock' === $field ) {
 							$manage_written = true;
+						} elseif ( '_stock_status' === $field ) {
+							StockStatusTerm::later( $sib_variation_id );
 						}
+					}
 
-						if ( $result === false && defined( 'WP_DEBUG' ) && WP_DEBUG ) {
-							error_log( sprintf( 'PerfLocale InventorySync: variation field sync failed for sibling %d field %s', $sib_variation_id, $field ) ); // phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log
-						}
+					if ( 'yes' === ( $values['_downloadable'] ?? '' ) && ! isset( $held['_downloadable'] ) && ! in_array( '_downloadable', $failed, true ) && self::fill_downloads( $variation_id, $sib_variation_id, $savers, $sib_parent_id, $skipped, $rights ) ) {
+						$changed = true;
 					}
 
 					if ( $skipped && \PerfLocale\Helper::user_can_view_object( $sib_parent_id ) ) {
 						\PerfLocale\Translation\ContentSync::note_rights_skip( $saved_parent, $sib_parent_id );
 					}
 
+					self::skipped( [ $sib_variation_id ], $failed );
+					$held_any += $held + array_flip( $failed );
+
+					if ( null === $changed_keys && isset( $seen['missed'][ $sib_variation_id ] ) ) {
+						self::settle( $sib_variation_id, array_diff_key( array_intersect_key( $seen['missed'][ $sib_variation_id ], $values ), array_flip( $failed ) ), $current, $held, [] );
+					}
+
+					$listed = self::unmark( $sib_variation_id, $values, $failed, $held, [ '_tax_class' ], $seen );
+
 					if ( $derive && $rederive && $this->sync->refresh_derived_stock_status( $sib_variation_id ) ) {
 						$changed = true;
 					}
 
-					if ( ! $changed ) {
+					if ( ! $changed && ! $listed ) {
 						continue;
 					}
 
@@ -1301,15 +2345,23 @@ final class InventoryFieldSync {
 						$this->sync->refresh_stock_lookup_columns( $sib_variation_id );
 					}
 
-					$synced_ids[]                      = $sib_variation_id;
+					if ( [] === $failed ) {
+						$synced_ids[] = $sib_variation_id;
+					}
+
 					$touched_parents[ $sib_parent_id ] = true;
 				} finally {
 					Lock::release( $this->sync->lock_name( $sib_variation_id ) );
 				}
 			}
 
+			if ( null !== $flag && 0 === $only_copy ) {
+				$was = $flag['missed'][ $variation_id ] ?? [];
+				self::settle( $variation_id, null === $only_keys ? $was : array_intersect_key( $was, $changed_keys ?? $values ), $values, $held_any, $lost );
+			}
+
 			if ( $rollup_parents && $touched_parents !== [] ) {
-				$this->rollup_sibling_parents( array_keys( $touched_parents ) );
+				$in_tab ? $this->hold_tab_parents( array_keys( $touched_parents ) ) : $this->rollup_now( array_keys( $touched_parents ) );
 			}
 
 			if ( ! empty( $synced_ids ) ) {
@@ -1325,28 +2377,287 @@ final class InventoryFieldSync {
 		} finally {
 			$this->sync->end_writes();
 			Lock::release( $this->sync->lock_name( $variation_id ) );
+			self::write_terms();
+		}
+	}
+
+	/**
+	 * Give a translation's variation that matches one of the original for the first time the values filled in there; no other
+	 * language is written. Whoever saved it may edit it, so no further right is asked.
+	 *
+	 * @param int  $source     Variation of the original.
+	 * @param int  $copy       The translation's variation.
+	 * @param int  $parent     Its product.
+	 * @param bool $keep_stock Whether it had a stock number of its own before (ProductCsv::keeps_stock()): sales may be in it, so it stays.
+	 * @return bool Whether both are in step, a kept number aside; if not, "Check stock" is told.
+	 */
+	public function take_from( int $source, int $copy, int $parent, bool $keep_stock = false ): bool {
+		$fields   = $this->filled_fields( $source );
+		$unread   = null === $fields;
+		$fields ??= $this->variation_fields( $source );
+		$typed    = [] === $fields ? [] : self::stored_meta( $copy, $fields, self::VARIATION_ABSENT );
+
+		// Twice: a sale of the original between the read and the write.
+		for ( $try = 0; $try < 2; ++$try ) {
+			$this->queue_sibling_rollups( array_keys( $this->sync_variation_fields( $source, false, null, null, $copy, $keep_stock ) ) );
+
+			$values  = [] === $fields ? [] : self::stored_meta( $source, $fields, self::VARIATION_ABSENT );
+			$current = [] === $fields ? [] : self::stored_meta( $copy, $fields, self::VARIATION_ABSENT );
+			$kept    = $keep_stock && 'yes' === ( $current['_manage_stock'] ?? '' ) ? [ '_stock' => true ] : [];
+
+			if ( ! $unread && null !== $values && null !== $current && [] === array_diff_key( self::out_of_step( $values, $current ), $kept, self::never_set( $values, $current, [] ) ) ) {
+				if ( null !== $typed && [] !== array_diff( array_intersect_key( array_diff_key( self::out_of_step( $values, $typed ), $kept, self::never_set( $values, $typed, [] ) ), array_flip( self::TYPED_KEYS ) ), [ '' ] ) ) {
+					self::tell_replaced( [] !== $kept );
+				}
+
+				if ( [] !== $kept ) {
+					self::note_kept_stock( $copy, $source );
+				}
+
+				return true;
+			}
+		}
+
+		require_once __DIR__ . '/StockDriftFlag.php';
+		StockDriftFlag::note( [ $copy ] );
+
+		return false;
+	}
+
+	/**
+	 * What take_from() fills in: a managed quantity too, which the stock hooks share whatever the field filter says.
+	 *
+	 * @param int $source Variation of the original.
+	 * @return list<string>|null Null when it could not be read whether the original manages a quantity.
+	 */
+	private function filled_fields( int $source ): ?array {
+		$fields = $this->variation_fields( $source );
+
+		if ( in_array( '_stock', $fields, true ) || ! $this->sync->sync_enabled() ) {
+			return $fields;
+		}
+
+		$number = self::stock_number( $source );
+
+		return null === $number ? null : ( '' === $number ? $fields : [ '_stock', ...$fields ] );
+	}
+
+	/**
+	 * The managed stock number of a variation as stored.
+	 *
+	 * @param int $id Variation.
+	 * @return string|null '' when it manages none, null when unreadable.
+	 */
+	public static function stock_number( int $id ): ?string {
+		$stored = self::stored_meta( $id, [ '_manage_stock', '_stock' ] );
+
+		return null === $stored ? null : ( 'yes' === $stored['_manage_stock'] && is_numeric( $stored['_stock'] ) ? (string) (float) $stored['_stock'] : '' );
+	}
+
+	/**
+	 * Tell "Check stock" of a kept number that differs from the original's: the shop owner decides which one is right.
+	 *
+	 * @param int $copy   The translation's variation.
+	 * @param int $source Variation of the original.
+	 * @return void
+	 */
+	public static function note_kept_stock( int $copy, int $source ): void {
+		$number = self::stock_number( $source );
+
+		// An original that tracks nothing has no number to compare.
+		if ( '' !== $number && ( null === $number || self::stock_number( $copy ) !== $number ) ) {
+			require_once __DIR__ . '/StockDriftFlag.php';
+			StockDriftFlag::note( [ $copy ] );
+		}
+	}
+
+	/**
+	 * The match_sibling_variation() answer when no other child of $parent_id has the signature, or none that can be bought; -1 when one does.
+	 *
+	 * @param InventorySync         $sync      The stock mirror.
+	 * @param int                   $parent_id Parent (variable) product id.
+	 * @param array<string, string> $src_attrs Normalised source variation attributes.
+	 * @return int Child variation id, 0 for none, -1 for two or more.
+	 */
+	public static function match_unique_variation( InventorySync $sync, int $parent_id, array $src_attrs ): int {
+		$id = $sync->match_sibling_variation( $parent_id, $src_attrs );
+
+		return $id > 0 && true === ( InventorySync::$variation_dups[ get_current_blog_id() ][ $parent_id ][ (string) wp_json_encode( $src_attrs ) ] ?? null ) ? -1 : $id;
+	}
+
+	/**
+	 * Whether a product's kept map stands after a save of this variation: it names the variation for the attributes stored now, and
+	 * no signature belongs to two (else the children's order, which a save can change, decides). Only in the Variations tab, which
+	 * saves them one after another: a long process may meet rows written past WordPress.
+	 *
+	 * @internal For InventorySync::forget_variation_map().
+	 *
+	 * @param int $variation_id Saved variation.
+	 * @param int $parent_id    Its product.
+	 * @return bool
+	 */
+	public function map_stands( int $variation_id, int $parent_id ): bool {
+		if ( ! doing_action( 'wp_ajax_woocommerce_save_variations' ) ) {
+			return false;
+		}
+
+		$blog = get_current_blog_id();
+		$map  = InventorySync::$variation_maps[ $blog ][ $parent_id ] ?? [];
+
+		return [] !== $map && [] === ( InventorySync::$variation_dups[ $blog ][ $parent_id ] ?? null )
+			&& $variation_id === ( $map[ (string) $this->sync->variation_signature( $variation_id, $parent_id ) ] ?? 0 );
+	}
+
+	/**
+	 * Whether a variation sets the shared fields and the stock of the other languages: of several with the same attributes
+	 * the one saved or set last does, but not one the product no longer offers beside one it does (VariationDouble).
+	 *
+	 * @param \WC_Product_Variation $variation Saved variation, or the one whose stock was set.
+	 * @return bool
+	 */
+	public function drives( \WC_Product_Variation $variation ): bool { // @phpstan-ignore class.notFound, class.notFound (WooCommerce is not stubbed for PHPStan.)
+		$parent = \PerfLocale\Util\Scalar::int( $variation->get_parent_id() ); // @phpstan-ignore class.notFound (WooCommerce is not stubbed for PHPStan.)
+		$attrs  = $this->sync->normalise_variation_attrs( self::attributes( $variation ), $parent );
+
+		return $this->sync->match_sibling_variation( $parent, $attrs ) === \PerfLocale\Util\Scalar::int( $variation->get_id() ) // @phpstan-ignore class.notFound (WooCommerce is not stubbed for PHPStan.)
+			|| false !== ( InventorySync::$variation_dups[ get_current_blog_id() ][ $parent ][ (string) wp_json_encode( $attrs ) ] ?? null );
+	}
+
+	/**
+	 * What of a missed copy goes on record. Never filled in is not emptied: on record, the next save would empty the copy.
+	 *
+	 * @param array<string, mixed> $unwritten unwritten().
+	 * @param array<string, true>  $own       Keys the save changed itself, or that are on record already.
+	 * @return array<string, mixed>
+	 */
+	private static function recordable( array $unwritten, array $own ): array {
+		return array_filter( $unwritten, static fn( mixed $value, string $key ): bool => isset( $own[ $key ] ) || ( '' !== $value && '_manage_stock' !== $key ), ARRAY_FILTER_USE_BOTH );
+	}
+
+	/**
+	 * Fields never filled in on the source, which leave a filled one of the copy alone unless the save itself emptied them.
+	 * Prices and stock are one thing each. Without either the variation is as created, and its other fields are no choice.
+	 *
+	 * @param array<string, mixed> $values  The source's values.
+	 * @param array<string, mixed> $current The copy's.
+	 * @param array<string, true>  $own     Keys the save changed itself.
+	 * @return array<string, true>
+	 */
+	private static function never_set( array $values, array $current, array $own ): array {
+		$blank = static fn( array $of, string $key ): bool => '' === ( $of[ $key ] ?? '' );
+		$price = $blank( $values, '_regular_price' ) && $blank( $values, '_sale_price' );
+		// A mirrored sale leaves a number on one that tracks nothing.
+		$stock = $blank( $values, '_stock' ) || 'yes' !== ( $values['_manage_stock'] ?? 'yes' );
+		$out   = [];
+
+		if ( $price && $stock && isset( $values['_regular_price'], $values['_stock'] ) ) {
+			// An empty tax class is a choice: WooCommerce's Standard.
+			$new = [ '_tax_class' => 'parent' ] + array_fill_keys( [ '_virtual', '_downloadable' ], 'no' ) + array_fill_keys( array_keys( $values ), '' );
+			$out = array_diff_key( array_fill_keys( array_keys( array_intersect_assoc( array_filter( $values, static fn( mixed $value ): bool => null === $value || is_scalar( $value ) ), $new ) ), true ), array_flip( self::PRICE_KEYS ), array_flip( self::STOCK_KEYS ) );
+		}
+
+		if ( $price && [] === array_intersect_key( $own, array_flip( self::PRICE_KEYS ) ) && ! ( $blank( $current, '_regular_price' ) && $blank( $current, '_sale_price' ) ) ) {
+			$out += array_fill_keys( self::PRICE_KEYS, true );
+		}
+
+		if ( $stock && ! isset( $own['_manage_stock'] ) && 'yes' === ( $current['_manage_stock'] ?? '' ) && ! $blank( $current, '_stock' ) ) {
+			$out += array_fill_keys( self::STOCK_KEYS, true );
+		}
+
+		return array_diff_key( $out, $own );
+	}
+
+	/**
+	 * A copy's values that are not the source's. A managed status follows its own quantity; WooCommerce below 10.8 stores
+	 * a quantity as 8.000000.
+	 *
+	 * @param array<string, mixed> $values  The source's values.
+	 * @param array<string, mixed> $current The copy's.
+	 * @return array<string, string>
+	 */
+	private static function out_of_step( array $values, array $current ): array {
+		if ( 'yes' === ( $values['_manage_stock'] ?? '' ) ) {
+			unset( $values['_stock_status'] );
+		}
+
+		if ( is_numeric( $values['_stock'] ?? null ) && is_numeric( $current['_stock'] ?? null ) && (float) $values['_stock'] === (float) $current['_stock'] ) {
+			unset( $values['_stock'] );
+		}
+
+		$out = [];
+
+		foreach ( $values as $key => $value ) {
+			if ( self::differs( $current[ $key ] ?? null, $value ) ) {
+				$out[ $key ] = \PerfLocale\Util\Scalar::str( $current[ $key ] ?? '' );
+			}
+		}
+
+		return $out;
+	}
+
+	/**
+	 * Tell the person on the product screen that typed values were replaced, where WooCommerce lists what it did not save.
+	 *
+	 * @param bool $stock_kept Whether the variation kept its own stock.
+	 * @return void
+	 */
+	private static function tell_replaced( bool $stock_kept ): void {
+		if ( ! doing_action( 'wp_ajax_woocommerce_save_variations' ) || ! class_exists( \WC_Admin_Meta_Boxes::class, false ) ) {
+			return;
+		}
+
+		$text = $stock_kept
+			? esc_html__( 'The original product already has this variation, so the values filled in there, such as the price, were used instead of the ones you entered.', 'perflocale' )
+			: esc_html__( 'The original product already has this variation, so the values filled in there, such as price and stock, were used instead of the ones you entered.', 'perflocale' );
+
+		if ( ! in_array( $text, (array) \WC_Admin_Meta_Boxes::$meta_box_errors, true ) ) {
+			\WC_Admin_Meta_Boxes::add_error( $text );
+		}
+	}
+
+	/**
+	 * rollup_sibling_parents() at once; a parent another request holds is tried again at the end of this request.
+	 *
+	 * @param array<int, int> $parent_ids Sibling parent IDs.
+	 * @return void
+	 */
+	private function rollup_now( array $parent_ids ): void {
+		$busy = $this->rollup_sibling_parents( $parent_ids );
+
+		// queue_sibling_rollups() runs at once in the two cases left out.
+		if ( [] !== $busy && ! doing_action( 'shutdown' ) && ! ( is_multisite() && ms_is_switched() ) ) {
+			$this->queue_sibling_rollups( $busy );
 		}
 	}
 
 	/**
 	 * Rebuild the derived aggregates of sibling variable parents whose children were just synced.
 	 *
-	 * Locked so a hook fired inside the rollup bails; skipped under contention, as the next save rebuilds the same state.
+	 * Locked so a hook fired inside the rollup bails. A parent another request holds is skipped and returned:
+	 * run_deferred_rollups() tries it again.
 	 *
 	 * @param array<int, int> $parent_ids Sibling parent IDs to roll up.
-	 * @return void
+	 * @return list<int> Parents skipped as busy.
 	 */
-	private function rollup_sibling_parents( array $parent_ids ): void {
+	private function rollup_sibling_parents( array $parent_ids ): array {
+		$busy = [];
+
 		foreach ( $parent_ids as $sib_parent_id ) {
 			$sib_parent_id = (int) $sib_parent_id;
 
-			if ( $sib_parent_id <= 0 || ! Lock::acquire( $this->sync->lock_name( $sib_parent_id ), InventorySync::LOCK_TTL_INNER ) ) {
+			if ( $sib_parent_id <= 0 ) {
+				continue;
+			}
+
+			if ( ! Lock::acquire( $this->sync->lock_name( $sib_parent_id ), InventorySync::LOCK_TTL_INNER ) ) {
+				$busy[] = $sib_parent_id;
 				continue;
 			}
 
 			$this->sync->begin_writes();
 
 			try {
+				self::read_parent_again( $sib_parent_id );
 				\WC_Product_Variable::sync( $sib_parent_id );
 
 				if ( function_exists( 'wc_delete_product_transients' ) ) {
@@ -1357,5 +2668,7 @@ final class InventoryFieldSync {
 				Lock::release( $this->sync->lock_name( $sib_parent_id ) );
 			}
 		}
+
+		return $busy;
 	}
 }

@@ -25,7 +25,7 @@ if ( ! defined( 'ABSPATH' ) ) {
  */
 final class UpgradeNotice {
 
-	/** admin-post action and nonce action of Retry now. */
+	/** admin-post action of Retry now. */
 	public const ACTION = 'perflocale_upgrade_retry';
 
 	/**
@@ -33,7 +33,7 @@ final class UpgradeNotice {
 	 *
 	 * @return string
 	 */
-	private static function capability(): string {
+	public static function capability(): string {
 		return is_multisite() ? 'manage_network_options' : 'manage_options';
 	}
 
@@ -69,7 +69,12 @@ final class UpgradeNotice {
 			echo '<p>' . esc_html( sprintf( __( 'Another request is running the upgrade. Reload this page in %s at most.', 'perflocale' ), human_time_diff( time(), time() + $wait ) ) ) . '</p>';
 		}
 
-		echo '<p><a class="button button-primary" href="' . esc_url( self::retry_url() ) . '">' . esc_html__( 'Retry now', 'perflocale' ) . '</a> '
+		// The screen this notice is on, as core's wp_admin_canonical_url() reads it: Retry comes back here.
+		$here = isset( $_SERVER['HTTP_HOST'], $_SERVER['REQUEST_URI'] ) && is_string( $_SERVER['HTTP_HOST'] ) && is_string( $_SERVER['REQUEST_URI'] )
+			? remove_query_arg( 'perflocale_upgrade', set_url_scheme( 'http://' . sanitize_text_field( wp_unslash( $_SERVER['HTTP_HOST'] ) ) . esc_url_raw( wp_unslash( $_SERVER['REQUEST_URI'] ) ) ) )
+			: '';
+
+		echo '<p><a class="button button-primary" href="' . esc_url( self::retry_url( $here ) ) . '">' . esc_html__( 'Retry now', 'perflocale' ) . '</a> '
 			. esc_html( self::next_step( $failures ) ) . '</p></div>';
 	}
 
@@ -105,13 +110,18 @@ final class UpgradeNotice {
 	}
 
 	/**
-	 * One failure as text: step, cause, attempts, next automatic try.
+	 * One failure as text: step, cause, attempts, next automatic try; for mixed plugin files the cause alone.
 	 *
 	 * @param array<string, mixed> $failure A failures() entry.
 	 * @return string
 	 */
 	private static function line( array $failure ): string {
 		$cause = rtrim( \PerfLocale\Util\PathRedactor::redact( (string) ( $failure['error'] ?? '' ) ), '.' ) . '.';
+
+		// Mixed plugin files: nothing was tried, so nothing failed.
+		if ( 'files' === ( $failure['cause'] ?? '' ) ) {
+			return $cause;
+		}
 
 		if ( ! empty( $failure['manual'] ) ) {
 			return sprintf(
@@ -178,11 +188,7 @@ final class UpgradeNotice {
 	 * @return void
 	 */
 	public static function handle_retry(): void {
-		if ( ! current_user_can( self::capability() ) ) {
-			wp_die( esc_html__( 'You are not allowed to run the PerfLocale database upgrade.', 'perflocale' ), '', [ 'response' => 403 ] );
-		}
-
-		check_admin_referer( self::ACTION );
+		PostGate::require_post( 'upgrade_retry', [], current_user_can( self::capability() ) );
 
 		$result = UpgradeRunner::retry();
 		$back   = wp_get_referer();
@@ -192,12 +198,13 @@ final class UpgradeNotice {
 	}
 
 	/**
-	 * The nonce-protected Retry now link.
+	 * The Retry now link: its confirm page, which comes back to $return.
 	 *
+	 * @param string $return The screen the link is on ('' for the Dashboard).
 	 * @return string
 	 */
-	private static function retry_url(): string {
-		return wp_nonce_url( admin_url( 'admin-post.php?action=' . self::ACTION ), self::ACTION );
+	private static function retry_url( string $return ): string {
+		return Pages\ConfirmPage::url( 'upgrade_retry', [ 'return' => $return ] );
 	}
 
 	/**
@@ -251,7 +258,7 @@ final class UpgradeNotice {
 		// Retry now replaces such an index unless duplicate rows block it; a PRIMARY key it never changes.
 		$primary = [] !== array_filter( array_keys( $differ ), static fn( string $n ): bool => str_ends_with( $n, ' index PRIMARY' ) );
 		$manual  = ! $primary ? '' : ' ' . esc_html__( 'An index that differs needs a manual fix: change it in the database to the expected columns, for example drop it and use Retry now to create it again.', 'perflocale' );
-		$retry  = '<a class="button" href="' . esc_url( self::retry_url() ) . '">' . esc_html__( 'Retry now', 'perflocale' ) . '</a>';
+		$retry  = '<a class="button" href="' . esc_url( self::retry_url( admin_url( 'site-health.php' ) ) ) . '">' . esc_html__( 'Retry now', 'perflocale' ) . '</a>';
 
 		// Missing parts alone are a recommendation, and nothing retries them on its own: Retry now re-applies the schema.
 		if ( [] === $failures ) {

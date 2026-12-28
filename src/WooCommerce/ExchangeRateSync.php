@@ -82,18 +82,21 @@ final class ExchangeRateSync {
 	private readonly Settings $settings;
 
 	/**
-	 * Rates the last sync_rates() call accepted and stored (currency code => rate), for "Sync Now".
-	 *
-	 * @var array<string, float>
-	 */
-	private array $accepted_rates = [];
-
-	/**
 	 * This run's EcbRates reason or note, and whether its failure is the store's setup (kept off the breaker).
 	 *
 	 * @var array{0: string, 1: bool}
 	 */
 	private array $fetch_note = [ '', false ];
+
+	/**
+	 * The last error this sync_rates() call recorded: the manual sync replies with it, not a re-read of the option.
+	 *
+	 * @var string
+	 */
+	private string $run_error = '';
+
+	/** Whether this sync_rates() call had no rate to fetch: every other currency has a manual one. */
+	private bool $all_manual = false;
 
 	/**
 	 * Constructor.
@@ -444,7 +447,8 @@ final class ExchangeRateSync {
 	 * @return array<string, float> Fetched rates (currency_code => rate), empty on failure.
 	 */
 	public function sync_rates(): array {
-		$this->accepted_rates = [];
+		$this->run_error  = '';
+		$this->all_manual = false;
 
 		// During uninstall the options this touches may be partly dropped.
 		if ( \PerfLocale\Plugin::is_uninstalling() ) {
@@ -494,9 +498,9 @@ final class ExchangeRateSync {
 	 * @param array<string, float> $fresh          Rates resolved from this reply.
 	 * @param array<string, mixed> $currencies     Per-language currency config.
 	 * @param string               $base_currency  Store base currency.
-	 * @return array<string, float> Fresh rates, plus any still-valid carried ones.
+	 * @return array<string, float>|null Fresh rates, plus any still-valid carried ones; null when the record could not be read.
 	 */
-	private function carry_forward_rates( array $fresh, array $currencies, string $base_currency ): array {
+	private function carry_forward_rates( array $fresh, array $currencies, string $base_currency ): ?array {
 		// This request's `notoptions` may predate another request's sync that created the rows:
 		// unlist both (the rates row is written next).
 		$notoptions = wp_cache_get( 'notoptions', 'options' );
@@ -505,7 +509,13 @@ final class ExchangeRateSync {
 			\PerfLocale\Database\NotOptions::unlist( [ self::LAST_SYNC_OPTION, self::RATES_OPTION ] );
 		}
 
-		$last = (array) get_option( self::LAST_SYNC_OPTION, [] );
+		$read = \PerfLocale\Database\OptionRead::of( self::LAST_SYNC_OPTION );
+
+		if ( $read->failed ) {
+			return null;
+		}
+
+		$last = null === $read->bytes ? [] : (array) maybe_unserialize( $read->bytes );
 
 		// Base changed (or never recorded): never mix two bases in one map.
 		if ( (string) ( $last['base'] ?? '' ) !== $base_currency ) {
@@ -558,8 +568,30 @@ final class ExchangeRateSync {
 		// Captured up front so a blog switch mid-sync cannot write one blog's rates into another.
 		$origin_blog_id = function_exists( 'get_current_blog_id' ) ? (int) get_current_blog_id() : 0;
 
-		// Raw option, not get_woocommerce_currency(): MultiCurrency filters that to the language's currency.
-		$base_currency = (string) get_option( 'woocommerce_currency', 'USD' );
+		// Raw option, not get_woocommerce_currency(): MultiCurrency filters that to the language's currency. Read past
+		// the caches: a rate fetched for a failed or stale read would be stored for the wrong store currency.
+		$read          = \PerfLocale\Database\OptionRead::of( 'woocommerce_currency' );
+		$base_currency = $read->failed ? '' : CurrencyRows::store_base( $read->bytes );
+
+		if ( '' === $base_currency || ! CurrencyRows::known_base( $base_currency ) ) {
+			$this->log_sync_error( 'Sync stopped: the store currency (woocommerce_currency) could not be read or is not a currency WooCommerce knows. Nothing was changed.' );
+			return [];
+		}
+
+		// Per-language currency, auto-sync and the rows from one read of the stored settings, not this request's copy.
+		$read = \PerfLocale\Database\OptionRead::of( 'perflocale_settings' );
+		// phpcs:ignore WordPress.NamingConventions.PrefixAllGlobals.NonPrefixedHooknameFound -- get_option()'s own filter for this option, as SettingsWriter::from_row().
+		$settings = $read->failed || null === $read->bytes ? null : apply_filters( 'option_perflocale_settings', maybe_unserialize( $read->bytes ), 'perflocale_settings' );
+
+		if ( ! is_array( $settings ) ) {
+			$this->log_sync_error( 'Sync stopped: the PerfLocale settings could not be read. Nothing was changed.' );
+			return [];
+		}
+
+		if ( empty( $settings['wc_currency_per_lang'] ) || empty( $settings['wc_exchange_rate_auto'] ) ) {
+			$this->log_sync_error( 'Sync stopped: currency per language or auto-sync is off. Nothing was fetched.' );
+			return [];
+		}
 
 		if ( $this->blog_switched( $origin_blog_id ) ) {
 			return [];
@@ -576,7 +608,7 @@ final class ExchangeRateSync {
 			$this->log_sync_error(
 				$provider_id === ''
 					? 'No exchange-rate provider configured. Register one via the perflocale/woocommerce/exchange_rate_providers filter, or supply rates directly with perflocale/woocommerce/exchange_rates_fetched.'
-					: 'Unknown provider: ' . $provider_id
+					: 'Unknown provider: the selected exchange-rate provider is not registered.'
 			);
 			return [];
 		}
@@ -588,13 +620,13 @@ final class ExchangeRateSync {
 			$api_key = (string) $this->settings->get( $provider['key_setting'], '' );
 
 			if ( $api_key === '' ) {
-				$this->log_sync_error( 'API key missing for ' . ( $provider['name'] ?? $provider_id ) );
+				$this->log_sync_error( 'API key missing for the selected exchange-rate provider.' );
 				return [];
 			}
 		}
 
 		// Target codes from the per-language config, with entries for languages added since the last save.
-		$currencies = (array) $this->settings->get( 'wc_currencies', [] );
+		$currencies = is_array( $settings['wc_currencies'] ?? null ) ? $settings['wc_currencies'] : [];
 		$plugin     = \PerfLocale\Plugin::get_instance();
 
 		if ( $plugin->has( 'cache' ) ) {
@@ -633,16 +665,20 @@ final class ExchangeRateSync {
 			// Every non-base currency is manual (valid) versus none at all.
 			if ( $has_non_base ) {
 				// All manual: record a successful sync so is_stale() does not warn forever.
-				update_option(
-					self::LAST_SYNC_OPTION,
-					[
-						'timestamp' => time(),
-						'provider'  => $provider_id,
-						'rates'     => [],
-						'base'      => $base_currency,
-					],
-					false
-				);
+				$record = [
+					'timestamp' => time(),
+					'rates'     => [],
+					'base'      => $base_currency,
+				];
+				update_option( self::LAST_SYNC_OPTION, $record, false );
+
+				if ( ! self::stored_as( self::LAST_SYNC_OPTION, $record ) ) {
+					$this->log_sync_error( 'The sync record could not be saved. Sync again.' );
+
+					return [];
+				}
+
+				$this->all_manual = true;
 
 				return [];
 			}
@@ -651,7 +687,7 @@ final class ExchangeRateSync {
 				sprintf(
 					/* translators: %s: store currency code. */
 					__( 'Nothing to sync: every language uses the store currency (%s). In the exchange rate table, enter another currency for a language, then save the settings and sync again.', 'perflocale' ),
-					$base_currency
+					1 === preg_match( '/^[A-Z]{3}\z/', $base_currency ) ? $base_currency : '?'
 				)
 			);
 			return [];
@@ -666,14 +702,20 @@ final class ExchangeRateSync {
 			return [];
 		}
 
-		/**
-		 * Filter fetched exchange rates before they are saved.
-		 *
-		 * @param array<string, float> $rates Currency code => rate.
-		 * @param string $base_currency WooCommerce base currency.
-		 * @param string $provider_id Selected provider ID.
-		 */
-		$rates = (array) apply_filters( 'perflocale/woocommerce/exchange_rates_fetched', $rates, $base_currency, $provider_id );
+		try {
+			/**
+			 * Filter fetched exchange rates before they are saved.
+			 *
+			 * @param array<string, float> $rates Currency code => rate.
+			 * @param string $base_currency WooCommerce base currency.
+			 * @param string $provider_id Selected provider ID.
+			 */
+			$rates = (array) apply_filters( 'perflocale/woocommerce/exchange_rates_fetched', $rates, $base_currency, $provider_id );
+		} catch ( \Throwable $e ) {
+			// A rate source too: its exception text is never kept. Logged below, after the blog check.
+			$rates            = [];
+			$this->fetch_note = [ self::provider_error( $e ), false ];
+		}
 
 		// Rechecked here: this filter may switch blogs and not switch back.
 		if ( $this->blog_switched( $origin_blog_id ) ) {
@@ -681,7 +723,9 @@ final class ExchangeRateSync {
 		}
 
 		if ( empty( $rates ) ) {
-			$this->log_sync_error( $this->fetch_note[0] !== '' ? $this->fetch_note[0] : 'No rates returned from ' . ( $provider['name'] ?? ( $provider_id !== '' ? $provider_id : 'the exchange_rates_fetched filter' ) ) );
+			// Names only PerfLocale's own provider: a registered one's label is not ours to store.
+			$source = null === $provider ? 'the exchange_rates_fetched filter' : ( self::PROVIDERS[ $provider_id ]['name'] ?? 'the selected exchange-rate provider' );
+			$this->log_sync_error( $this->fetch_note[0] !== '' ? $this->fetch_note[0] : 'No rates returned from ' . $source . '.' );
 
 			// Provider failure: feed the breaker. A setup fault (an unpublished currency) is not retried away.
 			if ( ! $this->fetch_note[1] ) {
@@ -717,7 +761,7 @@ final class ExchangeRateSync {
 
 			// Arbitrary input: a bare (float) cast turns 'unavailable' into 0.0 and '4,2513' into 4.0.
 			if ( ! is_scalar( $raw ) || ! is_numeric( $raw ) ) {
-				$rejected[ $code ] = is_scalar( $raw ) ? (string) $raw : get_debug_type( $raw );
+				$rejected[] = $code;
 				continue;
 			}
 
@@ -725,7 +769,7 @@ final class ExchangeRateSync {
 			$value = MultiCurrency::usable_rate( $raw );
 
 			if ( null === $value ) {
-				$rejected[ $code ] = (string) $raw;
+				$rejected[] = $code;
 				continue;
 			}
 
@@ -737,16 +781,13 @@ final class ExchangeRateSync {
 		$notes = [];
 
 		if ( $rejected !== [] ) {
-			$pairs = [];
-
-			foreach ( $rejected as $code => $value ) {
-				$pairs[] = $code . '=' . $value;
-			}
+			// Codes only, never the value: a provider can return its error text (a key, a URL) in place of a rate.
+			$codes = array_map( static fn( $code ): string => 1 === preg_match( '/^[A-Z]{3}\z/', (string) $code ) ? (string) $code : '?', $rejected );
 
 			$notes[] = sprintf(
-				/* translators: %s: comma-separated list of currency=value pairs that were rejected. */
+				/* translators: %s: comma-separated currency codes whose rate was rejected. */
 				__( 'Ignored invalid exchange rates (must be a positive number): %s', 'perflocale' ),
-				implode( ', ', $pairs )
+				implode( ', ', $codes )
 			);
 		}
 
@@ -767,43 +808,67 @@ final class ExchangeRateSync {
 		// Past validation: the run counts as a success here, not before.
 		\PerfLocale\Concurrency\Breaker::record_success( $breaker_key );
 
-		if ( ! empty( $rate_overrides ) ) {
-			// The option is written whole: carry forward rates this reply omitted.
-			$rate_overrides = $this->carry_forward_rates( $rate_overrides, $currencies, $base_currency );
-
-			// Dedicated option, not autoloaded (see RATES_OPTION).
-			update_option( self::RATES_OPTION, $rate_overrides, false );
-
-			// The currency each slug's rate was fetched for, read by carry_forward_rates().
-			$synced_codes = [];
-
-			foreach ( $currencies as $code_slug => $code_config ) {
-				$code_for_slug = (string) ( $code_config['currency_code'] ?? '' );
-
-				if ( $code_for_slug !== '' ) {
-					$synced_codes[ (string) $code_slug ] = $code_for_slug;
-				}
-			}
-
-			// Store last sync metadata.
-			update_option(
-				self::LAST_SYNC_OPTION,
-				[
-					'timestamp'  => time(),
-					'provider'   => $provider_id,
-					'rates'      => $rates,
-					'base'       => $base_currency,
-					'codes'      => $synced_codes,
-					'slug_rates' => $rate_overrides,
-				],
-				false
-			);
-
-			/** @hook perflocale/woocommerce/exchange_rates_synced Fires after rates are saved. */
-			do_action( 'perflocale/woocommerce/exchange_rates_synced', $rates, $base_currency, $provider_id );
-
-			$this->accepted_rates = $accepted;
+		// No currency in use came back: nothing to store, not a success.
+		if ( [] === $rate_overrides ) {
+			$this->log_sync_error( '' !== $this->fetch_note[0] ? $this->fetch_note[0] : 'The reply had no rate for the currencies in use. Nothing was changed.' );
+			return [];
 		}
+
+		// The option is written whole: carry forward rates this reply omitted.
+		$rate_overrides = $this->carry_forward_rates( $rate_overrides, $currencies, $base_currency );
+
+		// Dedicated option, not autoloaded (see RATES_OPTION); the record names its pairs only once the rates are stored.
+		if ( null !== $rate_overrides ) {
+			update_option( self::RATES_OPTION, $rate_overrides, false );
+		}
+
+		if ( null === $rate_overrides || ! self::stored_as( self::RATES_OPTION, $rate_overrides ) ) {
+			$this->log_sync_error( 'The synced rates could not be saved. The old rates are unchanged. Sync again.' );
+			return [];
+		}
+
+		// The currency each slug's rate was fetched for, read by carry_forward_rates().
+		$synced_codes = [];
+
+		foreach ( $currencies as $code_slug => $code_config ) {
+			$code_for_slug = (string) ( $code_config['currency_code'] ?? '' );
+
+			if ( $code_for_slug !== '' ) {
+				$synced_codes[ (string) $code_slug ] = $code_for_slug;
+			}
+		}
+
+		// Last sync metadata. No provider id (an unregistered one is imported text); validated rates only (a reply can hold rejected text).
+		$record = [
+			'timestamp'  => time(),
+			'rates'      => $accepted,
+			'base'       => $base_currency,
+			'codes'      => $synced_codes,
+			'slug_rates' => $rate_overrides,
+		];
+		$before = get_option( self::LAST_SYNC_OPTION, [] );
+		update_option( self::LAST_SYNC_OPTION, $record, false );
+		$recorded = self::stored_as( self::LAST_SYNC_OPTION, $record );
+
+		if ( ! $recorded ) {
+			$this->log_sync_error( 'The sync record could not be saved, so the new rates do not apply yet. Sync again.' );
+			return [];
+		}
+
+		$paired = static fn( $row ): array => is_array( $row ) ? [ $row['base'] ?? null, $row['codes'] ?? null, $row['slug_rates'] ?? null ] : [];
+
+		// Compared by value: carried rates may move in the map. The timestamp changes on every run.
+		if ( $paired( $before ) != $paired( $record ) ) { // phpcs:ignore Universal.Operators.StrictComparisons.LooseNotEqual -- Key order does not count.
+			self::clear_widget_cache();
+		}
+
+		// A clean run retires the last error, here under the sync lock on this site (not before the lock, as a miss syncs nothing).
+		if ( [] === $notes ) {
+			delete_option( 'perflocale_exchange_rate_last_error' );
+		}
+
+		/** @hook perflocale/woocommerce/exchange_rates_synced Fires after the rates and their record are stored (both read back). */
+		do_action( 'perflocale/woocommerce/exchange_rates_synced', $rates, $base_currency, $provider_id );
 
 		// Completion and duration for the Jobs panel, on a successful sync only.
 		if ( ! empty( $rates ) ) {
@@ -811,6 +876,43 @@ final class ExchangeRateSync {
 		}
 
 		return $rates;
+	}
+
+	/**
+	 * Clear WooCommerce's cached product widgets, which hold converted prices without an expiry, as WooCommerce does when a
+	 * product is saved (WC_Widget::flush_widget_cache()). Only a persistent object cache keeps them.
+	 *
+	 * @internal Also called when a currency setting or the store currency changes.
+	 * @since 1.0.8.3
+	 *
+	 * @return void
+	 */
+	public static function clear_widget_cache(): void {
+		$factory = $GLOBALS['wp_widget_factory'] ?? null;
+
+		if ( ! wp_using_ext_object_cache() || ! $factory instanceof \WP_Widget_Factory ) {
+			return;
+		}
+
+		foreach ( $factory->widgets as $widget ) {
+			if ( is_a( get_class( $widget ), 'WC_Widget', true ) && method_exists( $widget, 'flush_widget_cache' ) ) {
+				$widget->flush_widget_cache();
+			}
+		}
+	}
+
+	/**
+	 * Whether a just-written sync option's row holds exactly this value, read past the caches: update_option() false also means "unchanged".
+	 *
+	 * @param string       $option Option name.
+	 * @param array<mixed> $value  Value.
+	 * @return bool
+	 */
+	private static function stored_as( string $option, array $value ): bool {
+		wp_cache_delete( $option, 'options' );
+		$read = \PerfLocale\Database\OptionRead::of( $option );
+
+		return ! $read->failed && serialize( $value ) === $read->bytes; // phpcs:ignore WordPress.PHP.DiscouragedPHPFunctions.serialize_serialize -- The bytes update_option() stores for an array.
 	}
 
 	/**
@@ -835,11 +937,11 @@ final class ExchangeRateSync {
 	/**
 	 * Fetch rates from the selected provider.
 	 *
-	 * @param string                                                                                $provider_id Provider slug.
+	 * @param string                                                                               $provider_id Provider slug.
 	 * @param array{name: string, needs_key: bool, key_setting: string, fetch_callback?: callable} $provider Provider definition.
-	 * @param string                                                                                $base Base currency code.
-	 * @param array<int, string>                                                                    $targets Target currency codes.
-	 * @param string                                                                                $api_key API key (empty if not needed).
+	 * @param string                                                                               $base Base currency code.
+	 * @param array<int, string>                                                                   $targets Target currency codes.
+	 * @param string                                                                               $api_key API key (empty if not needed).
 	 * @return array<string, float> Currency code => exchange rate.
 	 * @phpstan-impure Sets $fetch_note.
 	 */
@@ -849,8 +951,8 @@ final class ExchangeRateSync {
 			try {
 				return (array) call_user_func( $provider['fetch_callback'], $base, $targets, $api_key );
 			} catch ( \Throwable $e ) {
-				// Logged by the caller after its blog check: the callback may have left this blog.
-				$this->fetch_note = [ 'Custom provider error: ' . $e->getMessage(), false ];
+				// Logged by the caller after its blog check.
+				$this->fetch_note = [ self::provider_error( $e ), false ];
 				return [];
 			}
 		}
@@ -867,40 +969,33 @@ final class ExchangeRateSync {
 	}
 
 	/**
-	 * Remove credentials from sync error text before it is stored or logged.
+	 * A rate source's exception as stored text: its class and integer code only (the message can carry the key in any encoding).
 	 *
-	 * Provider text can carry the API key in a URL: the key goes as typed and URL-encoded, then SecretMasker runs.
-	 *
-	 * @param string $message Error text.
+	 * @param \Throwable $e The exception.
 	 * @return string
 	 */
-	private function redact_secrets( string $message ): string {
-		$providers   = $this->get_providers();
-		$provider_id = (string) $this->settings->get( 'wc_exchange_rate_provider', '' );
-		$key_setting = (string) ( $providers[ $provider_id ]['key_setting'] ?? '' );
-		$api_key     = $key_setting !== '' ? (string) $this->settings->get( $key_setting, '' ) : '';
-		$trimmed     = trim( $api_key );
+	private static function provider_error( \Throwable $e ): string {
+		$class = get_class( $e );
+		$parts = 1 === preg_match( '/^[A-Za-z_][A-Za-z0-9_\\\\]{0,127}$/', $class ) ? [ $class ] : [];
 
-		if ( $trimmed !== '' ) {
-			$forms = array_unique( [ $api_key, $trimmed, rawurlencode( $trimmed ) ] );
-
-			// Longest first, so a form that contains another is replaced whole.
-			usort( $forms, static fn( string $a, string $b ): int => strlen( $b ) <=> strlen( $a ) );
-
-			$message = str_replace( $forms, '[REDACTED]', $message );
+		if ( is_int( $e->getCode() ) && 0 !== $e->getCode() ) {
+			$parts[] = 'code ' . $e->getCode();
 		}
 
-		return \PerfLocale\Util\SecretMasker::mask( $message );
+		return 'Custom provider error' . ( [] === $parts ? '.' : ' (' . implode( ', ', $parts ) . ').' );
 	}
 
 	/**
-	 * Log a sync error (debug mode only) and store it for the admin UI, credentials removed.
+	 * Log a sync error (debug mode only) and store it for the admin UI.
+	 *
+	 * Callers pass fixed text, codes and numbers only, never provider text; the mask is defence.
 	 *
 	 * @param string $message Error message.
 	 * @return void
 	 */
 	private function log_sync_error( string $message ): void {
-		$message = $this->redact_secrets( $message );
+		$message         = \PerfLocale\Util\SecretMasker::mask( $message );
+		$this->run_error = $message;
 
 		if ( defined( 'WP_DEBUG' ) && WP_DEBUG ) {
 			error_log( 'PerfLocale Exchange Rate Sync: ' . $message ); // phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log
@@ -912,7 +1007,7 @@ final class ExchangeRateSync {
 		$existing = get_option( 'perflocale_exchange_rate_last_error', [] );
 
 		// Rewritten after a later sync, or Site Health reads the old timestamp as resolved.
-		if ( is_array( $existing ) && isset( $existing['message'] ) && $existing['message'] === $message ) {
+		if ( is_array( $existing ) && true === ( $existing['safe'] ?? null ) && ( $existing['message'] ?? null ) === $message ) {
 			$last = get_option( self::LAST_SYNC_OPTION, [] );
 
 			$then    = is_int( $existing['timestamp'] ?? null ) ? $existing['timestamp'] : 0;
@@ -928,56 +1023,43 @@ final class ExchangeRateSync {
 			[
 				'timestamp' => time(),
 				'message'   => $message,
+				// Site Health shows `message` only from rows with this mark: older rows kept provider text.
+				'safe'      => true,
 			],
 			false
 		);
 	}
 
 	// ------------------------------------------------------------------
-	// AJAX handler
+	// Public accessors (for admin UI)
 	// ------------------------------------------------------------------
 
 	/**
-	 * AJAX: trigger a manual exchange rate sync.
+	 * The last fetch's note on currencies the source does not publish ('' when none).
 	 *
-	 * @return void
+	 * @return string
 	 */
-	public function ajax_sync(): void {
-		// Nonce first (dies on failure), then capability.
-		check_ajax_referer( 'perflocale_sync_rates', '_nonce' );
-
-		if ( ! current_user_can( 'manage_options' ) ) {
-			wp_send_json_error( [ 'message' => __( 'Insufficient permissions.', 'perflocale' ) ], 403 );
-		}
-
-		// Clear any previous error so we get a fresh diagnostic.
-		delete_option( 'perflocale_exchange_rate_last_error' );
-
-		$rates = $this->sync_rates();
-
-		if ( empty( $rates ) ) {
-			$error = get_option( 'perflocale_exchange_rate_last_error', [] );
-			$msg   = $error['message'] ?? __( 'No rates returned. Check your provider settings and API key.', 'perflocale' );
-
-			wp_send_json_error( [ 'message' => $msg ] );
-		}
-
-		$last_sync = get_option( self::LAST_SYNC_OPTION, [] );
-
-		// The settings screen writes these into its inputs: accepted rates only, never a rejected value.
-		wp_send_json_success(
-			[
-				'rates'     => $this->accepted_rates,
-				'timestamp' => $last_sync['timestamp'] ?? time(),
-				// The source's note names currencies it does not publish, which keep their stored rate.
-				'message'   => __( 'Exchange rates updated successfully.', 'perflocale' ) . ( $this->fetch_note[0] !== '' ? ' ' . $this->fetch_note[0] : '' ),
-			]
-		);
+	public function fetch_note(): string {
+		return $this->fetch_note[0];
 	}
 
-	// ------------------------------------------------------------------
-	// Public accessors (for admin UI)
-	// ------------------------------------------------------------------
+	/**
+	 * Whether this sync_rates() call had no rate to fetch, which is no error.
+	 *
+	 * @return bool
+	 */
+	public function all_manual(): bool {
+		return $this->all_manual;
+	}
+
+	/**
+	 * This sync_rates() call's own error ('' when none): never the stored option, which another run or site may hold.
+	 *
+	 * @return string
+	 */
+	public function run_error(): string {
+		return $this->run_error;
+	}
 
 	/**
 	 * Get all available providers (built-in + custom via filter).
@@ -1007,12 +1089,11 @@ final class ExchangeRateSync {
 	/**
 	 * Get the last sync metadata.
 	 *
-	 * @return array{timestamp: int, provider: string, rates: array<string, float>, base: string}|array{}
+	 * @return array{timestamp: int, rates: array<string, float>, base: string}|array{}
 	 */
 	public static function get_last_sync(): array {
 		$data = get_option( self::LAST_SYNC_OPTION, [] );
 
 		return is_array( $data ) ? $data : [];
 	}
-
 }

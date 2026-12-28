@@ -24,18 +24,32 @@ final class PerfLocaleRankmathSitemap {
 	private array $sitemap_object_map = [];
 
 	/**
+	 * The terms of a taxonomy sitemap page, loaded in groups.
+	 *
+	 * @var \PerfLocale\Seo\SitemapPage|null
+	 */
+	private ?\PerfLocale\Seo\SitemapPage $page = null;
+
+	/**
+	 * Whether Rank Math builds a sitemap page, not an HTML sitemap.
+	 *
+	 * @var bool
+	 */
+	private bool $building = false;
+
+	/**
+	 * Terms and posts the page lists, in its order.
+	 *
+	 * @var array<string, array<int, int>>
+	 */
+	private array $listed = [];
+
+	/**
 	 * Translation group repository, resolved on first use.
 	 *
 	 * @var \PerfLocale\Database\Repository\TranslationGroupRepository|null
 	 */
 	private ?\PerfLocale\Database\Repository\TranslationGroupRepository $repo = null;
-
-	/**
-	 * Language repository, resolved on first use.
-	 *
-	 * @var \PerfLocale\Database\Repository\LanguageRepository|null
-	 */
-	private ?\PerfLocale\Database\Repository\LanguageRepository $lang_repo = null;
 
 	/**
 	 * PerfLocale's hreflang service, read through the add-on.
@@ -63,6 +77,60 @@ final class PerfLocaleRankmathSitemap {
 	}
 
 	/**
+	 * Add the condition that leaves out posts of an inactive language; `p` is the posts table in Rank Math's statements.
+	 *
+	 * @param mixed $where     Conditions so far.
+	 * @param mixed $post_type Post type listed.
+	 * @return mixed
+	 */
+	public function exclude_inactive_language_posts( mixed $where, mixed $post_type ): mixed {
+		$rule = ( new \PerfLocale\Seo\SitemapRequest( \PerfLocale\Plugin::get_instance()->settings() ) )
+			->listing_condition( \PerfLocale\Enum\ObjectType::Post, [ 'p', 'ID' ], [ 'p', 'post_type' ], $post_type );
+
+		return '' === $rule ? $where : ( is_string( $where ) ? $where : '' ) . ' AND ' . $rule;
+	}
+
+	/**
+	 * Rank Math starts a sitemap page.
+	 *
+	 * @return void
+	 */
+	public function begin_page(): void {
+		$this->building = true;
+		$this->page?->release();
+		$this->page     = null;
+		$this->listed   = [];
+	}
+
+	/**
+	 * Load what Rank Math reads of a page's terms while it lists them: their links and their own meta. Their translations
+	 * are loaded at rendering, for the entries that are left.
+	 *
+	 * @param mixed $terms The page's terms.
+	 * @return void
+	 */
+	public function prime_page_terms( mixed $terms ): void {
+		$ids = \PerfLocale\Seo\SitemapPage::term_ids( $terms );
+		\PerfLocale\Seo\SitemapPage::prime_links( $this->repo(), \PerfLocale\Enum\ObjectType::Term, $ids );
+		\PerfLocale\Seo\SitemapPage::load_meta( $ids );
+	}
+
+	/**
+	 * Load what Rank Math reads of a page's posts while it lists them: their links and the posts, whichever it leaves out.
+	 *
+	 * @param array<mixed> $ids Post IDs.
+	 * @return void
+	 */
+	public function prime_page_posts( array $ids ): void {
+		$ids = array_map( [ \PerfLocale\Util\Scalar::class, 'int' ], $ids );
+		\PerfLocale\Seo\SitemapPage::prime_links( $this->repo(), \PerfLocale\Enum\ObjectType::Post, $ids );
+
+		foreach ( array_chunk( $ids, \PerfLocale\Seo\SitemapPage::ENTRIES ) as $part ) {
+			_prime_post_caches( $part, false, false );
+		}
+	}
+
+	/**
 	 * Pin an untranslated entry's loc, then map that loc to the post or term behind it.
 	 *
 	 * Untyped on purpose: an empty entry drops it and Local SEO passes `[]` as the object,
@@ -84,6 +152,8 @@ final class PerfLocaleRankmathSitemap {
 		}
 
 		if ( $type === 'term' && isset( $object->term_id ) ) {
+			$this->listed[ \PerfLocale\Enum\ObjectType::Term->value ][] = (int) $object->term_id;
+
 			// Pin BEFORE mapping so the key matches the loc Rank Math renders
 			// (add_sitemap_alternates looks the entry up by its final URL).
 			$url_data = $this->pin_untranslated_loc( $url_data, (int) $object->term_id, \PerfLocale\Enum\ObjectType::Term );
@@ -93,6 +163,8 @@ final class PerfLocaleRankmathSitemap {
 				'id'   => (int) $object->term_id,
 			];
 		} elseif ( $type === 'post' && isset( $object->ID ) ) {
+			$this->listed[ \PerfLocale\Enum\ObjectType::Post->value ][] = (int) $object->ID;
+
 			$url_data = $this->pin_untranslated_loc( $url_data, (int) $object->ID, \PerfLocale\Enum\ObjectType::Post );
 
 			$this->sitemap_object_map[ $url_data['loc'] ] = [
@@ -184,7 +256,14 @@ final class PerfLocaleRankmathSitemap {
 	 */
 	private function get_alternates_xml( int $object_id, \PerfLocale\Enum\ObjectType $object_type = \PerfLocale\Enum\ObjectType::Post ): string {
 		$plugin = \PerfLocale\Plugin::get_instance();
-		$links  = $this->repo()->get_translations( $object_id, $object_type );
+
+		// Rank Math renders after it has listed every entry.
+		if ( $this->building ) {
+			$this->page ??= new \PerfLocale\Seo\SitemapPage( $this->repo(), $object_type, $this->listed[ $object_type->value ] ?? [], \PerfLocale\Seo\SitemapPage::languages(), 'rank_math_robots' );
+			$this->page->reach( $object_type, $object_id );
+		}
+
+		$links = $this->repo()->get_translations( $object_id, $object_type );
 
 		if ( count( $links ) < 2 ) {
 			return '';
@@ -216,13 +295,13 @@ final class PerfLocaleRankmathSitemap {
 				: null;
 		}
 
-		// Active languages only: find_by_slug() also resolves deactivated languages.
-		$slug_map = $this->lang_repo()->get_slug_map();
+		$slug_map = ( new \PerfLocale\Seo\SitemapRequest( $plugin->settings() ) )->served_languages();
 
-		// Protected and noindex siblings stay out, as in Rank Math's own sitemap (its post, type and global robots).
+		// Siblings Rank Math's own sitemap leaves out stay out (its object, type and global robots).
+		$rule = static fn( int $id ): bool => class_exists( '\RankMath\Sitemap\Sitemap' ) && ! \RankMath\Sitemap\Sitemap::is_object_indexable( $id );
 		$skip = $object_type === \PerfLocale\Enum\ObjectType::Post
-			? \PerfLocale\Seo\IndexableSibling::sitemap_skips( $links, static fn( int $id ): bool => class_exists( '\RankMath\Sitemap\Sitemap' ) && ! \RankMath\Sitemap\Sitemap::is_object_indexable( $id ) )
-			: [];
+			? ( $this->page ?? new \PerfLocale\Seo\SitemapPage( $this->repo(), \PerfLocale\Enum\ObjectType::Post, [], 1, 'rank_math_robots' ) )->skips( $links, $rule )
+			: \PerfLocale\Seo\IndexableSibling::term_skips( $links, self::leaves_out_term( ... ), true );
 
 		$xml   = '';
 		$count = 0;
@@ -270,6 +349,36 @@ final class PerfLocaleRankmathSitemap {
 	}
 
 	/**
+	 * Whether Rank Math's taxonomy sitemap leaves a term out: the checks of its Taxonomy provider (query and entry loop).
+	 *
+	 * @param \WP_Term $term Term.
+	 * @return bool
+	 */
+	private static function leaves_out_term( \WP_Term $term ): bool {
+		if ( ! class_exists( '\RankMath\Sitemap\Sitemap' ) || ! class_exists( '\RankMath\Helper' ) ) {
+			return false;
+		}
+
+		$excluded = \RankMath\Helper::get_settings( 'sitemap.exclude_terms' );
+
+		if ( ! \RankMath\Sitemap\Sitemap::is_object_indexable( $term, 'term' )
+			|| \PerfLocale\Seo\IndexableSibling::hidden_as_empty(
+				$term,
+				[
+					'hide_empty'   => ! \RankMath\Helper::get_settings( 'sitemap.tax_' . $term->taxonomy . '_include_empty' ),
+					'hierarchical' => false,
+				]
+			)
+			|| in_array( $term->term_id, wp_parse_id_list( is_array( $excluded ) ? $excluded : \PerfLocale\Util\Scalar::str( $excluded ) ), true ) ) {
+			return true;
+		}
+
+		$canonical = \RankMath\Helper::get_term_meta( 'canonical_url', $term, $term->taxonomy );
+
+		return $canonical && get_term_link( $term ) !== $canonical;
+	}
+
+	/**
 	 * Convert a WordPress locale to a BCP 47 hreflang tag (`en_US` -> `en-US`).
 	 *
 	 * @param string $locale WordPress locale.
@@ -289,17 +398,5 @@ final class PerfLocaleRankmathSitemap {
 		}
 
 		return $this->repo;
-	}
-
-	/**
-	 * Lazily resolve the language repository.
-	 */
-	private function lang_repo(): \PerfLocale\Database\Repository\LanguageRepository {
-		if ( $this->lang_repo === null ) {
-			$cache           = \PerfLocale\Plugin::get_instance()->get( 'cache' );
-			$this->lang_repo = new \PerfLocale\Database\Repository\LanguageRepository( $cache );
-		}
-
-		return $this->lang_repo;
 	}
 }

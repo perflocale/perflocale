@@ -77,6 +77,14 @@ final class JobLock {
 	private static array $lost = [];
 
 	/**
+	 * Why this process's last acquire failed: 'holder' (another holder's row read back, no write error), 'gone' (no
+	 * row read back, no write error: a holder released it meanwhile) or 'error' (a write or the read-back failed).
+	 *
+	 * @var string
+	 */
+	private static string $refusal = 'error';
+
+	/**
 	 * The blog-namespaced key of the $owned map.
 	 *
 	 * @param string $key Lock option name (already prefixed).
@@ -308,6 +316,19 @@ final class JobLock {
 	}
 
 	/**
+	 * Whether a job of the type runs now, read past the options cache; an unread row is held.
+	 *
+	 * @since 1.0.8.3
+	 * @param string $type Job type slug.
+	 * @return bool
+	 */
+	public static function type_held_now( string $type ): bool {
+		$value = self::current_value( self::TYPE_PREFIX . self::sanitize_type( $type ) );
+
+		return false === $value || self::parse_expiry( (string) $value ) > time();
+	}
+
+	/**
 	 * When the job's lock expires (or expired); read only.
 	 *
 	 * @param string $job_id Job identifier.
@@ -363,23 +384,39 @@ final class JobLock {
 
 		// Raw INSERT IGNORE, atomic through the UNIQUE option_name key; add_option() reports success to every racer.
 		$insert = $wpdb->prepare( "INSERT IGNORE INTO {$wpdb->options} (option_name, option_value, autoload) VALUES (%s, %s, %s)", $key, $value, 'no' );
-		$proof  = self::settle( $wpdb, $key, $value, $expires, $insert, self::write( $wpdb, $insert ) );
+		$rows   = self::write( $wpdb, $insert );
+		// Captured right after the write: the read-back resets last_error.
+		$failed = false === $rows && '' !== $wpdb->last_error;
+		$proof  = self::settle( $wpdb, $key, $value, $expires, $insert, $rows );
 
 		if ( 'other_owner' === $proof['reason'] ) {
-			// Take the row only while its stored expiry is past; INSTR()/SUBSTR() so SQLite reclaims too.
+			// Take the row once its stored expiry is reached (<=, as the read-back calls a lease at its expiry expired);
+			// INSTR()/SUBSTR() so SQLite reclaims too.
 			$reclaim = $wpdb->prepare(
 				"UPDATE {$wpdb->options}
 				 SET option_value = %s
 				 WHERE option_name = %s
-				 AND CAST(CASE WHEN INSTR(option_value, '|') > 0 THEN SUBSTR(option_value, 1, INSTR(option_value, '|') - 1) ELSE option_value END AS UNSIGNED) < %d",
+				 AND CAST(CASE WHEN INSTR(option_value, '|') > 0 THEN SUBSTR(option_value, 1, INSTR(option_value, '|') - 1) ELSE option_value END AS UNSIGNED) <= %d",
 				$value,
 				$key,
 				time()
 			);
-			$proof   = self::settle( $wpdb, $key, $value, $expires, $reclaim, self::write( $wpdb, $reclaim ) );
+			$rows    = self::write( $wpdb, $reclaim );
+			$failed  = $failed || ( false === $rows && '' !== $wpdb->last_error );
+			$proof   = self::settle( $wpdb, $key, $value, $expires, $reclaim, $rows );
 		}
 
 		if ( ! $proof['held'] ) {
+			// A holder only while its row is live at the read; an expired lease (a foreign one, or this call's own after a
+			// slow write) and a row gone are a handoff.
+			$foreign_live  = 'other_owner' === $proof['reason'] && self::parse_expiry( is_string( $proof['row']['option_value'] ?? null ) ? $proof['row']['option_value'] : '' ) > $proof['read_at'];
+			self::$refusal = match ( true ) {
+				$failed                                                       => 'error',
+				$foreign_live                                                 => 'holder',
+				in_array( $proof['reason'], [ 'other_owner', 'no_row', 'expired' ], true ) => 'gone',
+				default                                                       => 'error',
+			};
+
 			return false;
 		}
 
@@ -438,6 +475,64 @@ final class JobLock {
 		self::$lost[ $owned_key ] = true;
 
 		return false;
+	}
+
+	/**
+	 * Why the last acquire that failed in this process failed: 'holder' (another holder's row, read back after writes
+	 * that raised no error), 'gone' (no row read back: released meanwhile) or 'error' (a write or the read-back failed).
+	 *
+	 * @since 1.0.8.3
+	 *
+	 * @return string
+	 */
+	public static function last_refusal(): string {
+		return self::$refusal;
+	}
+
+	/**
+	 * This process's option name and value of a type lock it holds, so a write can be fenced on the lock still holding
+	 * exactly that value (a takeover after expiry changes it); null when not held here.
+	 *
+	 * @since 1.0.8.3
+	 *
+	 * @param string $type Job type slug.
+	 * @return array{0: string, 1: string}|null
+	 */
+	public static function type_fence( string $type ): ?array {
+		$type = self::sanitize_type( $type );
+		$key  = self::TYPE_PREFIX . $type;
+		$held = '' === $type ? null : ( self::$owned[ self::owned_key( $key ) ] ?? null );
+
+		return null === $held ? null : [ $key, $held ];
+	}
+
+	/**
+	 * type_fence() for the job's own lock. The lock and not `attempts`: a slice that continues a running row keeps its attempts.
+	 *
+	 * @since 1.0.8.3
+	 *
+	 * @param string $job_id Job identifier.
+	 * @return array{0: string, 1: string}|null
+	 */
+	public static function job_fence( string $job_id ): ?array {
+		$key  = self::PREFIX . $job_id;
+		$held = self::$owned[ self::owned_key( $key ) ] ?? null;
+
+		return null === $held ? null : [ $key, $held ];
+	}
+
+	/**
+	 * Whether the job's lock still holds this process's value, read from the table; false when unread or never held here.
+	 *
+	 * @since 1.0.8.3
+	 *
+	 * @param string $job_id Job identifier.
+	 * @return bool
+	 */
+	public static function owns( string $job_id ): bool {
+		$held = self::job_fence( $job_id );
+
+		return null !== $held && self::current_value( $held[0] ) === $held[1];
 	}
 
 	/**

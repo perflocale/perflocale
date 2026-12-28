@@ -60,13 +60,13 @@ final class WorkerRegistry {
 	}
 
 	/**
-	 * Hook callback; both runners pass `(string $job_id, array $args)`.
+	 * Hook callback; both runners pass the job id and JobRunnerFactory::queued_args().
 	 *
-	 * @param string               $job_id Job identifier.
-	 * @param array<string, mixed> $args   Worker args.
+	 * @param string              $job_id Job identifier.
+	 * @param array<mixed>|string $args   Second argument of the event; only its engine keys are read.
 	 * @return void
 	 */
-	public static function run( string $job_id, array $args ): void {
+	public static function run( string $job_id, mixed $args ): void {
 		WorkerRunner::run( $job_id, $args );
 	}
 

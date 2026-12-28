@@ -28,11 +28,25 @@ final class SourceRead {
 	private bool $done = false;
 
 	/**
+	 * Whether the row came from the database (not the cached fallback).
+	 *
+	 * @var bool
+	 */
+	private bool $from_row = false;
+
+	/**
 	 * The source row or its untrusted cached fallback.
 	 *
 	 * @var \WP_Post|null
 	 */
 	private ?\WP_Post $row = null;
+
+	/**
+	 * Whether $row is the stored row, not the cached fallback.
+	 *
+	 * @var bool
+	 */
+	private bool $stored = false;
 
 	/**
 	 * The verdict on that read.
@@ -60,10 +74,32 @@ final class SourceRead {
 	}
 
 	/**
+	 * Whether a copy of this post must be private: its stored status is private, or could not be read.
+	 *
+	 * @return bool
+	 */
+	public function needs_private_copy(): bool {
+		$row = $this->row();
+
+		return null === $row || ! $this->stored || self::is_private_status( $row->post_status );
+	}
+
+	/**
+	 * Whether a status hides a post as core's `private` does (custom private statuses included).
+	 *
+	 * @param string $status Post status.
+	 * @return bool
+	 */
+	public static function is_private_status( string $status ): bool {
+		return 'private' === $status || ! empty( get_post_status_object( $status )->private );
+	}
+
+	/**
 	 * The title as the verdict leaves it.
 	 *
 	 * @param bool $cleaned Set to true when cleaning changed more than entities.
 	 * @return string
+	 * @throws KsesFailed When kses gave no result: the caller refuses.
 	 */
 	public function title( bool &$cleaned = false ): string {
 		return $this->verdict()->title( $this->column( 'post_title' ), $cleaned );
@@ -74,6 +110,7 @@ final class SourceRead {
 	 *
 	 * @param bool $cleaned Set to true when cleaning changed more than entities.
 	 * @return string
+	 * @throws KsesFailed When kses gave no result: the caller refuses.
 	 */
 	public function content( bool &$cleaned = false ): string {
 		return $this->verdict()->bytes( $this->column( 'post_content' ), null, $cleaned );
@@ -84,9 +121,23 @@ final class SourceRead {
 	 *
 	 * @param bool $cleaned Set to true when cleaning changed more than entities.
 	 * @return string
+	 * @throws KsesFailed When kses gave no result: the caller refuses.
 	 */
 	public function excerpt( bool &$cleaned = false ): string {
-		return $this->verdict()->bytes( $this->column( 'post_excerpt' ), null, $cleaned );
+		return $this->verdict()->excerpt( $this->column( 'post_excerpt' ), $cleaned );
+	}
+
+	/**
+	 * Whether the row was read and its content is exactly $content: bytes a caller holds are the ones the verdict was
+	 * taken on (a ReSync fill prepares from its own post object).
+	 *
+	 * @param string $content Content the caller holds.
+	 * @return bool
+	 */
+	public function holds( string $content ): bool {
+		$row = $this->row();
+
+		return $this->from_row && null !== $row && $row->post_content === $content;
 	}
 
 	/**
@@ -128,12 +179,14 @@ final class SourceRead {
 	private function row(): ?\WP_Post {
 		if ( ! $this->done ) {
 			$row           = \PerfLocale\MachineTranslation\SendGate::post_row( $this->source_id );
-			$this->verdict = null === $row ? SourceVerdict::undecided() : SourceTrust::verdict( $this->source_id, $row );
+			$this->verdict  = null === $row ? SourceVerdict::undecided() : SourceTrust::verdict( $this->source_id, $row );
+			$this->from_row = null !== $row;
 
 			// Cache eviction between columns must not mix edits. Only the database row can establish trust.
-			$post       = $row ?? ( $this->source_id > 0 ? get_post( $this->source_id ) : null );
-			$this->row  = $post instanceof \WP_Post ? $post : null;
-			$this->done = true;
+			$post         = $row ?? ( $this->source_id > 0 ? get_post( $this->source_id ) : null );
+			$this->row    = $post instanceof \WP_Post ? $post : null;
+			$this->stored = null !== $row;
+			$this->done   = true;
 		}
 
 		return $this->row;

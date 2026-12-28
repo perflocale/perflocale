@@ -76,7 +76,10 @@ final class Estimator {
 			$stopped = Scalar::str( $result['stopped'] ?? '' );
 
 			if ( empty( $result['run_failed'] ) && 'budget' !== $stopped ) {
-				return self::envelope( $ce, self::totals_of( $result ), '' === $stopped ? self::BOUND_EXACT : self::BOUND_AT_LEAST ) + [
+				// A post-route machine fill sends more than its stored text (masked meta, pieces): no run total (owner Q-H).
+				$bound = Scalar::int( $result['post_fills'] ?? 0 ) > 0 ? ( $ce->counts_calls() ? self::BOUND_AT_LEAST : self::BOUND_AT_MOST ) : self::BOUND_EXACT;
+
+				return self::envelope( $ce, self::totals_of( $result ), '' === $stopped ? $bound : self::BOUND_AT_LEAST ) + [
 					'mt_unavailable' => Scalar::str( $result['mt_unavailable'] ?? '' ),
 					'stopped'        => $stopped,
 					'first_error'    => '' === $stopped ? '' : Scalar::str( $result['first_error'] ?? '' ),
@@ -94,6 +97,12 @@ final class Estimator {
 		$bound = $finished ? self::BOUND_AT_MOST : self::BOUND_AT_LEAST;
 		if ( $args['machine'] && $totals['proposals'] > 0 && ( ! $finished || self::context_billed() ) ) {
 			$bound = self::BOUND_APPROXIMATE;
+		}
+
+		// Calls that send characters of their own are not all known here: fills are a floor, and whole sources for updates
+		// neither a floor nor a ceiling.
+		if ( $totals['mt_chars'] + $totals['fill_chars'] > 0 && $ce->counts_calls() ) {
+			$bound = $totals['mt_chars'] > 0 ? self::BOUND_APPROXIMATE : self::BOUND_AT_LEAST;
 		}
 
 		return self::envelope( $ce, $totals, $bound ) + [
@@ -156,6 +165,17 @@ final class Estimator {
 		 * @param int $pairs Default 200.
 		 */
 		return max( 0, Scalar::int( apply_filters( 'perflocale/resync/exact_estimate_pairs', self::EXACT_PAIRS ) ) );
+	}
+
+	/**
+	 * The ceiling Start carries: the characters of an exact estimate; null for an "at least" one (L-9536 Q2) and an
+	 * "at most" one, whose figure is the source text's size, not what the run sends: only the monthly limit holds both.
+	 *
+	 * @param array<string, mixed> $estimate The estimate.
+	 * @return int|null
+	 */
+	public static function ceiling( array $estimate ): ?int {
+		return true === ( $estimate['complete'] ?? false ) && self::BOUND_EXACT === ( $estimate['bound'] ?? '' ) && '' === Scalar::str( $estimate['stopped'] ?? '' ) ? max( 0, Scalar::int( $estimate['chars'] ?? 0 ) ) : null;
 	}
 
 	/**
@@ -308,13 +328,23 @@ final class Estimator {
 				}
 			}
 
+			if ( ContentResyncJob::FILL_MACHINE === $fill ) {
+				$links = self::with_unfinished( $links, $sizes, PostReads::post_bound( $ceiling ) );
+
+				if ( null === $links ) {
+					return [ $totals + [ 'items' => $items ], false, true ];
+				}
+			}
+
 			$chars  = [];
 			$types  = [];
 			$extra  = [];
+			$masks  = [];
 			$rights = [];
 
 			if ( $args['machine'] || ContentResyncJob::FILL_MACHINE === $fill ) {
-				$chars = $ce->chars_by_post( $page, $fields, [], $types );
+				// Without image alts: a fill adds them with its placeholders below, an update sends none.
+				$chars = $ce->chars_by_post( $page, $fields, [], $types, false );
 
 				if ( null === $chars ) {
 					return [ $totals + [ 'items' => $items ], false, true ];
@@ -420,8 +450,22 @@ final class Estimator {
 									return [ $totals + [ 'items' => $items ], false, true ];
 								}
 
-								// A fill sends the add-ons' texts with the post (Filler); an update sends units only.
-								$totals['fill_chars'] += ( $one[ $source_id ] ?? 0 ) + ( $extra[ $source_id ] ?? 0 );
+								// A fill sends the add-ons' texts with the post (Filler) and its content's placeholders, priced
+								// from the chunk's read post (Filler prices them too); an update sends units only.
+								$sends = ! $out && ! isset( $builder_owned[ $source_id ] );
+
+								if ( $sends && ! isset( $masks[ $source_id ] ) ) {
+									$post = get_post( $source_id );
+
+									if ( ! $post instanceof \WP_Post ) {
+										PostReads::release( $primed, array_values( $held ) );
+										return [ $totals + [ 'items' => $items ], false, true ];
+									}
+
+									$masks[ $source_id ] = $ce->placeholder_chars( $post->post_content );
+								}
+
+								$totals['fill_chars'] += ( $one[ $source_id ] ?? 0 ) + ( $extra[ $source_id ] ?? 0 ) + ( $sends ? $masks[ $source_id ] : 0 );
 								++$items;
 							}
 						} elseif ( 'missing' === $kind ) {
@@ -602,16 +646,61 @@ final class Estimator {
 	}
 
 	/**
+	 * The page's links with `unfinished` on each translation a stopped machine fill saved and the run goes on with, as
+	 * ContentResyncJob::source() asks it: counted as a fill of the whole source. One read when no translation is marked.
+	 *
+	 * @param array<int, array<int, array{translation_id: int, status: string, empty: bool, drift?: bool}>> $links Links by source and language.
+	 * @param array<int, int|null>                                                                          $sizes Text bytes by post id.
+	 * @param int                                                                                           $bound Bytes a run reads of one post.
+	 * @return array<int, array<int, array{translation_id: int, status: string, empty: bool, drift?: bool, unfinished?: bool}>>|null Null when a read failed.
+	 */
+	private static function with_unfinished( array $links, array $sizes, int $bound ): ?array {
+		$wpdb = self::db();
+		$rows = self::read_rows( $wpdb->prepare( 'SELECT post_id FROM %i WHERE meta_key = %s', $wpdb->postmeta, TranslationService::PENDING_META_KEY ) );
+
+		if ( null === $rows ) {
+			return null;
+		}
+
+		$marked = array_fill_keys( array_map( static fn ( array $row ): int => Scalar::int( $row['post_id'] ?? 0 ), $rows ), true );
+
+		foreach ( [] === $marked ? [] : $links as $source_id => $by_language ) {
+			foreach ( $by_language as $language_id => $link ) {
+				$source = ! $link['empty'] && isset( $marked[ $link['translation_id'] ] ) && ! PostReads::too_large( $sizes, $source_id, $bound ) ? get_post( $source_id ) : null;
+
+				if ( ! $source instanceof \WP_Post ) {
+					continue;
+				}
+
+				$fill = Filler::unfinished( $source, Scalar::str( Scalar::prop( \PerfLocale\Plugin::get_instance()->lang_repo()->find( $language_id ), 'slug' ) ), $language_id, $link['translation_id'], true );
+
+				if ( null === $fill ) {
+					return null;
+				}
+
+				$link['unfinished']                  = [] !== $fill;
+				$links[ $source_id ][ $language_id ] = $link;
+			}
+		}
+
+		return $links;
+	}
+
+	/**
 	 * What a pair counts as in the bound: `resync`, `confirm`, `fill`, `missing`, or '' (not selected).
 	 *
 	 * @param array<string, mixed>                                                       $args Normalised arguments.
 	 * @phpstan-param Args $args
-	 * @param array{translation_id: int, status: string, empty: bool, drift?: bool}|null $link The pair's translation.
+	 * @param array{translation_id: int, status: string, empty: bool, drift?: bool, unfinished?: bool}|null $link The pair's translation.
 	 * @return string
 	 */
 	private static function kind( array $args, ?array $link ): string {
 		$missing = null === $link || $link['empty'];
 		$fill    = '' !== $args['fill'];
+
+		if ( ! empty( $link['unfinished'] ) ) {
+			return 'fill';
+		}
 
 		if ( ContentResyncJob::MODE_SOURCES === $args['mode'] ) {
 			if ( $missing ) {

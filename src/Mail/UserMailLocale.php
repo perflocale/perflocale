@@ -20,6 +20,8 @@ if ( ! defined( 'ABSPATH' ) ) {
  * for a recipient without a profile language. Cold: PSR-4 fallback, loaded by the first UserMailHooks callback.
  *
  * @since 1.0.8.1
+ *
+ * @phpstan-type Mail array{run: string, level: int, pending: array{context?: string, id?: int, login?: string, armed?: bool, mark?: array<string, mixed>}, changes: array<string, true>, target: string, pushed: bool, held: bool, routed: bool, previous: object|null}
  */
 final class UserMailLocale {
 
@@ -32,68 +34,27 @@ final class UserMailLocale {
 	];
 
 	/**
-	 * Whether a window is open.
-	 *
-	 * @var bool
+	 * The functions and actions the mails are sent from.
 	 */
-	private static bool $open = false;
+	private const RUNS = [ 'retrieve_password', 'wp_new_user_notification', 'wp_update_user', 'comment_post', 'woocommerce_reset_password_notification', 'woocommerce_created_customer_notification' ];
 
 	/**
-	 * The open window's locale.
+	 * The mails being built, a mail sent while another is built on top of it, as core stacks locale switches.
 	 *
-	 * @var string
+	 * run, level: the function or action it is sent from, and how many of those ran when it began (last()). pending, changes: a flow
+	 * waiting for its user row save. target: the window's locale, '' while it has none; pushed: switch_to_locale() pushed a frame;
+	 * held: the `locale` filter holds the target; routed: the router is overridden; previous: the router language before.
+	 *
+	 * @var array<int, Mail>
 	 */
-	private static string $target = '';
+	private static array $mails = [];
 
 	/**
-	 * Whether switch_to_locale() pushed a frame for the window (false: nothing to pop).
-	 *
-	 * @var bool
-	 */
-	private static bool $pushed = false;
-
-	/**
-	 * Whether the `locale` filter holds the target (no frame pushed, get_locale() differs).
-	 *
-	 * @var bool
-	 */
-	private static bool $held = false;
-
-	/**
-	 * Whether the router language is overridden.
-	 *
-	 * @var bool
-	 */
-	private static bool $routed = false;
-
-	/**
-	 * Router language before the window.
-	 *
-	 * @var object|null
-	 */
-	private static ?object $previous = null;
-
-	/**
-	 * Whether the shutdown safety net is registered.
+	 * Whether the end-of-request safety net is registered.
 	 *
 	 * @var bool
 	 */
 	private static bool $net = false;
-
-	/**
-	 * A flow waiting for its user row save (core switches right after it): context, id, and the key login or the
-	 * account-change values the save must carry.
-	 *
-	 * @var array{context?: string, id?: int, login?: string, armed?: bool, mark?: array<string, mixed>}
-	 */
-	private static array $pending = [];
-
-	/**
-	 * Account-change mails not built yet ('password', 'email').
-	 *
-	 * @var array<string, true>
-	 */
-	private static array $changes = [];
 
 	/**
 	 * Password reset (send_retrieve_password_email): open after the key is saved.
@@ -133,10 +94,10 @@ final class UserMailLocale {
 	 */
 	public static function admin_send( mixed $send, mixed $user = null ): mixed {
 		unset( $user );
-		self::close();
-		self::$pending = [];
+		self::end();
 
 		if ( true === $send ) {
+			self::begin();
 			$admin_email = get_option( 'admin_email' );
 			$admin       = is_string( $admin_email ) ? get_user_by( 'email', $admin_email ) : false;
 			self::open( 'new_user_admin', $admin instanceof \WP_User ? $admin : null );
@@ -152,8 +113,10 @@ final class UserMailLocale {
 	 * @return void
 	 */
 	public static function key_made( mixed $login = '' ): void {
-		if ( isset( self::$pending['login'] ) && self::$pending['login'] === $login ) {
-			self::$pending['armed'] = true;
+		$i = self::last();
+
+		if ( null !== $i && $login === ( self::$mails[ $i ]['pending']['login'] ?? null ) ) {
+			self::$mails[ $i ]['pending']['armed'] = true;
 		}
 	}
 
@@ -195,7 +158,8 @@ final class UserMailLocale {
 	 */
 	public static function saved( mixed $user_id = 0, mixed $old = null, mixed $userdata = null ): void {
 		unset( $old );
-		$p = self::$pending;
+		$i = self::last();
+		$p = null === $i ? [] : self::$mails[ $i ]['pending'];
 
 		if ( ! isset( $p['context'], $p['id'] ) || ! is_numeric( $user_id ) || (int) $user_id !== $p['id'] ) {
 			return;
@@ -214,8 +178,9 @@ final class UserMailLocale {
 			}
 		}
 
-		self::$pending = [];
-		$user          = get_userdata( $p['id'] );
+		self::$mails[ $i ]['pending'] = [];
+
+		$user = get_userdata( $p['id'] );
 
 		if ( $user instanceof \WP_User ) {
 			self::open( $p['context'], $user );
@@ -237,40 +202,45 @@ final class UserMailLocale {
 	}
 
 	/**
-	 * A covered mail is built (its *_email filter, before wp_mail()): close the window.
+	 * The mail of the running function or action is over: built (its *_email filter, before wp_mail()), sent (the actions, after
+	 * priority 10), or left behind by an earlier run that threw (the first hook of a run).
 	 *
-	 * @param mixed $email The mail arguments.
-	 * @return mixed $email unchanged.
+	 * @param mixed $value The filtered value.
+	 * @return mixed $value unchanged.
 	 */
-	public static function built( mixed $email = null ): mixed {
-		self::close();
-		self::$pending = [];
+	public static function built( mixed $value = null ): mixed {
+		self::end();
 
-		return $email;
+		return $value;
+	}
+
+	/**
+	 * As built(), for actions.
+	 *
+	 * @return void
+	 */
+	public static function over(): void {
+		self::end();
 	}
 
 	/**
 	 * The password change notice is built (password_change_email).
 	 *
 	 * @param mixed $email The mail arguments.
-	 * @return mixed $email unchanged.
+	 * @return mixed $email with the site's address filled in.
 	 */
 	public static function password_change_built( mixed $email = null ): mixed {
-		self::change_built( 'password' );
-
-		return $email;
+		return self::change_built( 'password', $email );
 	}
 
 	/**
 	 * The email change notice is built (email_change_email).
 	 *
 	 * @param mixed $email The mail arguments.
-	 * @return mixed $email unchanged.
+	 * @return mixed $email with the site's address filled in.
 	 */
 	public static function email_change_built( mixed $email = null ): mixed {
-		self::change_built( 'email' );
-
-		return $email;
+		return self::change_built( 'email', $email );
 	}
 
 	/**
@@ -283,10 +253,11 @@ final class UserMailLocale {
 	 */
 	public static function comment_open( mixed $comment_id = 0, mixed $approved = null ): void {
 		unset( $comment_id );
-		self::close();
+		self::end();
 		$approved = is_scalar( $approved ) ? (string) $approved : '';
 
 		if ( ( '0' === $approved && get_option( 'moderation_notify' ) ) || ( '1' === $approved && get_option( 'comments_notify' ) ) ) {
+			self::begin();
 			self::open( 'comment', null );
 		}
 	}
@@ -298,10 +269,11 @@ final class UserMailLocale {
 	 * @return void
 	 */
 	public static function wc_reset_open( mixed $login = '' ): void {
-		self::close();
+		self::end();
 		$user = is_string( $login ) && '' !== $login ? get_user_by( 'login', $login ) : false;
 
 		if ( $user instanceof \WP_User ) {
+			self::begin();
 			self::open( 'wc_password_reset', $user );
 		}
 	}
@@ -313,59 +285,188 @@ final class UserMailLocale {
 	 * @return void
 	 */
 	public static function wc_new_account_open( mixed $customer_id = 0 ): void {
-		self::close();
+		self::end();
 		$user = is_numeric( $customer_id ) ? get_userdata( (int) $customer_id ) : false;
 
 		if ( $user instanceof \WP_User ) {
+			self::begin();
 			self::open( 'wc_new_account', $user );
 		}
 	}
 
 	/**
-	 * The window's locale for get_locale() while no frame could be pushed.
+	 * The window's locale for get_locale() while no frame is pushed (a later switch, core's per-recipient one too, wins).
 	 *
 	 * @param mixed $locale The locale so far.
 	 * @return mixed
 	 */
 	public static function hold( mixed $locale = '' ): mixed {
-		return self::$open && '' !== self::$target ? self::$target : $locale;
+		foreach ( is_locale_switched() ? [] : array_reverse( self::$mails ) as $mail ) {
+			if ( $mail['held'] ) {
+				return $mail['target'];
+			}
+		}
+
+		return $locale;
 	}
 
 	/**
-	 * Close the open window: pop only its own frame, put the router language back. Also the shutdown safety net.
+	 * The end of the request: close whatever a throw left open.
 	 *
 	 * @return void
 	 */
 	public static function close(): void {
-		if ( ! self::$open ) {
-			return;
+		while ( [] !== self::$mails ) {
+			self::pop();
+		}
+	}
+
+	/**
+	 * A new mail of the running function or action, on top of the one being built.
+	 *
+	 * @param array{context?: string, id?: int, login?: string, armed?: bool, mark?: array<string, mixed>} $pending The user row save it waits for, [] for none.
+	 * @return void
+	 */
+	private static function begin( array $pending = [] ): void {
+		$run           = self::runs()[0] ?? '';
+		self::$mails[] = [
+			'run'      => $run,
+			'level'    => self::level( $run ),
+			'pending'  => $pending,
+			'changes'  => [],
+			'target'   => '',
+			'pushed'   => false,
+			'held'     => false,
+			'routed'   => false,
+			'previous' => null,
+		];
+
+		if ( count( self::$mails ) > 1 ) {
+			add_filter( 'home_url', [ self::class, 'before_address' ], PHP_INT_MIN );
 		}
 
-		self::$open = false;
+		if ( ! self::$net ) {
+			register_shutdown_function( [ self::class, 'close' ] );
+			self::$net = true;
+		}
+	}
+
+	/**
+	 * End the mail of the running function or action, and every mail whose own is over; the one it was sent in goes on.
+	 *
+	 * @return void
+	 */
+	private static function end(): void {
+		$run = self::runs()[0] ?? '';
+		$i   = self::last();
+
+		while ( null !== $i && self::$mails[ $i ]['run'] === $run && self::$mails[ $i ]['level'] >= self::level( $run ) ) {
+			self::pop();
+			$i = self::last();
+		}
+	}
+
+	/**
+	 * The mail being built now, after closing those above it whose function or action no longer runs (a throw).
+	 *
+	 * @return int|null Its key in $mails.
+	 */
+	private static function last(): ?int {
+		$i = array_key_last( self::$mails );
+
+		while ( null !== $i && self::level( self::$mails[ $i ]['run'] ) < self::$mails[ $i ]['level'] ) {
+			self::pop();
+			$i = array_key_last( self::$mails );
+		}
+
+		return $i;
+	}
+
+	/**
+	 * `home_url`, before the language host is put in, only while a mail is built inside another: one that threw is over.
+	 *
+	 * @param mixed $url The address.
+	 * @return mixed $url unchanged.
+	 */
+	public static function before_address( mixed $url = '' ): mixed {
+		self::last();
+
+		return $url;
+	}
+
+	/**
+	 * The RUNS on PHP's own call stack, innermost first. Not current_filter() or doing_action(): after a caught throw core's list of
+	 * running hooks keeps the names for the rest of the request.
+	 *
+	 * @return list<string>
+	 */
+	private static function runs(): array {
+		$runs = [];
+
+		// phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_debug_backtrace -- Reads which mail is being built; no output, only around a covered mail.
+		foreach ( debug_backtrace( 0 ) as $frame ) {
+			$name = in_array( $frame['function'], [ 'do_action', 'do_action_ref_array' ], true ) ? $frame['args'][0] ?? '' : $frame['function'];
+
+			// Functions only: WooCommerce's My Account has a method retrieve_password() too.
+			if ( ! isset( $frame['class'] ) && in_array( $name, self::RUNS, true ) ) {
+				$runs[] = $name;
+			}
+		}
+
+		return $runs;
+	}
+
+	/**
+	 * How many runs of a function or action are on the call stack.
+	 *
+	 * @param string $run One of RUNS, '' for none.
+	 * @return int
+	 */
+	private static function level( string $run ): int {
+		return count( array_keys( self::runs(), $run, true ) );
+	}
+
+	/**
+	 * Close the last mail's window: pop only its own frame, put the router language back. The mail below is as it was.
+	 *
+	 * @return void
+	 */
+	private static function pop(): void {
+		/** @var Mail $mail Every caller has one open. */
+		$mail     = array_pop( self::$mails );
+		$switcher = $GLOBALS['wp_locale_switcher'] ?? null;
 
 		try {
-			if ( self::$pushed ) {
-				self::$pushed = false;
-				$switcher     = $GLOBALS['wp_locale_switcher'] ?? null;
-
-				// WooCommerce's wc_restore_locale() pops without checking and may have popped this frame already.
-				if ( $switcher instanceof \WP_Locale_Switcher && $switcher->get_switched_locale() === self::$target ) {
-					restore_previous_locale();
-				}
+			// WooCommerce's wc_restore_locale() pops without checking and may have popped this frame already.
+			if ( $mail['pushed'] && $switcher instanceof \WP_Locale_Switcher && $switcher->get_switched_locale() === $mail['target'] ) {
+				restore_previous_locale();
 			}
 		} finally {
-			if ( self::$held ) {
+			if ( [] === array_filter( array_column( self::$mails, 'held' ) ) ) {
 				remove_filter( 'locale', [ self::class, 'hold' ], PHP_INT_MAX );
-				self::$held = false;
 			}
 
-			self::$target = '';
+			if ( count( self::$mails ) < 2 ) {
+				remove_filter( 'home_url', [ self::class, 'before_address' ], PHP_INT_MIN );
+			}
 
-			if ( self::$routed ) {
-				self::$routed   = false;
-				$previous       = self::$previous;
-				self::$previous = null;
-				Plugin::get_instance()->router()->override_current_language( $previous );
+			if ( $mail['routed'] ) {
+				Plugin::get_instance()->router()->override_current_language( $mail['previous'] );
+			}
+		}
+
+		$below = [] === self::$mails ? null : self::$mails[ array_key_last( self::$mails ) ];
+
+		// The same pop may have taken the frame of the mail below, when both have one locale.
+		if ( null !== $below && $below['pushed'] && $switcher instanceof \WP_Locale_Switcher && $switcher->get_switched_locale() !== $below['target'] && self::level( $below['run'] ) >= $below['level'] ) {
+			// As open(): core skips a switch to the locale the router's language gives already, and leaves the text.
+			$router   = Plugin::get_instance()->router();
+			$language = $router->override_current_language( $below['previous'] );
+
+			try {
+				switch_to_locale( $below['target'] );
+			} finally {
+				$router->override_current_language( $language );
 			}
 		}
 	}
@@ -379,16 +480,17 @@ final class UserMailLocale {
 	 * @return void
 	 */
 	private static function key_flow( string $context, bool $send, mixed $user ): void {
-		self::close();
-		self::$pending = [];
+		self::end();
 
 		if ( $send && $user instanceof \WP_User ) {
-			self::$pending = [
-				'context' => $context,
-				'id'      => (int) $user->ID,
-				'login'   => (string) $user->user_login,
-				'armed'   => false,
-			];
+			self::begin(
+				[
+					'context' => $context,
+					'id'      => (int) $user->ID,
+					'login'   => (string) $user->user_login,
+					'armed'   => false,
+				]
+			);
 		}
 	}
 
@@ -408,43 +510,75 @@ final class UserMailLocale {
 			return;
 		}
 
-		if ( 'account_change' !== ( self::$pending['context'] ?? '' ) || ( self::$pending['id'] ?? 0 ) !== $id ) {
-			self::close();
-			self::$changes = [];
-			self::$pending = [
-				'context' => 'account_change',
-				'id'      => $id,
-				'mark'    => is_array( $userdata ) ? array_intersect_key( $userdata, self::MARK_KEYS ) : [],
-			];
+		// The password question comes first; the email one joins it in the same update.
+		$i    = self::last();
+		$last = null === $i ? null : self::$mails[ $i ];
+
+		if ( 'email' !== $kind || null === $last || 'account_change' !== ( $last['pending']['context'] ?? '' ) || $last['level'] !== self::level( 'wp_update_user' ) || ( $last['pending']['id'] ?? 0 ) !== $id ) {
+			self::end();
+			self::begin(
+				[
+					'context' => 'account_change',
+					'id'      => $id,
+					'mark'    => is_array( $userdata ) ? array_intersect_key( $userdata, self::MARK_KEYS ) : [],
+				]
+			);
 		}
 
-		self::$changes[ $kind ] = true;
+		$i = array_key_last( self::$mails );
+
+		if ( null !== $i ) {
+			self::$mails[ $i ]['changes'][ $kind ] = true;
+		}
 	}
 
 	/**
-	 * One account-change mail is built: close after the last one.
+	 * One account-change mail is built: close after the last one. Core fills in ###SITEURL### after this filter, so it is done here.
 	 *
-	 * @param string $kind 'password' or 'email'.
+	 * @param string $kind  'password' or 'email'.
+	 * @param mixed  $email The mail arguments.
+	 * @return mixed
+	 */
+	private static function change_built( string $kind, mixed $email ): mixed {
+		$i = self::last();
+
+		if ( is_array( $email ) && is_string( $email['message'] ?? null ) ) {
+			$email['message'] = str_replace( '###SITEURL###', home_url(), $email['message'] );
+		}
+
+		if ( null !== $i ) {
+			unset( self::$mails[ $i ]['changes'][ $kind ] );
+
+			if ( [] === self::$mails[ $i ]['changes'] ) {
+				self::end();
+			}
+		}
+
+		return $email;
+	}
+
+	/**
+	 * Note what the window of a mail that is still open did.
+	 *
+	 * @param int                                                                                       $i   The mail.
+	 * @param array{target?: string, pushed?: bool, held?: bool, routed?: bool, previous?: object|null} $did What it did.
 	 * @return void
 	 */
-	private static function change_built( string $kind ): void {
-		unset( self::$changes[ $kind ] );
-
-		if ( [] === self::$changes ) {
-			self::close();
-			self::$pending = [];
+	private static function note( int $i, array $did ): void {
+		if ( isset( self::$mails[ $i ] ) ) {
+			self::$mails[ $i ] = array_merge( self::$mails[ $i ], $did );
 		}
 	}
 
 	/**
-	 * Open a window for one mail, when it changes something and the site did not ask for the request language.
+	 * Open a window for one mail, when it changes something.
 	 *
 	 * @param string        $context The mail.
 	 * @param \WP_User|null $user    The recipient; null for a loop or no user.
 	 * @return void
 	 */
 	private static function open( string $context, ?\WP_User $user ): void {
-		self::close();
+		$i = (int) array_key_last( self::$mails );
 
 		try {
 			$router = Plugin::get_instance()->router();
@@ -457,18 +591,17 @@ final class UserMailLocale {
 		$profile = null !== $user ? get_user_meta( $user->ID, 'locale', true ) : '';
 		$target  = self::installed( [ is_string( $profile ) ? $profile : '', self::field( $default, 'locale' ) ] );
 
-		if ( '' === $target ) {
-			return;
-		}
-
+		// The links never use the request's language. Without an installed pack only the text stays as it is.
 		$language = $default;
-		foreach ( $router->get_active_languages() as $row ) {
+		foreach ( '' !== $target && self::field( $default, 'locale' ) !== $target ? $router->get_active_languages() : [] as $row ) {
 			if ( self::field( $row, 'locale' ) === $target ) {
 				$language = $row;
 				break;
 			}
 		}
 
+		$keep    = '' === $target;
+		$target  = $keep ? get_locale() : $target;
 		$already = determine_locale() === $target;
 
 		if ( $already && get_locale() === $target && self::field( $router->get_current_language(), 'slug' ) === self::field( $language, 'slug' ) ) {
@@ -476,7 +609,8 @@ final class UserMailLocale {
 		}
 
 		/**
-		 * Whether a user mail keeps the language of the request that sends it instead of the recipient's.
+		 * Whether a user mail's text keeps the language of the request that sends it instead of the recipient's. Its links
+		 * use the recipient's or the default language either way.
 		 *
 		 * @hook perflocale/mail/use_request_language
 		 * @since 1.0.8.1
@@ -486,42 +620,36 @@ final class UserMailLocale {
 		 *                                   wc_password_reset or wc_new_account.
 		 * @param \WP_User|null $recipient   The recipient; null for comment notifications or no user.
 		 */
-		if ( (bool) apply_filters( 'perflocale/mail/use_request_language', false, $context, $user ) ) {
-			return;
+		if ( ! $keep && (bool) apply_filters( 'perflocale/mail/use_request_language', false, $context, $user ) ) {
+			$target  = get_locale();
+			$already = true;
 		}
 
-		self::$open   = true;
-		self::$target = $target;
-		$done         = false;
-		$tried        = false;
+		self::note( $i, [ 'target' => $target ] );
+		$done = false;
 
 		try {
-			// Before the router override: core skips a switch to the current locale. False pushed no frame.
+			// Before the router override: core skips a switch to the current locale. False pushed no frame; a listener that throws comes
+			// after the push, and pop() takes only its own top frame.
 			if ( ! $already ) {
-				$tried        = true;
-				self::$pushed = switch_to_locale( $target );
+				self::note( $i, [ 'pushed' => true ] );
+				self::note( $i, [ 'pushed' => switch_to_locale( $target ) ] );
 			}
 
-			self::$previous = $router->override_current_language( $language );
-			self::$routed   = true;
+			// Noted first: a listener of the override may throw.
+			self::note( $i, [ 'previous' => $router->get_current_language(), 'routed' => true ] );
+			$router->override_current_language( $language );
 
 			// Already the request's locale (admin: the editor's profile language) but not get_locale(): hold it there.
-			if ( ! self::$pushed && $already && get_locale() !== $target ) {
+			if ( $already && get_locale() !== $target ) {
+				self::note( $i, [ 'held' => true ] );
 				add_filter( 'locale', [ self::class, 'hold' ], PHP_INT_MAX );
-				self::$held = true;
-			}
-
-			if ( ! self::$net ) {
-				register_shutdown_function( [ self::class, 'close' ] );
-				self::$net = true;
 			}
 
 			$done = true;
 		} finally {
 			if ( ! $done ) {
-				// A throw from a switch_locale listener comes after the push; close() pops only its own top frame.
-				self::$pushed = self::$pushed || $tried;
-				self::close();
+				self::pop();
 			}
 		}
 	}

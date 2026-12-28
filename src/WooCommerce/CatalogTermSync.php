@@ -137,7 +137,7 @@ final class CatalogTermSync {
 
 		try {
 			foreach ( $siblings as $sibling ) {
-				self::mirror( $id, $sibling, $taxonomy, $source, $gated && ! \PerfLocale\Helper::user_can_edit_object( $sibling, $user ) );
+				self::mirror( $id, $sibling, $taxonomy, $source, $gated && ( $user < 0 || ! \PerfLocale\Helper::user_can_edit_object( $sibling, $user ) ) );
 			}
 		} finally {
 			self::$busy = false;

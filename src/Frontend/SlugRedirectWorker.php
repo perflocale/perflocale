@@ -50,10 +50,6 @@ final class SlugRedirectWorker {
 			return;
 		}
 
-		// Raw `home` option, not home_url(): the plugin's filter may add the default prefix (/en-us/en-us/foo).
-		$home_url_raw = (string) get_option( 'home', '' );
-		$home_path    = (string) wp_parse_url( $home_url_raw, PHP_URL_PATH );
-		$home_path    = $home_path === '' ? '/' : $home_path;
 		$request_path = (string) wp_parse_url( $request_uri, PHP_URL_PATH );
 		$query_string = (string) wp_parse_url( $request_uri, PHP_URL_QUERY );
 
@@ -62,11 +58,7 @@ final class SlugRedirectWorker {
 		}
 
 		// Match against the path relative to the install root.
-		$relative = $request_path;
-
-		if ( $home_path !== '/' && str_starts_with( $request_path, $home_path ) ) {
-			$relative = '/' . ltrim( substr( $request_path, strlen( $home_path ) ), '/' );
-		}
+		$relative = LanguageRouter::below_home( $request_path );
 
 		// Empty path or pure root is never a slug-prefix match.
 		if ( $relative === '' || $relative === '/' ) {
@@ -149,7 +141,7 @@ final class SlugRedirectWorker {
 		// locale-format site gets no second 301 from slug form to locale form.
 		$new_prefix     = $settings instanceof Settings ? $settings->get_url_prefix( $live[ $new_slug ] ) : $new_slug;
 		$prefix_segment = $skip_prefix ? '' : ( '/' . $new_prefix );
-		$new_path       = rtrim( $home_path, '/' ) . $prefix_segment . $tail;
+		$new_path       = LanguageRouter::home_path() . $prefix_segment . $tail;
 
 		// Unprefixed default with no tail: the install root.
 		if ( $new_path === '' ) {

@@ -232,7 +232,7 @@ final class StockRelativeWrite {
 
 			$written = in_array( $id, $written, true ) ? $written : array_merge( $written, [ $id ] );
 
-			wp_cache_delete( $id, 'post_meta' );
+			self::forget( $id );
 
 			if ( self::status( $id, $meta ) ) {
 				$flipped[] = $id;
@@ -393,7 +393,13 @@ final class StockRelativeWrite {
 
 		// No `_stock_status` row: an UPDATE cannot create one.
 		if ( '' === ( $meta['_stock_status'] ?? '' ) ) {
-			return false !== update_post_meta( $product_id, '_stock_status', (float) self::meta( $product_id, '_stock' ) > $threshold ? 'instock' : $below );
+			$added = false !== update_post_meta( $product_id, '_stock_status', (float) self::meta( $product_id, '_stock' ) > $threshold ? 'instock' : $below );
+
+			if ( $added ) {
+				StockStatusTerm::later( $product_id );
+			}
+
+			return $added;
 		}
 
 		// MySQL, MariaDB: `_stock` first as a no-op target, so the scan locks every row of the product X in meta_id
@@ -433,7 +439,8 @@ final class StockRelativeWrite {
 		}
 
 		if ( $affected > 0 ) {
-			wp_cache_delete( $product_id, 'post_meta' );
+			self::forget( $product_id );
+			StockStatusTerm::later( $product_id );
 
 			return true;
 		}
@@ -472,7 +479,12 @@ final class StockRelativeWrite {
 			);
 			// phpcs:enable WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.NotPrepared
 
-			if ( is_string( $sql ) && false === self::run( $sql ) && ! ( self::sqlite() && self::wc_lookup( $product_id ) ) ) {
+			$done = is_string( $sql ) ? self::run( $sql ) : 0;
+
+			// WooCommerce skips its own lookup write when the row equals this cached copy (class-wc-data-store-wp.php).
+			wp_cache_delete( 'lookup_table', 'object_' . $product_id );
+
+			if ( false === $done && ! ( self::sqlite() && self::wc_lookup( $product_id ) ) ) {
 				self::failed( sprintf( 'lookup row of #%d not refreshed', $product_id ) );
 				self::refresh_failed( $product_id );
 			}
@@ -822,6 +834,19 @@ final class StockRelativeWrite {
 	}
 
 	/**
+	 * After a direct write: drop the product's cached meta and the object WooCommerce 10.5+ keeps of it for the request.
+	 *
+	 * @param int $product_id Product or variation.
+	 * @return void
+	 */
+	private static function forget( int $product_id ): void {
+		wp_cache_delete( $product_id, 'post_meta' );
+
+		require_once __DIR__ . '/OptOutMemo.php';
+		OptOutMemo::forget_objects( [ $product_id ] );
+	}
+
+	/**
 	 * status() through WooCommerce (wc_update_product_stock_status()) when the driver refused the statement.
 	 * As a sibling write, so the save it makes starts no sync.
 	 *
@@ -837,6 +862,8 @@ final class StockRelativeWrite {
 			return false;
 		}
 
+		self::forget( $product_id );
+
 		$sync = InventorySyncHooks::instance();
 		$sync?->begin_writes();
 
@@ -846,7 +873,7 @@ final class StockRelativeWrite {
 			$sync?->end_writes();
 		}
 
-		wp_cache_delete( $product_id, 'post_meta' );
+		self::forget( $product_id );
 
 		return $status === self::meta( $product_id, '_stock_status' );
 	}

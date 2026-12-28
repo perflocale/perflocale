@@ -119,6 +119,11 @@ final class PerfLocaleSeopress implements \PerfLocale\Addon\AddonInterface {
 		// post's seed-cleared marker, which machine translation and the seed honour.
 		\PerfLocale\Translation\SyncMeta::track_seed_clears( $this->add_meta_keys( [], '' ) );
 
+		// A custom canonical or redirect names one address: a new translation does not take it. A term's noindex it does.
+		add_filter( 'perflocale/translation/excluded_meta_keys', [ \PerfLocale\Seo\NewTranslationSeo::class, 'exclude_seopress' ] );
+		add_action( 'perflocale/translation/created', [ \PerfLocale\Seo\NewTranslationSeo::class, 'term_noindex_seopress' ], 10, 5 );
+		add_action( 'perflocale/translation/created', [ \PerfLocale\Seo\NewTranslationSeo::class, 'map_primary_terms' ], 10, 3 );
+
 		// og:locale needs no handling: PerfLocale filters WordPress's `locale`,
 		// so SEOPress's own og:locale already reflects the current language.
 
@@ -126,7 +131,17 @@ final class PerfLocaleSeopress implements \PerfLocale\Addon\AddonInterface {
 		// rides SEOPress's filter; HreflangTags leaves a `_seopress_robots_canonical` override alone.
 		add_filter( 'seopress_titles_canonical', [ $this, 'pin_fallback_canonical' ] );
 
+		// Query mode: og:url comes from the clean home URL too, and follows the canonical.
+		if ( 'query' === $plugin->settings()->get_url_mode() ) {
+			add_filter( 'seopress_social_og_url', [ $this, 'pin_fallback_canonical' ] );
+		}
+
 		if ( $plugin->settings()->get( 'seo_sitemap_enabled', true ) ) {
+			// PHP_INT_MAX: capture after every URL rewriter, so the map key is the final URL
+			// add_sitemap_alternates() looks up.
+			add_filter( 'seopress_sitemaps_single_url', [ $this, 'capture_sitemap_entry' ], PHP_INT_MAX, 2 );
+			add_filter( 'seopress_sitemaps_term_single_url', [ $this, 'capture_sitemap_entry' ], PHP_INT_MAX, 2 );
+
 			// Inject alternate language URLs into SEOPress sitemap entries.
 			add_filter( 'seopress_sitemaps_url', [ $this, 'add_sitemap_alternates' ], 10, 2 );
 
@@ -137,6 +152,14 @@ final class PerfLocaleSeopress implements \PerfLocale\Addon\AddonInterface {
 			// because get_terms_args runs on every term query.
 			if ( $this->is_sitemap_request() ) {
 				add_filter( 'get_terms_args', [ $this, 'include_all_languages_in_sitemap' ] );
+
+				// Last, so the arguments are final: the alternates follow them.
+				add_filter( 'seopress_sitemaps_single_term_query', [ $this, 'note_term_query' ], PHP_INT_MAX );
+
+				// The posts of a page, and their count in the index.
+				add_filter( 'seopress_sitemaps_single_query', [ $this, 'exclude_inactive_language_posts' ] );
+				add_filter( 'seopress_sitemaps_single_query', [ $this, 'expect_page_posts' ], PHP_INT_MAX );
+				add_filter( 'seopress_sitemaps_index_post_types_query', [ $this, 'exclude_inactive_language_posts' ] );
 			}
 		}
 
@@ -152,9 +175,10 @@ final class PerfLocaleSeopress implements \PerfLocale\Addon\AddonInterface {
 	 *
 	 * SEOPress passes the whole `<link>` element, its href htmlspecialchars( urldecode() ):
 	 * the guard gets the href still percent-decoded (re-encoding is lossy; HreflangTags
-	 * decodes both sides). An unchanged href returns the tag byte for byte.
+	 * decodes both sides). An unchanged href returns the tag byte for byte. The og:url `<meta>` comes here in query
+	 * mode; for a post it holds the request path, so the post's address is offered in its place.
 	 *
-	 * @param mixed $canonical_tag Canonical `<link>` element SEOPress built.
+	 * @param mixed $canonical_tag Canonical `<link>` or og:url `<meta>` element SEOPress built.
 	 * @return mixed
 	 */
 	public function pin_fallback_canonical( $canonical_tag ) {
@@ -168,20 +192,27 @@ final class PerfLocaleSeopress implements \PerfLocale\Addon\AddonInterface {
 			return $canonical_tag;
 		}
 
-		if ( ! preg_match( '/href="([^"]*)"/', $canonical_tag, $matches ) ) {
+		if ( ! preg_match( '/(href|content)="([^"]*)"/', $canonical_tag, $matches ) ) {
 			return $canonical_tag;
 		}
 
-		$current = wp_specialchars_decode( $matches[1], ENT_QUOTES );
-		$pinned  = $hreflang->filter_seo_plugin_canonical( $current );
+		$current = wp_specialchars_decode( $matches[2], ENT_QUOTES );
+		$offered = $current;
 
-		if ( ! is_string( $pinned ) || $pinned === $current ) {
+		if ( 'content' === $matches[1] && is_singular() ) {
+			$link    = (string) get_permalink( get_queried_object_id() );
+			$offered = urldecode( untrailingslashit( (string) strtok( $link, '?' ) ) ) === untrailingslashit( $current ) ? $link : $current;
+		}
+
+		$pinned = $hreflang->filter_seo_plugin_canonical( $offered );
+
+		if ( ! is_string( $pinned ) || in_array( $current, [ $pinned, urldecode( $pinned ) ], true ) ) {
 			return $canonical_tag;
 		}
 
 		return str_replace(
-			'href="' . $matches[1] . '"',
-			'href="' . esc_attr( $pinned ) . '"',
+			$matches[0],
+			$matches[1] . '="' . esc_attr( $pinned ) . '"',
 			$canonical_tag
 		);
 	}
@@ -193,11 +224,47 @@ final class PerfLocaleSeopress implements \PerfLocale\Addon\AddonInterface {
 	 * @return array<string, mixed>
 	 */
 	public function include_all_languages_in_sitemap( array $args ): array {
-		if ( $this->is_sitemap_request() ) {
-			$args['perflocale_all_languages'] = true;
+		$sitemap = $this->is_sitemap_request() ? \PerfLocale\Plugin::get_instance()->get( 'seo_sitemap' ) : null;
+
+		return $sitemap instanceof \PerfLocale\Seo\SitemapIntegration ? $sitemap->include_all_languages_taxonomies( $args ) : $args;
+	}
+
+	/**
+	 * Note the arguments SEOPress lists a taxonomy sitemap's terms with.
+	 *
+	 * @param mixed $args Term query arguments.
+	 * @return mixed Unchanged.
+	 */
+	public function note_term_query( $args ) {
+		if ( is_array( $args ) ) {
+			$this->sitemap()->note_term_query( $args );
 		}
 
 		return $args;
+	}
+
+	/**
+	 * SEOPress is about to query a page's posts.
+	 *
+	 * @param mixed $args Post query arguments.
+	 * @return mixed Unchanged.
+	 */
+	public function expect_page_posts( $args ) {
+		if ( is_array( $args ) ) {
+			$this->sitemap()->expect_page_posts( $args );
+		}
+
+		return $args;
+	}
+
+	/**
+	 * Leave the posts of an inactive language out of SEOPress's post sitemap and its page count.
+	 *
+	 * @param mixed $args Post query arguments.
+	 * @return mixed
+	 */
+	public function exclude_inactive_language_posts( $args ) {
+		return is_array( $args ) ? $this->sitemap()->exclude_inactive_language_posts( $args ) : $args;
 	}
 
 	/**
@@ -328,6 +395,17 @@ final class PerfLocaleSeopress implements \PerfLocale\Addon\AddonInterface {
 		}
 
 		return $urlset;
+	}
+
+	/**
+	 * Map a post or term entry's loc to the object behind it.
+	 *
+	 * @param mixed $url    Sitemap entry data; null or false for an entry another callback dropped.
+	 * @param mixed $object The post or term.
+	 * @return mixed Entry data, unchanged.
+	 */
+	public function capture_sitemap_entry( $url, $object ) {
+		return $this->sitemap()->capture_sitemap_entry( $url, $object );
 	}
 
 	/**

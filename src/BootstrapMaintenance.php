@@ -307,7 +307,7 @@ final class BootstrapMaintenance {
 	/**
 	 * Delete an abandoned import temp file, only inside the temp dir (perflocale_cleanup_temp_import).
 	 *
-	 * @param string $file File path, or an XLIFF import's key.
+	 * @param string $file A data import's key (an older event: its path), or an XLIFF import's key.
 	 * @return void
 	 */
 	public static function cleanup_temp_import( string $file ) : void {
@@ -320,38 +320,7 @@ final class BootstrapMaintenance {
 			return;
 		}
 
-		// Read and delete under the import lock, so no Retry re-queues the import between them; busy: an hour later.
-		if ( ! Background\Jobs\DataImportJob::lock_files( 1 ) ) {
-			Background\Jobs\DataImportJob::keep_for_retry( $file );
-			return;
-		}
-
-		try {
-			// A queued or running import (a Retry) still reads it: checked again in an hour.
-			if ( Background\Jobs\DataImportJob::holds( $file ) ) {
-				Background\Jobs\DataImportJob::keep_for_retry( $file );
-				return;
-			}
-
-			// An unimported chunked upload frees its quota slot, whether or not its file remains.
-			Admin\ImportUpload::release_path( $file );
-
-			// Only files inside `uploads/perflocale/temp/`.
-			$temp_dir = realpath( Helper::uploads_temp_dir() );
-			$real     = realpath( $file );
-
-			if ( $temp_dir === false || $real === false ) {
-				return;
-			}
-
-			if ( ! str_starts_with( $real, rtrim( $temp_dir, '/\\' ) . DIRECTORY_SEPARATOR ) ) {
-				return;
-			}
-
-			wp_delete_file( $real );
-		} finally {
-			Admin\ImportLock::release();
-		}
+		Background\Jobs\DataImportJob::cleanup( $file );
 	}
 
 	/**
@@ -375,9 +344,19 @@ final class BootstrapMaintenance {
 	 * The row-deleting sweeps wait while SchemaWrites::ready() is false: they select rows by columns.
 	 *
 	 * @param mixed $blog_id Blog ID.
+	 * @param mixed $place   Where the attribute repair goes on (AttributeSlugRepair::run()); such a run does only that.
 	 * @return void
 	 */
-	public static function jobs_gc( $blog_id = 0 ) : void {
+	public static function jobs_gc( $blog_id = 0, $place = '' ) : void {
+		$repair = static function () use ( $place ): void {
+			WooCommerce\AttributeSlugRepair::run( is_string( $place ) ? $place : '' );
+		};
+
+		if ( is_string( $place ) && '' !== $place ) {
+			Background\JobState::run_recurring_for_blog( is_numeric( $blog_id ) ? (int) $blog_id : 0, $repair );
+			return;
+		}
+
 		Background\JobState::run_recurring_for_blog( (int) $blog_id, [ Background\JobState::class, 'gc' ] );
 
 		// Creation guid resets that could not finish (CreationMark state g): a bounded batch per day.
@@ -395,6 +374,9 @@ final class BootstrapMaintenance {
 				}
 			}
 		);
+
+		// Variations copied before a non-Latin attribute name was understood: bounded by time.
+		Background\JobState::run_recurring_for_blog( is_numeric( $blog_id ) ? (int) $blog_id : 0, $repair );
 
 		// Unproven rewrite rules whose verify event was lost (failed schedules) get it back (WordPress 7.2+).
 		Background\JobState::run_recurring_for_blog( is_numeric( $blog_id ) ? (int) $blog_id : 0, [ Router\RuleProof::class, 'sweep' ] );
@@ -468,6 +450,18 @@ final class BootstrapMaintenance {
 				}
 				$cache = Plugin::get_instance()->has( 'cache' ) ? Plugin::get_instance()->get( 'cache' ) : null;
 				\PerfLocale\Database\Repository\SlugTranslationWrites::gc_orphan_history( $cache instanceof Cache\CacheManager ? $cache : null );
+
+				// A post slug that came past the plugin (a table restored by SQL) shows again after this at the latest.
+				global $wpdb;
+				if ( $wpdb instanceof \wpdb ) {
+					$before = get_option( 'perflocale_has_any_slugs', '' );
+					\PerfLocale\Database\Repository\SlugTranslationWrites::count_post_rows( $wpdb );
+
+					// Hreflang tags stored while it was hidden name the address without it.
+					if ( 'term' === $before && 'post' === get_option( 'perflocale_has_any_slugs', '' ) && $cache instanceof Cache\CacheManager ) {
+						$cache->invalidate_group( 'perflocale_hreflang' );
+					}
+				}
 			}
 		);
 
@@ -506,6 +500,11 @@ final class BootstrapMaintenance {
 		$type = $job->get_type();
 		if ( ! in_array( $type, [ 'bulk_translate', 'bulk_string_translate' ], true ) ) {
 			return $proceed;
+		}
+
+		$refusal = $job instanceof Background\Jobs\BulkStringTranslateJob ? $job->overwrite_refusal( $args ) : '';
+		if ( '' !== $refusal ) {
+			return $refusal;
 		}
 
 		$settings = Plugin::get_instance()->get( 'settings' );
@@ -653,6 +652,11 @@ final class BootstrapMaintenance {
 	 */
 	public static function jobs_watchdog( $blog_id = 0 ): void {
 		Background\JobState::run_recurring_for_blog( (int) $blog_id, [ Background\JobState::class, 'watchdog' ] );
+
+		// ReSync starting points an update owes this request's own site (Resync\StartPoints::DUE_OPTION, autoloaded).
+		if ( isset( wp_load_alloptions()['perflocale_resync_start_due'] ) && ! Plugin::is_uninstalling() ) {
+			Resync\StartPoints::hourly();
+		}
 	}
 
 	/**

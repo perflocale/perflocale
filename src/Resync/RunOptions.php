@@ -30,23 +30,39 @@ final class RunOptions {
 	public readonly int $threshold;
 
 	/**
+	 * Whether a pair asks no person's rights ({@see StartPoints::granted()}).
+	 *
+	 * @var bool
+	 */
+	public readonly bool $unattended;
+
+	/**
+	 * The budget made for a caller that passed only `mt_budget`.
+	 *
+	 * @var RunBudget|null
+	 */
+	private ?RunBudget $own = null;
+
+	/**
 	 * Constructor.
 	 *
-	 * @param bool          $machine         Machine mode asked for; availability is still checked at run time.
-	 * @param int           $threshold       The near-match threshold; a value not offered is exact only.
-	 * @param bool          $keep_exceptions Whether per-language blocks and media are kept.
-	 * @param bool          $fields          Whether custom fields are in scope for the run.
-	 * @param bool          $per_post        An explicit per-post "Resync from source" (any source status but trash and auto-draft).
-	 * @param bool          $query_mode      The Update translations dialog: a rejected or undone proposal is not proposed again.
-	 * @param int           $ignore_own_lock The one post whose fresh edit lock by the acting user does not count.
-	 * @param string        $trigger         The trigger name recorded on the change.
-	 * @param string        $job_id          The job id recorded on the change.
-	 * @param int|null      $mt_budget       Characters the run may send; null = no cap, 0 = a per-post run started at once.
-	 * @param bool          $dry_run         An estimate: nothing is written or sent.
-	 * @param \Closure|null $before_request Asked before each provider request with the count so far; false stops the pair. Null: no clock.
-	 * @param int           $post_bound      Most text bytes a post the pair reads may hold (base included); PHP_INT_MAX: no bound.
-	 * @param bool          $record_only     Only a pair with no state row and no Outdated flag is recorded; nothing else is written.
-	 * @param bool          $start_now       "Start from now": a pair with no base records the current source as its start (state only).
+	 * @param bool           $machine         Machine mode asked for; availability is still checked at run time.
+	 * @param int            $threshold       The near-match threshold; a value not offered is exact only.
+	 * @param bool           $keep_exceptions Whether per-language blocks and media are kept.
+	 * @param bool           $fields          Whether custom fields are in scope for the run.
+	 * @param bool           $per_post        An explicit per-post "Resync from source" (any source status but trash and auto-draft).
+	 * @param bool           $query_mode      The Update translations dialog: a rejected or undone proposal is not proposed again.
+	 * @param int            $ignore_own_lock The one post whose fresh edit lock by the acting user does not count.
+	 * @param string         $trigger         The trigger name recorded on the change.
+	 * @param string         $job_id          The job id recorded on the change.
+	 * @param int|null       $mt_budget       Characters the whole run may send (the approved ceiling); null = none, 0 = a per-post run started at once.
+	 * @param bool           $dry_run         An estimate: nothing is written or sent.
+	 * @param \Closure|null  $before_request Asked before each provider request with the count so far; false stops the pair. Null: no clock.
+	 * @param int            $post_bound      Most text bytes a post the pair reads may hold (base included); PHP_INT_MAX: no bound.
+	 * @param bool           $record_only     Only a pair with no state row and no Outdated flag is recorded; nothing else is written.
+	 * @param bool           $start_now       "Start from now": a pair with no base records the current source as its start (state only).
+	 * @param bool           $unattended      The run an update queued as nobody's: a pair asks no person's rights. Only for a plain record-only run.
+	 * @param RunBudget|null $budget         The run's budget, charged before each send; null: {@see budget()}.
 	 * @phpstan-param (\Closure(int): bool)|null $before_request
 	 */
 	public function __construct(
@@ -64,9 +80,25 @@ final class RunOptions {
 		public readonly ?\Closure $before_request = null,
 		public readonly int $post_bound = PHP_INT_MAX,
 		public readonly bool $record_only = false,
-		public readonly bool $start_now = false
+		public readonly bool $start_now = false,
+		bool $unattended = false,
+		public readonly ?RunBudget $budget = null
 	) {
+		$this->unattended = $unattended && $record_only && ! $machine && ! $start_now && ! $per_post && ! $dry_run;
 		$this->threshold = in_array( $threshold, self::THRESHOLDS, true ) ? $threshold : 100;
+	}
+
+	/**
+	 * The budget sends are charged to: the run's, else one of `mt_budget` for these options (a direct caller); null for neither.
+	 *
+	 * @return RunBudget|null
+	 */
+	public function budget(): ?RunBudget {
+		if ( null === $this->own && null === $this->budget && null !== $this->mt_budget ) {
+			$this->own = RunBudget::in_memory( $this->mt_budget );
+		}
+
+		return $this->budget ?? $this->own;
 	}
 
 	/**

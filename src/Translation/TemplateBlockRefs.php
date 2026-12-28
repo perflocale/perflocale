@@ -12,6 +12,7 @@ namespace PerfLocale\Translation;
 
 use PerfLocale\Cache\CacheManager;
 use PerfLocale\Database\Repository\LanguageRepository;
+use PerfLocale\MachineTranslation\WrittenRecord;
 use PerfLocale\Settings;
 use PerfLocale\Translation\TemplateRefs\RefCommit;
 use PerfLocale\Translation\TemplateRefs\RefOutbox;
@@ -113,7 +114,7 @@ final class TemplateBlockRefs {
 	private static bool $system = false;
 
 	/**
-	 * While a TemplateRefsFanoutJob page runs: the job's capability applies, not the user's edit_post.
+	 * While a TemplateRefsFanoutJob page runs (a back task then names the menu it left as gone).
 	 *
 	 * @var bool
 	 */
@@ -133,6 +134,13 @@ final class TemplateBlockRefs {
 	 * @var int
 	 */
 	private static int $rewritten = 0;
+
+	/**
+	 * This request's own rewrites per blog and container: md5 of the content before => md5 after ({@see self::rewritten_hash()}).
+	 *
+	 * @var array<int, array<int, array<string, string>>>
+	 */
+	private static array $rewrites = [];
 
 	/**
 	 * Posts linked in this request and not processed yet, by blog.
@@ -259,7 +267,7 @@ final class TemplateBlockRefs {
 			return;
 		}
 
-		if ( ! self::$system && is_user_logged_in() && ! current_user_can( 'edit_post', $post_id ) ) {
+		if ( ! self::$system && is_user_logged_in() && ! \PerfLocale\Util\ObjectPermission::edit_narrowed( $post_id ) ) {
 			return;
 		}
 
@@ -1168,7 +1176,8 @@ final class TemplateBlockRefs {
 				'after'   => $after,
 				'held'    => $held,
 				'held_id' => $held_id,
-			]
+			],
+			unattended: true
 		);
 
 		return '' !== ( $queued['job_id'] ?? '' );
@@ -1203,7 +1212,7 @@ final class TemplateBlockRefs {
 	/**
 	 * One page of a queued fan-out, after a check that its event still stands
 	 * (self::standing_task()); an event that does not is done with nothing written.
-	 * Runs under the job's capability, not the user's edit_post.
+	 * Each container is checked as the job's user (edit_post and the host), as in the request.
 	 *
 	 * @param array{kind: string, language: int, type: string, from: int, to: int} $task  The fan-out.
 	 * @param int                                                                  $after Last container done, 0 to start.
@@ -1689,7 +1698,7 @@ final class TemplateBlockRefs {
 	 * @return array{outcome: string, cause: string} outcome done, nothing, moved, gone, undecidable, denied or error.
 	 */
 	private static function write_container( int $id, array $intent, array $task, ?array $row = null ): array {
-		if ( ! self::$system && ! self::$job && is_user_logged_in() && ! current_user_can( 'edit_post', $id ) ) {
+		if ( ! self::$system && is_user_logged_in() && ! \PerfLocale\Util\ObjectPermission::edit_narrowed( $id ) ) {
 			return self::outcome( 'denied', 'denied' );
 		}
 
@@ -1791,6 +1800,28 @@ final class TemplateBlockRefs {
 				}
 			}
 
+			// The written record moves with the content it names: this rewrite is no person's edit. Two records stay as
+			// they are: the text then counts as edited and is kept.
+			require_once __DIR__ . '/../MachineTranslation/WrittenRecord.php';
+			$written = RefRecordStore::read( $id, WrittenRecord::KEY, true );
+
+			if ( RefRecordStore::ERROR === $written['state'] ) {
+				return self::outcome( 'error', 'database' );
+			}
+
+			$moved = RefRecordStore::ROW === $written['state'] ? WrittenRecord::rewritten( $written['raw'], $row['content'], $plan['bytes'] ) : null;
+
+			if ( null !== $moved ) {
+				$confirm[] = [
+					'op'      => 'replace',
+					'post_id' => $id,
+					'key'     => WrittenRecord::KEY,
+					'meta_id' => $written['meta_id'],
+					'old'     => $written['raw'],
+					'new'     => $moved,
+				];
+			}
+
 			$targets = [];
 
 			foreach ( $intent['pairs'] as $pair ) {
@@ -1828,6 +1859,7 @@ final class TemplateBlockRefs {
 
 			if ( RefCommit::DONE === $result['outcome'] ) {
 				self::$rewritten += $plan['references'];
+				self::$rewrites[ get_current_blog_id() ][ $id ][ md5( $row['content'] ) ] = md5( $plan['bytes'] );
 
 				/**
 				 * Fires after PerfLocale rewrote the menu and pattern references of one template or template part.
@@ -1861,6 +1893,27 @@ final class TemplateBlockRefs {
 		}
 
 		return self::outcome( 'error', 'conflict' );
+	}
+
+	/**
+	 * The md5 of a container's content after this request's own rewrites of the content with $md5; $md5 when it made none.
+	 * Follows only what write_container() wrote, so a person's save in between ends the chain.
+	 *
+	 * @since 1.0.8.3
+	 * @param int    $id  Template or template part id.
+	 * @param string $md5 md5 of the content before.
+	 * @return string
+	 */
+	public static function rewritten_hash( int $id, string $md5 ): string {
+		$links = self::$rewrites[ get_current_blog_id() ][ $id ] ?? [];
+
+		while ( isset( $links[ $md5 ] ) ) {
+			$next = $links[ $md5 ];
+			unset( $links[ $md5 ] );
+			$md5 = $next;
+		}
+
+		return $md5;
 	}
 
 	/**

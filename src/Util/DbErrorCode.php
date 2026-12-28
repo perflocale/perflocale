@@ -43,6 +43,7 @@ final class DbErrorCode {
 			'key_too_long'   => '~^Specified key was too long~',
 			'denied'         => '~^(?:\w+ command denied|Access denied|attempt to write a readonly database)~',
 			'syntax'         => '~^(?:You have an error in your SQL syntax|near "[^"]*": syntax error)~',
+			'packet'         => '~^Got a packet bigger than~',
 		];
 
 		foreach ( $codes as $code => $pattern ) {

@@ -21,7 +21,7 @@ abstract class RestController extends \WP_REST_Controller {
 	/**
 	 * API namespace.
 	 *
-	 * @var string
+	 * @var non-falsy-string
 	 */
 	protected $namespace = 'perflocale/v1';
 
@@ -156,7 +156,7 @@ abstract class RestController extends \WP_REST_Controller {
 	}
 
 	/**
-	 * A failed translation as an error; a 429 also carries its wait as `retry_after` (seconds).
+	 * A failed translation as an error; a 429 or an open breaker's 503 (not one without credit) also carries its wait as `retry_after` (seconds).
 	 *
 	 * @param string     $code Error code.
 	 * @param \Throwable $e    What the translation threw.
@@ -166,7 +166,7 @@ abstract class RestController extends \WP_REST_Controller {
 		$status = \PerfLocale\MachineTranslation\AbstractProvider::rest_status( $e );
 		$data   = [ 'status' => $status ];
 
-		if ( 429 === $status ) {
+		if ( 429 === $status || ( 503 === $status && $e instanceof \PerfLocale\Concurrency\BreakerOpenException ) ) {
 			$data['retry_after'] = \PerfLocale\MachineTranslation\AbstractProvider::rest_wait( $e );
 		}
 
@@ -174,7 +174,7 @@ abstract class RestController extends \WP_REST_Controller {
 	}
 
 	/**
-	 * A 429 whose error data has `retry_after` as a response with that `Retry-After` header; the body is the error's,
+	 * A 429 or 503 whose error data has `retry_after` as a response with that `Retry-After` header; the body is the error's,
 	 * as WordPress sends it.
 	 *
 	 * @since 1.0.8.1
@@ -188,7 +188,7 @@ abstract class RestController extends \WP_REST_Controller {
 		}
 
 		$data = $out->get_error_data();
-		$wait = is_array( $data ) && 429 === ( $data['status'] ?? null ) && is_int( $data['retry_after'] ?? null ) ? $data['retry_after'] : 0;
+		$wait = is_array( $data ) && in_array( $data['status'] ?? null, [ 429, 503 ], true ) && is_int( $data['retry_after'] ?? null ) ? $data['retry_after'] : 0;
 
 		if ( $wait < 1 || ! function_exists( 'rest_convert_error_to_response' ) ) {
 			return $out;

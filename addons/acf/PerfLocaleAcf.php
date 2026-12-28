@@ -116,6 +116,20 @@ final class PerfLocaleAcf implements \PerfLocale\Addon\AddonInterface {
 		add_action( 'perflocale/mt/meta_translated', [ $this, 'forget_post_values' ], 10, 1 );
 		add_action( 'perflocale/language/overridden', [ $this, 'forget_formatted_values' ], 10, 0 );
 
+		// Two-way fields: loaded only while ACF writes the other side, or for a two-way field in wp-admin.
+		add_filter( 'acf/update_value', fn( $value, $post_id = 0, $field = [] ) => function_exists( 'acf_get_data' ) && acf_get_data( 'acf_doing_bidirectional_update' ) ? $this->fields()->keep_own_language_links( $value, $post_id, $field ) : $value, 1, 3 );
+
+		if ( is_admin() ) {
+			add_filter( 'acf/load_value/type=post_object', fn( $value, $post_id = 0, $field = [] ) => empty( $field['bidirectional'] ) ? $value : $this->fields()->one_language_link( $value, $post_id, $field ), 20, 3 );
+		}
+
+		// Front-end forms too: on a user profile the field holds the only copy.
+		add_filter( 'acf/fields/taxonomy/wp_list_categories', fn( $args, $field = [] ) => $this->fields()->list_stored_terms( $args, $field ), 10, 2 );
+
+		// ACF keeps which Flexible Content sections are disabled in a row of its own, beside the field.
+		add_filter( 'perflocale/sync/mirror_meta_rows', fn( mixed $rows, string $key, int $target_id, int $source_id, array $held ) => $this->fields()->merge_section_marks( $rows, $key, $target_id, $source_id, $held ), 10, 5 );
+		add_action( 'perflocale/sync/after_mirror', fn( $source_id, $target_id, $keys ) => $this->fields()->carry_disabled_sections( $source_id, $target_id, $keys ), 10, 3 );
+
 		// Last priority, so the value judged is the one ACF stores.
 		add_filter( 'acf/update_value', [ $this, 'record_clear_on_update' ], PHP_INT_MAX, 3 );
 
@@ -312,6 +326,9 @@ final class PerfLocaleAcf implements \PerfLocale\Addon\AddonInterface {
 	 * @return array<int, string>
 	 */
 	public function expand_repeating_rows( array $fields, int $source_id ): array {
+		// Every first copy follows a field list, with or without such a field in it: no page view needs this hook.
+		add_action( 'perflocale/sync/after_seed', [ $this->fields(), 'carry_disabled_sections' ], 10, 3 );
+
 		return $this->fields()->expand_repeating_rows( $fields, $source_id );
 	}
 
@@ -432,7 +449,20 @@ final class PerfLocaleAcf implements \PerfLocale\Addon\AddonInterface {
 			}
 		}
 
-		return $translated;
+		// An item listed together with its translation shows once.
+		$seen = [];
+
+		foreach ( $translated as $i => $item ) {
+			$id = self::reference_id( $item );
+
+			if ( $id > 0 && isset( $seen[ $id ] ) ) {
+				unset( $translated[ $i ] );
+			}
+
+			$seen[ $id ] = true;
+		}
+
+		return array_values( $translated );
 	}
 
 	/**

@@ -205,6 +205,36 @@ final class RunRequest {
 	}
 
 	/**
+	 * Take a run request once, under its start lock: deleted by this call and confirmed gone by a read past the caches.
+	 * A delete that reports nothing removed (taken already, or failed) or a failed read refuses (CODING-RULES A, F).
+	 *
+	 * @param string $token The token.
+	 * @return bool Whether this call took it.
+	 */
+	public static function claim( string $token ): bool {
+		$token = self::valid_token( $token );
+
+		if ( '' === $token || ! delete_transient( self::REQUEST_PREFIX . $token ) ) {
+			return false;
+		}
+
+		// An external object cache holds transients outside the options table; its delete is the claim.
+		if ( wp_using_ext_object_cache() ) {
+			return true;
+		}
+
+		$wpdb = $GLOBALS['wpdb'] ?? null;
+
+		if ( ! $wpdb instanceof \wpdb ) {
+			return false;
+		}
+
+		$rows = \PerfLocale\Database\Readback::select( $wpdb, $wpdb->prepare( 'SELECT option_id FROM %i WHERE option_name = %s', $wpdb->options, '_transient_' . self::REQUEST_PREFIX . $token ) );
+
+		return [] === $rows;
+	}
+
+	/**
 	 * The name of a token's start lock (a second "Start" gets "already started").
 	 *
 	 * @param string $token The token.

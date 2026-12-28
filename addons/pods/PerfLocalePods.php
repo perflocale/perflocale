@@ -109,6 +109,22 @@ final class PerfLocalePods implements \PerfLocale\Addon\AddonInterface {
 		if ( ! is_admin() ) {
 			add_filter( 'pods_pods_field', [ $this, 'translate_field_value' ], 10, 4 );
 			add_filter( 'pods_pods_field_related_output_type', [ $this, 'map_display_source' ], PHP_INT_MAX, 4 );
+
+			// Pods' Pages component; null: its page check is switched off.
+			add_action(
+				'template_redirect',
+				static function () use ( $plugin ): void {
+					/** @var \wpdb $wpdb */
+					global $wpdb;
+
+					// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- One indexed read: most sites have no such Pod Page.
+					if ( class_exists( 'Pods_Pages', false ) && false === \Pods_Pages::$exists && '0' !== (string) $wpdb->get_var( "SELECT EXISTS( SELECT 1 FROM {$wpdb->postmeta} WHERE meta_key = 'restrict_redirect' AND meta_value NOT IN ( '', '0' ) )" ) ) {
+						require_once __DIR__ . '/PerfLocalePodsPageRule.php';
+						\PerfLocalePodsPageRule::check( $plugin );
+					}
+				},
+				0
+			);
 		}
 
 		// The Pod-config cache is keyed by post type only: clear it per blog (outside Bootstrap's switch_blog registry).
@@ -235,11 +251,12 @@ final class PerfLocalePods implements \PerfLocale\Addon\AddonInterface {
 		$new_keys = [];
 
 		foreach ( (array) $pod->get_fields() as $field ) {
-			if ( ! is_object( $field ) || ! method_exists( $field, 'get_type' ) ) {
+			// Pods answers get_type() only through __call(), so method_exists() is false for it.
+			if ( ! is_object( $field ) || ! method_exists( $field, 'get_arg' ) ) {
 				continue;
 			}
 
-			$type = (string) $field->get_type();
+			$type = $field->get_arg( 'type' );
 			$name = (string) $field->get_arg( 'name' );
 
 			if ( $name !== '' && in_array( $type, $mt_types, true ) ) {
@@ -290,11 +307,11 @@ final class PerfLocalePods implements \PerfLocale\Addon\AddonInterface {
 
 			if ( is_object( $pod ) && method_exists( $pod, 'get_fields' ) ) {
 				foreach ( (array) $pod->get_fields() as $field ) {
-					if ( ! is_object( $field ) || ! method_exists( $field, 'get_type' ) ) {
+					if ( ! is_object( $field ) || ! method_exists( $field, 'get_arg' ) ) {
 						continue;
 					}
 
-					$type = (string) $field->get_type();
+					$type = $field->get_arg( 'type' );
 					$name = (string) $field->get_arg( 'name' );
 
 					if ( $name !== '' && in_array( $type, [ 'text', 'paragraph' ], true ) ) {

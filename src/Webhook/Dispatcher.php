@@ -62,7 +62,7 @@ final class Dispatcher {
 	 */
 	private const EVENT_PAYLOAD_WHITELIST = [
 		'translation.created' => [ 'object_id', 'object_type', 'language_slug' ],
-		'translation.updated' => [ 'group_id', 'object_id', 'language_id', 'status' ],
+		'translation.updated' => [ 'group_id', 'object_id', 'language_id', 'status', 'object_type' ],
 		'content.changed'     => [ 'object_id', 'object_type', 'group_id' ],
 	];
 
@@ -90,6 +90,13 @@ final class Dispatcher {
 	private static array $created_sent = [];
 
 	/**
+	 * Blogs whose string translations changed in this request (send_string_events()).
+	 *
+	 * @var array<int, true>
+	 */
+	private static array $string_blogs = [];
+
+	/**
 	 * Fire webhooks for an event: queued per subscriber, delivered in the background.
 	 *
 	 * @param string               $event Event name (e.g., 'translation.created').
@@ -102,7 +109,8 @@ final class Dispatcher {
 			return;
 		}
 
-		$webhooks = Events::stored();
+		// The stored row only: a filter on the option never adds a destination and secret (Q33-F4).
+		$webhooks = Events::stored( OptionRead::of( Events::OPTION_KEY ) );
 
 		if ( [] === $webhooks ) {
 			return;
@@ -122,6 +130,78 @@ final class Dispatcher {
 		}
 
 		self::queue( $webhooks, $event, $data, gmdate( 'Y-m-d\TH:i:s\Z' ) );
+	}
+
+	/**
+	 * An object was linked: translation.updated, or for a string strings_changed() (an import links thousands).
+	 *
+	 * @param int $group_id    Group ID.
+	 * @param int $object_id   Object ID.
+	 * @param int $language_id Language ID.
+	 * @return void
+	 */
+	public static function linked( int $group_id, int $object_id, int $language_id ): void {
+		$plugin = \PerfLocale\Plugin::get_instance();
+
+		if ( $plugin->has( \PerfLocale\Plugin::SERVICE_GROUP_REPO ) && true === $plugin->group_repo()->is_string_group( $group_id ) ) {
+			self::strings_changed();
+
+			return;
+		}
+
+		self::fire(
+			'translation.updated',
+			[
+				'group_id'    => $group_id,
+				'object_id'   => $object_id,
+				'language_id' => $language_id,
+			]
+		);
+	}
+
+	/**
+	 * Note that this blog's string translations changed: one event per request, sent once the batch is written.
+	 *
+	 * @return void
+	 */
+	public static function strings_changed(): void {
+		if ( [] === self::$string_blogs ) {
+			// Before the flush (shutdown 0) this event is queued into.
+			add_action( 'shutdown', [ self::class, 'send_string_events' ], -1 );
+		}
+
+		self::$string_blogs[ get_current_blog_id() ] = true;
+	}
+
+	/**
+	 * At shutdown, one translation.updated per blog whose strings changed: `object_type` "string" and no ids mark a batch.
+	 *
+	 * @return void
+	 */
+	public static function send_string_events(): void {
+		$blogs              = array_keys( self::$string_blogs );
+		self::$string_blogs = [];
+
+		// Our files were replaced in this request: load nothing from them.
+		if ( defined( 'PERFLOCALE_FILES_REPLACED' ) ) {
+			return;
+		}
+
+		foreach ( $blogs as $blog_id ) {
+			$switched = is_multisite() && get_current_blog_id() !== $blog_id;
+
+			if ( $switched ) {
+				switch_to_blog( $blog_id );
+			}
+
+			try {
+				self::fire( 'translation.updated', [ 'object_type' => 'string' ] );
+			} finally {
+				if ( $switched ) {
+					restore_current_blog();
+				}
+			}
+		}
 	}
 
 	/**
@@ -147,25 +227,31 @@ final class Dispatcher {
 			'events' => [ $event ],
 		];
 
-		foreach ( $webhooks ?? [ $every ] as $webhook ) {
-			if ( ! is_array( $webhook ) || ! is_string( $webhook['id'] ?? null ) || ! is_array( $webhook['events'] ?? null ) ) {
+		require_once __DIR__ . '/StoredRows.php';
+
+		// Routable rows only (id, subscription): Delivery::deliver() judges the rest and logs a damaged row. A row that
+		// cannot be routed (events not a list, key outside the id alphabet) is skipped without a failure entry.
+		foreach ( $webhooks ?? [ '' => $every ] as $key => $webhook ) {
+			$key = (string) $key;
+
+			if ( ! is_array( $webhook ) || ! is_array( $webhook['events'] ?? null ) || ! in_array( $event, $webhook['events'], true ) ) {
 				continue;
 			}
 
-			if ( ! in_array( $event, $webhook['events'], true ) ) {
+			if ( null !== $webhooks && ! StoredRows::is_id( $key ) ) {
 				continue;
 			}
 
 			if ( $coalesce ) {
 				// The delivery id is minted once here, so a redelivery keeps it for receiver dedup. The blog id routes the
 				// shutdown flush to that blog's queue (webhooks, queue and cron are per blog).
-				$id                     = '' === $parent_id ? wp_generate_uuid4() : self::derived_id( $parent_id, $webhook['id'] );
-				self::$pending_buffer[] = [ $webhook['id'], $event, $data, $ts, $id, get_current_blog_id() ];
+				$id                     = '' === $parent_id ? wp_generate_uuid4() : self::derived_id( $parent_id, $key );
+				self::$pending_buffer[] = [ $key, $event, $data, $ts, $id, get_current_blog_id() ];
 				continue;
 			}
 
 			// Action Scheduler: the id is minted on the first delivery and reused by its retries.
-			BackgroundEvents::enqueue( self::DELIVERY_HOOK, [ $webhook['id'], $event, $data, $ts ] );
+			BackgroundEvents::enqueue( self::DELIVERY_HOOK, [ $key, $event, $data, $ts ] );
 		}
 
 		if ( self::$pending_buffer !== [] && ! self::$flush_registered ) {
@@ -189,11 +275,31 @@ final class Dispatcher {
 	/**
 	 * Register the one-shot shutdown flush for the coalesced buffer.
 	 *
+	 * During shutdown it goes after the running priority (WP_Hook never runs a callback added to that one), or flushes at once when none can follow.
+	 *
 	 * @return void
 	 */
 	private static function arm_shutdown_flush(): void {
+		global $wp_filter;
+
+		$hook = is_array( $wp_filter ) ? ( $wp_filter['shutdown'] ?? null ) : null;
+		$now  = did_action( 'shutdown' ) ? false : -1;
+
+		if ( doing_action( 'shutdown' ) && $hook instanceof \WP_Hook ) {
+			$now = $hook->current_priority();
+		}
+
+		// Not an int: the action is over, the running callback removed itself as the last one, or has a text priority.
+		if ( ! is_int( $now ) || PHP_INT_MAX === $now ) {
+			self::flush_pending_deliveries();
+
+			return;
+		}
+
 		self::$flush_registered = true;
-		add_action( 'shutdown', [ self::class, 'flush_pending_deliveries' ], 0 );
+		add_action( 'shutdown', [ self::class, 'flush_pending_deliveries' ], $now + 1 );
+		// Again as the last one: WP_Hook skips a priority when a callback alone at its own removes itself.
+		add_action( 'shutdown', [ self::class, 'flush_pending_deliveries' ], PHP_INT_MAX );
 	}
 
 	/**
@@ -237,10 +343,10 @@ final class Dispatcher {
 					$new = array_values( $mutator( $queue ) );
 
 					if ( $new === [] ) {
-						return null === $row->bytes || true === OptionWriter::compare_and_delete( self::QUEUE_OPTION, $row->bytes, true );
+						return null === $row->bytes || true === self::without_db_output( static fn(): ?bool => OptionWriter::compare_and_delete( self::QUEUE_OPTION, $row->bytes, true ) );
 					}
 
-					return true === OptionWriter::compare_and_set( self::QUEUE_OPTION, $new, $queue, $row->bytes, false, true );
+					return true === self::store_queue( $new, $queue, $row->bytes );
 				}
 			);
 
@@ -252,6 +358,37 @@ final class Dispatcher {
 		}
 
 		return null;
+	}
+
+	/**
+	 * OptionWriter::compare_and_set() of the queue: the old list by digest, so a stored queue always fits its drain's statement.
+	 *
+	 * @param array<mixed> $next  The queue to store.
+	 * @param array<mixed> $old   The queue read.
+	 * @param string|null  $bytes The row's bytes read; null: no row.
+	 * @return bool|null As compare_and_set().
+	 */
+	private static function store_queue( array $next, array $old, ?string $bytes ): ?bool {
+		return self::without_db_output( static fn(): ?bool => OptionWriter::compare_and_set( self::QUEUE_OPTION, $next, $old, $bytes, false, true, '', null, true ) );
+	}
+
+	/**
+	 * Run a queue write without wpdb's error output, which would log the whole list; every caller logs a refusal.
+	 *
+	 * @param \Closure(): ?bool $write The write.
+	 * @return bool|null The write's answer.
+	 */
+	private static function without_db_output( \Closure $write ): ?bool {
+		global $wpdb;
+
+		$db    = $wpdb instanceof \wpdb ? $wpdb : null;
+		$quiet = $db?->suppress_errors( true );
+
+		try {
+			return $write();
+		} finally {
+			$db?->suppress_errors( (bool) $quiet );
+		}
 	}
 
 	/**
@@ -317,7 +454,7 @@ final class Dispatcher {
 	}
 
 	/**
-	 * Cap the queue at MAX_QUEUE, dropping the oldest overflow (logged on WP_DEBUG).
+	 * Cap the queue at MAX_QUEUE, dropping the oldest overflow (always logged).
 	 *
 	 * @param array<mixed> $queue
 	 * @return array<mixed>
@@ -329,10 +466,8 @@ final class Dispatcher {
 
 		$overflow = count( $queue ) - self::MAX_QUEUE;
 
-		if ( defined( 'WP_DEBUG' ) && WP_DEBUG ) {
-			// phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log -- Diagnostic; the drainer cron is not keeping up and the queue would otherwise grow without bound.
-			error_log( sprintf( 'PerfLocale webhook: queue exceeded %d; dropped %d oldest deliveries (drainer cron not keeping up).', self::MAX_QUEUE, $overflow ) );
-		}
+		// phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log -- Deliveries are lost: never silent.
+		error_log( sprintf( 'PerfLocale webhook: queue exceeded %d; dropped %d oldest deliveries (drainer cron not keeping up).', self::MAX_QUEUE, $overflow ) );
 
 		return array_slice( $queue, $overflow );
 	}

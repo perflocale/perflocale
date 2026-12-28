@@ -10,6 +10,7 @@ declare( strict_types=1 );
 namespace PerfLocale\Resync;
 
 use PerfLocale\MachineTranslation\TranslationService;
+use PerfLocale\Util\BlockGrammar;
 
 if ( ! defined( 'ABSPATH' ) ) {
 	exit;
@@ -57,6 +58,26 @@ final class WriteTripwire {
 	}
 
 	/**
+	 * Whether a text holds something that runs in the block preview, a frame with access to the admin page. Styles, file
+	 * viewers, data: images and plain svg icons do not.
+	 *
+	 * @param string ...$texts Texts.
+	 * @return bool
+	 */
+	public static function runs( string ...$texts ): bool {
+		// Before 6.7 an svg is listed whole: it counts with markup inside a raw text element only (its handlers are read anyway).
+		$harmless = '/^(?:element:(?:style|object|embed|link|meta):|attr:[^:]+:(?!on|srcdoc)[^=]*=\s*data:|foreign:(?!.*<(?:style|title|script|textarea|xmp|iframe|no\w+)\b[^>]*>[^<]*<(?!\/)))/is';
+
+		foreach ( self::added( $texts, [] ) as $key ) {
+			if ( 1 !== preg_match( $harmless, $key ) ) {
+				return true;
+			}
+		}
+
+		return false;
+	}
+
+	/**
 	 * The script constructs of a text as keys; a tag cut off at the end counts as one with its bytes. A text with an svg
 	 * or math element is read a second time in that namespace, where a style holds markup (WordPress 6.7+; before, each
 	 * such element must match a known one byte for byte).
@@ -81,6 +102,19 @@ final class WriteTripwire {
 			} else {
 				$out += self::foreign_elements( $html );
 			}
+		}
+
+		// Texts in block attributes, which the editor prints as HTML; a tag cut off there never opens.
+		foreach ( str_contains( $html, '<!--' ) ? BlockGrammar::each( $html ) : [] as $token ) {
+			$attrs = (array) $token['attrs'];
+			array_walk_recursive(
+				$attrs,
+				static function ( mixed $value ) use ( &$out ): void {
+					if ( is_string( $value ) && str_contains( $value, '<' ) ) {
+						$out += array_filter( self::constructs( $value ), static fn( string $key ): bool => ! str_starts_with( $key, 'cut:' ), ARRAY_FILTER_USE_KEY );
+					}
+				}
+			);
 		}
 
 		return $out;

@@ -21,7 +21,7 @@ if ( ! defined( 'ABSPATH' ) ) {
  * Keeps physical product fields identical across all language variants.
  *
  * Products are translated content (title, description) but share the same
- * physical properties: stock, SKU, GTIN, price, weight, and dimensions. This
+ * physical properties: stock, SKU, GTIN, price, tax, weight, and dimensions. This
  * class copies them to the sibling language variants of a product, and of a
  * variation (the attribute-matched variation of each sibling parent):
  *
@@ -38,11 +38,11 @@ if ( ! defined( 'ABSPATH' ) ) {
  * - Any other update of an existing product or variation through WooCommerce
  *   (WC_Product::save(), from custom code or another plugin) mirrors the shared
  *   fields whose WooCommerce props that save changed: prices, SKU, GTIN, weight
- *   and dimensions, virtual/downloadable, stock management and backorders, and
- *   the stock status of a product that does not manage its own stock (a copy
- *   that manages its own stock keeps the status its own quantity gives it). It
- *   never copies a quantity, and creating a product or variation does not
- *   start it.
+ *   and dimensions, virtual/downloadable, tax status and class, sold
+ *   individually, stock management and backorders, and the stock status of a
+ *   product that does not manage its own stock (a copy that manages its own
+ *   stock keeps the status its own quantity gives it). It never copies a
+ *   quantity, and creating a product or variation does not start it.
  * - A save made while the product editor, Quick/Bulk Edit or the Variations
  *   panel (or one of its bulk actions) is saving waits until that save is
  *   over: the screen's own sync covers the product it edited, and any other
@@ -85,6 +85,11 @@ final class InventorySync {
 	 * while still outlasting a normal update_post_meta batch.
 	 */
 	public const LOCK_TTL_INNER = 10;
+
+	/**
+	 * Props of a save inside wc_update_product_stock() that the stock hooks own; the save's other changed props sync as usual.
+	 */
+	public const STOCK_OP_PROPS = [ 'stock_quantity', 'stock_status', 'manage_stock', 'backorders' ];
 
 	/**
 	 * Constructor.
@@ -276,10 +281,10 @@ final class InventorySync {
 		// Where the field sync returns at once, answered here without building
 		// it: a sibling write is running, the save changed nothing, or it is
 		// the save inside wc_update_product_stock() (its stock statement not
-		// replayed yet), which every order's stock change makes.
+		// replayed yet) with stock props only, which every order's stock change makes.
 		$id = is_object( $product ) && method_exists( $product, 'get_id' ) ? $product->get_id() : 0;
 
-		if ( $this->writes_running() || ! is_array( $updated_props ) || [] === $updated_props || ( is_int( $id ) && $this->has_stock_op( $id ) ) ) {
+		if ( $this->writes_running() || ! is_array( $updated_props ) || [] === $updated_props || ( is_int( $id ) && $this->has_stock_op( $id ) && [] === array_diff( array_filter( $updated_props, 'is_string' ), self::STOCK_OP_PROPS ) ) ) {
 			return;
 		}
 
@@ -417,7 +422,8 @@ final class InventorySync {
 	}
 
 	/**
-	 * InventoryFieldSync::note_quick_edit_child() (built on first use: fields()).
+	 * InventoryFieldSync::note_quick_edit_child() (built on first use: fields()), inside WooCommerce's action around both
+	 * edits only: every other status change, a sale included, loads nothing.
 	 *
 	 * @param int|string $variation_id Variation ID.
 	 * @param mixed      $status       New stock status (unused; the sync reads the saved meta).
@@ -425,7 +431,9 @@ final class InventorySync {
 	 * @return void
 	 */
 	public function note_quick_edit_child( $variation_id, $status = '', $variation = null ): void {
-		$this->fields()->note_quick_edit_child( $variation_id, $status, $variation );
+		if ( doing_action( 'woocommerce_product_bulk_and_quick_edit' ) ) {
+			$this->fields()->note_quick_edit_child( $variation_id, $status, $variation );
+		}
 	}
 
 	/**
@@ -518,6 +526,13 @@ final class InventorySync {
 	 * @var array<int, array<int, int>>
 	 */
 	private array $mirror_suspended = [];
+
+	/**
+	 * The new translation whose variations the WooCommerce add-on is creating; 0: none.
+	 *
+	 * @var int
+	 */
+	public int $cloning_into = 0;
 
 	/**
 	 * Ids that share one physical stock with a stock id (see stock_group()),
@@ -615,11 +630,14 @@ final class InventorySync {
 
 	/**
 	 * Duplicate signatures of the variation maps in $variation_maps, per
-	 * blog, parent id and signature (build_variation_map()).
+	 * blog, parent id and signature (build_variation_map()); InventoryFieldSync::match_unique_variation() reads it.
+	 * False: only one of them can be bought, and the map names it (VariationDouble).
 	 *
-	 * @var array<int, array<int, array<string, true>>>
+	 * @internal
+	 *
+	 * @var array<int, array<int, array<string, bool>>>
 	 */
-	private static array $variation_dups = [];
+	public static array $variation_dups = [];
 
 	/**
 	 * Whether the answer kept in $first_matches is the only child of the
@@ -995,7 +1013,7 @@ final class InventorySync {
 			// row only (0 affected rows when WC hasn't created one = no-op,
 			// matching WC's own lazy behaviour).
 			require_once __DIR__ . '/LegacyLookupRow.php';
-			LegacyLookupRow::update( $product );
+			LegacyLookupRow::update( $product, $product_id );
 
 			if ( $manage_written ) {
 				$this->refresh_lookup_stock_from_meta( $product_id );
@@ -1026,11 +1044,13 @@ final class InventorySync {
 
 	/**
 	 * Attribute-signature => variation-id maps of sibling parents, per blog and
-	 * parent id (see sibling_variation_map()).
+	 * parent id (see sibling_variation_map()); InventoryFieldSync::map_stands() reads it.
+	 *
+	 * @internal
 	 *
 	 * @var array<int, array<int, array<string, int>>>
 	 */
-	private static array $variation_maps = [];
+	public static array $variation_maps = [];
 
 	/**
 	 * The first child variation of a sibling parent with a given attribute
@@ -1045,7 +1065,7 @@ final class InventorySync {
 	 * Transient name prefix of the stored variation maps, followed by the
 	 * variable product's id (see stored_first_siblings()).
 	 */
-	private const STORED_MAP_PREFIX = 'perflocale_vsig_';
+	public const STORED_MAP_PREFIX = 'perflocale_vsig_';
 
 	/**
 	 * Transient holding the epoch of the stored variation maps: a random
@@ -1114,19 +1134,16 @@ final class InventorySync {
 	public const COPY_EPOCH_REREAD = 5.0;
 
 	/**
-	 * Master switch for cross-language product-data sync.
+	 * Whether Inventory Sync runs; off, only tax status, tax class and sold individually are still shared (owner L-9919).
 	 *
 	 * @return bool
 	 */
 	public function sync_enabled(): bool {
-		// wc_sync_stock is the long-standing master switch - the WC addon
-		// doesn't even register this class when it's off. Re-reading it here
-		// is belt-and-braces (a mid-request settings change) and gives the
-		// filter a per-request override point.
+		// Read per call: a mid-request settings change, and the filter's per-request override.
 		$plugin  = \PerfLocale\Plugin::get_instance();
 		$enabled = ! $plugin->has( 'settings' ) || (bool) $plugin->get( 'settings' )->get( 'wc_sync_stock', true );
 
-		/** @hook perflocale/woocommerce/inventory_sync_enabled Master switch for cross-language product-data sync (default: the wc_sync_stock setting). */
+		/** @hook perflocale/woocommerce/inventory_sync_enabled Whether Inventory Sync runs (default: the wc_sync_stock setting); tax fields are shared either way. */
 		return (bool) apply_filters( 'perflocale/woocommerce/inventory_sync_enabled', $enabled );
 	}
 
@@ -1187,6 +1204,12 @@ final class InventorySync {
 	 * @return void
 	 */
 	public function sync_on_stock_change( \WC_Product $product ): void {
+		// A translation's import row or first match: it never goes out, ProductCsv settles it after the save. Its delta is dropped.
+		if ( class_exists( ProductCsv::class, false ) && ProductCsv::holds( $product ) ) {
+			$this->take_stock_delta( $product->get_id() );
+			return;
+		}
+
 		// A stock alignment's own write (suspend_stock_mirror()), not a listener's
 		// nested change: it writes every copy itself. Its captured delta is dropped.
 		// Only WcStockAlignBackend suspends, and its file loads StockChangeLock.
@@ -1215,6 +1238,10 @@ final class InventorySync {
 		$delta = $this->take_stock_delta( $product_id );
 		$lost  = $this->delta_lost;
 
+		if ( null === $delta && StockCreateRace::announces_no_stock( $product ) ) {
+			return;
+		}
+
 		if ( ! $this->sync_enabled() ) {
 			return;
 		}
@@ -1223,6 +1250,7 @@ final class InventorySync {
 		$translations = $repo->get_translations( $product_id, ObjectType::Post );
 
 		if ( count( $translations ) <= 1 ) {
+			StockCreateRace::flag_new_copies( $product_id, $product_id, $this );
 			return;
 		}
 
@@ -1294,6 +1322,7 @@ final class InventorySync {
 
 						if ( ! $status_same ) {
 							$flipped[] = $sibling_id;
+							StockStatusTerm::later( $sibling_id );
 						}
 
 						// Rebuild the sibling's wc_product_meta_lookup row
@@ -1389,10 +1418,11 @@ final class InventorySync {
 	 * epochs read again from the store are the ones the map was read with,
 	 * and it names every copy parent, the copies are the ones the map names
 	 * (held_variation_copies()); otherwise each copy parent is matched as
-	 * above, and when an epoch moved since this request first read it, what
-	 * the request read and kept of the copy parents is dropped before the
-	 * match (match_with_current_epochs()). Either way the stock, the stock
-	 * management and the opt-out are read live. Like the stock check, an
+	 * above, and when an epoch moved or was never noted, what this process
+	 * kept is dropped before the match (match_with_current_epochs()). Either
+	 * way each copy is written only while its stored attributes still match
+	 * (OptOutMemo::match()), and the stock, the stock management and the
+	 * opt-out are read live. Like the stock check, an
 	 * order that takes its copies from the stored map does not see
 	 * translation links of attribute terms changed directly in the database
 	 * until the cache is cleared (see copy_maps_enabled()).
@@ -1408,10 +1438,15 @@ final class InventorySync {
 		// whose stock is PARENT-managed never reaches here: WooCommerce fires
 		// woocommerce_product_set_stock for the parent instead, and the parent
 		// path above carries the parent's own delta.
-		$delta = $this->take_stock_delta( $variation_id );
+		$delta = $this->take_stock_delta( \PerfLocale\Util\Scalar::int( $variation_id ) );
 		$lost  = $this->delta_lost;
 
-		if ( $parent_id <= 0 ) {
+		if ( null === $delta && StockCreateRace::announces_no_stock( $variation ) ) {
+			return;
+		}
+
+		// A clone's own first save is no stock change to send to the other languages.
+		if ( $parent_id <= 0 || $parent_id === $this->cloning_into ) {
 			return;
 		}
 
@@ -1423,6 +1458,7 @@ final class InventorySync {
 		$parent_sibs = $repo->get_translations( $parent_id, ObjectType::Post );
 
 		if ( count( $parent_sibs ) <= 1 ) {
+			StockCreateRace::flag_new_copies( $variation_id, $parent_id, $this );
 			return;
 		}
 
@@ -1433,6 +1469,7 @@ final class InventorySync {
 		// copy map (read by the stock check made earlier in this request),
 		// used only when the map names every copy parent: then no copy parent
 		// is matched below. Otherwise every copy parent is matched.
+		require_once __DIR__ . '/OptOutMemo.php';
 		$epochs       = null;
 		$held         = is_int( $variation_id ) ? $this->held_variation_copies( $variation_id, $epochs ) : [];
 		$copy_parents = is_array( $parent_sibs ) ? array_values( array_diff( wp_parse_id_list( wp_list_pluck( $parent_sibs, 'object_id' ) ), wp_parse_id_list( [ $parent_id ] ) ) ) : [];
@@ -1450,9 +1487,8 @@ final class InventorySync {
 		}
 
 		if ( [] === $held ) {
-			// What this request read and kept of the copy parents, dropped
-			// when another process changed a match since (an epoch moved).
-			$this->match_with_current_epochs( $copy_parents, $epochs );
+			// What this process kept of the copy parents, dropped unless no other process changed a match since.
+			$this->match_with_current_epochs( [ $source, ...$copy_parents ], $epochs, (int) $variation_id );
 
 			// What the match of each copy parent below reads, and what comparing
 			// the source's attributes with theirs reads, read for all of them at
@@ -1468,8 +1504,7 @@ final class InventorySync {
 		$copies     = [];
 
 		// Under this change's slot, as in sync_on_stock_change(): the copy parents matched and the flags as stored now.
-		require_once __DIR__ . '/OptOutMemo.php';
-		[ $stored, $matched ] = OptOutMemo::match( $this, $copy_parents, $src_attrs, $held, [ $variation_id, $parent_id ] );
+		[ $stored, $matched ] = OptOutMemo::match( $this, $copy_parents, $src_attrs, $held, (int) $variation_id, $source );
 
 		if ( null === $stored || $this->is_sync_opted_out( $variation_id, $source, $stored ) ) {
 			return;
@@ -1482,11 +1517,10 @@ final class InventorySync {
 			}
 		}
 
-		$absolute = $copies;
+		$absolute = null !== $delta || ( [] !== $copies && $this->fields()->drives( $variation ) ) ? $copies : [];
+		$flipped  = [];
 
 		if ( null !== $delta && [] !== $copies ) {
-			$flipped = [];
-
 			require_once __DIR__ . '/StockRelativeWrite.php';
 			$absolute = StockRelativeWrite::mirror( is_numeric( $variation_id ) ? (int) $variation_id : 0, $copies, $delta, $synced_ids, $flipped );
 		}
@@ -1520,6 +1554,11 @@ final class InventorySync {
 							error_log( sprintf( 'PerfLocale InventorySync: variation stock update failed for sibling %d', $sib_variation_id ) ); // phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log
 						}
 
+						if ( ! $status_same ) {
+							$flipped[] = $sib_variation_id;
+							StockStatusTerm::later( $sib_variation_id );
+						}
+
 						// Rebuild the sibling variation's wc_product_meta_lookup
 						// row so shop/stock queries reflect the new stock
 						// immediately.
@@ -1540,6 +1579,11 @@ final class InventorySync {
 		if ( null === $delta && [] !== $copies ) {
 			require_once __DIR__ . '/StockRelativeWrite.php';
 			StockRelativeWrite::flag_statement( is_numeric( $variation_id ) ? (int) $variation_id : 0, $copies, $lost );
+		}
+
+		// A copy's parent takes its status from its variations: rolled up at the end of the request, as WooCommerce does the source's.
+		if ( [] !== $flipped ) {
+			$this->fields()->queue_sibling_rollups( array_keys( array_intersect( $matched, $flipped ) ) );
 		}
 
 		if ( ! empty( $synced_ids ) ) {
@@ -1567,8 +1611,9 @@ final class InventorySync {
 	 * @param int $stock_id The id WooCommerce keeps the stock on
 	 *                      (WC_Product::get_stock_managed_by_id()).
 	 * @return array<int, int> Ascending ids, $stock_id included.
+	 * @internal Also PayOrderStock's group.
 	 */
-	private function stock_group( int $stock_id ): array {
+	public function stock_group( int $stock_id ): array {
 		$this->drop_memos_after_link_changes();
 
 		$blog = get_current_blog_id();
@@ -2083,6 +2128,18 @@ final class InventorySync {
 	}
 
 	/**
+	 * Whether a notice may name a product being added. One the shopper can neither view nor buy
+	 * is left to WooCommerce, whose own refusal does not name it.
+	 *
+	 * @param \WC_Product $product Product or variation being added.
+	 * @return bool
+	 */
+	private function shopper_may_see( \WC_Product $product ): bool {
+		// Not every supported WooCommerce has is_viewable().
+		return ( method_exists( $product, 'is_viewable' ) && $product->is_viewable() ) || $product->is_purchasable();
+	}
+
+	/**
 	 * Adding to the cart (classic form and Store API): refuse units the shared
 	 * stock cannot cover when the cart holds another language copy.
 	 *
@@ -2104,7 +2161,7 @@ final class InventorySync {
 		$product = wc_get_product( (int) $variation_id > 0 ? (int) $variation_id : (int) $product_id );
 		$adding  = (float) wc_stock_amount( $quantity );
 
-		if ( ! $product instanceof \WC_Product || $adding <= 0 || ! $product->is_in_stock() || null === $this->shared_units_in_cart( $product, $adding ) ) {
+		if ( ! $product instanceof \WC_Product || $adding <= 0 || ! $product->is_in_stock() || null === $this->shared_units_in_cart( $product, $adding ) || ! $this->shopper_may_see( $product ) ) {
 			return $passed;
 		}
 
@@ -2302,7 +2359,16 @@ final class InventorySync {
 			return $found;
 		}
 
-		return [] !== $this->copy_lines_in_cart( (int) $variation_id > 0 ? (int) $variation_id : (int) $product_id );
+		$id = (int) $variation_id > 0 ? (int) $variation_id : (int) $product_id;
+
+		if ( [] === $this->copy_lines_in_cart( $id ) ) {
+			return false;
+		}
+
+		$product = wc_get_product( $id );
+
+		// WooCommerce's notice names the product, and up to 11.3.0 comes before its purchasable check.
+		return $product instanceof \WC_Product && $this->shopper_may_see( $product );
 	}
 
 	/**
@@ -2409,15 +2475,16 @@ final class InventorySync {
 			// A global attribute's key is its `pa_*` taxonomy. Any other key is
 			// a local attribute, even one that shares a taxonomy's name
 			// ("category").
-			if ( $parent_id > 0 && '' !== $value && '' !== $key && ! ( str_starts_with( $key, 'pa_' ) && taxonomy_exists( $key ) ) ) {
+			if ( $parent_id > 0 && '' !== $value && '' !== $key && ! ( str_starts_with( $key, 'pa_' ) && '' !== AttributeTaxonomy::name( $key ) ) ) {
 				if ( null === $local ) {
 					// From the parent's meta cache, which the callers prime.
 					$local = get_post_meta( $parent_id, self::LOCAL_ATTR_SOURCE_META, true );
 					$local = is_array( $local ) ? $local : [];
 				}
 
-				if ( isset( $local[ $key ] ) && is_array( $local[ $key ] ) && isset( $local[ $key ][ $value ] ) && is_string( $local[ $key ][ $value ] ) ) {
-					$value = $local[ $key ][ $value ];
+				// A digits-only original ("1000") is stored as an int.
+				if ( isset( $local[ $key ] ) && is_array( $local[ $key ] ) && isset( $local[ $key ][ $value ] ) && ( is_string( $local[ $key ][ $value ] ) || is_int( $local[ $key ][ $value ] ) ) ) {
+					$value = (string) $local[ $key ][ $value ];
 				}
 			}
 
@@ -2452,7 +2519,9 @@ final class InventorySync {
 		// Custom (non-taxonomy) attributes carry literal strings and "any
 		// <attribute>" is stored empty - neither names a term, so neither can
 		// be canonicalised. Both keep their raw value, unchanged.
-		if ( $taxonomy === '' || $value === '' || ! taxonomy_exists( $taxonomy ) ) {
+		$taxonomy = $value === '' ? '' : AttributeTaxonomy::name( $taxonomy );
+
+		if ( $taxonomy === '' ) {
 			return $value;
 		}
 
@@ -2501,15 +2570,7 @@ final class InventorySync {
 	 * @return void
 	 */
 	private function prime_canonical_attr_values( array $product_ids, array $keys ): void {
-		$taxonomies = [];
-
-		foreach ( $keys as $key ) {
-			$key = (string) $key;
-
-			if ( str_starts_with( $key, 'pa_' ) && taxonomy_exists( $key ) ) {
-				$taxonomies[] = $key;
-			}
-		}
+		$taxonomies = AttributeTaxonomy::names( $keys );
 
 		if ( [] === $taxonomies ) {
 			return;
@@ -2642,7 +2703,8 @@ final class InventorySync {
 	 * blog's stock groups and variation matches once it is written. A save
 	 * of an existing product whose only such change is its attributes is
 	 * noted unless it writes the attribute row stored now
-	 * (attribute_row_unchanged()).
+	 * (attribute_row_unchanged()). ProductCsv then judges whether a variation
+	 * matches one of the original for the first time.
 	 *
 	 * @param mixed $product Product being saved.
 	 * @return void
@@ -2652,22 +2714,17 @@ final class InventorySync {
 			return;
 		}
 
-		if ( $product->get_id() <= 0 ) {
-			$this->structural_saves[ $product ] = true;
-			return;
-		}
+		$props = $product->get_id() > 0 ? array_values( array_intersect( self::STRUCTURAL_PROPS, array_keys( (array) $product->get_changes() ) ) ) : null; // @phpstan-ignore class.notFound (WooCommerce is not stubbed for PHPStan.)
 
-		$props = array_intersect( self::STRUCTURAL_PROPS, array_keys( (array) $product->get_changes() ) );
-
-		if ( [] === $props ) {
-			return;
-		}
-
-		if ( [ 'attributes' ] === array_values( $props ) && $this->attribute_row_unchanged( $product ) ) {
+		if ( [] === $props || ( [ 'attributes' ] === $props && $this->attribute_row_unchanged( $product ) ) ) {
 			return;
 		}
 
 		$this->structural_saves[ $product ] = true;
+
+		if ( $product instanceof \WC_Product_Variation ) {
+			ProductCsv::watch_match( $product );
+		}
 	}
 
 	/**
@@ -3221,7 +3278,7 @@ final class InventorySync {
 		}
 
 		$parents    = array_values( array_filter( $parents, fn( int $id ): bool => ! $this->is_sync_opted_out( $id ) ) );
-		$taxonomies = array_values( array_filter( $keys, static fn( string $key ): bool => str_starts_with( $key, 'pa_' ) && taxonomy_exists( $key ) ) );
+		$taxonomies = AttributeTaxonomy::names( $keys );
 
 		if ( [] === $parents ) {
 			return;
@@ -3341,7 +3398,7 @@ final class InventorySync {
 
 					$texts = function_exists( 'wc_get_text_attributes' ) ? wc_get_text_attributes( (string) ( $attribute['value'] ?? '' ) ) : [];
 
-					foreach ( is_array( $texts ) ? $texts : [] as $text ) {
+					foreach ( $texts as $text ) {
 						if ( is_string( $text ) && sanitize_title( $text ) === $value ) {
 							$value = $text;
 							break;
@@ -3418,7 +3475,8 @@ final class InventorySync {
 
 			foreach ( $chunk as $child_id ) {
 				if ( $this->child_signature( (int) $child_id, $context, $parent_id ) === $sig ) {
-					$found = (int) $child_id;
+					// A value the product does not offer may have the right variation behind it: the map decides.
+					$found = VariationDouble::sold( $parent_id, (int) $child_id ) ? (int) $child_id : $this->match_sibling_variation( $parent_id, $src_attrs );
 					break 2;
 				}
 			}
@@ -3435,18 +3493,20 @@ final class InventorySync {
 
 	/**
 	 * Forget one parent's variation map, and its first matches, after one of
-	 * its variations was created or saved.
+	 * its variations was created or saved, unless the save changed nothing in
+	 * it (InventoryFieldSync::map_stands(), asked only when that class is
+	 * built already: an order's stock change saves variations without it).
 	 *
-	 * @param int|mixed $variation_id Variation id.
-	 * @param mixed     $variation    The variation object, when WooCommerce passes it.
+	 * @param int|string $variation_id Variation id.
+	 * @param mixed      $variation    The variation object, when WooCommerce passes it.
 	 * @return void
 	 */
 	public function forget_variation_map( $variation_id = 0, $variation = null ): void {
 		$parent_id = $variation instanceof \WC_Product
-			? (int) $variation->get_parent_id()
+			? \PerfLocale\Util\Scalar::int( $variation->get_parent_id() )
 			: (int) wp_get_post_parent_id( (int) $variation_id );
 
-		if ( $parent_id > 0 ) {
+		if ( $parent_id > 0 && ! $this->fields?->map_stands( (int) $variation_id, $parent_id ) ) {
 			$blog = get_current_blog_id();
 
 			unset( self::$variation_maps[ $blog ][ $parent_id ], self::$first_matches[ $blog ][ $parent_id ], self::$variation_dups[ $blog ][ $parent_id ], self::$match_unique[ $blog ][ $parent_id ] );
@@ -3513,7 +3573,7 @@ final class InventorySync {
 		if ( null === $attrs ) {
 			$child = wc_get_product( $child_id );
 
-			if ( ! $child instanceof \WC_Product_Variation ) {
+			if ( ! $child instanceof \WC_Product_Variation ) { // @phpstan-ignore class.notFound (WooCommerce is not stubbed for PHPStan.)
 				return null;
 			}
 
@@ -3555,8 +3615,8 @@ final class InventorySync {
 	 * variation returns or another data store reads them. Stock writes never
 	 * change attributes and never save a variation, so a stock pass keeps its
 	 * maps. Signatures come from the ksort'd normalised attribute map, so
-	 * encoding is deterministic; on a duplicate signature the FIRST child
-	 * wins.
+	 * encoding is deterministic; on a duplicate signature the one child that
+	 * can be bought wins (VariationDouble), else the FIRST.
 	 *
 	 * The memo is blog-keyed (multisite: switch_to_blog must never serve
 	 * another blog's product ids) and the per-blog bucket is reset at a small
@@ -3586,20 +3646,23 @@ final class InventorySync {
 
 	/**
 	 * Attribute-signature => variation-id map of a parent's children, the
-	 * first child of each signature, in the children's order.
+	 * first child of each signature, in the children's order; of several, the
+	 * one that can be bought (VariationDouble).
 	 *
 	 * @param int                                                                               $parent_id Sibling PARENT (variable) product id.
 	 * @param array{children: array<int, int>, context: array<string, mixed>|null, build: bool} $set sibling_children() of the parent.
 	 * @param array<string, array<string, string>>|null                                         $tokens    When given, receives the canonical tokens
 	 *                                                                                                     of every child's values (normalise_variation_attrs()).
-	 * @param array<string, true>                                                               $dups      Receives each signature more than one
-	 *                                                                                                     child has.
-	 * @param-out array<string, true> $dups
+	 * @param array<string, bool>                                                               $dups      Receives each signature more than one
+	 *                                                                                                     child has; false when one is known to
+	 *                                                                                                     be the right one.
+	 * @param-out array<string, bool> $dups
 	 * @return array<string, int>
 	 */
 	private function build_variation_map( int $parent_id, array $set, ?array &$tokens = null, array &$dups = [] ): array {
 		$map  = [];
 		$dups = [];
+		$same = [];
 
 		foreach ( $set['children'] as $child_id ) {
 			$sig = $this->child_signature( (int) $child_id, $set['context'], $parent_id, $tokens );
@@ -3609,13 +3672,13 @@ final class InventorySync {
 			}
 
 			if ( isset( $map[ $sig ] ) ) {
-				$dups[ $sig ] = true;
+				$same[ $sig ][] = (int) $child_id;
 			} else {
 				$map[ $sig ] = (int) $child_id;
 			}
 		}
 
-		return $map;
+		return $same ? VariationDouble::settle( $parent_id, $map, $same, $dups ) : $map;
 	}
 
 	/**
@@ -3626,7 +3689,7 @@ final class InventorySync {
 	 * @param int                 $blog      Blog id.
 	 * @param int                 $parent_id Parent product id.
 	 * @param array<string, int>  $map       Attribute-signature => variation-id map.
-	 * @param array<string, true> $dups      Signatures more than one child has.
+	 * @param array<string, bool> $dups      Signatures more than one child has (build_variation_map()).
 	 * @return void
 	 */
 	private function remember_variation_map( int $blog, int $parent_id, array $map, array $dups ): void {
@@ -3658,7 +3721,9 @@ final class InventorySync {
 	 *   order, and from the parent's current attribute reader and local
 	 *   attribute sources (stored_map_state());
 	 * - every attribute value it was built from still reads as the same
-	 *   canonical token (canonical_attr_value()).
+	 *   canonical token (canonical_attr_value());
+	 * - only one child has the signature, or the map was stored since the one
+	 *   that can be bought is chosen ('o').
 	 * The child it names for the signature is then read, and it is the answer
 	 * only when its own signature is the source's. Every other case (a
 	 * signature the map does not name, a missing or retired map, a named child
@@ -3709,6 +3774,7 @@ final class InventorySync {
 
 			$state  = $this->stored_map_state( $parent_id, $set );
 			$stored = get_transient( self::STORED_MAP_PREFIX . $parent_id );
+			/** @var array{e?: mixed, s?: mixed, t?: mixed, m?: mixed, d?: array<mixed>, o?: mixed}|null $stored */
 			$stored = is_array( $stored ) ? $stored : null;
 
 			if ( null !== $stored
@@ -3717,6 +3783,7 @@ final class InventorySync {
 				&& ( $stored['s'] ?? null ) === $state
 				&& is_array( $stored['m'] ?? null )
 				&& is_int( $stored['m'][ $sig ] ?? null )
+				&& ( isset( $stored['o'] ) || ! isset( $stored['d'][ $sig ] ) )
 				&& is_array( $stored['t'] ?? null )
 				&& $this->stored_tokens_current( $stored['t'] ) ) {
 				$verify[ $parent_id ] = [ (int) $stored['m'][ $sig ], $set, $state, $stored ];
@@ -3742,12 +3809,8 @@ final class InventorySync {
 					self::$first_matches[ $blog ][ $parent_id ][ $sig ] = $child_id;
 
 					// A map stored without its duplicate signatures leaves
-					// the answer's uniqueness unknown.
-					if ( is_array( $stored['d'] ?? null ) ) {
-						self::$match_unique[ $blog ][ $parent_id ][ $sig ] = ! isset( $stored['d'][ $sig ] );
-					} else {
-						unset( self::$match_unique[ $blog ][ $parent_id ][ $sig ] );
-					}
+					// the answer's uniqueness unknown: not unique.
+					self::$match_unique[ $blog ][ $parent_id ][ $sig ] = is_array( $stored['d'] ?? null ) && ! isset( $stored['d'][ $sig ] );
 				} else {
 					$rebuild[ $parent_id ] = [ $set, $state, $stored ];
 				}
@@ -3795,7 +3858,7 @@ final class InventorySync {
 				't' => $tokens,
 				'm' => $map,
 				'd' => $dups,
-			];
+			] + ( $dups ? [ 'o' => 1 ] : [] );
 
 			if ( '' !== $epoch && $entry !== $stored ) {
 				set_transient( self::STORED_MAP_PREFIX . $parent_id, $entry, MONTH_IN_SECONDS );
@@ -4303,7 +4366,9 @@ final class InventorySync {
 
 	/**
 	 * Note the epochs this request read of a blog (epochs_seen): the first
-	 * pair read is kept, and a copy-map epoch not read before is added.
+	 * pair read is kept, and a copy-map epoch not read before is added. A
+	 * match kept before that epoch was read may be older than it: dropped,
+	 * and its products are read again before the next write.
 	 *
 	 * @param int         $blog Blog id.
 	 * @param string      $vsig STORED_MAP_EPOCH as read ('' when missing).
@@ -4311,14 +4376,31 @@ final class InventorySync {
 	 * @return void
 	 */
 	private function note_epochs_seen( int $blog, string $vsig, ?string $copy ): void {
-		if ( ! isset( $this->epochs_seen[ $blog ] ) ) {
-			$this->epochs_seen[ $blog ] = [
-				'vsig' => $vsig,
-				'copy' => $copy,
-			];
-		} elseif ( null === $this->epochs_seen[ $blog ]['copy'] && null !== $copy ) {
-			$this->epochs_seen[ $blog ]['copy'] = $copy;
+		$seen = $this->epochs_seen[ $blog ] ?? null;
+
+		if ( null !== $seen && ( null !== $seen['copy'] || null === $copy ) ) {
+			return;
 		}
+
+		$this->epochs_seen[ $blog ] = [
+			'vsig' => $seen['vsig'] ?? $vsig,
+			'copy' => $copy,
+		];
+
+		if ( null !== $copy && $this->keeps_matches( $blog ) ) {
+			require_once __DIR__ . '/OptOutMemo.php';
+			OptOutMemo::reread( $this, [], 0, true );
+		}
+	}
+
+	/**
+	 * Whether this process keeps variation matches, or attribute tokens they are made of, of a blog.
+	 *
+	 * @param int $blog Blog id.
+	 * @return bool
+	 */
+	private function keeps_matches( int $blog ): bool {
+		return ! empty( self::$variation_maps[ $blog ] ) || ! empty( self::$first_matches[ $blog ] ) || ! empty( self::$canonical_attr_memo[ $blog ] );
 	}
 
 	/**
@@ -4358,7 +4440,7 @@ final class InventorySync {
 			return;
 		}
 
-		unset( $this->stock_groups[ $blog ], self::$canonical_attr_memo[ $blog ], self::$variation_maps[ $blog ], self::$first_matches[ $blog ], self::$variation_dups[ $blog ], self::$match_unique[ $blog ] );
+		$this->drop_matches( $blog );
 
 		\PerfLocale\Database\Repository\TranslationGroupRepository::forget_found_groups( ObjectType::Term );
 	}
@@ -4390,54 +4472,40 @@ final class InventorySync {
 	}
 
 	/**
-	 * Before an order's stock mirror matches the copy parents
-	 * (sync_variation_stock()), when this request read an epoch earlier
-	 * (epochs_seen): read both epochs again, past this process's copies
-	 * (or take the pair held_variation_copies() just read, or the one read
-	 * for the order's stock change: current_epochs()), and when either
-	 * differs from what this request read, drop the blog's match memos, the
-	 * attribute terms' groups this request found and this process's copies
-	 * of the posts and meta of the copy parents and their children, then
-	 * read those posts and meta again for all of them at once. A structural change made by another process during this
-	 * request (another child given the source's signature, a term link
-	 * moved) retires an epoch there, while the memos and copies this
-	 * request's stock check built still show the old match; the order then
-	 * matches as a fresh request would. With a persistent object cache the
-	 * copies are deleted from it too. A request that read no epoch reads
-	 * nothing here, and an unchanged pair drops nothing. A copy-map epoch
-	 * the request never read, or found missing with the copy maps not used
-	 * (note_match_baseline()), is no baseline: what the request kept is
-	 * dropped once, as for a change, since a term link moved by another
-	 * process renews only that epoch. With the copy maps not used, a
-	 * missing copy-map epoch is then made (add_copy_map_epoch()), at most
-	 * once until the next renewal deletes it. The pair read here, with the
-	 * epoch made here in place of the missing one, is what the next order
-	 * of the request is compared with.
+	 * Before a stock or field write matches the copy parents: compare both epochs as stored now (or the pair the
+	 * caller or the order's stock change read: current_epochs()) with the pair the kept matches were noted under
+	 * (epochs_seen), and drop the kept matches when either differs (OptOutMemo::reread()). Never noted, missing or
+	 * unreadable is unknown, never unchanged. The pair is noted before anything is matched again, so a change in
+	 * between makes the next comparison differ. A missing copy-map epoch is made (add_copy_map_epoch()): only a stored one can show a change.
 	 *
-	 * @param array<int, int>                        $copy_parents The source parent's linked products.
-	 * @param array{vsig: string, copy: string}|null $epochs       Both epochs as held_variation_copies() read them
-	 *                                                             for this order, or null.
+	 * The first order of a process that keeps nothing yet reads none here: OptOutMemo::match() checks what it
+	 * matches, and once per product what it does not match, against the stored rows either way.
+	 *
+	 * @param array<int, int>                        $parents Products whose variations are matched.
+	 * @param array{vsig: string, copy: string}|null $epochs  Both epochs when the caller just read them.
+	 * @param int                                    $source  Source variation; its cached meta stays for OptOutMemo::match() to compare.
 	 * @return void
 	 */
-	private function match_with_current_epochs( array $copy_parents, ?array $epochs ): void {
+	public function match_with_current_epochs( array $parents, ?array $epochs, int $source = 0 ): void {
 		$blog = get_current_blog_id();
 		$seen = $this->epochs_seen[ $blog ] ?? null;
+		$kept = $this->keeps_matches( $blog );
+		$same = OptOutMemo::same_order( $blog );
 
-		if ( null === $seen ) {
+		if ( null === $seen && ( $same || ( ! $kept && 0 !== InventorySyncHooks::order_stock_change() ) ) ) {
+			OptOutMemo::reread( $this, $parents, $source );
 			return;
 		}
 
 		$epochs ??= $this->current_epochs();
 
-		if ( $epochs['vsig'] === $seen['vsig'] && null !== $seen['copy'] && $epochs['copy'] === $seen['copy'] ) {
+		// Within one order the pair read for its first matched line stands, missing or not.
+		if ( $epochs === $seen && ( '' !== $epochs['copy'] || $same ) ) {
+			OptOutMemo::reread( $this, $parents, $source );
 			return;
 		}
 
-		// With the copy maps not used nothing else makes the copy-map epoch.
-		// Made here, before what the request kept is read again, it is the
-		// baseline of the request's next order and of the next request's
-		// stock check.
-		$made = '' === $epochs['copy'] && ! $this->copy_map_ready() ? $this->add_copy_map_epoch() : null;
+		$made = '' === $epochs['copy'] ? $this->add_copy_map_epoch() : null;
 
 		if ( null !== $made ) {
 			$epochs['copy'] = $made;
@@ -4449,38 +4517,38 @@ final class InventorySync {
 
 		$this->epochs_seen[ $blog ] = $epochs;
 
+		if ( null !== $seen || $kept ) {
+			OptOutMemo::reread( $this, $parents, $source, true );
+		}
+	}
+
+	/**
+	 * Drop a blog's stock groups, attribute tokens and variation matches kept in this process.
+	 *
+	 * @param int $blog Blog id.
+	 * @return void
+	 */
+	private function drop_matches( int $blog ): void {
 		unset( $this->stock_groups[ $blog ], self::$canonical_attr_memo[ $blog ], self::$variation_maps[ $blog ], self::$first_matches[ $blog ], self::$variation_dups[ $blog ], self::$match_unique[ $blog ] );
+	}
+
+	/**
+	 * Drop the blog's kept matches, opt-out flags and the attribute terms' groups this process found; the next read of
+	 * the copy maps goes to the store.
+	 *
+	 * @return void
+	 */
+	public function forget_matches(): void {
+		$blog = get_current_blog_id();
+
+		$this->drop_matches( $blog );
 		$this->forget_opt_outs();
 
-		// The attribute terms' groups this request found are read again too:
-		// a term link moved by another process is what renews the copy-map
-		// epoch.
 		\PerfLocale\Database\Repository\TranslationGroupRepository::forget_found_groups( ObjectType::Term );
 
 		if ( isset( $this->copy_reads[ $blog ] ) ) {
 			$this->copy_reads[ $blog ]['at'] = 0.0;
 		}
-
-		$ids = [ $copy_parents ];
-
-		foreach ( $copy_parents as $copy_parent ) {
-			$set = $this->sibling_children( (int) $copy_parent, false );
-
-			if ( null !== $set ) {
-				$ids[] = $set['children'];
-			}
-		}
-
-		$ids = array_values( array_unique( array_merge( ...$ids ) ) );
-
-		if ( [] === $ids ) {
-			return;
-		}
-
-		wp_cache_delete_multiple( $ids, 'posts' );
-		wp_cache_delete_multiple( $ids, 'post_meta' );
-
-		_prime_post_caches( $ids, false, true );
 	}
 
 	/**
@@ -4742,7 +4810,7 @@ final class InventorySync {
 
 	/**
 	 * The attribute keys of these attribute lists that name a registered
-	 * taxonomy, sorted.
+	 * taxonomy (AttributeTaxonomy::name()), as the lists write them, sorted.
 	 *
 	 * @param array<int, array<mixed>> $lists Attribute key => value lists.
 	 * @return array<int, string>
@@ -4754,7 +4822,7 @@ final class InventorySync {
 			foreach ( array_keys( $list ) as $key ) {
 				$key = (string) $key;
 
-				if ( '' !== $key && taxonomy_exists( $key ) ) {
+				if ( '' !== AttributeTaxonomy::name( $key ) ) {
 					$keys[ $key ] = true;
 				}
 			}
@@ -5090,7 +5158,7 @@ final class InventorySync {
 
 		$this->copy_link_mark = \PerfLocale\Database\Repository\TranslationGroupRepository::link_changes();
 
-		unset( $this->stock_groups[ $blog ], self::$canonical_attr_memo[ $blog ], self::$variation_maps[ $blog ], self::$first_matches[ $blog ], self::$variation_dups[ $blog ], self::$match_unique[ $blog ] );
+		$this->drop_matches( $blog );
 
 		$this->delete_copy_map_epoch();
 	}
@@ -5211,6 +5279,9 @@ final class InventorySync {
 	 * own type change: drop the stock groups and variation matches
 	 * (forget_stock_matches()) and renew the copy-map epoch. A save that sets
 	 * the same type again, and a new product's first type, change nothing.
+	 * Other terms offered for a global attribute drop this request's matches
+	 * and that product's own stored map, that one only with several children
+	 * of one signature: those terms name the right one.
 	 *
 	 * @param mixed $object_id  Object id.
 	 * @param mixed $terms      Terms given.
@@ -5221,27 +5292,13 @@ final class InventorySync {
 	 * @return void
 	 */
 	public function forget_after_product_type_terms( $object_id, $terms = [], $tt_ids = [], $taxonomy = '', $append = false, $old_tt_ids = [] ): void {
-		unset( $object_id, $terms );
+		unset( $terms );
 
-		if ( 'product_type' !== $taxonomy ) {
-			return;
+		if ( 'product_type' === $taxonomy && VariationDouble::terms_changed( $tt_ids, $append, $old_tt_ids, true ) ) {
+			$this->forget_stock_matches();
+			$this->renew_copy_map_epoch();
+		} elseif ( str_starts_with( \PerfLocale\Util\Scalar::str( $taxonomy ), 'pa_' ) && VariationDouble::offer_changed( $object_id, $tt_ids, $append, $old_tt_ids ) ) {
+			$this->drop_matches( get_current_blog_id() );
 		}
-
-		$old = array_values( wp_parse_id_list( is_array( $old_tt_ids ) ? $old_tt_ids : [] ) );
-		$new = array_values( wp_parse_id_list( is_array( $tt_ids ) ? $tt_ids : [] ) );
-
-		if ( $append ) {
-			$new = array_values( array_unique( array_merge( $old, $new ) ) );
-		}
-
-		sort( $old );
-		sort( $new );
-
-		if ( [] === $old || $old === $new ) {
-			return;
-		}
-
-		$this->forget_stock_matches();
-		$this->renew_copy_map_epoch();
 	}
 }

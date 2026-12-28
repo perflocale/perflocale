@@ -31,21 +31,36 @@ final class CurrencyRebased {
 	 */
 	public static function rebased_codes( mixed $currencies, mixed $rates, mixed $last, string $base ): array {
 		$codes = [];
+		$base  = MultiCurrency::base_code( $base );
 
 		foreach ( '' !== $base && is_array( $currencies ) ? $currencies : [] as $slug => $data ) {
-			if ( ! is_array( $data ) || ! is_string( $data['currency_code'] ?? null ) || '' === $data['currency_code'] ) {
-				continue;
-			}
+			$for = self::unpriced_for( $data, sanitize_key( (string) $slug ), $base, $rates, $last );
 
-			$code     = sanitize_text_field( $data['currency_code'] );
-			$row_base = MultiCurrency::row_base( $data, $base );
-
-			if ( $code !== $base && $row_base !== $base && ( ! empty( $data['manual_rate'] ) || null === MultiCurrency::synced_rate( $rates, $last, sanitize_key( (string) $slug ), $code, $base ) ) ) {
-				$codes[ $code ] = $row_base;
+			if ( null !== $for && '' !== $for && $for !== $base ) {
+				$codes[ MultiCurrency::row_code( (array) $data ) ] = $for;
 			}
 		}
 
 		return $codes;
+	}
+
+	/**
+	 * For a row MultiCurrency::row_rate() leaves unpriced: the store currency its number was set for ('' when none
+	 * or invalid); null when the row is priced or has no currency.
+	 *
+	 * @param mixed  $data  Stored currency row.
+	 * @param string $slug  Language slug.
+	 * @param string $base  Store currency (MultiCurrency::base_code()).
+	 * @param mixed  $rates Synced rates, [] with auto-sync off.
+	 * @param mixed  $last  Last-sync record, [] with auto-sync off.
+	 * @return string|null
+	 */
+	public static function unpriced_for( mixed $data, string $slug, string $base, mixed $rates, mixed $last ): ?string {
+		if ( ! is_array( $data ) || '' === MultiCurrency::row_code( $data ) || null !== MultiCurrency::row_rate( $data, $slug, $base, true, $rates, $last ) ) {
+			return null;
+		}
+
+		return null !== MultiCurrency::usable_rate( $data['exchange_rate'] ?? null ) ? MultiCurrency::base_code( $data['base_currency'] ?? null ) : '';
 	}
 
 	/**

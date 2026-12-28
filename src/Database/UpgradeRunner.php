@@ -27,7 +27,7 @@ if ( ! defined( 'ABSPATH' ) ) {
  */
 final class UpgradeRunner {
 
-	/** Per-blog state: scope => step, attempts, error, next, since, last, running (+ done, target for `update`; refusal, cause, manual for `schema`). */
+	/** Per-blog state: scope => step, attempts, error, next, since, last, running, logged, target (the code version; + done for `update`; refusal, cause, manual for `schema`). */
 	public const STATE_OPTION = 'perflocale_upgrade_state';
 
 	/** Lock name; the row lives in the blog's own options table. */
@@ -139,10 +139,12 @@ final class UpgradeRunner {
 	/**
 	 * Migrator's pending-path entry: run one scope, then hook the notice; never throws (it runs on wp_loaded).
 	 *
-	 * @param string $scope 'schema' or 'update'.
+	 * @param string    $scope 'schema' or 'update'.
+	 * @param bool|null $walk  On a network, also start the pass over its other sites; null (UpgradeEvent): from the main
+	 *     site only, as a server's cron may call no other, and not beside a running try, whose queue writes could drop it.
 	 * @return void
 	 */
-	public static function pending( string $scope ): void {
+	public static function pending( string $scope, ?bool $walk = true ): void {
 		try {
 			$runner = new self();
 			$result = 'schema' === $scope ? $runner->schema() : $runner->update();
@@ -152,8 +154,24 @@ final class UpgradeRunner {
 			}
 
 			// The other sites of the network are behind too: walk them, so none waits for a visit.
-			if ( is_multisite() ) {
+			if ( self::files_complete() && is_multisite() && ( $walk ?? ( is_main_site() && ! in_array( $result, [ 'busy', 'waiting' ], true ) ) ) ) {
 				NetworkUpgrade::arm( false, 'done' === $result );
+			}
+
+			// Now, where the URL bases compile at shutdown: a visitor's rebuild leaves their map stale, and core then sends
+			// 301s to the untranslated base. A switched site's rules can only be built by its own request.
+			if ( 'update' === $scope && ( ( defined( 'WP_CLI' ) && WP_CLI ) || ( is_admin() && ! wp_doing_ajax() ) ) && ! ( is_multisite() && ms_is_switched() ) ) {
+				$due = get_option( 'perflocale_flush_rules' );
+
+				if ( $due && is_scalar( $due ) ) {
+					// At 10, as core queues its own: other plugins may add rules on wp_loaded too.
+					add_action(
+						'wp_loaded',
+						static function () use ( $due ): void {
+							\PerfLocale\Router\SiteLocaleFlush::flagged( (string) $due );
+						}
+					);
+				}
 			}
 		} catch ( \Throwable $e ) {
 			self::log( $scope, self::describe( $e ) );
@@ -196,7 +214,7 @@ final class UpgradeRunner {
 	 * @return string 'done', 'current', 'waiting' (backoff), 'busy' (another runner) or 'failed'.
 	 */
 	public function schema( bool $repair = false ): string {
-		if ( ! $repair && ! self::due( 'schema' ) ) {
+		if ( ! self::files_complete() || ( ! $repair && ! self::due( 'schema' ) ) ) {
 			return 'waiting';
 		}
 
@@ -291,6 +309,9 @@ final class UpgradeRunner {
 			}
 
 			self::clear( 'schema' );
+
+			// Tables this run created hold no ReSync row yet.
+			\PerfLocale\Util\ResyncUnused::verify();
 		} finally {
 			Lock::release( self::LOCK );
 		}
@@ -819,7 +840,7 @@ final class UpgradeRunner {
 	 * @return string 'done', 'current', 'waiting', 'busy' or 'failed'.
 	 */
 	public function update(): string {
-		if ( ! self::due( 'update' ) ) {
+		if ( ! self::files_complete() || ! self::due( 'update' ) ) {
 			return 'waiting';
 		}
 
@@ -929,9 +950,14 @@ final class UpgradeRunner {
 				if ( $plugin->has( 'cache' ) ) {
 					$plugin->get( 'cache' )->flush_all();
 				}
+
+				\PerfLocale\Router\UrlBases\Publication::flush_seo_sitemaps();
+
+				// Meta Box kept option lists of one language under this stamp; they would empty its forms' fields.
+				wp_cache_set_posts_last_changed();
 			},
-			// Orphan translation groups. It deletes rows by column state, so behind the schema it is left to schema(), which
-			// visitors never start; the version read past this request's cache, under the lock schema() takes too.
+			// Orphan translation groups. It deletes rows by column state, so behind the schema it is left to schema();
+			// the version read past this request's cache, under the lock schema() takes too.
 			'sweep'          => static function (): void {
 				$db = self::stored( 'perflocale_db_version' );
 
@@ -964,6 +990,10 @@ final class UpgradeRunner {
 				if ( ! SiteCleanup::record_owned_names() ) {
 					throw new \RuntimeException( __( 'The list of PerfLocale data to delete on uninstall could not be saved.', 'perflocale' ), self::OWN_ERROR ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- An int constant; the notice escapes the message.
 				}
+			},
+			// The delete-cleanup skip marker where ReSync was never on and its tables are empty; unproven is no failure.
+			'resync_unused'  => static function (): void {
+				\PerfLocale\Util\ResyncUnused::verify();
 			},
 			'rewrite'        => static function (): void {
 				update_option( 'perflocale_flush_rules', 1, true );
@@ -1015,9 +1045,55 @@ final class UpgradeRunner {
 					throw new \RuntimeException( __( 'The background removal of copied Bricks display conditions could not be recorded.', 'perflocale' ), self::OWN_ERROR ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- An int constant; the notice escapes the message.
 				}
 			},
-			// Currency rows from before each kept the store currency its rate is for: the store currency now.
-			'currency_base'  => static function (): void {
+			// A site with Content ReSync on from before its starting points were recorded: a background run records them,
+			// as switching ReSync on does. The version is the release that ships it.
+			'resync_start'   => static function () use ( $stored ): void {
+				// The network pass runs in another site's request, without this site's filters (also ReSync's) and post types.
+				$away = is_multisite() && ms_is_switched();
+
+				if ( version_compare( $stored, '1.0.8.3', '>=' ) || ( ! $away && ! \PerfLocale\Util\ResyncSwitch::on() )
+					|| ( $away && str_starts_with( (string) self::stored( \PerfLocale\Resync\StartPoints::DUE_OPTION ), \PerfLocale\Resync\StartPoints::RUN ) ) ) {
+					return;
+				}
+
+				$due = $away ? \PerfLocale\Resync\StartPoints::WAIT . time() : '1';
+				update_option( \PerfLocale\Resync\StartPoints::DUE_OPTION, $due, true );
+
+				if ( $due !== self::stored( \PerfLocale\Resync\StartPoints::DUE_OPTION ) ) {
+					throw new \RuntimeException( __( 'The recording of Content ReSync starting points could not be scheduled.', 'perflocale' ), self::OWN_ERROR ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- An int constant; the notice escapes the message.
+				}
+
+				// Queued as nobody's run; a queue that fails leaves the marker. Away: the site's hourly watchdog queues it.
+				if ( ! $away ) {
+					\PerfLocale\Resync\StartPoints::after_update();
+				}
+			},
+			// A currency number without a store currency is unpriced (MultiCurrency::own_rate()): stamped with the store
+			// currency now. Its own key, so it runs where 'currency_base' (stamped by isset()) already ran.
+			'currency_base2' => static function (): void {
 				self::stamp_currency_base();
+			},
+			// WooCommerce category maps stored in one visitor's language (cold: LanguageCacheKeys). Any version: a downgrade stores them again.
+			'term_maps'      => static function (): void {
+				if ( ! \PerfLocale\Cache\LanguageCacheKeys::forget_term_maps() ) {
+					throw new \RuntimeException( __( 'The stored WooCommerce category maps could not be deleted.', 'perflocale' ), self::OWN_ERROR ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- An int constant; the notice escapes the message.
+				}
+			},
+			// WooCommerce's stored product lists: before 1.0.8.3 an editor's list of every language was filed under the default one.
+			// Without its version WooCommerce builds them again; it need not be loaded here.
+			'product_lists'  => static function () use ( $stored ): void {
+				$version = version_compare( $stored, '1.0.8.3', '<' ) ? get_transient( 'product_query-transient-version' ) : false;
+
+				if ( false !== $version && ! delete_transient( 'product_query-transient-version' ) && get_transient( 'product_query-transient-version' ) === $version ) {
+					throw new \RuntimeException( __( 'The stored WooCommerce product lists could not be renewed.', 'perflocale' ), self::OWN_ERROR ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- An int constant; the notice escapes the message.
+				}
+			},
+			// Variations copied before 1.0.8.3 with a non-Latin attribute name could not be bought, or at another one's price. The
+			// first ones here, the rest by the daily event; never a failed task.
+			'attr_slugs'     => static function () use ( $stored ): void {
+				if ( version_compare( $stored, '1.0.8.3', '<' ) ) {
+					\PerfLocale\WooCommerce\AttributeSlugRepair::after_update();
+				}
 			},
 			// A guard file holding only "Deny from all" answers 500 on Apache 2.4 without mod_access_compat.
 			'guards'         => static function (): void {
@@ -1128,8 +1204,9 @@ final class UpgradeRunner {
 	}
 
 	/**
-	 * Give every wc_currencies row without a base_currency the store currency now (MultiCurrency::row_base()), so a
-	 * later store-currency change stops pricing it; idempotent, under the settings lock on a fresh read. A failed read throws.
+	 * Give every wc_currencies row with a number but no base_currency the store currency now; idempotent, under
+	 * the settings lock, a compare-and-set on the bytes read. A failed read throws.
+	 * Only an absent stamp: such a number was charged under today's store currency; a malformed one proves nothing.
 	 *
 	 * @return void
 	 */
@@ -1140,54 +1217,106 @@ final class UpgradeRunner {
 			throw new \RuntimeException( __( 'The store currency could not be read.', 'perflocale' ), self::OWN_ERROR ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- An int constant; the notice escapes the message.
 		}
 
-		$base = strtoupper( Scalar::str( null === $raw ? '' : maybe_unserialize( $raw ) ) );
+		$base = \PerfLocale\WooCommerce\CurrencyRows::store_base( $raw );
 
-		if ( 1 !== preg_match( '/^[A-Z]{3}$/', $base ) ) {
+		// The storefront's own test (MultiCurrency::base_code()), not WooCommerce's list: a custom currency's plugin may not
+		// be loaded in this request. No valid code: the rows stay unpriced, nothing to stamp them with.
+		if ( '' === $base ) {
 			return;
 		}
 
-		$done = Lock::with(
-			'settings_update',
-			10,
-			static function () use ( $base ): bool {
-				wp_cache_delete( 'perflocale_settings', 'options' );
-				wp_cache_delete( 'alloptions', 'options' );
-				$raw = self::stored( 'perflocale_settings' );
-
-				if ( false === $raw ) {
-					return false;
-				}
-
-				$row  = null === $raw ? null : maybe_unserialize( $raw );
-				$rows = is_array( $row ) ? ( $row['wc_currencies'] ?? null ) : null;
-
-				if ( ! is_array( $rows ) ) {
-					return true;
-				}
-
-				$changed = false;
-
-				foreach ( $rows as $slug => $data ) {
-					if ( is_array( $data ) && ! isset( $data['base_currency'] ) ) {
-						$data['base_currency'] = $base;
-						$rows[ $slug ]         = $data;
-						$changed               = true;
-					}
-				}
-
-				if ( ! $changed ) {
-					return true;
-				}
-
-				$row['wc_currencies'] = $rows;
-
-				return update_option( 'perflocale_settings', $row );
-			}
-		);
+		$done = Lock::with( 'settings_update', 10, static fn(): bool => self::stamp_rows( $base ) );
 
 		if ( true !== $done ) {
-			throw new \RuntimeException( __( 'The settings could not be saved; another save may be running.', 'perflocale' ), self::OWN_ERROR ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- An int constant; the notice escapes the message.
+			throw new \RuntimeException( __( 'The currency rows could not be saved. Another save may be running. Try again.', 'perflocale' ), self::OWN_ERROR ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- An int constant; the notice escapes the message.
 		}
+	}
+
+	/**
+	 * Stamp the rows that have a number and no store currency; a compare-and-set on the bytes read, so it may run twice.
+	 *
+	 * @param string $base Store currency (MultiCurrency::base_code()); '' marks the rate as proven for none (unpriced).
+	 * @return bool False when the row could not be read or changed meanwhile.
+	 */
+	private static function stamp_rows( string $base ): bool {
+		$read = \PerfLocale\Database\OptionRead::of( 'perflocale_settings' );
+
+		if ( $read->failed ) {
+			return false;
+		}
+
+		$row  = null === $read->bytes ? null : maybe_unserialize( $read->bytes );
+		$rows = is_array( $row ) ? ( $row['wc_currencies'] ?? null ) : null;
+
+		if ( ! is_array( $row ) || ! is_array( $rows ) ) {
+			return true;
+		}
+
+		$stamped = $rows;
+
+		foreach ( $stamped as $slug => $data ) {
+			if ( is_array( $data ) && array_key_exists( 'exchange_rate', $data ) && ! array_key_exists( 'base_currency', $data ) ) {
+				$data['base_currency'] = $base;
+				$stamped[ $slug ]      = $data;
+			}
+		}
+
+		if ( $stamped === $rows ) {
+			return true;
+		}
+
+		$value                  = $row;
+		$value['wc_currencies'] = $stamped;
+		wp_cache_delete( 'perflocale_settings', 'options' );
+		wp_cache_delete( 'alloptions', 'options' );
+
+		return null !== \PerfLocale\Database\OptionWriter::compare_and_set( 'perflocale_settings', $value, $row, $read->bytes );
+	}
+
+	/**
+	 * `pre_update_option_woocommerce_currency`: rows without a store currency are stamped first, or this or a later
+	 * version's task would stamp their rates with the new one. No settings lock: a lost compare-and-set is tried again.
+	 *
+	 * @param mixed $value     New store currency.
+	 * @param mixed $old_value Store currency before.
+	 * @return mixed $value; $old_value (core then stores nothing) when the rows could not be read or stamped.
+	 */
+	public static function keep_currency_base( mixed $value, mixed $old_value ): mixed {
+		if ( $value === $old_value ) {
+			return $value;
+		}
+
+		// With the version current such a rate is unpriced until it is entered again: named for no store currency, for good.
+		$base = version_compare( Scalar::str( get_option( 'perflocale_version', '0' ) ), Scalar::str( constant( 'PERFLOCALE_VERSION' ) ), '>=' ) ? '' : \PerfLocale\WooCommerce\MultiCurrency::base_code( $old_value );
+		$done = false;
+
+		for ( $attempt = 0; ! $done && $attempt < 5; $attempt++ ) {
+			$done = self::stamp_rows( $base );
+		}
+
+		if ( ! $done ) {
+			$error = __( 'The store currency was not changed. The site could not save it. Try again.', 'perflocale' );
+
+			// The log always: WooCommerce's REST requests load this class too, and only its settings screen shows the error.
+			error_log( 'PerfLocale: ' . $error ); // phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log -- The only trace of a refused REST or WP-CLI change.
+
+			if ( class_exists( 'WC_Admin_Settings', false ) ) {
+				\WC_Admin_Settings::add_error( $error );
+			}
+
+			return $old_value;
+		}
+
+		$plugin = \PerfLocale\Plugin::get_instance();
+
+		// The rest of this request prices from the stamped rows.
+		if ( $plugin->has( 'settings' ) ) {
+			/** @var \PerfLocale\Settings $settings */
+			$settings = $plugin->get( 'settings' );
+			$settings->reset_cache();
+		}
+
+		return $value;
 	}
 
 	/**
@@ -1247,9 +1376,20 @@ final class UpgradeRunner {
 	 * @return string 'busy' when another runner holds the lock, 'failed' when a failure remains, else 'done'.
 	 */
 	public static function retry(): string {
-		self::$force        = true;
 		self::$repair_error = '';
-		$results            = [];
+
+		// Nothing is repaired from mixed files; on a current site failures() does not name them, so the reason goes here.
+		if ( ! self::files_complete() ) {
+			if ( [] === self::failures() ) {
+				self::$repair_error = self::files_error();
+				self::log( __( 'Database tables check', 'perflocale' ), self::$repair_error );
+			}
+
+			return 'failed';
+		}
+
+		self::$force = true;
+		$results     = [];
 
 		try {
 			$runner    = new self();
@@ -1290,6 +1430,30 @@ final class UpgradeRunner {
 	}
 
 	/**
+	 * Whether src/ and the main plugin file are from one release. Not while files are copied one by one, or with a stale
+	 * opcache: old steps must not record the new version.
+	 *
+	 * @return bool
+	 */
+	public static function files_complete(): bool {
+		// Not in the class map: no page view loads it. Missing: not copied yet.
+		if ( ! class_exists( \PerfLocale\Xliff\ZFilesVersion::class, false ) && is_file( __DIR__ . '/../Xliff/ZFilesVersion.php' ) ) {
+			require_once __DIR__ . '/../Xliff/ZFilesVersion.php';
+		}
+
+		return class_exists( \PerfLocale\Xliff\ZFilesVersion::class, false ) && \PerfLocale\Xliff\ZFilesVersion::VERSION === constant( 'PERFLOCALE_VERSION' );
+	}
+
+	/**
+	 * Why nothing runs while files_complete() is false.
+	 *
+	 * @return string
+	 */
+	private static function files_error(): string {
+		return __( 'Some PerfLocale files are from another version, so nothing was changed. Upload the complete plugin again. If you have just done that, restart PHP to clear its code cache.', 'perflocale' );
+	}
+
+	/**
 	 * This blog's failures that still apply: a step that failed, or one that stopped without finishing.
 	 *
 	 * @return array<string, array<string, mixed>>
@@ -1312,6 +1476,16 @@ final class UpgradeRunner {
 				$entry['error'] = __( 'The last try stopped before it finished, for example at a time or memory limit.', 'perflocale' );
 				$out[ $key ]    = $entry;
 			}
+		}
+
+		// Not stored: a pending upgrade waits for the rest of the files.
+		if ( ! self::files_complete() && ( self::applies( 'schema', [] ) || self::applies( 'update', [] ) ) ) {
+			$out['files'] = [
+				/* translators: %s: plugin version. */
+				'step'  => sprintf( __( 'Upgrade tasks for version %s', 'perflocale' ), Scalar::str( constant( 'PERFLOCALE_VERSION' ) ) ),
+				'error' => self::files_error(),
+				'cause' => 'files',
+			];
 		}
 
 		return $out;
@@ -1871,6 +2045,13 @@ final class UpgradeRunner {
 		}
 
 		$previous = is_array( $state[ $key ] ?? null ) ? $state[ $key ] : [];
+		$code     = Scalar::str( constant( 'PERFLOCALE_VERSION' ) );
+
+		// Another version's tries: the count, the finished tasks and the daily log line start again.
+		if ( $code !== ( $previous['target'] ?? $code ) ) {
+			unset( $previous['attempts'], $previous['done'], $previous['logged'] );
+		}
+
 		$attempts = (int) ( $previous['attempts'] ?? 0 ) + 1;
 		unset( $previous['manual'] );
 		$now      = time();
@@ -1890,8 +2071,13 @@ final class UpgradeRunner {
 				'since'    => (int) ( $previous['since'] ?? $now ),
 				'last'     => $now,
 				'running'  => $now,
+				'target'   => $code,
 			]
 		);
+
+		if ( ! empty( $previous['running'] ) ) {
+			$state[ $key ] = self::log_daily( $state[ $key ], $step, \PerfLocale\Util\Scalar::str( $previous['error'] ?? '' ) );
+		}
 
 		update_option( self::STATE_OPTION, $state, false );
 
@@ -1932,9 +2118,8 @@ final class UpgradeRunner {
 			]
 		);
 
-		$state[ $key ] = $entry;
+		$state[ $key ] = self::log_daily( $entry, $step, $error );
 		update_option( self::STATE_OPTION, $state, false );
-		self::log( $step, $error . ' (attempt ' . (int) ( $entry['attempts'] ?? 0 ) . ')' );
 	}
 
 	/**
@@ -2073,7 +2258,24 @@ final class UpgradeRunner {
 	}
 
 	/**
-	 * Log a failure for the operator (bounded by the backoff).
+	 * Log a scope's failed try once a day, or each one on Retry now.
+	 *
+	 * @param array<array-key, mixed> $entry Its state.
+	 * @param string                  $step  What failed.
+	 * @param string                  $error The cause.
+	 * @return array<array-key, mixed> The state to store.
+	 */
+	private static function log_daily( array $entry, string $step, string $error ): array {
+		if ( self::$force || abs( time() - \PerfLocale\Util\Scalar::int( $entry['logged'] ?? 0 ) ) >= DAY_IN_SECONDS ) {
+			$entry['logged'] = time();
+			self::log( $step, $error . ' (attempt ' . Scalar::int( $entry['attempts'] ?? 0 ) . ')' );
+		}
+
+		return $entry;
+	}
+
+	/**
+	 * Log a failure for the operator.
 	 *
 	 * @param string $step    What failed.
 	 * @param string $message The cause.

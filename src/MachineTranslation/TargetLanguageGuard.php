@@ -92,6 +92,37 @@ final class TargetLanguageGuard {
 	}
 
 	/**
+	 * The targets an MT run sends to (it skips inactive languages): $ids less those read as inactive; null when unread.
+	 * Only a row read as inactive removes one, so a lost row can never shrink an estimate.
+	 *
+	 * @param list<int> $ids Positive, unique language ids.
+	 * @return list<int>|null
+	 */
+	public static function sent_targets( array $ids ): ?array {
+		global $wpdb;
+
+		if ( [] === $ids ) {
+			return [];
+		}
+
+		if ( ! $wpdb instanceof \wpdb ) {
+			return null;
+		}
+
+		$ph = implode( ',', array_fill( 0, count( $ids ), '%d' ) );
+		// phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared, WordPress.DB.PreparedSQLPlaceholders.UnfinishedPrepare, WordPress.DB.PreparedSQLPlaceholders.ReplacementsWrongNumber -- %d list from array_fill; table through %i.
+		$rows = \PerfLocale\Database\Readback::select( $wpdb, $wpdb->prepare( "SELECT id FROM %i WHERE id IN ({$ph}) AND is_active = 0", array_merge( [ Schema::table( 'languages' ) ], $ids ) ) );
+
+		if ( null === $rows ) {
+			return null;
+		}
+
+		$off = array_map( static fn( array $row ): int => \PerfLocale\Util\Scalar::int( $row['id'] ?? 0 ), $rows );
+
+		return array_values( array_diff( $ids, $off ) );
+	}
+
+	/**
 	 * A language's slug ('' when it has none).
 	 *
 	 * @param object|null $language Language row.

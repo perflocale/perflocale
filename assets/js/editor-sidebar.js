@@ -174,7 +174,7 @@
 	 * @param {string} lang Language slug, or 'all'.
 	 */
 	function postResync( lang ) {
-		postTo( resyncUrl( lang ), resync.nonce, function() {
+		postTo( resyncUrl( lang ), resyncNonce( lang ), function() {
 			resyncStarted( lang );
 		} );
 	}
@@ -188,7 +188,7 @@
 	function fetchEstimate( lang ) {
 		var body = new window.FormData();
 		body.append( 'action', 'perflocale_resync_estimate' );
-		body.append( '_wpnonce', resync.nonce );
+		body.append( '_wpnonce', resyncNonce( lang ) );
 		body.append( 'post', String( config.postId ) );
 		body.append( 'lang', lang );
 
@@ -208,16 +208,21 @@
 	/**
 	 * A resync link, disabled while the post has unsaved changes (the run
 	 * reads the saved version); disabled, it stays focusable. A plain
-	 * click posts it with the nonce, or calls `onPress` when given.
+	 * click posts it with the nonce, or calls `onPress` when given. None
+	 * without its nonce (the rows read did not send one).
 	 *
 	 * @param {string}    lang      Language slug, or 'all'.
 	 * @param {string}    label     Link text.
 	 * @param {boolean}   dirty     Unsaved changes.
 	 * @param {string}    extra     Extra class.
 	 * @param {?Function} [onPress] Handles a plain click instead of posting.
-	 * @return {Object} Element.
+	 * @return {?Object} Element.
 	 */
 	function resyncLink( lang, label, dirty, extra, onPress ) {
+		if ( ! resyncNonce( lang ) ) {
+			return null;
+		}
+
 		return el( 'a', {
 			key: 'resync-' + lang,
 			className: 'perflocale-panel-resync' + ( extra ? ' ' + extra : '' ) + ( dirty ? ' is-disabled' : '' ),
@@ -251,6 +256,20 @@
 
 	// The rows of the last accepted Translations response, unfiltered.
 	var lastRows = [];
+
+	// That response's intent nonces ({ create, assign }) for the X-PerfLocale-Intent header, and its
+	// ReSync nonces per language (`resync`), each bound to this post and language.
+	var lastIntent = {};
+
+	/**
+	 * The ReSync nonce of a language (or 'all') for this post, from the last rows read; '' when it sent none.
+	 *
+	 * @param {string} lang Language slug, or 'all'.
+	 * @return {string} Nonce.
+	 */
+	function resyncNonce( lang ) {
+		return ( lastIntent.resync && lastIntent.resync[ lang ] ) || '';
+	}
 
 	// With SCRIPT_DEBUG: one console warning per hook and page load.
 	function hookWarn( name, why ) {
@@ -669,6 +688,7 @@
 				}
 				if ( response && response.languages ) {
 					lastRows = response.languages;
+					lastIntent = response.intent || {};
 					setLanguages( filterRows( response.languages ) );
 					setIsUnassigned( !! response.is_unassigned );
 				}
@@ -688,6 +708,7 @@
 			apiFetch( {
 				path: 'perflocale/v1/translations/post/' + config.postId + '/language',
 				method: 'POST',
+				headers: { 'X-PerfLocale-Intent': ( lastIntent.assign && lastIntent.assign[ langSlug ] ) || '' },
 				data: { slug: langSlug }
 			} ).then( function( res ) {
 				setBusySlug( null );
@@ -821,6 +842,8 @@
 			apiFetch( {
 				path: 'perflocale/v1/translations/post/' + config.postId,
 				method: 'POST',
+				// Bound to the language and to copy (both flags follow copyContent).
+				headers: { 'X-PerfLocale-Intent': ( lastIntent.create && lastIntent.create[ langSlug ] && lastIntent.create[ langSlug ][ create.copyContent ? '1' : '0' ] ) || '' },
 				// The server machine-translates a copy when "Translate on create" is on, as the classic panel's + Create.
 				data: { target_lang: langSlug, copy_content: create.copyContent, translate_on_create: create.copyContent }
 			} ).then( function( response ) {
@@ -1073,17 +1096,17 @@
 
 			if ( resync && ! isUnassigned ) {
 				if ( isSource && editableTranslations.length ) {
-					resyncBar = el( 'p', { className: 'perflocale-panel-resync-bar' },
-						resyncLink( 'all', i18n.resyncAll || __( 'Resync all translations', 'perflocale' ), isDirty, 'components-button is-secondary', function() {
-							pressResync( 'all' );
-						} )
-					);
+					resyncBar = resyncLink( 'all', i18n.resyncAll || __( 'Resync all translations', 'perflocale' ), isDirty, 'components-button is-secondary', function() {
+						pressResync( 'all' );
+					} );
 				} else if ( currentRow && ! currentRow.is_default && defaultRow && defaultRow.has_translation ) {
-					resyncBar = el( 'p', { className: 'perflocale-panel-resync-bar' },
-						resyncLink( currentRow.slug, i18n.resyncSource || __( 'Resync from source', 'perflocale' ), isDirty, 'components-button is-secondary', function() {
-							pressResync( currentRow.slug );
-						} )
-					);
+					resyncBar = resyncLink( currentRow.slug, i18n.resyncSource || __( 'Resync from source', 'perflocale' ), isDirty, 'components-button is-secondary', function() {
+						pressResync( currentRow.slug );
+					} );
+				}
+
+				if ( resyncBar ) {
+					resyncBar = el( 'p', { className: 'perflocale-panel-resync-bar' }, resyncBar );
 				}
 
 				if ( resyncBar ) {
@@ -1205,6 +1228,20 @@
 			} ) ) {
 				notices.removeNotice( 'perflocale-sync-skipped' );
 			}
+
+			// What the save did not copy: one ready sentence per reason.
+			var kept = editor.getCurrentPost().perflocale_sync_kept || [];
+
+			kept.forEach( function( text, i ) {
+				notices.createNotice( 'warning', text, { id: 'perflocale-sync-kept-' + i, isDismissible: true } );
+			} );
+
+			// Those of an earlier save that said more.
+			wp.data.select( 'core/notices' ).getNotices().forEach( function( notice ) {
+				if ( 0 === String( notice.id ).indexOf( 'perflocale-sync-kept-' ) && parseInt( notice.id.slice( 21 ), 10 ) >= kept.length ) {
+					notices.removeNotice( notice.id );
+				}
+			} );
 		}
 	} );
 } )();

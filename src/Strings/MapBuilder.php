@@ -9,6 +9,7 @@ declare(strict_types=1);
 
 namespace PerfLocale\Strings;
 
+use PerfLocale\Cache\CacheManager;
 use PerfLocale\Database\Schema;
 
 defined( 'ABSPATH' ) || exit;
@@ -18,7 +19,7 @@ defined( 'ABSPATH' ) || exit;
  *
  * While the identity switch-over runs (state option not `done`), each row is keyed from its columns,
  * so a row still under its other-form hash is served by the key a lookup computes. Uses no Util class, to load one class
- * (UntrustedTranslation only for a value with a raw `"`, Placeholders only for one with a `%`).
+ * (UntrustedTranslation only for a value with a `"`, `&` or backslash, Placeholders only for one with a `%`).
  */
 final class MapBuilder {
 
@@ -39,11 +40,12 @@ final class MapBuilder {
 	/**
 	 * One language's map: the current language (driven from string_translations), or a fallback chain entry.
 	 *
-	 * @param int  $language_id Language id.
-	 * @param bool $fallback    Whether it is a fallback language (the plan driven from strings).
-	 * @return array<mixed>
+	 * @param int               $language_id Language id.
+	 * @param bool              $fallback    Whether it is a fallback language (the plan driven from strings).
+	 * @param CacheManager|null $cache       The cache the map goes to; its size is stored there (store_size()).
+	 * @return array<mixed>|null Null when a read failed: a part map, or its size, must never be stored.
 	 */
-	public static function build( int $language_id, bool $fallback ): array {
+	public static function build( int $language_id, bool $fallback, ?CacheManager $cache = null ): ?array {
 		// phpcs:disable PluginCheck.Security.DirectDB.UnescapedDBParameter
 		global $wpdb;
 
@@ -58,13 +60,14 @@ final class MapBuilder {
 						CASE WHEN s.domain IN (%s, %s, %s, %s) THEN s.context END AS context,
 						CASE WHEN s.domain IN (%s, %s, %s, %s) THEN s.file_path END AS file_path,
 						CASE WHEN %d = 1 THEN s.context END AS b_ctx, CASE WHEN %d = 1 THEN s.original END AS b_text,
-						CASE WHEN INSTR(s.original, '\"') > 0 THEN s.context END AS q_ctx,
-						CASE WHEN INSTR(s.original, '\"') > 0 THEN s.original END AS q_text,
-						CASE WHEN INSTR(st.translation, '%%') > 0 OR st.extra_forms IS NOT NULL THEN s.original END AS p_text";
+						CASE WHEN INSTR(s.original, '\"') > 0 OR INSTR(s.original, '&') > 0 OR INSTR(s.original, %s) > 0 THEN s.context END AS q_ctx,
+						CASE WHEN INSTR(s.original, '\"') > 0 OR INSTR(s.original, '&') > 0 OR INSTR(s.original, %s) > 0 THEN s.original END AS q_text,
+						CASE WHEN INSTR(st.translation, '%%') > 0 OR st.extra_forms IS NOT NULL THEN s.original END AS p_text,
+						CASE WHEN INSTR(st.translation, '%%') > 0 OR st.extra_forms IS NOT NULL THEN s.context END AS p_ctx";
 
 		// The current language is driven from string_translations, so its key narrows to this language before the other
 		// joins; a fallback language from strings. See docs-ai/11-code-rationale.md, "StringTranslation: preload query plan".
-		$sql = $fallback
+		$sql  = $fallback
 			? $select . "
 						FROM %i s
 						INNER JOIN %i g ON g.id = s.group_id AND g.type = 'string'
@@ -97,10 +100,20 @@ final class MapBuilder {
 		do {
 			// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- A per-range bound, uncached by design.
 			$last = $wpdb->get_var( $wpdb->prepare( 'SELECT string_id FROM %i WHERE language_id = %d AND string_id > %d ORDER BY string_id LIMIT 1 OFFSET %d', $tables[3], $language_id, $after, $chunk - 1 ) );
+
+			// A failed bound read also answers null, which would end the build as if this were the last range.
+			if ( self::failed( $wpdb ) ) {
+				return null;
+			}
+
 			$upto = null === $last ? PHP_INT_MAX : (int) $last;
 			// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.NotPrepared, WordPress.DB.PreparedSQLPlaceholders.ReplacementsWrongNumber -- The positioned domains are spread in twice, once per CASE list.
-			$results = $wpdb->get_results( $wpdb->prepare( $sql, ...array_merge( StringTranslation::POSITIONED, StringTranslation::POSITIONED, [ $bridge, $bridge ], $args, [ $after, $upto ] ) ) );
+			$results = $wpdb->get_results( $wpdb->prepare( $sql, ...array_merge( StringTranslation::POSITIONED, StringTranslation::POSITIONED, [ $bridge, $bridge, '\\', '\\' ], $args, [ $after, $upto ] ) ) );
 			$after   = $upto;
+
+			if ( self::failed( $wpdb ) ) {
+				return null;
+			}
 
 			foreach ( is_array( $results ) ? $results : [] as $row ) {
 				$domain = self::as_string( $row->domain ?? null );
@@ -118,12 +131,17 @@ final class MapBuilder {
 				}
 
 				// Writer unknown, so served as the least trusted writer stores it (rule 23, L-10896).
-				$keep  = self::keeps_quotes( $row, $hash, $domain );
-				$value = self::served( self::as_string( $row->translated_text ?? null ), $keep );
-				$forms = self::served_forms( self::as_string( $row->extra_forms ?? null ), $keep );
+				$source = self::shown_original( $row, $hash, $domain );
+				$value  = self::served( self::as_string( $row->translated_text ?? null ), $source, $language_id );
+				$forms  = self::served_forms( self::as_string( $row->extra_forms ?? null ), $source, $language_id );
+
+				// Nothing left to print: as untranslated, as in the files and the direct lookup.
+				if ( '' === $value ) {
+					continue;
+				}
 
 				// A row the caller's sprintf() would throw on is not served: the page prints the source (L-8970).
-				if ( isset( $row->p_text ) && self::unsafe( self::as_string( $row->p_text ), $value, $forms ) ) {
+				if ( isset( $row->p_text ) && self::unsafe( $domain, self::as_string( $row->p_ctx ?? null ), self::as_string( $row->p_text ), $value, $forms ) ) {
 					continue;
 				}
 
@@ -163,8 +181,81 @@ final class MapBuilder {
 			$map[ StringTranslation::CONTEXT_PREFIXES_KEY ] = $prefixes;
 		}
 
+		if ( null !== $cache ) {
+			self::store_size( $cache, $language_id, $map );
+		}
+
 		// phpcs:enable PluginCheck.Security.DirectDB.UnescapedDBParameter
 		return $map;
+	}
+
+	/**
+	 * Whether the statement that just ran failed (wpdb resets last_error on every query).
+	 *
+	 * @phpstan-impure
+	 *
+	 * @param \wpdb $wpdb Database.
+	 * @return bool
+	 */
+	private static function failed( \wpdb $wpdb ): bool {
+		return '' !== $wpdb->last_error;
+	}
+
+	/**
+	 * Store the map's serialized size beside it, for the Strings screen, which never reads a map. Only under a
+	 * persistent object cache: without one the screen reads the stored row's length.
+	 *
+	 * @param CacheManager $cache       Cache.
+	 * @param int          $language_id Language id.
+	 * @param array<mixed> $map         The built map.
+	 * @return void
+	 */
+	private static function store_size( CacheManager $cache, int $language_id, array $map ): void {
+		if ( wp_using_ext_object_cache() ) {
+			$cache->set( StringTranslation::MAP_SIZE_KEY_PREFIX . $language_id, self::serialized_bytes( $map ), StringTranslation::MAP_TTL, 'perflocale_strings' );
+		}
+	}
+
+	/**
+	 * strlen( serialize( $value ) ) without building the string: a front-end build never serializes the map.
+	 *
+	 * @param array<mixed> $value A map or one of its nested arrays.
+	 * @param int          $depth Nesting depth; past 3 (deeper than a map) the rest is serialized.
+	 * @return int
+	 */
+	private static function serialized_bytes( array $value, int $depth = 0 ): int {
+		if ( $depth > 3 ) {
+			return strlen( serialize( $value ) ); // phpcs:ignore WordPress.PHP.DiscouragedPHPFunctions.serialize_serialize -- Measured only, never stored.
+		}
+
+		// a:N:{...}
+		$bytes = 5 + strlen( (string) count( $value ) );
+
+		foreach ( $value as $key => $item ) {
+			$bytes += is_int( $key ) ? 3 + strlen( (string) $key ) : self::string_bytes( $key );
+
+			if ( is_string( $item ) ) {
+				$bytes += self::string_bytes( $item );
+			} elseif ( is_array( $item ) ) {
+				$bytes += self::serialized_bytes( $item, $depth + 1 );
+			} else {
+				$bytes += strlen( serialize( $item ) ); // phpcs:ignore WordPress.PHP.DiscouragedPHPFunctions.serialize_serialize -- A scalar, measured only.
+			}
+		}
+
+		return $bytes;
+	}
+
+	/**
+	 * The serialized length of a string: s:N:"...";
+	 *
+	 * @param string $value Value.
+	 * @return int
+	 */
+	private static function string_bytes( string $value ): int {
+		$length = strlen( $value );
+
+		return $length + strlen( (string) $length ) + 6;
 	}
 
 	/**
@@ -255,58 +346,64 @@ final class MapBuilder {
 	}
 
 	/**
-	 * Whether a row's value keeps its raw `"`: only when its original has one and the row is keyed by that original's
-	 * identity (row_key() already turned an other-form hash into it), so a row under another string's hash never does.
+	 * The original whose quotes and encoded tags a row's value may repeat; '' (strict) when it has none, or when the row is
+	 * not keyed by that original's identity (row_key() already turned an other-form hash into it).
 	 *
-	 * @param \stdClass $row    Map row (q_ctx, q_text: set only when the original has a `"`).
+	 * @param \stdClass $row    Map row (q_ctx, q_text: set only when the original has a `"`, `&` or backslash).
 	 * @param string    $hash   The row's map key.
 	 * @param string    $domain The row's domain.
-	 * @return bool
+	 * @return string
 	 */
-	private static function keeps_quotes( \stdClass $row, string $hash, string $domain ): bool {
-		return isset( $row->q_text ) && StringTranslation::identity_hash( $domain, self::as_string( $row->q_ctx ?? null ), self::as_string( $row->q_text ) ) === $hash;
+	private static function shown_original( \stdClass $row, string $hash, string $domain ): string {
+		$original = self::as_string( $row->q_text ?? null );
+
+		return '' !== $original && StringTranslation::identity_hash( $domain, self::as_string( $row->q_ctx ?? null ), $original ) === $hash ? $original : '';
 	}
 
 	/**
-	 * A stored value as served: a raw `"` the original lacks becomes `&quot;`; UntrustedTranslation loads only then.
+	 * A stored value as served (UntrustedTranslation::quotes(), loaded only for a value with a `"`, `&` or backslash).
 	 *
-	 * @param string $value Stored translation or plural form.
-	 * @param bool   $keep  Whether the value keeps its raw `"` (keeps_quotes()).
+	 * @param string $value       Stored translation or plural form.
+	 * @param string $original    shown_original().
+	 * @param int    $language_id The map's language.
 	 * @return string
 	 */
-	private static function served( string $value, bool $keep ): string {
-		return $keep || ! str_contains( $value, '"' ) ? $value : UntrustedTranslation::quotes( $value );
+	private static function served( string $value, string $original, int $language_id ): string {
+		return false !== strpbrk( $value, '"&\\' ) ? UntrustedTranslation::quotes( $value, $original, $language_id ) : $value;
 	}
 
 	/**
 	 * Plural forms 2..N as served, from their extra_forms JSON (NULL for 2-form languages); [] when none.
 	 *
-	 * @param string $json Stored extra_forms.
-	 * @param bool   $keep Whether the values keep their raw `"` (keeps_quotes()).
+	 * @param string $json        Stored extra_forms.
+	 * @param string $original    shown_original().
+	 * @param int    $language_id The map's language.
 	 * @return list<string>
 	 */
-	private static function served_forms( string $json, bool $keep ): array {
+	private static function served_forms( string $json, string $original, int $language_id ): array {
 		$decoded = '' === $json ? null : json_decode( $json, true );
 
-		return is_array( $decoded ) ? array_map( static fn( string $form ): string => self::served( $form, $keep ), self::as_strings( $decoded ) ) : [];
+		return is_array( $decoded ) ? array_map( static fn( string $form ): string => self::served( $form, $original, $language_id ), self::as_strings( $decoded ) ) : [];
 	}
 
 	/**
 	 * Whether a served value or form could make the caller's sprintf() throw; Placeholders loads only for one with a `%`.
 	 *
-	 * @param string       $original The row's original.
-	 * @param string       $value    Served form 1.
+	 * @param string        $domain   The row's domain.
+	 * @param string        $context  The row's context.
+	 * @param string        $original The row's original.
+	 * @param string        $value    Served form 1.
 	 * @param array<string> $forms    Served forms 2..N.
 	 * @return bool
 	 */
-	private static function unsafe( string $original, string $value, array $forms ): bool {
+	private static function unsafe( string $domain, string $context, string $original, string $value, array $forms ): bool {
 		if ( ! str_contains( $value . implode( '', $forms ), '%' ) ) {
 			return false;
 		}
 
 		require_once __DIR__ . '/Placeholders.php';
 
-		return Placeholders::unsafe( $original, array_merge( [ $value ], $forms ) );
+		return Placeholders::served_unsafe( $domain, $context, $original, array_merge( [ $value ], $forms ) );
 	}
 
 	/**

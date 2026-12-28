@@ -204,6 +204,33 @@ final class ExternalAgencyProvider extends AbstractProvider {
 	}
 
 	/**
+	 * {@inheritDoc}
+	 *
+	 * @internal TranslationService::send().
+	 */
+	public function request_groups( array $texts ): array {
+		return $this->batches_natively() ? self::chunk_sizes( $texts, $this->batch_max_texts(), $this->batch_max_chars() ) : parent::request_groups( $texts );
+	}
+
+	/**
+	 * Most texts in one batch request.
+	 *
+	 * @return int
+	 */
+	private function batch_max_texts(): int {
+		/**
+		 * Filter the most texts the External Agency provider sends in one batch request.
+		 * A value that is not a whole number of 1 or more keeps the default.
+		 *
+		 * @hook  perflocale/mt/agency_batch_max_texts
+		 * @since 1.0.7.5
+		 *
+		 * @param int $max_texts Default 50.
+		 */
+		return \PerfLocale\Util\FilterCount::clamp( apply_filters( 'perflocale/mt/agency_batch_max_texts', self::BATCH_MAX_TEXTS ), self::BATCH_MAX_TEXTS, false );
+	}
+
+	/**
 	 * Most characters in one batch request; long classic content is cut into pieces of this size.
 	 *
 	 * @since 1.0.8
@@ -281,44 +308,20 @@ final class ExternalAgencyProvider extends AbstractProvider {
 
 		foreach ( $texts as $text ) {
 			/** This filter is documented in src/MachineTranslation/Provider/DeepLProvider.php */
-			$sent       = $this->before_send( $text, 'external_agency', $target_lang );
-			$filtered[] = is_string( $sent ) ? $sent : $text;
+			$filtered[] = $this->before_send( $text, 'external_agency', $target_lang );
 		}
 
 		$this->guard_send( (int) array_sum( array_map( static fn( $t ): int => \PerfLocale\Util\Utf8::length( (string) $t ), $filtered ) ) );
 
-		/**
-		 * Filter the most texts the External Agency provider sends in one batch request.
-		 * A value that is not a whole number of 1 or more keeps the default.
-		 *
-		 * @hook  perflocale/mt/agency_batch_max_texts
-		 * @since 1.0.7.5
-		 *
-		 * @param int $max_texts Default 50.
-		 */
-		$max_texts = \PerfLocale\Util\FilterCount::clamp( apply_filters( 'perflocale/mt/agency_batch_max_texts', self::BATCH_MAX_TEXTS ), self::BATCH_MAX_TEXTS, false );
+		$chunks = [];
+		$from   = 0;
 
-		$max_chars = $this->batch_max_chars();
-
-		$chunks  = [];
-		$current = [];
-		$chars   = 0;
-
-		foreach ( $filtered as $i => $text ) {
-			$length = \PerfLocale\Util\Utf8::length( $text );
-
-			if ( [] !== $current && ( count( $current ) >= $max_texts || $chars + $length > $max_chars ) ) {
-				$chunks[] = $current;
-				$current  = [];
-				$chars    = 0;
-			}
-
-			$current[] = $i;
-			$chars    += $length;
+		foreach ( self::chunk_sizes( $filtered, $this->batch_max_texts(), $this->batch_max_chars() ) as $size ) {
+			$chunks[] = range( $from, $from + $size - 1 );
+			$from    += $size;
 		}
 
-		$chunks[] = $current;
-		$results  = [];
+		$results = [];
 
 		foreach ( $chunks as $positions ) {
 			$list = array_map( static fn( int $i ): string => $filtered[ $i ], $positions );

@@ -38,6 +38,11 @@ final class SiteLocaleFlush {
 	 * @return void
 	 */
 	public static function flagged( string $due ): void {
+		// A command that skips themes or plugins would store rules without theirs: the flag stays due.
+		if ( defined( 'WP_CLI' ) && WP_CLI && class_exists( 'WP_CLI', false ) && ( \WP_CLI::get_config( 'skip-themes' ) || \WP_CLI::get_config( 'skip-plugins' ) ) ) {
+			return;
+		}
+
 		// Before wp_loaded core only queues a flush for wp_loaded, outside this class: run there instead.
 		if ( ! did_action( 'wp_loaded' ) ) {
 			add_action(

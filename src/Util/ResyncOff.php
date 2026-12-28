@@ -9,6 +9,7 @@ declare( strict_types=1 );
 
 namespace PerfLocale\Util;
 
+use PerfLocale\Background\JobRunnerFactory;
 use PerfLocale\Background\JobState;
 use PerfLocale\Background\WorkerRegistry;
 use PerfLocale\Database\Readback;
@@ -27,12 +28,12 @@ final class ResyncOff {
 	/**
 	 * A content_resync event while ReSync is off: cancel the run and say why (the job row is per blog).
 	 *
-	 * @param string               $job_id Job identifier.
-	 * @param array<string, mixed> $args   Worker args.
+	 * @param string              $job_id Job identifier.
+	 * @param array<mixed>|string $args   As WorkerRegistry::run().
 	 * @return void
 	 */
-	public static function stop_run( string $job_id, array $args = [] ): void {
-		$blog     = Scalar::int( $args['__perflocale_blog_id'] ?? 0 );
+	public static function stop_run( string $job_id, array|string $args = [] ): void {
+		$blog     = JobRunnerFactory::engine_keys( $args )['__perflocale_blog_id'] ?? 0;
 		$switched = $blog > 0 && is_multisite() && get_current_blog_id() !== $blog;
 
 		if ( $switched ) {
@@ -43,7 +44,7 @@ final class ResyncOff {
 			if ( ResyncSwitch::on() ) {
 				ResyncSwitch::register_workers();
 				WorkerRegistry::run( $job_id, $args );
-			} elseif ( JobState::cancel( $job_id ) ) {
+			} elseif ( 'content_resync' === ( JobState::get( $job_id )['type'] ?? null ) && JobState::cancel( $job_id, 0 ) ) {
 				JobState::append_log( $job_id, self::off_text() );
 			}
 		} finally {

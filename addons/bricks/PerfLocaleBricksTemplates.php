@@ -102,7 +102,7 @@ final class PerfLocaleBricksTemplates {
 	public function query_cache_key( $key ) {
 		$id = $this->router_language_id();
 
-		return is_string( $key ) && $id > 0 ? $key . '_pfl' . $id : $key;
+		return is_string( $key ) && $id > 0 ? $key . '_pfl' . $id . self::all_mark() : $key;
 	}
 
 	/**
@@ -237,7 +237,18 @@ final class PerfLocaleBricksTemplates {
 	 * @return string
 	 */
 	private function key_suffix(): string {
-		return '_pfl' . $this->router_language_id() . 'g' . \PerfLocale\Cache\CacheManager::l2_generation( 'perflocale_found_rows' );
+		return '_pfl' . $this->router_language_id() . self::all_mark() . 'g' . \PerfLocale\Cache\CacheManager::l2_generation( 'perflocale_found_rows' );
+	}
+
+	/**
+	 * Marks the key of a request whose lists hold every language (LanguageRouter::list_mark()).
+	 *
+	 * @return string
+	 */
+	private static function all_mark(): string {
+		$plugin = \PerfLocale\Plugin::get_instance();
+
+		return $plugin->has( 'router' ) ? $plugin->router()->list_mark() : '';
 	}
 
 	/**

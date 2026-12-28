@@ -204,6 +204,7 @@ final class BlockSkipFilter {
 	 * @param string             $target_lang
 	 * @param string             $provider_id
 	 * @return array<int, string>
+	 * @throws KsesFailed When kses could not clean the held bytes: translate_post() saves nothing.
 	 */
 	public function unmask_after( $translated, $original, $target_lang, $provider_id ) {
 		if ( ! is_array( $translated ) || ! isset( $translated[1] ) || ! is_array( $original ) ) {

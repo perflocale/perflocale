@@ -635,6 +635,24 @@ final class TranslatorRole {
 	}
 
 	/**
+	 * The Shop Manager rights whose absence proves no removal: those of the one-time grant, until its record says it was
+	 * made (one with `removed` was taken off again by an uninstall or never landed).
+	 *
+	 * @internal DataExporter::snapshot_roles().
+	 * @since 1.0.8.3
+	 * @param mixed $record Stored SHOP_MANAGER_OPTION row; false when absent.
+	 * @return array<int, string>
+	 */
+	public static function unproven_shop_manager_caps( $record ): array {
+		if ( is_array( $record ) && ! isset( $record['removed'] ) ) {
+			return [];
+		}
+
+		/** This filter is documented in src/Admin/TranslatorRole.php. */
+		return array_keys( self::SHOP_MANAGER_CAPS + self::normalise_caps( apply_filters( 'perflocale/roles/shop_manager_caps', self::SHOP_MANAGER_CAPS ) ) );
+	}
+
+	/**
 	 * On a preserve-mode uninstall, take the recorded Shop Manager grant off, judged on the stored role map; the record
 	 * notes what the owner had already removed and stays, so a reinstall's grant pass puts the rest back. A record that
 	 * has `removed` is kept as it is and its remaining grants still come off (a retry after a failed write).

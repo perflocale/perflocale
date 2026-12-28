@@ -142,11 +142,11 @@ final class AddonDisabledList {
 	 *
 	 * An empty array means nothing disabled and is stored, not skipped.
 	 *
-	 * @param array<int, string> $ids Addon IDs to disable. Non-string /
-	 *                                 invalid / duplicate entries are dropped.
+	 * @param array<array-key, mixed> $ids      Add-on IDs to disable. Non-scalar, invalid and duplicate entries are dropped.
+	 * @param string                  $keep_off An add-on that stays disabled when it is stored so, or when that cannot be read.
 	 * @return bool True when the stored list equals the normalised one; false for the cap, a held lock or a refused write.
 	 */
-	public static function set_disabled_list( array $ids ): bool {
+	public static function set_disabled_list( array $ids, string $keep_off = '' ): bool {
 		self::$last_failure = '';
 		$normalised         = [];
 		foreach ( $ids as $value ) {
@@ -177,11 +177,21 @@ final class AddonDisabledList {
 		$result = \PerfLocale\Concurrency\Lock::with(
 			self::DISABLED_LOCK_NAME,
 			self::DISABLED_LOCK_TTL,
-			static function () use ( $normalised ): bool {
+			static function () use ( $normalised, $keep_off ): bool {
 				// The committed row, not the bootstrap `alloptions` copy: a stale copy would pass for a no-op.
 				wp_cache_delete( AddonRegistry::DISABLED_OPTION, 'options' );
 				wp_cache_delete( 'alloptions', 'options' );
 				$stored = AddonRegistry::get_disabled();
+
+				// From the row itself: get_option() answers a missed read with "none disabled". Unread or no list: it stays off.
+				if ( '' !== $keep_off ) {
+					$read = \PerfLocale\Database\OptionRead::of( AddonRegistry::DISABLED_OPTION );
+					$list = null === $read->bytes ? [] : maybe_unserialize( $read->bytes );
+
+					if ( $read->failed || ! is_array( $list ) || in_array( $keep_off, $list, true ) ) {
+						$normalised = array_values( array_unique( [ ...$normalised, $keep_off ] ) );
+					}
+				}
 
 				// update_option() is false for an unchanged value too; only a refusal fails.
 				if ( ! update_option( AddonRegistry::DISABLED_OPTION, $normalised, true ) && $stored !== $normalised ) {

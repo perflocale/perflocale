@@ -24,33 +24,18 @@ final class PerfLocaleWooCommerce implements \PerfLocale\Addon\AddonInterface {
 	private ?\PerfLocale\Translation\TermTranslationManager $term_manager = null;
 
 	/**
-	 * How many Store API cart or checkout route callbacks are running (a batch nests them).
-	 *
-	 * @var int
-	 */
-	private int $store_api_cart_depth = 0;
-
-	/**
-	 * Whether boot() attached Inventory Sync's hooks (InventorySyncHooks::register()).
+	 * Whether boot() attached Inventory Sync's stock hooks (InventorySyncHooks::register_stock()).
 	 *
 	 * @var bool
 	 */
 	private bool $inventory_sync_registered = false;
 
 	/**
-	 * Current-language sibling data of each cart line, for the open Store API cart window only.
-	 * Keyed by blog, language and product id; emptied when the window closes.
+	 * Names and images of Store API cart lines, created when such a route runs.
 	 *
-	 * @var array<string, array{title: ?string, excerpt: ?string, image: int, gallery: ?array<int, int>}|null>
+	 * @var \PerfLocaleWooCommerceStoreApi|null
 	 */
-	private array $store_api_cart_siblings = [];
-
-	/**
-	 * Whether the open Store API cart window has primed its siblings' caches.
-	 *
-	 * @var bool
-	 */
-	private bool $store_api_cart_primed = false;
+	private ?\PerfLocaleWooCommerceStoreApi $store_api_cart = null;
 
 	/**
 	 * WooCommerce's product data store, loaded on the first product type lookup.
@@ -65,6 +50,13 @@ final class PerfLocaleWooCommerce implements \PerfLocale\Addon\AddonInterface {
 	 * @var \PerfLocaleWooCommerceProducts|null
 	 */
 	private ?\PerfLocaleWooCommerceProducts $products = null;
+
+	/**
+	 * Per-language currency, when on: it keys the cart's saved totals.
+	 *
+	 * @var \PerfLocale\WooCommerce\MultiCurrency|null
+	 */
+	private ?\PerfLocale\WooCommerce\MultiCurrency $currency = null;
 
 	/**
 	 * Get the term translation manager (lazy).
@@ -173,6 +165,20 @@ final class PerfLocaleWooCommerce implements \PerfLocale\Addon\AddonInterface {
 	}
 
 	/**
+	 * Attach the product field sync when the container's cache service is a CacheManager; otherwise skip it.
+	 *
+	 * @param \PerfLocale\Plugin $plugin Plugin container.
+	 * @return void
+	 */
+	private static function register_field_sync( \PerfLocale\Plugin $plugin ): void {
+		$cache = $plugin->get( 'cache' );
+
+		if ( $cache instanceof \PerfLocale\Cache\CacheManager ) {
+			\PerfLocale\WooCommerce\InventorySyncHooks::register( $cache );
+		}
+	}
+
+	/**
 	 * {@inheritDoc}
 	 */
 	public function boot( \PerfLocale\Plugin $plugin ): void {
@@ -245,10 +251,12 @@ final class PerfLocaleWooCommerce implements \PerfLocale\Addon\AddonInterface {
 
 		// WC compares raw ids and each language copy has its own: expand coupon lists to siblings at read
 		// time, frontend only (the stored coupon keeps the saved ids).
-		add_filter( 'woocommerce_coupon_get_product_ids', [ $this, 'expand_coupon_product_ids' ] );
-		add_filter( 'woocommerce_coupon_get_excluded_product_ids', [ $this, 'expand_coupon_product_ids' ] );
-		add_filter( 'woocommerce_coupon_get_product_categories', [ $this, 'expand_coupon_term_ids' ] );
-		add_filter( 'woocommerce_coupon_get_excluded_product_categories', [ $this, 'expand_coupon_term_ids' ] );
+		add_filter( 'woocommerce_coupon_get_product_ids', [ $this, 'expand_coupon_product_ids' ], 10, 2 );
+		add_filter( 'woocommerce_coupon_get_excluded_product_ids', [ $this, 'expand_coupon_product_ids' ], 10, 2 );
+		add_filter( 'woocommerce_coupon_get_product_categories', [ $this, 'expand_coupon_term_ids' ], 10, 2 );
+		add_filter( 'woocommerce_coupon_get_excluded_product_categories', [ $this, 'expand_coupon_term_ids' ], 10, 2 );
+		// "Exclude brands" has no getter filter; the first stored coupon of a request adds its validity filters.
+		add_action( 'woocommerce_coupon_loaded', [ \PerfLocale\WooCommerce\CouponBrands::class, 'watch' ], 10, 0 );
 
 		// Translate account endpoint URLs: /my-account/orders/, /my-account/downloads/, etc.
 		add_filter( 'woocommerce_get_endpoint_url', [ $this, 'translate_endpoint_url' ], 10, 4 );
@@ -277,9 +285,34 @@ final class PerfLocaleWooCommerce implements \PerfLocale\Addon\AddonInterface {
 			\PerfLocale\WooCommerce\WcLazyHooks::emails();
 		}
 
+		if ( is_admin() ) {
+			add_action( 'wp_ajax_woocommerce_load_variations', [ \PerfLocale\WooCommerce\AttributeSlugRepair::class, 'before_panel' ], 1, 0 );
+		}
+
+		$stock = (bool) $settings->get( 'wc_sync_stock', true );
+
+		// Product field sync: tax status, tax class and sold individually whatever Inventory Sync says (owner L-9919).
+		// With it off, only requests that save products attach it, so a visitor's page loads none of it.
+		if ( $stock || is_admin() || wp_doing_cron() || ( defined( 'WP_CLI' ) && WP_CLI ) ) {
+			self::register_field_sync( $plugin );
+		} elseif ( \PerfLocale\Helper::is_rest_request() ) {
+			// Not on Store API routes (block cart, checkout): none saves a tax field. The route core resolved, as RestBoot.
+			add_action(
+				'rest_api_init',
+				static function () use ( $plugin ): void {
+					$wp    = $GLOBALS['wp'] ?? null;
+					$route = $wp instanceof \WP ? ( $wp->query_vars['rest_route'] ?? '' ) : '';
+
+					if ( ! is_string( $route ) || 1 !== preg_match( '#^/?wc/store(/|$)#i', $route ) ) {
+						self::register_field_sync( $plugin );
+					}
+				}
+			);
+		}
+
 		// Inventory sync - keep stock, SKU, price, weight in sync across variants.
-		if ( (bool) $settings->get( 'wc_sync_stock', true ) ) {
-			\PerfLocale\WooCommerce\InventorySyncHooks::register( $plugin->get( 'cache' ) );
+		if ( $stock ) {
+			\PerfLocale\WooCommerce\InventorySyncHooks::register_stock();
 			$this->inventory_sync_registered = true;
 
 			// Stock block ajax actions and job types: only on its admin-ajax requests, Action Scheduler's
@@ -311,10 +344,32 @@ final class PerfLocaleWooCommerce implements \PerfLocale\Addon\AddonInterface {
 		add_filter( 'wc_product_has_global_unique_id', [ $this, 'allow_translation_duplicate_global_unique_id' ], 10, 3 );
 
 		// Multi-currency - display prices in the per-language configured currency.
-		if ( (bool) $settings->get( 'wc_currency_per_lang', false ) ) {
-			$currency = new \PerfLocale\WooCommerce\MultiCurrency();
-			$currency->register_hooks();
+		$per_lang = (bool) $settings->get( 'wc_currency_per_lang', false );
+
+		if ( $per_lang ) {
+			$this->currency = new \PerfLocale\WooCommerce\MultiCurrency();
+			$this->currency->register_hooks();
+
+			// Same items after a language switch, first order unpaid: a placed checkout asks first (Store API: PerfLocaleWooCommerceStoreApi::open()).
+			add_action( 'woocommerce_after_checkout_validation', [ \PerfLocale\WooCommerce\SecondCurrencyOrder::class, 'classic' ], 10, 2 );
+
+			if ( isset( $_GET['perflocale_second_order'] ) ) { // phpcs:ignore WordPress.Security.NonceVerification.Recommended -- Presence only; confirm() checks the nonce.
+				add_action( 'template_redirect', [ \PerfLocale\WooCommerce\SecondCurrencyOrder::class, 'confirm' ], 5 );
+			}
+		} elseif ( class_exists( 'WC_Stripe_Order_Handler', false ) ) {
+			// Off since: an order PerfLocale priced and Stripe only authorized is still captured in its own currency
+			// (in person: open_store_api_cart_window()).
+			$capture = [ \PerfLocale\WooCommerce\StripeCapture::class, 'listen' ];
+			add_action( 'woocommerce_order_status_processing', $capture, PHP_INT_MIN, 0 );
+			add_action( 'woocommerce_order_status_completed', $capture, PHP_INT_MIN, 0 );
 		}
+
+		// Whatever the setting says now: an order that recorded a rate holds its cost of goods at that rate.
+		add_filter( 'woocommerce_calculated_order_item_cogs_value', [ \PerfLocale\WooCommerce\OrderLineRate::class, 'cost' ], 10, 2 );
+		add_filter( 'woocommerce_rest_pre_insert_shop_order_object', '\PerfLocale\WooCommerce\OrderLineRate::cost_in_new_currency' );
+
+		// Store API draft sync; with per-language currency off only a draft saved in another currency rebuilds. Only that read loads the class.
+		add_filter( 'woocommerce_order_get__coupons_hash', [ \PerfLocale\WooCommerce\DraftCouponCurrency::class, $per_lang ? 'hash' : 'currency_hash' ], 10, 2 );
 
 		// Always hooked for the cron event and settings saves; wc_exchange_rate_auto controls scheduling.
 		\PerfLocale\WooCommerce\WcLazyHooks::rates_hooks( $settings );
@@ -332,6 +387,12 @@ final class PerfLocaleWooCommerce implements \PerfLocale\Addon\AddonInterface {
 		add_action( 'woocommerce_attribute_added', [ $this, 'register_attribute_label_string' ], 10, 2 );
 		add_action( 'woocommerce_attribute_updated', [ $this, 'register_attribute_label_string' ], 10, 2 );
 
+		// The product archive's address is the stored Shop page's in every request; its link stays the translated page's.
+		add_filter( 'post_type_archive_link', [ \PerfLocale\WooCommerce\ShopPage::class, 'link' ], 5, 2 );
+
+		// Before WC_Query (priority 10): a translated Shop page is the product archive too where WC_Query leaves it a page.
+		add_action( 'pre_get_posts', [ $this, 'show_shop_page_products' ], 9 );
+
 		// WC_Query (priority 10) turns a shop front page or translated shop page into a product archive
 		// after PerfLocale (priority 5) exempted it as a page: stamp it at 20, only where unstamped.
 		// See docs-ai/11-code-rationale.md, "PerfLocaleWooCommerce: shop front page".
@@ -341,6 +402,22 @@ final class PerfLocaleWooCommerce implements \PerfLocale\Addon\AddonInterface {
 		// before pre_get_posts: add a language var at parse_query, as WooCommerce documents. Only for
 		// BlocksWpQuery: core's own WP_Query cache key already includes the SQL.
 		add_action( 'parse_query', [ $this, 'separate_block_query_cache_by_language' ] );
+
+		// WooCommerce's other caches shared by all languages; LanguageCacheKeys loads when one of these fires.
+		$keys = \PerfLocale\Cache\LanguageCacheKeys::class;
+		add_filter( 'woocommerce_shortcode_products_query', [ $keys, 'key_args' ], 100 );
+		add_filter( 'woocommerce_rest_api_cache_key_info', [ $keys, 'key_args' ] );
+		add_filter( 'query_loop_block_query_vars', [ $keys, 'key_product_query' ], 100 );
+		add_filter( 'woocommerce_pre_product_filter_data', [ $keys, 'share_term_map' ], 10, 4 );
+
+		// In a persistent object cache only. No key for the shop's categories: core's term query cache serves them per language.
+		if ( wp_using_ext_object_cache() ) {
+			add_filter( 'woocommerce_get_product_subcategories_cache_key', '__return_empty_string' );
+			add_filter( 'woocommerce_cached_widget_id', [ $keys, 'key_widget' ] );
+		}
+
+		// "Verified owner" reviews: a purchase counts for every translation of the product.
+		add_filter( 'woocommerce_pre_customer_bought_product', [ \PerfLocale\WooCommerce\VerifiedOwner::class, 'bought' ], 20, 4 );
 
 		// Priority 15: product_type is an internal taxonomy no copy carries; set it before the variation
 		// clone (20) loads the product with wc_get_product().
@@ -355,7 +432,7 @@ final class PerfLocaleWooCommerce implements \PerfLocale\Addon\AddonInterface {
 
 		// Product MT also translates variation descriptions and local attribute options.
 		if ( $settings->mt_enabled() ) {
-			add_action( 'perflocale/machine_translation/after', [ $this, 'translate_variation_texts' ], 10, 6 );
+			add_action( 'perflocale/machine_translation/after', [ $this, 'translate_variation_texts' ], 10, 7 );
 			// Estimates and a run's character limit count those texts too.
 			add_action( 'perflocale/mt/estimate_extra_chars', [ $this, 'estimate_extra_chars' ], 10, 2 );
 		}
@@ -374,11 +451,22 @@ final class PerfLocaleWooCommerce implements \PerfLocale\Addon\AddonInterface {
 
 		// ---- Cart fragment invalidation ----
 
-		// WC keeps currency-formatted cart totals in the session: recalculate when the language changes.
-		add_action( 'wp_loaded', [ $this, 'recalculate_cart_on_language_change' ], 20 );
+		// WC keeps cart totals in the session: recalculate when they were priced with another key, once the language is final;
+		// wc-ajax before WooCommerce dispatches it at template_redirect 0, front-end admin-ajax before its handler.
+		add_action( 'template_redirect', [ $this, 'recalculate_cart_on_language_change' ] );
 
-		// Language in the cart hash, so sessionStorage fragments refresh on a language switch.
-		add_filter( 'woocommerce_cart_hash', [ $this, 'add_language_to_cart_hash' ] );
+		// phpcs:ignore WordPress.Security.NonceVerification.Recommended -- Presence only.
+		if ( ! empty( $_GET['wc-ajax'] ) || wp_doing_ajax() ) {
+			add_action( empty( $_GET['wc-ajax'] ) ? 'admin_init' : 'wp', [ $this, 'recalculate_cart_for_ajax' ] ); // phpcs:ignore WordPress.Security.NonceVerification.Recommended -- Presence only.
+		}
+
+		// Totals recalculated with another key unsettle the cart (only a re-price settles it).
+		add_action( 'woocommerce_after_calculate_totals', [ $this, 'unsettle_cart_language' ] );
+
+		// The cart's hash and the order found by it; the class loads when WooCommerce fires one, never on a page without a cart.
+		add_filter( 'woocommerce_cart_hash', [ \PerfLocale\WooCommerce\CartOrder::class, 'add_currency_to_cart_hash' ] );
+		add_filter( 'woocommerce_order_get_cart_hash', [ \PerfLocale\WooCommerce\CartOrder::class, 'read_old_cart_hash' ], 10, 2 );
+		add_action( 'woocommerce_set_cart_cookies', [ \PerfLocale\WooCommerce\CartOrder::class, 'expire_browser_cart' ], 20 );
 
 		// Make the sessionStorage keys for cart fragments language-specific.
 		add_filter( 'woocommerce_cart_fragment_name', [ $this, 'add_language_to_fragment_key' ] );
@@ -391,6 +479,9 @@ final class PerfLocaleWooCommerce implements \PerfLocale\Addon\AddonInterface {
 
 		// Frontend-only hooks (product pages, not AJAX).
 		if ( ! is_admin() ) {
+			// After WooCommerce's block filter (10): a fallback view's form posts to the page's language (L-8562).
+			add_filter( 'woocommerce_add_to_cart_form_action', [ $this, 'localize_form_action' ], 20 );
+
 			// Return the product's original attribute terms while the dropdown renders; names are
 			// translated by a separate filter.
 			add_filter( 'woocommerce_dropdown_variation_attribute_options_args', [ $this, 'suspend_term_filter_for_dropdown' ], 5 );
@@ -420,8 +511,8 @@ final class PerfLocaleWooCommerce implements \PerfLocale\Addon\AddonInterface {
 			// Translate variation attribute values below the product name in cart and checkout.
 			add_filter( 'woocommerce_get_item_data', [ $this, 'translate_cart_item_data' ], 10, 2 );
 
-			// Translate attribute values in order item meta display.
-			add_filter( 'woocommerce_display_item_meta', [ $this, 'translate_order_item_meta' ], 10, 3 );
+			// Translate attribute values in order item meta, before WooCommerce builds the HTML.
+			add_filter( 'woocommerce_order_item_display_meta_value', [ $this, 'translate_order_item_meta_value' ], 10, 2 );
 		}
 
 		// Hide attribute rows whose value, in any language, is already in the line name. Every context:
@@ -437,67 +528,82 @@ final class PerfLocaleWooCommerce implements \PerfLocale\Addon\AddonInterface {
 	}
 
 	/**
-	 * Recalculate WC cart totals when the language (and currency) changes.
-	 *
-	 * WC keeps totals in the session; a session marker holds the last language seen.
+	 * Re-price the cart on a page view whose URL named its language (not a feed, embed, robots, favicon, trackback, 404 or
+	 * sitemap): a cookie-only or asset request racing a checkout made WooCommerce refuse the checkout's changed session.
 	 *
 	 * @return void
 	 */
 	public function recalculate_cart_on_language_change(): void {
-		// Frontend only; AJAX fragments reuse the totals of the page that triggered them.
-		if ( is_admin() || wp_doing_ajax() || ! function_exists( 'WC' ) || ! WC()->cart || ! WC()->session ) {
+		if ( ! \PerfLocale\Router\LanguageRouter::url_named() || is_feed() || is_embed() || is_robots() || is_favicon()
+			|| is_trackback() || is_404() || get_query_var( 'sitemap' ) || get_query_var( 'sitemap-stylesheet' ) ) {
 			return;
 		}
 
-		$plugin = \PerfLocale\Plugin::get_instance();
-
-		if ( ! $plugin->has( 'router' ) ) {
-			return;
-		}
-
-		$current_slug = $plugin->get( 'router' )->get_current_slug();
-
-		if ( $current_slug === '' ) {
-			return;
-		}
-
-		$session_slug = WC()->session->get( 'perflocale_cart_lang' );
-
-		if ( $session_slug === $current_slug ) {
-			return;
-		}
-
-		// Language changed - recalculate totals so prices use the new currency.
-		WC()->session->set( 'perflocale_cart_lang', $current_slug );
-		WC()->cart->calculate_totals();
+		$this->reprice_if_stale();
 	}
 
 	/**
-	 * Add the current language slug to the WooCommerce cart hash.
+	 * The re-price on wc-ajax and front-end admin-ajax (cold class).
 	 *
-	 * Fragments in sessionStorage are keyed by the hash, so a language switch refreshes them.
-	 *
-	 * @param string $hash Cart hash.
-	 * @return string Modified hash with language suffix.
+	 * @return void
 	 */
-	public function add_language_to_cart_hash( string $hash ): string {
-		$plugin = \PerfLocale\Plugin::get_instance();
-
-		if ( ! $plugin->has( 'router' ) ) {
-			return $hash;
-		}
-
-		$slug = $plugin->get( 'router' )->get_current_slug();
-
-		if ( $slug !== '' ) {
-			$hash = md5( $hash . '_' . $slug );
-		}
-
-		return $hash;
+	public function recalculate_cart_for_ajax(): void {
+		require_once __DIR__ . '/PerfLocaleWooCommerceCartAjax.php';
+		PerfLocaleWooCommerceCartAjax::reprice( $this );
 	}
 
 	/**
-	 * Include the language prefix in WC AJAX endpoint URLs.
+	 * Recalculate the session cart when its saved totals were priced with another key (language, rate, decimals).
+	 *
+	 * The marker after the totals: their observer clears a marker of another key. HEAD shows no prices. Without a language
+	 * (a failed read) the currency is the store's: totals saved in another one are recalculated and left unsettled. So is a
+	 * calculation in which a coupon's lists could not be read.
+	 *
+	 * @return void
+	 */
+	public function reprice_if_stale(): void {
+		$cart = 'HEAD' === ( $_SERVER['REQUEST_METHOD'] ?? '' ) || ! function_exists( 'WC' ) ? null : WC()->cart; // phpcs:ignore WordPress.Security.ValidatedSanitizedInput -- Compared only.
+
+		if ( ! is_object( $cart ) || ! method_exists( $cart, 'is_empty' ) || ! WC()->session || $cart->is_empty() ) {
+			return;
+		}
+
+		$key  = $this->marker_key();
+		$held = WC()->session->get( 'perflocale_cart_lang' );
+
+		if ( $held !== $key && ( '' !== $key || ( null !== $this->currency && ! empty( $held ) ) ) ) {
+			WC()->cart->calculate_totals();
+			require_once __DIR__ . '/PerfLocaleWooCommerceCartTotals.php';
+			PerfLocaleWooCommerceCartTotals::settle( $key );
+		}
+	}
+
+	/**
+	 * The cart marker: the language, or MultiCurrency::pricing_key() when per-language currency is on.
+	 *
+	 * @internal
+	 * @return string '' while no language is decided.
+	 */
+	public function marker_key(): string {
+		$plugin = \PerfLocale\Plugin::get_instance();
+		$slug   = $plugin->has( 'router' ) ? \PerfLocale\Util\Scalar::str( $plugin->get( 'router' )->get_current_slug() ) : '';
+
+		return '' === $slug || null === $this->currency ? $slug : $this->currency->pricing_key();
+	}
+
+	/**
+	 * Totals recalculated: clear a marker of another key (cold class; WooCommerce calculates only on cart writes and views).
+	 *
+	 * @param mixed $cart The cart whose totals were calculated.
+	 * @return void
+	 */
+	public function unsettle_cart_language( mixed $cart = null ): void {
+		require_once __DIR__ . '/PerfLocaleWooCommerceCartTotals.php';
+		PerfLocaleWooCommerceCartTotals::unsettle( $this, $cart );
+	}
+
+	/**
+	 * Include the language prefix in WC AJAX endpoint URLs, the hidden default's too.
 	 *
 	 * Unprefixed, the router falls back to the cookie, which may name another language.
 	 *
@@ -529,15 +635,8 @@ final class PerfLocaleWooCommerce implements \PerfLocale\Addon\AddonInterface {
 
 		$prefix = $settings->get_url_prefix( $current );
 
-		if ( $prefix === '' ) {
-			return $url;
-		}
-
-		$default      = $router->get_default_language();
-		$hide_default = $settings->hide_default_prefix();
-
-		// Don't add prefix for the default language if prefix is hidden.
-		if ( $hide_default && $default && $current->slug === $default->slug ) {
+		// Payment services send the buyer back to these (PayPal Payments, Stripe): never to a folder the shop hides.
+		if ( '' === $prefix || ( in_array( $request, [ 'ppc-return-url', 'ppc-free-trial-vault-return', 'wc_stripe_verify_intent' ], true ) && ! \PerfLocale\Router\PaymentAddress::names_language() ) ) {
 			return $url;
 		}
 
@@ -546,9 +645,9 @@ final class PerfLocaleWooCommerce implements \PerfLocale\Addon\AddonInterface {
 		$parsed = wp_parse_url( $url );
 		$path   = $parsed['path'] ?? '/';
 
-		// The prefix goes after the install's home path ('/shop/', an MU subsite's '/blog2/'): placed
-		// before it, the cart-fragment request 404s.
-		$home_path = rtrim( (string) wp_parse_url( home_url( '/' ), PHP_URL_PATH ), '/' );
+		// The prefix goes after the install's home path ('/shop/', an MU subsite's '/blog2/'): placed before it, the
+		// cart-fragment request 404s.
+		$home_path = \PerfLocale\Router\LanguageRouter::home_path();
 
 		if ( $home_path !== '' && str_starts_with( $path, $home_path . '/' ) ) {
 			$remainder = substr( $path, strlen( $home_path ) );
@@ -561,13 +660,19 @@ final class PerfLocaleWooCommerce implements \PerfLocale\Addon\AddonInterface {
 			$path = '/' . $prefix . $path;
 		}
 
-		$url = $path;
+		return $path . ( empty( $parsed['query'] ) ? '' : '?' . $parsed['query'] );
+	}
 
-		if ( ! empty( $parsed['query'] ) ) {
-			$url .= '?' . $parsed['query'];
-		}
+	/**
+	 * Add-to-cart form action on a single product page (cold class, loaded on first use).
+	 *
+	 * @param mixed $action Form action URL.
+	 * @return mixed
+	 */
+	public function localize_form_action( mixed $action ): mixed {
+		require_once __DIR__ . '/PerfLocaleWooCommerceFormAction.php';
 
-		return $url;
+		return PerfLocaleWooCommerceFormAction::action( $action );
 	}
 
 	/**
@@ -672,6 +777,10 @@ final class PerfLocaleWooCommerce implements \PerfLocale\Addon\AddonInterface {
 			\PerfLocale\Plugin::get_instance()->get( 'cache' )
 		);
 
+		// One read for all links, one for all translations; WooCommerce loads the products after this filter.
+		$repo->prime_translations( \PerfLocale\Enum\ObjectType::Post, $ids );
+		$siblings = [];
+
 		foreach ( $ids as $i => $id ) {
 			if ( $id <= 0 ) {
 				continue;
@@ -679,13 +788,19 @@ final class PerfLocaleWooCommerce implements \PerfLocale\Addon\AddonInterface {
 
 			foreach ( (array) $repo->get_translations( $id, \PerfLocale\Enum\ObjectType::Post ) as $link ) {
 				if ( isset( $link->language_slug ) && $link->language_slug === $current_slug ) {
-					$sibling = (int) $link->object_id;
-
-					if ( $sibling > 0 && get_post_status( $sibling ) === 'publish' ) {
-						$ids[ $i ] = $sibling;
-					}
+					$siblings[ $i ] = (int) $link->object_id;
 					break;
 				}
+			}
+		}
+
+		if ( $siblings !== [] ) {
+			_prime_post_caches( $siblings, false, false );
+		}
+
+		foreach ( $siblings as $i => $sibling ) {
+			if ( $sibling > 0 && get_post_status( $sibling ) === 'publish' ) {
+				$ids[ $i ] = $sibling;
 			}
 		}
 
@@ -695,21 +810,23 @@ final class PerfLocaleWooCommerce implements \PerfLocale\Addon\AddonInterface {
 	/**
 	 * Expand a coupon's product-ID restriction list with each product's translation siblings.
 	 *
-	 * @param mixed $ids Saved product IDs.
+	 * @param mixed $ids    Saved product IDs.
+	 * @param mixed $coupon WC_Coupon.
 	 * @return array<int, int>
 	 */
-	public function expand_coupon_product_ids( $ids ) {
-		return $this->expand_ids_with_siblings( (array) $ids, \PerfLocale\Enum\ObjectType::Post );
+	public function expand_coupon_product_ids( $ids, $coupon = null ) {
+		return $this->expand_ids_with_siblings( (array) $ids, \PerfLocale\Enum\ObjectType::Post, $coupon, 'woocommerce_coupon_get_excluded_product_ids' === current_filter() );
 	}
 
 	/**
 	 * Expand a coupon's category-ID restriction list with each term's translation siblings.
 	 *
-	 * @param mixed $ids Saved term IDs.
+	 * @param mixed $ids    Saved term IDs.
+	 * @param mixed $coupon WC_Coupon.
 	 * @return array<int, int>
 	 */
-	public function expand_coupon_term_ids( $ids ) {
-		return $this->expand_ids_with_siblings( (array) $ids, \PerfLocale\Enum\ObjectType::Term );
+	public function expand_coupon_term_ids( $ids, $coupon = null ) {
+		return $this->expand_ids_with_siblings( (array) $ids, \PerfLocale\Enum\ObjectType::Term, $coupon );
 	}
 
 	/**
@@ -717,11 +834,13 @@ final class PerfLocaleWooCommerce implements \PerfLocale\Addon\AddonInterface {
 	 *
 	 * Never on admin screens: a list expanded on the coupon screen would persist on the next save.
 	 *
-	 * @param array<int, mixed>          $ids  Saved object IDs.
-	 * @param \PerfLocale\Enum\ObjectType $type Post or Term.
+	 * @param array<int, mixed>          $ids     Saved object IDs.
+	 * @param \PerfLocale\Enum\ObjectType $type    Post or Term.
+	 * @param mixed                      $coupon  WC_Coupon, refused when a list cannot be read.
+	 * @param bool                       $exclude Whether this is an exclusion list.
 	 * @return array<int, int>
 	 */
-	private function expand_ids_with_siblings( array $ids, \PerfLocale\Enum\ObjectType $type ): array {
+	private function expand_ids_with_siblings( array $ids, \PerfLocale\Enum\ObjectType $type, $coupon, bool $exclude = false ): array {
 		if ( $ids === [] || ( is_admin() && ! wp_doing_ajax() ) ) {
 			return array_map( 'intval', $ids );
 		}
@@ -730,7 +849,7 @@ final class PerfLocaleWooCommerce implements \PerfLocale\Addon\AddonInterface {
 			require_once __DIR__ . '/PerfLocaleWooCommerceCoupons.php';
 		}
 
-		return \PerfLocaleWooCommerceCoupons::expand( $ids, $type );
+		return \PerfLocaleWooCommerceCoupons::expand( $ids, $type, $coupon, $exclude );
 	}
 
 	/**
@@ -963,7 +1082,7 @@ final class PerfLocaleWooCommerce implements \PerfLocale\Addon\AddonInterface {
 	 * WooCommerce's is_cart() and is_checkout() compare the current page with this option.
 	 *
 	 * @param mixed $page_id The original page ID from the option.
-	 * @return mixed The translated page ID, or the original if no translation exists.
+	 * @return mixed The translated page ID in the option's own type, or the original if no translation exists.
 	 */
 	public function filter_wc_page_id( mixed $page_id ): mixed {
 		// Per-page-ID recursion guard: two WC page options can resolve in one call stack.
@@ -975,8 +1094,14 @@ final class PerfLocaleWooCommerce implements \PerfLocale\Addon\AddonInterface {
 		$primed                = ! empty( $primed_by_blog[ $primed_blog ] );
 
 		$page_id_int = (int) $page_id;
+		$front       = $page_id_int > 0 ? self::endpoint_front_page() : false;
+		$front_id    = \PerfLocale\Util\Scalar::int( $front );
 
-		if ( $page_id_int <= 0 || is_admin() ) {
+		if ( $front && $front_id === $page_id_int ) {
+			return $front;
+		}
+
+		if ( $page_id_int <= 0 || ( is_admin() && ! $front ) ) {
 			return $page_id;
 		}
 
@@ -990,24 +1115,39 @@ final class PerfLocaleWooCommerce implements \PerfLocale\Addon\AddonInterface {
 			return $page_id;
 		}
 
-		$router      = $plugin->get( 'router' );
-		$language_id = $router->get_current_language_id();
+		$language_id = $plugin->router()->get_current_language_id();
 
-		if ( $language_id === 0 ) {
+		if ( $language_id === 0 && ! $front ) {
 			return $page_id;
 		}
 
 		// First call per request and blog: batch-prime every WC page's translation links in one query.
-		if ( ! $primed ) {
+		if ( ! $primed && $language_id !== 0 ) {
 			$primed_by_blog[ $primed_blog ] = true;
 			$this->prime_wc_page_translations( $plugin );
+		}
+
+		// WooCommerce registers the product archive at the Shop page's address and builds the rules of its child pages. Any
+		// request can write the site's rules, so they come from the stored page in every language.
+		if ( 'option_woocommerce_shop_page_id' === current_filter() && ( did_action( 'woocommerce_register_post_type' ) > did_action( 'woocommerce_after_register_post_type' ) || doing_filter( 'rewrite_rules_array' ) ) ) {
+			return $page_id;
 		}
 
 		$resolving[ $page_id_int ] = true;
 
 		try {
-			// Container singleton: WC resolves these options many times per request.
-			$groups_repo   = $plugin->get( 'group_repo' );
+			/** @var \PerfLocale\Database\Repository\TranslationGroupRepository $groups_repo Container singleton: WC resolves these options many times per request. */
+			$groups_repo = $plugin->get( 'group_repo' );
+
+			// A default-language change moves the front page to a translation: it is still this page.
+			if ( $front && in_array( $front_id, array_map( \PerfLocale\Util\Scalar::int( ... ), array_column( $groups_repo->get_translations( $page_id_int, \PerfLocale\Enum\ObjectType::Post ), 'object_id' ) ), true ) ) {
+				return $front;
+			}
+
+			if ( $language_id === 0 || is_admin() ) {
+				return $page_id;
+			}
+
 			$translated_id = $groups_repo->get_translation_in_language(
 				$page_id_int,
 				\PerfLocale\Enum\ObjectType::Post,
@@ -1016,13 +1156,37 @@ final class PerfLocaleWooCommerce implements \PerfLocale\Addon\AddonInterface {
 
 			// Only a PUBLISHED translation may stand in: Generate Missing Translations creates drafts, and
 			// a draft cart page breaks the whole funnel. The status read is a cache hit, primed above.
-			if ( $translated_id && get_post_status( $translated_id ) === 'publish' ) {
-				return $translated_id;
+			if ( ! $translated_id || $translated_id === $page_id_int || get_post_status( $translated_id ) !== 'publish' ) {
+				return $page_id;
 			}
 
-			return $page_id;
+			// WooCommerce compares some of these options strictly.
+			return is_string( $page_id ) ? (string) $translated_id : $translated_id;
 		} finally {
 			unset( $resolving[ $page_id_int ] );
+		}
+	}
+
+	/**
+	 * The front page while WooCommerce compares its checkout and account pages with it, strictly, to register their
+	 * endpoints on init: the answer must be the same in every request, as any of them can write the rules.
+	 *
+	 * @return mixed page_on_front as stored; false for any other reader.
+	 */
+	private static function endpoint_front_page(): mixed {
+		// A site's filter on page_on_front may read a WooCommerce page itself.
+		static $reading = false;
+
+		if ( $reading || ! doing_action( 'init' ) || ! in_array( current_filter(), [ 'option_woocommerce_checkout_page_id', 'option_woocommerce_myaccount_page_id' ], true ) ) {
+			return false;
+		}
+
+		$reading = true;
+
+		try {
+			return get_option( 'page_on_front' );
+		} finally {
+			$reading = false;
 		}
 	}
 
@@ -1068,7 +1232,8 @@ final class PerfLocaleWooCommerce implements \PerfLocale\Addon\AddonInterface {
 			return;
 		}
 
-		$translated_ids = [];
+		// The stored Shop page too: its address is the product archive's.
+		$translated_ids = array_intersect( $ids, [ \PerfLocale\Util\Scalar::int( $stored['woocommerce_shop_page_id'] ?? 0 ) ] );
 
 		foreach ( $ids as $source_id ) {
 			$translated = $repo->get_translation_in_language(
@@ -1091,27 +1256,52 @@ final class PerfLocaleWooCommerce implements \PerfLocale\Addon\AddonInterface {
 	/**
 	 * Stored values of the given options, read without any option_* filter.
 	 *
-	 * Never get_option(): its filter runs filter_wc_page_id(), which returns TRANSLATED ids. Names in
-	 * notoptions are never fetched (a persistent cache stores no negative entries). One direct SELECT
-	 * while installing or when options_multiget_is_batched() is false. See docs-ai/04-do-not-fix.md, 2.29.
+	 * Never get_option(): its filter runs filter_wc_page_id(), which returns TRANSLATED ids. Autoloaded names (all five on
+	 * a current WooCommerce) and names in notoptions are never fetched. One direct SELECT for the rest while installing
+	 * or when options_multiget_is_batched() is false. See docs-ai/04-do-not-fix.md, 2.29.
 	 *
 	 * @param string[] $option_names Option names.
 	 * @return array<string, mixed> Option name => stored value, for the names found.
 	 */
 	private function read_stored_option_values( array $option_names ): array {
-		$values = [];
+		$values  = [];
+		$pending = $option_names;
+
+		// Not while installing: a multisite's alloptions are an uncached read of the whole table then.
+		if ( ! wp_installing() ) {
+			$alloptions = wp_load_alloptions();
+			$pending    = [];
+
+			foreach ( $option_names as $option_name ) {
+				if ( isset( $alloptions[ $option_name ] ) ) {
+					$values[ $option_name ] = $alloptions[ $option_name ];
+				} else {
+					$pending[] = $option_name;
+				}
+			}
+
+			$notoptions = $pending === [] ? null : wp_cache_get( 'notoptions', 'options' );
+
+			if ( is_array( $notoptions ) ) {
+				$pending = array_values( array_diff( $pending, array_keys( $notoptions ) ) );
+			}
+		}
+
+		if ( $pending === [] ) {
+			return $values;
+		}
 
 		if ( wp_installing() || ! $this->options_multiget_is_batched() ) {
 			global $wpdb;
 
-			$placeholders = implode( ',', array_fill( 0, count( $option_names ), '%s' ) );
+			$placeholders = implode( ',', array_fill( 0, count( $pending ), '%s' ) );
 
-			// $placeholders is a %s list sized to $option_names; $wpdb->options is core-owned.
+			// $placeholders is a %s list sized to $pending; $wpdb->options is core-owned.
 			// phpcs:disable WordPress.DB.PreparedSQL.NotPrepared, WordPress.DB.PreparedSQL.InterpolatedNotPrepared, WordPress.DB.PreparedSQLPlaceholders.UnfinishedPrepare, WordPress.DB.PreparedSQLPlaceholders.ReplacementsWrongNumber, PluginCheck.Security.DirectDB.UnescapedDBParameter, WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
 			$rows = $wpdb->get_results(
 				$wpdb->prepare(
 					"SELECT option_name, option_value FROM {$wpdb->options} WHERE option_name IN ({$placeholders})",
-					...$option_names
+					...$pending
 				),
 				OBJECT_K
 			);
@@ -1121,31 +1311,6 @@ final class PerfLocaleWooCommerce implements \PerfLocale\Addon\AddonInterface {
 				$values[ (string) $option_name ] = $row->option_value;
 			}
 
-			return $values;
-		}
-
-		$alloptions = wp_load_alloptions();
-		$pending    = [];
-
-		foreach ( $option_names as $option_name ) {
-			if ( isset( $alloptions[ $option_name ] ) ) {
-				$values[ $option_name ] = $alloptions[ $option_name ];
-			} else {
-				$pending[] = $option_name;
-			}
-		}
-
-		if ( $pending === [] ) {
-			return $values;
-		}
-
-		$notoptions = wp_cache_get( 'notoptions', 'options' );
-
-		if ( is_array( $notoptions ) ) {
-			$pending = array_values( array_diff( $pending, array_keys( $notoptions ) ) );
-		}
-
-		if ( $pending === [] ) {
 			return $values;
 		}
 
@@ -1410,22 +1575,11 @@ final class PerfLocaleWooCommerce implements \PerfLocale\Addon\AddonInterface {
 			$translated_permalink = get_permalink( $translated_id );
 
 			if ( $translated_permalink ) {
-				// Keep only attribute_* args (all WC_Product_Variation::get_permalink() appends): the others are
-				// the source's routing identity (?lang=, ?p=, ?product=) and would load the source.
 				$query = wp_parse_url( $permalink, PHP_URL_QUERY );
 
 				if ( $query ) {
-					$args = wp_parse_args( $query );
-
-					$variation_args = array_filter(
-						$args,
-						static fn( $k ) => is_string( $k ) && str_starts_with( $k, 'attribute_' ),
-						ARRAY_FILTER_USE_KEY
-					);
-
-					if ( $variation_args !== [] ) {
-						$translated_permalink = add_query_arg( $variation_args, $translated_permalink );
-					}
+					require_once __DIR__ . '/PerfLocaleWooCommerceCartLink.php';
+					$translated_permalink = \PerfLocaleWooCommerceCartLink::with_choices( $translated_permalink, $query, (int) $translated_id, $current_slug, $this->get_term_manager() );
 				}
 
 				return $translated_permalink;
@@ -1500,28 +1654,24 @@ final class PerfLocaleWooCommerce implements \PerfLocale\Addon\AddonInterface {
 	public function translate_cart_item_name( string $name, array $cart_item, string $cart_item_key ): string {
 		if ( empty( $cart_item['variation_id'] ) ) {
 			// Simple product: map the label to the current-language sibling, as the permalink is mapped.
-			$translated_name = $this->translated_product_title( (int) ( $cart_item['product_id'] ?? 0 ) );
+			$product_id      = (int) ( $cart_item['product_id'] ?? 0 );
+			$translated_name = $this->translated_product_title( $product_id );
 
-			if ( $translated_name === null ) {
-				return $name;
-			}
-
-			return $this->replace_item_name( $name, $translated_name );
+			return $translated_name === null ? $name : $this->replace_item_name( $name, (string) get_post_field( 'post_title', $product_id, 'raw' ), $translated_name );
 		}
 
-		$variation = wc_get_product( $cart_item['variation_id'] );
+		// The line's own object, as the order line; the factory only when the line does not hold that variation.
+		$variation = $cart_item['data'] ?? null;
+
+		if ( ! is_object( $variation ) || ! method_exists( $variation, 'get_id' ) || $variation->get_id() !== (int) $cart_item['variation_id'] || ! is_a( $variation, 'WC_Product_Variation' ) ) {
+			$variation = wc_get_product( $cart_item['variation_id'] );
+		}
 
 		if ( ! $variation instanceof \WC_Product_Variation ) {
 			return $name;
 		}
 
-		$translated_name = $this->build_translated_variation_name( $variation, true );
-
-		if ( $translated_name === null ) {
-			return $name;
-		}
-
-		return $this->replace_item_name( $name, $translated_name );
+		return $this->translate_variation_label( $variation, $name, $cart_item['variation'] ?? [] );
 	}
 
 	/**
@@ -1631,11 +1781,12 @@ final class PerfLocaleWooCommerce implements \PerfLocale\Addon\AddonInterface {
 	}
 
 	/**
-	 * Open the Store API cart window: attach the cart-line mappers.
+	 * Store API cart and checkout routes: their cart lines show the current language (PerfLocaleWooCommerceStoreApi).
+	 * Other routes, with per-language currency: a saved cart is read in the request's currency (cold class); without it,
+	 * Stripe's in-person capture asks in the order's currency (StripeCapture).
 	 *
-	 * Covers HTTP calls, REST preloads and batch sub-requests; block hydration opens it through
-	 * dispatch_store_api_hydration(). Only the cart's own product objects are mapped; price, stock,
-	 * item data and the order line name stay the purchased product's.
+	 * Covers HTTP calls, REST preloads and batch sub-requests; block hydration goes through
+	 * dispatch_store_api_hydration().
 	 *
 	 * @param mixed $response Result so far (passed through).
 	 * @param mixed $handler  Route handler.
@@ -1643,16 +1794,13 @@ final class PerfLocaleWooCommerce implements \PerfLocale\Addon\AddonInterface {
 	 * @return mixed $response, unchanged.
 	 */
 	public function open_store_api_cart_window( mixed $response, mixed $handler = null, mixed $request = null ): mixed {
-		if ( ! $request instanceof \WP_REST_Request || ! self::is_store_api_cart_window_route( $request->get_route() ) ) {
-			return $response;
-		}
-
-		if ( 0 === $this->store_api_cart_depth++ ) {
-			add_filter( 'woocommerce_product_title', [ $this, 'map_store_api_cart_title' ], 10, 2 );
-			add_filter( 'woocommerce_product_get_short_description', [ $this, 'map_store_api_cart_short_description' ], 10, 2 );
-			add_filter( 'woocommerce_product_get_image_id', [ $this, 'map_store_api_cart_image_id' ], 10, 2 );
-			add_filter( 'woocommerce_product_variation_get_image_id', [ $this, 'map_store_api_cart_image_id' ], 10, 2 );
-			add_filter( 'woocommerce_product_get_gallery_image_ids', [ $this, 'map_store_api_cart_gallery_image_ids' ], 10, 2 );
+		if ( self::is_store_api_cart_window_route( $request ) ) {
+			$this->store_api_cart()->open( $request );
+		} elseif ( null !== $this->currency && defined( 'REST_REQUEST' ) ) {
+			require_once __DIR__ . '/PerfLocaleWooCommerceCartAjax.php';
+			PerfLocaleWooCommerceCartAjax::price_rest_cart( $this, $request );
+		} elseif ( $request instanceof \WP_REST_Request && false !== stripos( $request->get_route(), '/capture_terminal_payment' ) ) {
+			\PerfLocale\WooCommerce\StripeCapture::listen();
 		}
 
 		return $response;
@@ -1669,19 +1817,8 @@ final class PerfLocaleWooCommerce implements \PerfLocale\Addon\AddonInterface {
 	 * @return mixed $response, unchanged.
 	 */
 	public function close_store_api_cart_window( mixed $response, mixed $handler = null, mixed $request = null ): mixed {
-		if ( $this->store_api_cart_depth <= 0 || ! $request instanceof \WP_REST_Request || ! self::is_store_api_cart_window_route( $request->get_route() ) ) {
-			return $response;
-		}
-
-		if ( 0 === --$this->store_api_cart_depth ) {
-			remove_filter( 'woocommerce_product_title', [ $this, 'map_store_api_cart_title' ], 10 );
-			remove_filter( 'woocommerce_product_get_short_description', [ $this, 'map_store_api_cart_short_description' ], 10 );
-			remove_filter( 'woocommerce_product_get_image_id', [ $this, 'map_store_api_cart_image_id' ], 10 );
-			remove_filter( 'woocommerce_product_variation_get_image_id', [ $this, 'map_store_api_cart_image_id' ], 10 );
-			remove_filter( 'woocommerce_product_get_gallery_image_ids', [ $this, 'map_store_api_cart_gallery_image_ids' ], 10 );
-
-			$this->store_api_cart_siblings = [];
-			$this->store_api_cart_primed   = false;
+		if ( null !== $this->store_api_cart && self::is_store_api_cart_window_route( $request ) ) {
+			$this->store_api_cart->close();
 		}
 
 		return $response;
@@ -1690,8 +1827,7 @@ final class PerfLocaleWooCommerce implements \PerfLocale\Addon\AddonInterface {
 	/**
 	 * Run a Store API cart or checkout route for WooCommerce's block hydration inside the cart window.
 	 *
-	 * Hydration calls the handler directly; this runs last and only when nothing answered. The window
-	 * and Inventory Sync's frame close in `finally`, so a throw cannot leave the mappers attached.
+	 * Hydration calls the handler directly; this runs last and only when nothing answered.
 	 *
 	 * @param mixed $result  Result so far; anything but null is passed through.
 	 * @param mixed $request Request built for the hydrated path.
@@ -1700,189 +1836,39 @@ final class PerfLocaleWooCommerce implements \PerfLocale\Addon\AddonInterface {
 	 * @return mixed The handler's response, or $result unchanged.
 	 */
 	public function dispatch_store_api_hydration( mixed $result, mixed $request = null, mixed $path = '', mixed $handler = null ): mixed {
-		unset( $path );
-
-		if ( null !== $result || ! $request instanceof \WP_REST_Request || ! is_array( $handler ) || ! isset( $handler['callback'] ) || ! is_callable( $handler['callback'] ) || ! self::is_store_api_cart_window_route( $request->get_route() ) ) {
+		if ( null !== $result || ! self::is_store_api_cart_window_route( $request ) ) {
 			return $result;
 		}
 
-		$this->open_store_api_cart_window( null, $handler, $request );
-
-		try {
-			if ( $this->inventory_sync_registered ) {
-				\PerfLocale\WooCommerce\InventorySyncHooks::enter_store_api_request( $request, \PerfLocale\WooCommerce\InventorySyncHooks::is_display_cart_read( $request ) );
-			}
-
-			return call_user_func( $handler['callback'], $request );
-		} finally {
-			if ( $this->inventory_sync_registered ) {
-				\PerfLocale\WooCommerce\InventorySyncHooks::leave_store_api_request( $request );
-			}
-			$this->close_store_api_cart_window( null, $handler, $request );
-		}
+		return $this->store_api_cart()->hydrate( $request, $handler, $this->inventory_sync_registered );
 	}
 
 	/**
-	 * Whether a REST route opens the Store API cart window: /cart and below, /checkout (not order-pay).
+	 * The Store API cart and order line name half of the add-on, loaded on first use.
 	 *
-	 * @param string $route REST route.
-	 * @return bool
+	 * @return \PerfLocaleWooCommerceStoreApi
 	 */
-	private static function is_store_api_cart_window_route( string $route ): bool {
+	private function store_api_cart(): \PerfLocaleWooCommerceStoreApi {
+		if ( null === $this->store_api_cart ) {
+			require_once __DIR__ . '/PerfLocaleWooCommerceStoreApi.php';
+			$this->store_api_cart = new \PerfLocaleWooCommerceStoreApi( fn( int $id ): int => $this->public_translation_id( $id ) );
+		}
+
+		return $this->store_api_cart;
+	}
+
+	/**
+	 * Whether a request opens the Store API cart window: /cart and below, /checkout (not order-pay).
+	 *
+	 * @param mixed $request REST request.
+	 * @return bool
+	 * @phpstan-assert-if-true \WP_REST_Request $request
+	 */
+	private static function is_store_api_cart_window_route( mixed $request ): bool {
+		$route = $request instanceof \WP_REST_Request ? $request->get_route() : '';
+
 		return str_starts_with( $route, '/wc/store/' )
 			&& 1 === preg_match( '#^/wc/store(?:/v[0-9]+)?/(?:cart(?:/|$)|checkout/?$)#', $route );
-	}
-
-	/**
-	 * Store API cart line name: the published sibling's title (a variation maps through its parent).
-	 *
-	 * @param mixed $title   Product title.
-	 * @param mixed $product Product object.
-	 * @return mixed
-	 */
-	public function map_store_api_cart_title( mixed $title, mixed $product = null ): mixed {
-		$sibling = $this->store_api_cart_sibling( $product );
-
-		return ( $sibling !== null && $sibling['title'] !== null ) ? $sibling['title'] : $title;
-	}
-
-	/**
-	 * Store API cart line short description: the published sibling's, even when empty.
-	 *
-	 * A sibling still password-locked for this visitor keeps the purchased product's; variations are skipped.
-	 *
-	 * @param mixed $value   Short description.
-	 * @param mixed $product Product object.
-	 * @return mixed
-	 */
-	public function map_store_api_cart_short_description( mixed $value, mixed $product = null ): mixed {
-		$sibling = $this->store_api_cart_sibling( $product );
-
-		return ( $sibling !== null && $sibling['excerpt'] !== null ) ? $sibling['excerpt'] : $value;
-	}
-
-	/**
-	 * Store API cart line image: the published sibling's own image, when it has one.
-	 *
-	 * @param mixed $image_id Image attachment ID.
-	 * @param mixed $product  Product object.
-	 * @return mixed
-	 */
-	public function map_store_api_cart_image_id( mixed $image_id, mixed $product = null ): mixed {
-		$sibling = $this->store_api_cart_sibling( $product );
-
-		return ( $sibling !== null && $sibling['image'] > 0 ) ? $sibling['image'] : $image_id;
-	}
-
-	/**
-	 * Store API cart line gallery: follows the image, so a line never mixes the two products.
-	 *
-	 * @param mixed $ids     Gallery attachment IDs.
-	 * @param mixed $product Product object.
-	 * @return mixed
-	 */
-	public function map_store_api_cart_gallery_image_ids( mixed $ids, mixed $product = null ): mixed {
-		$sibling = $this->store_api_cart_sibling( $product );
-
-		return ( $sibling !== null && $sibling['gallery'] !== null ) ? $sibling['gallery'] : $ids;
-	}
-
-	/**
-	 * Current-language sibling data for a product object the cart holds.
-	 *
-	 * Identity, not ID: a cross-sell built from the same ID is left alone. The first call per window
-	 * primes every line's sibling post and meta.
-	 *
-	 * @param mixed $product Product object.
-	 * @return array{title: ?string, excerpt: ?string, image: int, gallery: ?array<int, int>}|null
-	 */
-	private function store_api_cart_sibling( mixed $product ): ?array {
-		if ( ! $product instanceof \WC_Product || ! function_exists( 'WC' ) || ! WC()->cart instanceof \WC_Cart ) {
-			return null;
-		}
-
-		$line = null;
-
-		foreach ( WC()->cart->cart_contents as $cart_item ) {
-			if ( ( $cart_item['data'] ?? null ) === $product ) {
-				$line = $cart_item;
-				break;
-			}
-		}
-
-		if ( $line === null ) {
-			return null;
-		}
-
-		$product_id   = (int) ( $line['product_id'] ?? 0 );
-		$variation_id = (int) ( $line['variation_id'] ?? 0 );
-		$plugin       = \PerfLocale\Plugin::get_instance();
-		$slug         = $plugin->has( 'router' ) ? (string) $plugin->get( 'router' )->get_current_slug() : '';
-		$key          = get_current_blog_id() . ':' . $slug . ':' . $product_id . ':' . $variation_id;
-
-		if ( array_key_exists( $key, $this->store_api_cart_siblings ) ) {
-			return $this->store_api_cart_siblings[ $key ];
-		}
-
-		// First call: prime every line's sibling posts and meta in two queries, not one read per line.
-		if ( ! $this->store_api_cart_primed ) {
-			$this->store_api_cart_primed = true;
-
-			if ( $slug !== '' ) {
-				$manager = new \PerfLocale\Translation\PostTranslationManager( $plugin->get( 'cache' ), $plugin->get( 'settings' ) );
-				$prime   = [];
-
-				foreach ( WC()->cart->cart_contents as $cart_item ) {
-					$pid = (int) ( $cart_item['product_id'] ?? 0 );
-					$tid = $pid > 0 ? (int) $manager->get_translation_id( $pid, $slug ) : 0;
-
-					if ( $tid > 0 && $tid !== $pid ) {
-						$prime[ $tid ] = $tid;
-					}
-				}
-
-				if ( $prime !== [] ) {
-					_prime_post_caches( array_values( $prime ), false, true );
-				}
-			}
-		}
-
-		$sibling_id = $this->public_translation_id( $product_id );
-		$data       = null;
-
-		if ( $sibling_id > 0 ) {
-			// The stored title, as WooCommerce's own product name is: no
-			// "Protected:" prefix or other `the_title` output.
-			$title   = (string) get_post_field( 'post_title', $sibling_id, 'raw' );
-			$image   = 0;
-			$gallery = null;
-
-			if ( $variation_id > 0 ) {
-				// A variation's own image stays (translated variations copy it and are not linked one-to-one);
-				// one using its parent's image follows the sibling parent.
-				if ( (int) $product->get_image_id( 'edit' ) <= 0 ) {
-					$image = (int) get_post_thumbnail_id( $sibling_id );
-				}
-			} else {
-				$image = (int) get_post_thumbnail_id( $sibling_id );
-
-				if ( $image > 0 ) {
-					$gallery = array_values( array_filter( array_map( 'absint', explode( ',', (string) get_post_meta( $sibling_id, '_product_image_gallery', true ) ) ) ) );
-				}
-			}
-
-			$data = [
-				'title'   => $title !== '' ? $title : null,
-				// A password-locked sibling keeps the purchased product's excerpt, as WC's own responses do.
-				'excerpt' => ( $variation_id > 0 || post_password_required( $sibling_id ) ) ? null : (string) get_post_field( 'post_excerpt', $sibling_id, 'raw' ),
-				'image'   => $image,
-				'gallery' => $gallery,
-			];
-		}
-
-		$this->store_api_cart_siblings[ $key ] = $data;
-
-		return $data;
 	}
 
 	/**
@@ -1912,22 +1898,25 @@ final class PerfLocaleWooCommerce implements \PerfLocale\Addon\AddonInterface {
 	 * Swap a cart row's visible label, preserving any surrounding <a> wrapper.
 	 *
 	 * @param string $name            Original (possibly linked) name markup.
-	 * @param string $translated_name Replacement text.
+	 * @param string $original        The name inside it; it may hold markup of its own.
+	 * @param string $translated_name Replacement, with the markup WooCommerce allows in a name.
 	 * @return string
 	 */
-	private function replace_item_name( string $name, string $translated_name ): string {
-		// The $name may be wrapped in an <a> tag - replace the inner text.
-		if ( str_contains( $name, '<a ' ) ) {
-			// A callback, not preg_replace(): a name like "Gift Card $50" would read as a backreference.
-			return preg_replace_callback(
-				'#>([^<]+)</a>#',
-				static fn(): string => '>' . esc_html( $translated_name ) . '</a>',
-				$name,
-				1
-			) ?? $name;
+	private function replace_item_name( string $name, string $original, string $translated_name ): string {
+		$translated_name = wp_kses_post( $translated_name );
+
+		if ( ! str_contains( $name, '<a ' ) ) {
+			return $translated_name;
 		}
 
-		return esc_html( $translated_name );
+		$at = $original === '' ? false : strrpos( $name, $original . '</a>' );
+
+		if ( $at !== false ) {
+			return substr_replace( $name, $translated_name, $at, strlen( $original ) );
+		}
+
+		// Another name in the link: its text, when only tags stand before it. A callback: "Gift Card $50" would read as a backreference.
+		return preg_replace_callback( '#(<a [^>]*>(?:\s*<[^>]*>)*)[^<]+</a>#', static fn( array $m ): string => $m[1] . $translated_name . '</a>', $name, 1 ) ?? $name;
 	}
 
 	/**
@@ -1954,141 +1943,81 @@ final class PerfLocaleWooCommerce implements \PerfLocale\Addon\AddonInterface {
 			return $name;
 		}
 
-		// The parent's stored title, as the order line WooCommerce stored and
-		// the cart line are: no "Protected:" prefix or other `the_title` output.
-		$translated_name = $this->build_translated_variation_name( $variation, true );
-
-		if ( $translated_name === null ) {
-			return $name;
-		}
-
-		// The $name may be wrapped in an <a> tag.
-		if ( str_contains( $name, '<a ' ) ) {
-			// A callback, not preg_replace(): a name like "Gift Card $50" would read as a backreference.
-			return preg_replace_callback(
-				'#>([^<]+)</a>#',
-				static fn(): string => '>' . esc_html( $translated_name ) . '</a>',
-				$name,
-				1
-			) ?? $name;
-		}
-
-		return esc_html( $translated_name );
+		return $this->translate_variation_label( $variation, $name, $item );
 	}
 
 	/**
-	 * Build a translated variation name: the parent title plus translated attribute values.
+	 * A cart or order line's visible name with the variation's name in the current language, any link around it kept.
 	 *
-	 * @param \WC_Product_Variation $variation    Variation product.
-	 * @param bool                  $stored_title Use the parent's stored title (as WC's cart line does), not get_the_title().
-	 * @return string|null Translated name, or null when no translation is needed or possible.
+	 * @param \WC_Product_Variation $variation Variation.
+	 * @param string                $name      Name markup.
+	 * @param mixed                 $line      Cart line's `variation` array, or the order line.
+	 * @return string
 	 */
-	private function build_translated_variation_name( \WC_Product_Variation $variation, bool $stored_title = false ): ?string {
-		$plugin = \PerfLocale\Plugin::get_instance();
+	private function translate_variation_label( \WC_Product_Variation $variation, string $name, mixed $line ): string {
+		$linked          = 1 === preg_match( '#<a [^>]*>(.*)</a>#s', $name, $m );
+		$original        = $linked ? $m[1] : $name;
+		$translated_name = $this->variation_name( $variation, $original, $line, ! is_array( $line ) );
 
-		if ( ! $plugin->has( 'router' ) ) {
-			return null;
+		// A theme may put an image or space before the name.
+		if ( $linked && $translated_name === null ) {
+			$original        = trim( (string) preg_replace( '#^(?:\s*<[^>]*>)+#', '', $m[1] ) );
+			$translated_name = $original === $m[1] ? null : $this->variation_name( $variation, $original, $line, ! is_array( $line ) );
 		}
 
-		$router       = $plugin->get( 'router' );
-		$current_slug = $router->get_current_slug();
-
-		if ( $current_slug === '' ) {
-			return null;
-		}
-
-		// Skip on default language - the stored variation title is already correct.
-		$default = $router->get_default_language();
-
-		if ( $default && $current_slug === $default->slug ) {
-			return null;
-		}
-
-		$attributes = $variation->get_attributes();
-
-		if ( empty( $attributes ) ) {
-			return null;
-		}
-
-		// Check if attributes should be included in the title.
-		$should_include = count( $attributes ) < 3;
-
-		if ( $should_include && count( $attributes ) > 1 ) {
-			foreach ( array_keys( (array) $attributes ) as $attr_name ) {
-				// A digits-only local attribute name ("2026") is an int key.
-				if ( str_contains( (string) $attr_name, '-' ) ) {
-					$should_include = false;
-					break;
-				}
-			}
-		}
-
-		/** This filter is documented in WooCommerce class-wc-product-variation-data-store-cpt.php */
-		$should_include = apply_filters( 'woocommerce_product_variation_title_include_attributes', $should_include, $variation ); // phpcs:ignore WordPress.NamingConventions.PrefixAllGlobals.NonPrefixedHooknameFound -- WooCommerce core filter.
-
-		if ( ! $should_include ) {
-			return null;
-		}
-
-		$term_manager = $this->get_term_manager();
-
-		$translated_parts = [];
-		$has_translation  = false;
-
-		foreach ( $attributes as $taxonomy => $slug_value ) {
-			// "Any <attribute>" variations have an empty slug; WooCommerce omits them from the title.
-			if ( $slug_value === '' ) {
-				continue;
-			}
-
-			if ( ! taxonomy_exists( $taxonomy ) ) {
-				// Custom (non-taxonomy) attribute - keep its raw stored value.
-				$translated_parts[] = $slug_value;
-				continue;
-			}
-
-			$term = get_term_by( 'slug', $slug_value, $taxonomy );
-
-			if ( ! $term instanceof \WP_Term ) {
-				$translated_parts[] = $slug_value;
-				continue;
-			}
-
-			$translated_id = $term_manager->get_translation_id( $term->term_id, $current_slug );
-
-			if ( $translated_id !== null && $translated_id !== $term->term_id ) {
-				$translated_term = get_term( $translated_id );
-
-				if ( $translated_term instanceof \WP_Term ) {
-					$translated_parts[] = $translated_term->name;
-					$has_translation    = true;
-					continue;
-				}
-			}
-
-			$translated_parts[] = $term->name;
-		}
-
-		// Only return a translated name if at least one attribute was actually translated.
-		if ( ! $has_translation ) {
-			return null;
-		}
-
-		$title_base = $stored_title
-			? (string) get_post_field( 'post_title', $variation->get_parent_id(), 'raw' )
-			: get_the_title( $variation->get_parent_id() );
-
-		/** This filter is documented in WooCommerce class-wc-product-variation-data-store-cpt.php */
-		$separator = apply_filters( 'woocommerce_product_variation_title_attributes_separator', ' - ', $variation ); // phpcs:ignore WordPress.NamingConventions.PrefixAllGlobals.NonPrefixedHooknameFound -- WooCommerce core filter.
-
-		return $title_base . $separator . implode( ', ', $translated_parts );
+		return $translated_name === null ? $name : $this->replace_item_name( $name, $original, $translated_name );
 	}
 
 	/**
-	 * Name a new variation order line in the checkout language.
+	 * A variation line's name in the current language (PerfLocaleWooCommerceVariationName).
 	 *
-	 * Same name as the cart showed: the parent's stored title plus attribute values in that language.
-	 * Unchanged on the default language, without translated values and for other product types.
+	 * @param \WC_Product_Variation $variation Variation.
+	 * @param string                $name      The line's name.
+	 * @param mixed                 $line      Cart line's `variation` array, or the order line.
+	 * @param bool                  $shown     Whether a stored order is shown; false for a cart line and a new order line.
+	 * @return string|null Null when the name stays.
+	 */
+	private function variation_name( \WC_Product_Variation $variation, string $name, mixed $line, bool $shown = false ): ?string {
+		$plugin = \PerfLocale\Plugin::get_instance();
+		$slug   = $plugin->has( 'router' ) ? $plugin->get( 'router' )->get_current_slug() : '';
+
+		$default = $slug === '' ? null : $plugin->get( 'router' )->get_default_language();
+		$default = $default && $slug === $default->slug;
+
+		// The shop's mails and order screen are in the default language: an order has its stored names there.
+		if ( $slug === '' || ( $shown && $default ) ) {
+			return null;
+		}
+
+		if ( is_array( $line ) ) {
+			$this->store_api_cart()->prime_cart();
+		}
+
+		$title = function () use ( $variation, $line, $shown ): ?string {
+			// The order screen's table over admin-ajax: the title its page shows.
+			if ( $shown && is_admin() ) {
+				return null;
+			}
+
+			if ( $shown && $line instanceof \WC_Order_Item_Product ) {
+				$this->store_api_cart()->prime_order( $line );
+			}
+
+			return $this->translated_product_title( (int) $variation->get_parent_id() );
+		};
+
+		// The default language's own products: nothing to look up.
+		if ( $default && $title() === null ) {
+			return null;
+		}
+
+		require_once __DIR__ . '/PerfLocaleWooCommerceVariationName.php';
+
+		return \PerfLocaleWooCommerceVariationName::translate( $variation, $name, $line, $title, fn(): \PerfLocale\Translation\TermTranslationManager => $this->get_term_manager(), $slug );
+	}
+
+	/**
+	 * Name a new order line as the cart showed it, in the checkout language (PerfLocaleWooCommerceStoreApi::name_order_line()).
 	 *
 	 * @param \WC_Order_Item_Product|mixed $item          Order line being created.
 	 * @param string                       $cart_item_key Cart item key.
@@ -2097,20 +2026,8 @@ final class PerfLocaleWooCommerce implements \PerfLocale\Addon\AddonInterface {
 	 * @return void
 	 */
 	public function name_order_line_in_checkout_language( $item, $cart_item_key = '', $values = [], $order = null ): void {
-		if ( ! $item instanceof \WC_Order_Item_Product ) {
-			return;
-		}
-
-		if ( $item->get_variation_id() <= 0 ) {
-			return;
-		}
-
-		// The cart line's own object: WooCommerce built the line from it.
-		$variation = is_array( $values ) && ( $values['data'] ?? null ) instanceof \WC_Product_Variation ? $values['data'] : $item->get_product();
-		$name      = $variation instanceof \WC_Product_Variation ? $this->build_translated_variation_name( $variation, true ) : null;
-
-		if ( $name !== null && $name !== '' ) {
-			$item->set_name( $name );
+		if ( $item instanceof \WC_Order_Item_Product ) {
+			$this->store_api_cart()->name_order_line( $item, $values, fn( int $id ): ?string => $this->translated_product_title( $id ), fn( \WC_Product_Variation $variation ): ?string => $this->variation_name( $variation, $item->get_name( 'edit' ), $item ) );
 		}
 	}
 
@@ -2128,39 +2045,9 @@ final class PerfLocaleWooCommerce implements \PerfLocale\Addon\AddonInterface {
 			return $formatted_meta;
 		}
 
-		$item_name    = (string) $item->get_name();
-		$term_manager = null;
+		require_once __DIR__ . '/PerfLocaleWooCommerceOrderMeta.php';
 
-		foreach ( $formatted_meta as $id => $meta ) {
-			$taxonomy = is_object( $meta ) && isset( $meta->key, $meta->value ) ? str_replace( 'attribute_', '', (string) $meta->key ) : '';
-
-			if ( $taxonomy === '' || ! taxonomy_exists( $taxonomy ) ) {
-				continue;
-			}
-
-			$term = get_term_by( 'slug', (string) $meta->value, $taxonomy );
-
-			if ( ! $term instanceof \WP_Term ) {
-				continue;
-			}
-
-			$term_manager ??= $this->get_term_manager();
-			$translations   = $term_manager->get_translations( (int) $term->term_id );
-
-			// The translated terms in one query, rather than one per language.
-			_prime_term_caches( array_values( array_diff( array_map( 'intval', $translations ), [ (int) $term->term_id ] ) ), false );
-
-			foreach ( $translations as $translated_id ) {
-				$translated = (int) $translated_id === (int) $term->term_id ? $term : get_term( (int) $translated_id );
-
-				if ( $translated instanceof \WP_Term && $translated->name !== '' && wc_is_attribute_in_product_name( $translated->name, $item_name ) ) {
-					unset( $formatted_meta[ $id ] );
-					break;
-				}
-			}
-		}
-
-		return $formatted_meta;
+		return \PerfLocaleWooCommerceOrderMeta::hide_attribute_meta_in_item_name( $formatted_meta, $item, fn(): \PerfLocale\Translation\TermTranslationManager => $this->get_term_manager() );
 	}
 
 	/**
@@ -2221,7 +2108,8 @@ final class PerfLocaleWooCommerce implements \PerfLocale\Addon\AddonInterface {
 	public function translate_cart_item_data( $item_data, array $cart_item ) {
 		// Untyped: WooCommerce accepts a non-array from this filter (it checks is_array()), so pass it
 		// through untouched. See docs-ai/04-do-not-fix.md, C1.
-		if ( ! is_array( $item_data ) ) {
+		// Store API passes no rows: nothing to translate.
+		if ( ! is_array( $item_data ) || [] === $item_data ) {
 			return $item_data;
 		}
 
@@ -2249,8 +2137,6 @@ final class PerfLocaleWooCommerce implements \PerfLocale\Addon\AddonInterface {
 			return $item_data;
 		}
 
-		$term_manager = $this->get_term_manager();
-
 		// Map label => [term name => translated name]: two attributes can share a term name ("Red").
 		$translation_map = [];
 
@@ -2259,8 +2145,8 @@ final class PerfLocaleWooCommerce implements \PerfLocale\Addon\AddonInterface {
 				continue;
 			}
 
-			// Extract the taxonomy from the attribute key (e.g., "attribute_pa_color" → "pa_color").
-			$taxonomy = str_replace( 'attribute_', '', $attr_key );
+			// Extract the taxonomy from the attribute key ("attribute_pa_color" → "pa_color"); a non-Latin name is encoded there.
+			$taxonomy = urldecode( str_replace( 'attribute_', '', $attr_key ) );
 
 			if ( ! taxonomy_exists( $taxonomy ) ) {
 				continue;
@@ -2272,7 +2158,7 @@ final class PerfLocaleWooCommerce implements \PerfLocale\Addon\AddonInterface {
 				continue;
 			}
 
-			$translated_id = $term_manager->get_translation_id( $term->term_id, $current_slug );
+			$translated_id = $this->get_term_manager()->get_translation_id( $term->term_id, $current_slug );
 
 			if ( $translated_id !== null && $translated_id !== $term->term_id ) {
 				$translated_term = get_term( $translated_id );
@@ -2313,17 +2199,16 @@ final class PerfLocaleWooCommerce implements \PerfLocale\Addon\AddonInterface {
 	}
 
 	/**
-	 * Translate variation attribute values in order item meta display.
+	 * Translate a variation attribute value shown in order item meta.
 	 *
-	 * @param string         $html Formatted HTML of item meta.
-	 * @param \WC_Order_Item $item Order item.
-	 * @param array          $args Display arguments.
-	 * @return string Translated HTML.
+	 * @param mixed $value Display value.
+	 * @param mixed $meta  Meta row.
+	 * @return mixed
 	 */
-	public function translate_order_item_meta( string $html, $item, array $args ): string {
+	public function translate_order_item_meta_value( $value, $meta = null ) {
 		require_once __DIR__ . '/PerfLocaleWooCommerceOrderMeta.php';
 
-		return \PerfLocaleWooCommerceOrderMeta::translate_order_item_meta( $html, $item, fn(): \PerfLocale\Translation\TermTranslationManager => $this->get_term_manager() );
+		return \PerfLocaleWooCommerceOrderMeta::translate_value( $value, $meta, fn(): \PerfLocale\Translation\TermTranslationManager => $this->get_term_manager() );
 	}
 
 	/**
@@ -2341,16 +2226,7 @@ final class PerfLocaleWooCommerce implements \PerfLocale\Addon\AddonInterface {
 	}
 
 	/**
-	 * Sanitize the per-language WC currency rows of the settings form POST into `wc_currencies`.
-	 *
-	 * @return array<string, array{currency_code: string, exchange_rate: float, display: string, position: string}>
-	 */
-	public static function sanitize_currencies_post(): array {
-		return self::admin()::sanitize_currencies_post();
-	}
-
-	/**
-	 * Add the current language to a WooCommerce block query's cache key.
+	 * Add the current language to the cache key of a WooCommerce block query and of a term archive's product filter counts.
 	 *
 	 * A var nothing reads: perflocale_language_id drives modify_query_clauses() and would scope
 	 * exempt queries.
@@ -2359,7 +2235,7 @@ final class PerfLocaleWooCommerce implements \PerfLocale\Addon\AddonInterface {
 	 * @return void
 	 */
 	public function separate_block_query_cache_by_language( $query ): void {
-		if ( ! $query instanceof \Automattic\WooCommerce\Blocks\Utils\BlocksWpQuery ) {
+		if ( ! $query instanceof \Automattic\WooCommerce\Blocks\Utils\BlocksWpQuery && ! ( $query->is_tax && $query->is_main_query() ) ) {
 			return;
 		}
 
@@ -2369,13 +2245,13 @@ final class PerfLocaleWooCommerce implements \PerfLocale\Addon\AddonInterface {
 			return;
 		}
 
-		$language = $plugin->get( 'router' )->get_current_language();
+		/** @var \PerfLocale\Router\LanguageRouter $router */
+		$router = $plugin->get( 'router' );
+		$key    = $router->get_list_language_key();
 
-		if ( ! is_object( $language ) || ( $language->slug ?? '' ) === '' ) {
-			return;
+		if ( '' !== $key ) {
+			$query->set( 'perflocale_cache_language', $key );
 		}
-
-		$query->set( 'perflocale_cache_language', (string) $language->slug );
 	}
 
 	/**
@@ -2404,37 +2280,20 @@ final class PerfLocaleWooCommerce implements \PerfLocale\Addon\AddonInterface {
 			return;
 		}
 
-		// Narrow to the configurations that produce the gap. Any other product
-		// archive was already scoped normally at priority 5.
-		if ( ! function_exists( 'wc_get_page_id' ) ) {
-			return;
+		\PerfLocale\WooCommerce\ShopPage::scope( $query );
+	}
+
+	/**
+	 * A Shop page asked for by its own address lists the products: the rules route only one language's address to the
+	 * archive.
+	 *
+	 * @param \WP_Query|mixed $query Query about to run.
+	 * @return void
+	 */
+	public function show_shop_page_products( $query ): void {
+		if ( $query instanceof \WP_Query && $query->is_page && $query->is_main_query() && (int) $query->get( 'page_id' ) === wc_get_page_id( 'shop' ) ) {
+			\PerfLocale\WooCommerce\ShopPage::archive( $query );
 		}
-
-		// The shop page standing in as the front page.
-		$front     = (int) get_option( 'page_on_front' );
-		$shop_home = $front > 0 && $front === (int) wc_get_page_id( 'shop' );
-
-		// With a static front page WC rewrites a shop page request too (page and product archive,
-		// page_id emptied): a translated shop page such as /fr/boutique/ lands here.
-		$shop_page = $query->is_page && $query->is_post_type_archive && '' === (string) $query->get( 'page_id' );
-
-		if ( ! $shop_home && ! $shop_page ) {
-			return;
-		}
-
-		$plugin = \PerfLocale\Plugin::get_instance();
-
-		if ( ! $plugin->has( 'router' ) ) {
-			return;
-		}
-
-		$language = $plugin->get( 'router' )->get_current_language();
-
-		if ( ! is_object( $language ) || (int) ( $language->id ?? 0 ) <= 0 ) {
-			return;
-		}
-
-		$query->set( 'perflocale_language_id', (int) $language->id );
 	}
 
 	/**
@@ -2484,10 +2343,11 @@ final class PerfLocaleWooCommerce implements \PerfLocale\Addon\AddonInterface {
 	 * @param string         $source_slug Source language slug.
 	 * @param \WP_Post|mixed $source_post Source post as translate_post() read it.
 	 *                                    Its post type is used when its ID is $source_id.
+	 * @param mixed          $service     The service that translated (its job's kept answers); since 1.0.8.3.
 	 * @return void
 	 */
-	public function translate_variation_texts( $source_id = 0, $provider_id = '', $result = [], $target_slug = '', $source_slug = '', $source_post = null ): void {
-		$this->products()->translate_variation_texts( $source_id, $provider_id, $result, $target_slug, $source_slug, $source_post );
+	public function translate_variation_texts( $source_id = 0, $provider_id = '', $result = [], $target_slug = '', $source_slug = '', $source_post = null, $service = null ): void {
+		$this->products()->translate_variation_texts( $source_id, $provider_id, $result, $target_slug, $source_slug, $source_post, $service );
 	}
 
 	/**

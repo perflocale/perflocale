@@ -93,9 +93,8 @@ final class DataExportJob extends AbstractJob {
 		}
 
 		if ( ! self::read( 'upload folder setting', static fn(): bool => self::is_safe_upload_path( $path, true ) ) ) {
-			throw new \RuntimeException(
-				esc_html( sprintf( 'Export path is not inside wp-content/uploads/: %s', $path ) )
-			);
+			// No path: it may carry the export's name.
+			throw new \RuntimeException( esc_html( 'Export not written: the export file is not inside wp-content/uploads/.' ) );
 		}
 
 		$progress( 0, 1 );
@@ -103,9 +102,11 @@ final class DataExportJob extends AbstractJob {
 		$bytes = $exporter->write_to_file( $path, $sections, $groups );
 
 		if ( $bytes === false ) {
-			$cause = DataExporter::refusal( DataExporter::REFUSED_NEXT_STEP );
+			$cause = \PerfLocale\Util\OwnerOnlyFile::refusal( DataExporter::REFUSED_NEXT_STEP );
 
-			throw new \RuntimeException( esc_html( sprintf( 'Failed to write export to: %s', $path ) . ( '' === $cause ? '' : '. ' . $cause ) ) );
+			// No path: a stored folder is not redacted, and the name keeps the export from HTTP.
+			// phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Plain text for the job's stored error; the Jobs screen and jobs.js escape it.
+			throw new \RuntimeException( 'Failed to write the export.' . ( '' === $cause ? '' : ' ' . \PerfLocale\Admin\BackupAccess::without_name( $cause, $path ) ) );
 		}
 
 		$progress( 1, 1 );
@@ -129,7 +130,8 @@ final class DataExportJob extends AbstractJob {
 		try {
 			do_action( 'perflocale/export/written', $path, (int) $bytes, $sections );
 		} catch ( \Throwable $e ) {
-			$hook_error = $e->getMessage();
+			// Stored and logged without the file's name (the name keeps the export from HTTP).
+			$hook_error = \PerfLocale\Admin\BackupAccess::without_name( $e->getMessage(), $path );
 
 			// phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log
 			error_log( 'PerfLocale DataExportJob: a perflocale/export/written listener threw - ' . $hook_error );

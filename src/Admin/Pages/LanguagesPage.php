@@ -13,7 +13,6 @@ use PerfLocale\Admin\LanguagePacks;
 use PerfLocale\Database\Repository\LanguageRepository;
 use PerfLocale\Helper;
 use PerfLocale\Plugin;
-use PerfLocale\Util\LanguageForm;
 
 if ( ! defined( 'ABSPATH' ) ) {
 	exit;
@@ -42,210 +41,68 @@ final class LanguagesPage {
 	}
 
 	/**
-	 * Render the languages page.
+	 * Render the languages page (the markup is View\LanguagesView's).
 	 *
 	 * @return void
 	 */
 	public function render(): void {
 		// AdminController::process_language_forms() handles the forms on admin_init, before output.
-
-		// phpcs:ignore WordPress.Security.NonceVerification.Recommended
-		$action = isset( $_GET['action'] ) ? sanitize_text_field( wp_unslash( $_GET['action'] ) ) : 'list';
-
-		match ( $action ) {
-			'add' => $this->render_form(),
-			'edit' => $this->render_form( $this->get_edit_language() ),
-			'delete' => $this->render_delete_preview( $this->get_edit_language() ),
-			default => $this->render_list(),
-		};
+		( new \PerfLocale\Admin\View\LanguagesView( $this ) )->render();
 	}
 
 	/**
-	 * Renders the delete preview: what the cascade would remove.
+	 * The content that blocks a delete, one entry per post type, linked to its list where that list can show it.
 	 *
-	 * Read-only: the delete is action=confirm-delete in AdminController, so this URL never deletes.
-	 *
-	 * @param object|null $language Language row, or null when not found.
-	 * @return void
+	 * @param object             $language Language row.
+	 * @param array<string, int> $posts    LanguageRepository::delete_blockers()['posts'].
+	 * @return array<int, string> Escaped markup.
 	 */
-	private function render_delete_preview( ?object $language ): void {
-		// phpcs:ignore WordPress.Security.NonceVerification.Recommended -- Read-only preview; the nonce gate below is belt-and-braces, the destructive step re-verifies its own nonce in AdminController.
-		$nonce = isset( $_GET['_wpnonce'] ) ? sanitize_text_field( wp_unslash( $_GET['_wpnonce'] ) ) : '';
+	public function blocker_links( object $language, array $posts ): array {
+		$translatable = Plugin::get_instance()->settings()->get_translatable_post_types();
+		$slug         = \PerfLocale\Util\Scalar::str( \PerfLocale\Util\Scalar::prop( $language, 'slug' ) );
+		$links        = [];
 
-		if ( ! $language || ! wp_verify_nonce( $nonce, 'perflocale_delete_language' ) || ! current_user_can( 'perflocale_manage_languages' ) ) {
-			$this->render_list();
-			return;
+		foreach ( $posts as $type => $count ) {
+			$text    = esc_html( Helper::post_type_counts_summary( [ $type => $count ] ) );
+			$url     = $this->blocker_list_url( (string) $type, $slug, $translatable );
+			$links[] = '' !== $url ? '<a href="' . esc_url( $url ) . '">' . $text . '</a>' : $text;
 		}
 
-		if ( ! empty( $language->is_default ) ) {
-			$this->render_list();
-			return;
-		}
-
-		$counts   = $this->repo->count_cascade( (int) $language->id );
-		$total    = array_sum( $counts );
-		$blockers = $this->repo->delete_blockers( (int) $language->id );
-		$blocked  = ! is_array( $blockers ) || $blockers['posts'] !== [];
-
-		$labels = [
-			'translation_links'   => __( 'Translation links (posts/terms unlinked from their translation groups - the posts themselves are NOT deleted)', 'perflocale' ),
-			'translation_groups'  => __( 'Translation groups left empty (garbage-collected)', 'perflocale' ),
-			'string_translations' => __( 'String translations', 'perflocale' ),
-			'slug_translations'   => __( 'Slug translations', 'perflocale' ),
-		];
-		?>
-		<div class="wrap">
-			<h1><?php echo esc_html__( 'Delete Language', 'perflocale' ); ?></h1>
-			<hr class="wp-header-end">
-
-			<div class="notice notice-warning">
-				<p>
-					<strong>
-						<?php
-						printf(
-							/* translators: 1: language name, 2: language slug. */
-							esc_html__( 'You are about to permanently delete %1$s (%2$s).', 'perflocale' ),
-							esc_html( \PerfLocale\Admin\LanguageLabel::get( $language ) ),
-							esc_html( (string) $language->slug )
-						);
-						?>
-					</strong>
-					<?php echo esc_html__( 'This cannot be undone. The rows below are removed in a single transaction - if any step fails, nothing is deleted.', 'perflocale' ); ?>
-				</p>
-				<p><?php echo esc_html( $this->routing_loss_warning( $language, true ) ); ?></p>
-			</div>
-
-			<?php $this->render_delete_blockers( $language, $blockers ); ?>
-
-			<table class="widefat striped" style="max-width: 760px;">
-				<caption class="screen-reader-text"><?php echo esc_html__( 'Rows that will be permanently deleted', 'perflocale' ); ?></caption>
-				<thead>
-					<tr>
-						<th scope="col"><?php echo esc_html__( 'Data', 'perflocale' ); ?></th>
-						<th scope="col" style="width: 120px; text-align: right;"><?php echo esc_html__( 'Rows', 'perflocale' ); ?></th>
-					</tr>
-				</thead>
-				<tbody>
-					<?php foreach ( $counts as $key => $count ) : ?>
-						<tr>
-							<td><?php echo esc_html( $labels[ $key ] ?? $key ); ?></td>
-							<td style="text-align: right;"><?php echo esc_html( number_format_i18n( $count ) ); ?></td>
-						</tr>
-					<?php endforeach; ?>
-				</tbody>
-				<tfoot>
-					<tr>
-						<th scope="row"><?php echo esc_html__( 'Total rows', 'perflocale' ); ?></th>
-						<th style="text-align: right;"><?php echo esc_html( number_format_i18n( $total ) ); ?></th>
-					</tr>
-				</tfoot>
-			</table>
-
-			<p style="margin-top: 16px;">
-				<?php if ( ! $blocked ) : ?>
-				<a href="
-					<?php
-					echo esc_url(
-						wp_nonce_url(
-							admin_url( 'admin.php?page=perflocale-languages&action=confirm-delete&language_id=' . absint( $language->id ) ),
-							'perflocale_delete_language'
-						)
-					);
-					?>
-				"
-				class="button button-primary button-link-delete"
-				data-perflocale-confirm="<?php echo esc_attr__( 'Permanently delete this language and every row listed? This cannot be undone.', 'perflocale' ); ?>">
-					<?php
-					printf(
-						/* translators: %s: formatted row count. */
-						esc_html__( 'Delete language and %s rows', 'perflocale' ),
-						esc_html( number_format_i18n( $total ) )
-					);
-					?>
-				</a>
-				<?php endif; ?>
-				<a href="<?php echo esc_url( admin_url( 'admin.php?page=perflocale-languages' ) ); ?>" class="button" style="margin-left: 8px;">
-					<?php echo esc_html__( 'Cancel', 'perflocale' ); ?>
-				</a>
-			</p>
-		</div>
-		<?php
+		return $links;
 	}
 
 	/**
-	 * Explains what stops a delete, and what the delete would unlink anyway.
+	 * What a delete unlinks without being stopped by it: terms and media, block templates.
 	 *
-	 * Posts block it (delete_blockers()); terms, media and block templates are information only.
-	 *
-	 * @param object                                                                              $language Language row.
-	 * @param array{posts: array<string, int>, attachments: int, terms: int, templates: int}|null $blockers delete_blockers() result.
-	 * @return void
+	 * @param array{posts: array<string, int>, attachments: int, terms: int, templates: int} $blockers LanguageRepository::delete_blockers().
+	 * @return array<int, string> Plain sentences.
 	 */
-	private function render_delete_blockers( object $language, ?array $blockers ): void {
-		if ( null === $blockers ) {
-			echo '<div class="notice notice-error"><p>' . esc_html__(
-				'The content of this language could not be checked, so it cannot be deleted right now. Reload this page to try again.',
-				'perflocale'
-			) . '</p></div>';
-			return;
-		}
-
-		if ( $blockers['posts'] !== [] ) {
-			$edit_url     = admin_url( 'admin.php?page=perflocale-languages&action=edit&language_id=' . absint( $language->id ) );
-			$translatable = Plugin::get_instance()->get( 'settings' )->get_translatable_post_types();
-			?>
-			<div class="notice notice-error">
-				<p><strong><?php echo esc_html__( 'This language cannot be deleted while it still has content:', 'perflocale' ); ?></strong></p>
-				<ul class="ul-disc">
-					<?php foreach ( $blockers['posts'] as $type => $count ) : ?>
-						<li>
-							<?php
-							$summary  = Helper::post_type_counts_summary( [ $type => $count ] );
-							$list_url = $this->blocker_list_url( (string) $type, (string) $language->slug, $translatable );
-							?>
-							<?php if ( $list_url !== '' ) : ?>
-								<a href="<?php echo esc_url( $list_url ); ?>">
-									<?php echo esc_html( $summary ); ?>
-								</a>
-							<?php else : ?>
-								<?php echo esc_html( $summary ); ?>
-							<?php endif; ?>
-						</li>
-					<?php endforeach; ?>
-				</ul>
-				<p>
-					<?php echo esc_html__( 'Move these to the Trash first, or deactivate the language instead: an inactive language keeps its translations linked, so shared stock and SKUs keep working.', 'perflocale' ); ?>
-					<a href="<?php echo esc_url( $edit_url ); ?>"><?php echo esc_html__( 'Edit language', 'perflocale' ); ?></a>
-				</p>
-			</div>
-			<?php
-		}
+	public static function unlink_notes( array $blockers ): array {
+		$notes = [];
 
 		if ( $blockers['terms'] > 0 || $blockers['attachments'] > 0 ) {
-			echo '<p>' . esc_html(
-				sprintf(
-					/* translators: 1: number of terms, 2: number of media items. */
-					__( 'The delete also unlinks %1$s terms and %2$s media items from their translations. They are kept, and they do not block the delete.', 'perflocale' ),
-					number_format_i18n( $blockers['terms'] ),
-					number_format_i18n( $blockers['attachments'] )
-				)
-			) . '</p>';
+			$notes[] = sprintf(
+				/* translators: 1: number of terms, 2: number of media items. */
+				__( 'The delete also unlinks %1$s terms and %2$s media items from their translations. They are kept, and they do not block the delete.', 'perflocale' ),
+				number_format_i18n( $blockers['terms'] ),
+				number_format_i18n( $blockers['attachments'] )
+			);
 		}
 
 		if ( $blockers['templates'] > 0 ) {
-			echo '<p>' . esc_html(
-				sprintf(
-					/* translators: %s: number of block theme templates and template parts. */
-					_n(
-						'The delete also unlinks %s block theme template or template part from its translations. It is kept, and it does not block the delete.',
-						'The delete also unlinks %s block theme templates and template parts from their translations. They are kept, and they do not block the delete.',
-						$blockers['templates'],
-						'perflocale'
-					),
-					number_format_i18n( $blockers['templates'] )
-				)
-			) . '</p>';
+			$notes[] = sprintf(
+				/* translators: %s: number of block theme templates and template parts. */
+				_n(
+					'The delete also unlinks %s block theme template or template part from its translations. It is kept, and it does not block the delete.',
+					'The delete also unlinks %s block theme templates and template parts from their translations. They are kept, and they do not block the delete.',
+					$blockers['templates'],
+					'perflocale'
+				),
+				number_format_i18n( $blockers['templates'] )
+			);
 		}
+
+		return $notes;
 	}
 
 	/**
@@ -285,7 +142,7 @@ final class LanguagesPage {
 	 * @param bool   $permanent True on the delete screen, false for the active toggle.
 	 * @return string Plain text - escape at the point of output.
 	 */
-	private function routing_loss_warning( object $language, bool $permanent ): string {
+	public function routing_loss_warning( object $language, bool $permanent ): string {
 		$settings     = Plugin::get_instance()->get( 'settings' );
 		$is_path_mode = $settings->get_url_mode() === 'subdirectory';
 		$prefix       = '';
@@ -310,17 +167,17 @@ final class LanguagesPage {
 		} elseif ( $permanent ) {
 			$lead = $is_path_mode
 				/* translators: %s: URL path prefix, e.g. /de/. */
-				? sprintf( __( 'Existing URLs under %s will no longer be recognised.', 'perflocale' ), $prefix )
+				? sprintf( __( 'Addresses under %s stop working.', 'perflocale' ), $prefix )
 				: __( 'Existing URLs for this language will no longer be recognised.', 'perflocale' );
 		} else {
 			$lead = $is_path_mode
 				/* translators: %s: URL path prefix, e.g. /de/. */
-				? sprintf( __( 'If you deactivate this language, URLs under %s will no longer be recognised.', 'perflocale' ), $prefix )
+				? sprintf( __( 'If you turn this language off, its addresses under %s stop working.', 'perflocale' ), $prefix )
 				: __( 'If you deactivate this language, its URLs will no longer be recognised.', 'perflocale' );
 		}
 
 		$tail = $is_path_mode
-			? __( 'WordPress answers an unrecognised URL with its own guess, which is often an unrelated post, so add redirects for any you still need.', 'perflocale' )
+			? __( 'WordPress may then send visitors to an unrelated page, so add redirects for the addresses you still need.', 'perflocale' )
 			: __( 'Those URLs still answer, but in the site default language rather than this one.', 'perflocale' );
 
 		return $lead . ' ' . $tail;
@@ -331,213 +188,11 @@ final class LanguagesPage {
 	 *
 	 * @return object|null
 	 */
-	private function get_edit_language(): ?object {
+	public function get_edit_language(): ?object {
 		// phpcs:ignore WordPress.Security.NonceVerification.Recommended
 		$language_id = isset( $_GET['language_id'] ) ? absint( $_GET['language_id'] ) : 0;
 
 		return $language_id > 0 ? $this->repo->find( $language_id ) : null;
-	}
-
-	/**
-	 * Render the language list.
-	 *
-	 * @return void
-	 */
-	private function render_list(): void {
-		$all_languages = $this->repo->find_all();
-		$total_items   = count( $all_languages );
-
-		// Pagination.
-		$per_page = $this->get_per_page();
-		// phpcs:ignore WordPress.Security.NonceVerification.Recommended
-		$page_num    = isset( $_GET['paged'] ) ? max( 1, absint( $_GET['paged'] ) ) : 1;
-		$offset      = ( $page_num - 1 ) * $per_page;
-		$languages   = array_slice( $all_languages, $offset, $per_page );
-		$total_pages = max( 1, (int) ceil( $total_items / $per_page ) );
-		$packs       = $this->language_packs( $languages );
-
-		// phpcs:ignore WordPress.Security.NonceVerification.Recommended
-		$message = isset( $_GET['message'] ) ? sanitize_text_field( wp_unslash( $_GET['message'] ) ) : '';
-		?>
-		<div class="wrap perflocale-languages">
-			<h1 class="wp-heading-inline"><?php echo esc_html__( 'Languages', 'perflocale' ); ?></h1>
-			<a href="<?php echo esc_url( admin_url( 'admin.php?page=perflocale-languages&action=add' ) ); ?>" class="page-title-action">
-				<?php echo esc_html__( 'Add New', 'perflocale' ); ?>
-			</a>
-			<hr class="wp-header-end" style="margin-bottom: 16px;">
-
-			<?php $this->render_admin_notice( $message ); ?>
-			<?php $this->render_bare_default_notice( $all_languages ); ?>
-
-			<?php \PerfLocale\Admin\PluginNav::render(); ?>
-
-			<?php if ( empty( $all_languages ) ) : ?>
-				<div class="perflocale-lang-empty">
-					<p><?php echo esc_html__( 'No languages configured yet. Add your first language to get started.', 'perflocale' ); ?></p>
-				</div>
-			<?php else : ?>
-
-				<?php $this->render_pagination( $page_num, $total_pages, $total_items ); ?>
-
-				<div class="perflocale-lang-list"
-					data-perflocale-reorderable
-					data-offset="<?php echo esc_attr( (string) $offset ); ?>">
-					<?php
-					foreach ( $languages as $language ) :
-						$flag       = Helper::get_flag_emoji( $language );
-						$pack_hint  = $this->language_pack_hint( $language, $packs );
-						$edit_url   = admin_url( 'admin.php?page=perflocale-languages&action=edit&language_id=' . absint( $language->id ) );
-						$is_default = (bool) $language->is_default;
-						?>
-						<div class="perflocale-lang-item<?php echo $is_default ? ' perflocale-lang-item--default' : ''; ?><?php echo ! $language->is_active ? ' perflocale-lang-item--inactive' : ''; ?>"
-							data-language-id="<?php echo absint( $language->id ); ?>">
-							<button type="button" class="perflocale-lang-item__handle"
-								aria-label="<?php echo esc_attr__( 'Drag, or press arrow up/down, to reorder', 'perflocale' ); ?>"
-								title="<?php echo esc_attr__( 'Drag, or press arrow up/down, to reorder', 'perflocale' ); ?>">
-								<svg width="10" height="16" viewBox="0 0 10 16" fill="none" aria-hidden="true">
-									<circle cx="2" cy="3"  r="1.2" fill="currentColor"/>
-									<circle cx="8" cy="3"  r="1.2" fill="currentColor"/>
-									<circle cx="2" cy="8"  r="1.2" fill="currentColor"/>
-									<circle cx="8" cy="8"  r="1.2" fill="currentColor"/>
-									<circle cx="2" cy="13" r="1.2" fill="currentColor"/>
-									<circle cx="8" cy="13" r="1.2" fill="currentColor"/>
-								</svg>
-							</button>
-							<?php
-							/*
-							 * Touch has no HTML5 drag-and-drop and no hover to reveal the handle, so small
-							 * screens get these buttons, which use the arrow keys' move-and-save path.
-							 */
-							?>
-							<div class="perflocale-lang-item__move">
-								<button type="button"
-									class="perflocale-lang-item__move-btn"
-									data-perflocale-move="up"
-									aria-label="
-									<?php
-									echo esc_attr(
-										sprintf(
-											/* translators: %s: language name */
-											__( 'Move %s up', 'perflocale' ),
-											\PerfLocale\Admin\LanguageLabel::get( $language )
-										)
-									);
-									?>
-									">
-									<svg width="12" height="12" viewBox="0 0 12 12" fill="none" aria-hidden="true">
-										<path d="M2.5 7.5L6 4L9.5 7.5" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
-									</svg>
-								</button>
-								<button type="button"
-									class="perflocale-lang-item__move-btn"
-									data-perflocale-move="down"
-									aria-label="
-									<?php
-									echo esc_attr(
-										sprintf(
-											/* translators: %s: language name */
-											__( 'Move %s down', 'perflocale' ),
-											\PerfLocale\Admin\LanguageLabel::get( $language )
-										)
-									);
-									?>
-									">
-									<svg width="12" height="12" viewBox="0 0 12 12" fill="none" aria-hidden="true">
-										<path d="M2.5 4.5L6 8L9.5 4.5" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
-									</svg>
-								</button>
-							</div>
-							<div class="perflocale-lang-item__flag"><?php echo esc_html( $flag ); ?></div>
-							<div class="perflocale-lang-item__info">
-								<div class="perflocale-lang-item__title">
-									<a href="<?php echo esc_url( $edit_url ); ?>"><?php echo esc_html( $language->name ); ?></a>
-									<?php if ( $is_default ) : ?>
-										<span class="perflocale-lang-item__badge"><?php echo esc_html__( 'Default', 'perflocale' ); ?></span>
-									<?php endif; ?>
-									<?php if ( ! $language->is_active ) : ?>
-										<span class="perflocale-lang-item__badge perflocale-lang-item__badge--gray"><?php echo esc_html__( 'Inactive', 'perflocale' ); ?></span>
-									<?php endif; ?>
-								</div>
-								<div class="perflocale-lang-item__meta">
-									<?php
-									// bdi keeps an RTL native name from garbling the LTR punctuation; lang
-									// lets screen readers switch pronunciation.
-									?>
-									<bdi lang="<?php echo esc_attr( str_replace( '_', '-', (string) $language->locale ) ); ?>"><?php echo esc_html( $language->native_name ); ?></bdi>
-									&middot; <code><?php echo esc_html( $language->slug ); ?></code>
-									&middot; <code><?php echo esc_html( $language->locale ); ?></code>
-									<?php if ( $language->text_direction === 'rtl' ) : ?>
-										&middot; RTL
-									<?php endif; ?>
-								</div>
-								<?php
-								echo wp_kses(
-									$pack_hint,
-									[
-										'div' => [
-											'class' => [],
-										],
-										'a'   => [
-											'href' => [],
-										],
-									]
-								);
-								?>
-							</div>
-							<div class="perflocale-lang-item__actions">
-								<a href="<?php echo esc_url( $edit_url ); ?>" class="button button-small"><?php echo esc_html__( 'Edit', 'perflocale' ); ?></a>
-								<?php if ( ! $is_default ) : ?>
-									<?php if ( $language->is_active ) : ?>
-										<a href="
-										<?php
-										echo esc_url(
-											wp_nonce_url(
-												admin_url( 'admin.php?page=perflocale-languages&action=set_default&language_id=' . absint( $language->id ) ),
-												'perflocale_set_default_language'
-											)
-										);
-										?>
-										"
-										class="button button-small"
-										data-perflocale-confirm="<?php echo esc_attr__( 'Set this as the default language? All new content will default to this language.', 'perflocale' ); ?>">
-											<?php echo esc_html__( 'Set as Default', 'perflocale' ); ?>
-										</a>
-									<?php else : ?>
-										<?php
-										// Shown disabled, not hidden: set_default() refuses an inactive
-										// language, because get_default() reads the active-only bootstrap.
-										?>
-										<button type="button" class="button button-small" disabled
-											title="<?php echo esc_attr__( 'Activate this language before making it the default.', 'perflocale' ); ?>">
-											<?php echo esc_html__( 'Set as Default', 'perflocale' ); ?>
-										</button>
-									<?php endif; ?>
-									<a href="
-									<?php
-									echo esc_url(
-										wp_nonce_url(
-											admin_url( 'admin.php?page=perflocale-languages&action=delete&language_id=' . absint( $language->id ) ),
-											'perflocale_delete_language'
-										)
-									);
-									?>
-									"
-									class="button button-small button-link-delete">
-										<?php echo esc_html__( 'Delete', 'perflocale' ); ?>
-									</a>
-								<?php endif; ?>
-							</div>
-						</div>
-					<?php endforeach; ?>
-				</div>
-
-				<div class="perflocale-lang-list__status" aria-live="polite" data-perflocale-reorder-status></div>
-
-				<?php $this->render_pagination( $page_num, $total_pages, $total_items ); ?>
-
-			<?php endif; ?>
-		</div>
-		<?php
 	}
 
 	/**
@@ -550,7 +205,7 @@ final class LanguagesPage {
 	 * @return array
 	 * @phpstan-return Packs
 	 */
-	private function language_packs( array $languages ): array {
+	public function language_packs( array $languages ): array {
 		$packs = [
 			'locales' => [],
 		];
@@ -588,55 +243,6 @@ final class LanguagesPage {
 	}
 
 	/**
-	 * The language-pack hint of an active language's row, empty when no pack is installable.
-	 *
-	 * Users who can install languages also get the way to install them.
-	 *
-	 * @param object $language Language row.
-	 * @param array  $packs    Result of language_packs().
-	 * @return string The hint's markup (escaped), or an empty string.
-	 * @phpstan-param Packs $packs
-	 */
-	private function language_pack_hint( object $language, array $packs ): string {
-		$locale = isset( $language->locale ) && is_string( $language->locale ) ? $language->locale : '';
-
-		if ( empty( $language->is_active ) || ! isset( $packs['locales'][ $locale ] ) ) {
-			return '';
-		}
-
-		$findings    = $packs['locales'][ $locale ];
-		$can_install = current_user_can( 'install_languages' );
-		$label       = esc_html( \PerfLocale\Admin\LanguageLabel::get( $language ) ) . ' (' . esc_html( $locale ) . ')';
-		$parts       = [];
-
-		if ( LanguagePacks::MISSING === $findings['core'] ) {
-			$text = esc_html__( 'The WordPress language pack is not installed for:', 'perflocale' ) . ' ' . $label . '.';
-
-			if ( $can_install ) {
-				$text .= ' ' . sprintf(
-					/* translators: %s: "Settings → General" link */
-					esc_html__( 'To install it, choose it as Site Language in %s and save, then set the Site Language back.', 'perflocale' ),
-					'<a href="' . esc_url( admin_url( 'options-general.php' ) ) . '">' . esc_html__( 'Settings → General', 'perflocale' ) . '</a>'
-				);
-			}
-
-			$parts[] = $text;
-		}
-
-		$ready = $this->pack_kinds( LanguagePacks::OFFERED === $findings['core'], $findings['offered'] );
-
-		if ( '' !== $ready ) {
-			$parts[] = esc_html__( 'Ready to install on Dashboard → Updates:', 'perflocale' ) . ' ' . $ready . '.';
-		}
-
-		if ( $can_install && '' !== $ready ) {
-			$parts[] = '<a href="' . esc_url( LanguagePacks::updates_url() ) . '">' . esc_html__( 'Open Dashboard → Updates', 'perflocale' ) . '</a>';
-		}
-
-		return '<div class="perflocale-lang-item__packs">' . implode( ' ', $parts ) . '</div>';
-	}
-
-	/**
 	 * The kinds of packs in a list, short: "WordPress, 1 theme, 2 plugins".
 	 *
 	 * @param bool  $core  Whether WordPress itself is in the list.
@@ -644,7 +250,7 @@ final class LanguagesPage {
 	 * @return string Escaped text, empty for an empty list.
 	 * @phpstan-param list<Item> $items
 	 */
-	private function pack_kinds( bool $core, array $items ): string {
+	public function pack_kinds( bool $core, array $items ): string {
 		$themes  = 0;
 		$plugins = 0;
 
@@ -676,7 +282,7 @@ final class LanguagesPage {
 	 *
 	 * @return int
 	 */
-	private function get_per_page(): int {
+	public function get_per_page(): int {
 		$user   = get_current_user_id();
 		$screen = get_current_screen();
 		$option = $screen ? $screen->get_option( 'per_page', 'option' ) : '';
@@ -688,56 +294,19 @@ final class LanguagesPage {
 	}
 
 	/**
-	 * Render pagination.
+	 * The add/edit form's values: the stored row, or a refused submit's typed fields (LanguageFormKeep), never the URL.
 	 *
-	 * @param int $current Current page.
-	 * @param int $total_pages Total pages.
-	 * @param int $total_items Total items.
-	 * @return void
+	 * @param object|null $language Language row, or null on add.
+	 * @return array{slug: string, locale: string, name: string, native_name: string, flag: string, text_direction: string, date_format: string, time_format: string, is_active: bool, is_default: bool, make_default: bool, kept_renames: array<int, string>}
 	 */
-	private function render_pagination( int $current, int $total_pages, int $total_items ): void {
-		if ( $total_pages < 2 ) {
-			return;
-		}
-
-		$page_links = paginate_links(
-			[
-				'base'      => add_query_arg( 'paged', '%#%', admin_url( 'admin.php' ) ),
-				'format'    => '',
-				'prev_text' => '&laquo;',
-				'next_text' => '&raquo;',
-				'total'     => $total_pages,
-				'current'   => $current,
-				'add_args'  => [ 'page' => 'perflocale-languages' ],
-			]
-		);
-
-		echo '<div class="perflocale-pagination">';
-		/* translators: %s: Number of languages */
-		echo '<span class="perflocale-pagination__count">' . esc_html( sprintf( _n( '%s language', '%s languages', $total_items, 'perflocale' ), number_format_i18n( $total_items ) ) ) . '</span>';
-
-		if ( $page_links ) {
-			echo wp_kses_post( '<span class="perflocale-pagination__links">' . $page_links . '</span>' );
-		}
-
-		echo '</div>';
-	}
-
-	/**
-	 * Render the add/edit form.
-	 *
-	 * @param object|null $language Existing language or null.
-	 * @return void
-	 */
-	private function render_form( ?object $language = null ): void {
+	public static function form_values( ?object $language ): array {
 		$is_edit        = $language !== null;
-		$title          = $is_edit ? __( 'Edit Language', 'perflocale' ) : __( 'Add Language', 'perflocale' );
-		$slug           = $is_edit ? $language->slug : '';
-		$locale         = $is_edit ? $language->locale : '';
+		$slug           = $is_edit ? (string) $language->slug : '';
+		$locale         = $is_edit ? (string) $language->locale : '';
 		$name           = $is_edit ? $language->name : '';
 		$native_name    = $is_edit ? $language->native_name : '';
-		$flag           = $is_edit ? $language->flag : '';
-		$text_direction = $is_edit ? $language->text_direction : 'ltr';
+		$flag           = $is_edit ? (string) $language->flag : '';
+		$text_direction = $is_edit ? (string) $language->text_direction : 'ltr';
 		$date_format    = $is_edit ? (string) ( $language->date_format ?? '' ) : '';
 		$time_format    = $is_edit ? (string) ( $language->time_format ?? '' ) : '';
 		$is_active      = $is_edit ? (bool) $language->is_active : true;
@@ -757,49 +326,60 @@ final class LanguagesPage {
 			$text_direction = in_array( $kept['text_direction'], [ 'ltr', 'rtl' ], true ) ? $kept['text_direction'] : $text_direction;
 			$date_format    = $kept['date_format'];
 			$time_format    = $kept['time_format'];
-			$is_active      = '' !== $kept['is_active'] || $is_default;
+			$ticked         = '' !== $kept['is_active'];
+			$is_active      = ! $is_edit || $ticked !== ( '1' === $kept['was_active'] ) ? $ticked : $is_active;
 			$make_default   = '' !== $kept['is_default'] || $is_default;
 			$kept_renames   = explode( ',', $kept['perflocale_rename'] );
 		}
 
-		// Load predefined languages for the quick-select.
-		$predefined = [];
+		return [
+			'slug'           => $slug,
+			'locale'         => $locale,
+			'name'           => \PerfLocale\Util\Scalar::str( $name ),
+			'native_name'    => \PerfLocale\Util\Scalar::str( $native_name ),
+			'flag'           => $flag,
+			'text_direction' => $text_direction,
+			'date_format'    => $date_format,
+			'time_format'    => $time_format,
+			'is_active'      => $is_active,
+			'is_default'     => $is_default,
+			'make_default'   => $make_default,
+			'kept_renames'   => $kept_renames,
+		];
+	}
 
-		if ( ! $is_edit ) {
-			$predefined = require PERFLOCALE_DIR . 'data/languages.php';
+	/**
+	 * The predefined languages of the add form's quick select.
+	 *
+	 * @return array<int, array<string, string>>
+	 */
+	public static function predefined(): array {
+		$predefined = require PERFLOCALE_DIR . 'data/languages.php';
 
-			/**
-			 * Filters the predefined languages of the "Add Language" quick-select.
-			 *
-			 * Entry keys (strings): slug (max 10, unique), locale (max 20, unique), name, native_name,
-			 * flag (ISO 3166-1 alpha-2), text_direction ('ltr' or 'rtl'), date_format, time_format.
-			 *
-			 * @hook perflocale/predefined_languages
-			 *
-			 * @param array<int, array<string, string>> $predefined Bundled languages from `data/languages.php`.
-			 */
-			$predefined = (array) apply_filters( 'perflocale/predefined_languages', $predefined );
+		/**
+		 * Filters the predefined languages of the "Add Language" quick-select.
+		 *
+		 * Entry keys (strings): slug (max 10, unique), locale (max 20, unique), name, native_name,
+		 * flag (ISO 3166-1 alpha-2), text_direction ('ltr' or 'rtl'), date_format, time_format.
+		 *
+		 * @hook perflocale/predefined_languages
+		 *
+		 * @param array<int, array<string, string>> $predefined Bundled languages from `data/languages.php`.
+		 */
+		return (array) apply_filters( 'perflocale/predefined_languages', $predefined );
+	}
+
+	/**
+	 * The add form's quick select (combobox, and a select without JS) of the predefined languages.
+	 *
+	 * @param array<int, array<string, string>> $predefined Predefined languages; none prints nothing.
+	 * @return void
+	 */
+	public function render_quick_select( array $predefined ): void {
+		if ( empty( $predefined ) ) {
+			return;
 		}
-
-		$flag_preview = '';
-
-		if ( $is_edit ) {
-			$flag_preview = Helper::get_flag_emoji( $language );
-		}
-
-		// phpcs:ignore WordPress.Security.NonceVerification.Recommended
-		$message = isset( $_GET['message'] ) ? sanitize_text_field( wp_unslash( $_GET['message'] ) ) : '';
 		?>
-		<div class="wrap perflocale-languages">
-			<h1 class="wp-heading-inline"><?php echo esc_html( $title ); ?></h1>
-			<hr class="wp-header-end">
-
-			<?php $this->render_admin_notice( $message ); ?>
-
-			<?php \PerfLocale\Admin\PluginNav::render(); ?>
-
-			<div class="perflocale-lang-form-wrap">
-				<?php if ( ! $is_edit && ! empty( $predefined ) ) : ?>
 					<?php
 					// Popular languages first in their declared order, then the rest by English name;
 					// the combobox draws its group divider from `data-popular="1"`.
@@ -874,9 +454,9 @@ final class LanguagesPage {
 							esc_attr( (string) ( $pl['time_format'] ?? '' ) ),
 							$is_popular ? ' data-popular="1"' : '',
 							$flag_emoji !== '' ? esc_html( $flag_emoji ) : '🌐',
-							esc_html( (string) $pl['name'] ),
-							esc_html( (string) $pl['native_name'] ),
-							esc_html( (string) $pl['locale'] )
+							esc_html( \PerfLocale\Util\Scalar::str( $pl['name'] ?? '' ) ),
+							esc_html( \PerfLocale\Util\Scalar::str( $pl['native_name'] ?? '' ) ),
+							esc_html( \PerfLocale\Util\Scalar::str( $pl['locale'] ?? '' ) )
 						);
 					};
 	?>
@@ -898,6 +478,7 @@ final class LanguagesPage {
 								id="perflocale-combo-list"
 								class="perflocale-combo__list"
 								role="listbox"
+								tabindex="-1"
 								hidden>
 								<?php $opt_index = 0; ?>
 								<?php if ( ! empty( $popular ) ) : ?>
@@ -936,156 +517,7 @@ final class LanguagesPage {
 							</select>
 						</noscript>
 					</div>
-				<?php endif; ?>
-
-				<form method="post" action="<?php echo esc_url( admin_url( 'admin.php?page=perflocale-languages' ) ); ?>" class="perflocale-lang-form" autocomplete="off">
-					<?php wp_nonce_field( 'perflocale_save_language' ); ?>
-					<input type="hidden" name="perflocale_language_action" value="<?php echo esc_attr( $is_edit ? 'edit' : 'add' ); ?>">
-					<?php if ( $is_edit ) : ?>
-						<input type="hidden" name="language_id" value="<?php echo absint( $language->id ); ?>">
-					<?php endif; ?>
-
-					<div class="perflocale-lang-form__grid">
-						<div class="perflocale-lang-form__field">
-							<label for="perflocale-slug"><?php echo esc_html__( 'Slug', 'perflocale' ); ?> <span class="required">*</span></label>
-							<input type="text" id="perflocale-slug" name="slug" value="<?php echo esc_attr( $slug ); ?>" required aria-required="true" maxlength="64" placeholder="en" autocomplete="off">
-							<span class="perflocale-lang-form__hint"><?php echo esc_html__( 'URL identifier (e.g. "en", "fr", "de")', 'perflocale' ); ?></span>
-						</div>
-
-						<div class="perflocale-lang-form__field">
-							<label for="perflocale-locale"><?php echo esc_html__( 'Locale', 'perflocale' ); ?> <span class="required">*</span></label>
-							<input type="text" id="perflocale-locale" name="locale" value="<?php echo esc_attr( $locale ); ?>" required aria-required="true" maxlength="20" placeholder="en_US" autocomplete="off"<?php echo $is_edit ? '' : ' data-perflocale-slug-map="' . esc_attr( \PerfLocale\Admin\Assets::attr_json( \PerfLocale\Database\Repository\LanguageSlugInput::locale_map() ) ) . '"'; ?>>
-							<span class="perflocale-lang-form__hint"><?php echo esc_html__( 'WordPress locale (e.g. "en_US", "fr_FR")', 'perflocale' ); ?></span>
-						</div>
-
-						<div class="perflocale-lang-form__field">
-							<label for="perflocale-name"><?php echo esc_html__( 'English Name', 'perflocale' ); ?> <span class="required">*</span></label>
-							<input type="text" id="perflocale-name" name="name" value="<?php echo esc_attr( $name ); ?>" required aria-required="true" maxlength="100" placeholder="English" autocomplete="off">
-						</div>
-
-						<div class="perflocale-lang-form__field">
-							<label for="perflocale-native-name"><?php echo esc_html__( 'Native Name', 'perflocale' ); ?> <span class="required">*</span></label>
-							<input type="text" id="perflocale-native-name" name="native_name" value="<?php echo esc_attr( $native_name ); ?>" required aria-required="true" maxlength="100" placeholder="English" autocomplete="off">
-						</div>
-
-						<div class="perflocale-lang-form__field perflocale-lang-form__field--half">
-							<label for="perflocale-flag">
-								<?php echo esc_html__( 'Flag Override', 'perflocale' ); ?>
-								<span id="perflocale-flag-preview" style="font-size: 20px; vertical-align: middle; margin-left: 4px;"><?php echo esc_html( $flag_preview ); ?></span>
-							</label>
-							<input type="text" id="perflocale-flag" name="flag" value="<?php echo esc_attr( $flag ); ?>" maxlength="10" placeholder="<?php echo esc_attr__( 'Auto from locale', 'perflocale' ); ?>" autocomplete="off">
-							<span class="perflocale-lang-form__hint"><?php echo esc_html__( 'Optional. Country code (e.g. "us"). Auto-detected from locale if empty.', 'perflocale' ); ?></span>
-						</div>
-
-						<div class="perflocale-lang-form__field perflocale-lang-form__field--half">
-							<label for="perflocale-text-direction"><?php echo esc_html__( 'Text Direction', 'perflocale' ); ?></label>
-							<select id="perflocale-text-direction" name="text_direction">
-								<option value="ltr" <?php selected( $text_direction, 'ltr' ); ?>><?php echo esc_html__( 'LTR (Left to Right)', 'perflocale' ); ?></option>
-								<option value="rtl" <?php selected( $text_direction, 'rtl' ); ?>><?php echo esc_html__( 'RTL (Right to Left)', 'perflocale' ); ?></option>
-							</select>
-						</div>
-
-						<div class="perflocale-lang-form__field perflocale-lang-form__field--half">
-							<label for="perflocale-date-format"><?php echo esc_html__( 'Date Format', 'perflocale' ); ?></label>
-							<input type="text" id="perflocale-date-format" name="date_format" value="<?php echo esc_attr( $date_format ); ?>" maxlength="50" placeholder="<?php echo esc_attr( get_option( 'date_format', 'F j, Y' ) ); ?>">
-							<span class="perflocale-lang-form__hint"><?php echo esc_html__( 'Optional. PHP date format used when rendering dates in this language. Falls back to the site default.', 'perflocale' ); ?></span>
-						</div>
-
-						<div class="perflocale-lang-form__field perflocale-lang-form__field--half">
-							<label for="perflocale-time-format"><?php echo esc_html__( 'Time Format', 'perflocale' ); ?></label>
-							<input type="text" id="perflocale-time-format" name="time_format" value="<?php echo esc_attr( $time_format ); ?>" maxlength="50" placeholder="<?php echo esc_attr( get_option( 'time_format', 'g:i a' ) ); ?>">
-							<span class="perflocale-lang-form__hint"><?php echo esc_html__( 'Optional. PHP time format used when rendering times in this language. Falls back to the site default.', 'perflocale' ); ?></span>
-						</div>
-					</div>
-
-					<div class="perflocale-lang-form__toggle">
-						<label>
-							<input type="checkbox" name="is_active" value="1" <?php checked( $is_active ); ?><?php echo $is_default ? ' checked disabled' : ''; ?>>
-							<?php echo esc_html__( 'Active - enable this language on the site', 'perflocale' ); ?>
-							<?php if ( $is_default ) : ?>
-								<input type="hidden" name="is_active" value="1">
-							<?php endif; ?>
-						</label>
-						<?php if ( $is_edit && ! $is_default ) : ?>
-							<p class="description" style="margin-left: 24px;"><?php echo esc_html( $this->routing_loss_warning( $language, false ) ); ?></p>
-						<?php endif; ?>
-					</div>
-					<?php if ( $is_edit ) : ?>
-					<div class="perflocale-lang-form__toggle">
-						<label>
-							<input type="checkbox" name="is_default" value="1" <?php checked( $make_default ); ?><?php echo $is_default ? ' disabled' : ''; ?>>
-							<?php echo esc_html__( 'Default language - the primary language of the site', 'perflocale' ); ?>
-							<?php if ( $is_default ) : ?>
-								<input type="hidden" name="is_default" value="1">
-							<?php endif; ?>
-						</label>
-						<?php if ( $is_default ) : ?>
-							<p class="description" style="margin-left: 24px;"><?php echo esc_html__( 'This is the current default language. To change the default, set another language as default.', 'perflocale' ); ?></p>
-						<?php endif; ?>
-					</div>
-					<?php endif; ?>
-
-					<?php
-					// Rename nudge: one checkbox per active bare-language slug with a region-qualified
-					// target; JS shows the one whose slug prefixes the typed slug (`ar-ma` shows `ar`).
-					$rename_candidates = [];
-
-					if ( ! $is_edit ) {
-						// The form detector needs no region-qualified sibling yet: the user is about to add it.
-						$rename_candidates = LanguageForm::bare_language_rename_candidates_for_form(
-							$this->repo->get_active()
-						);
-					}
-					?>
-					<?php if ( ! empty( $rename_candidates ) ) : ?>
-						<?php
-						foreach ( $rename_candidates as $cand ) :
-							$cand_lang   = $cand['language'];
-							$cand_slug   = (string) $cand_lang->slug;
-							$cand_target = (string) $cand['suggested'];
-							?>
-							<div class="perflocale-lang-form__field perflocale-lang-form__rename"
-								style="background:#f0f6fc;border:1px solid #c3c4c7;border-left:4px solid #2271b1;padding:10px 12px;margin:8px 0;display:none;"
-								data-perflocale-rename-prefix="<?php echo esc_attr( $cand_slug ); ?>">
-								<label style="display:block;cursor:pointer;font-weight:400;">
-									<input type="checkbox" name="perflocale_rename[<?php echo esc_attr( $cand_slug ); ?>]" value="<?php echo esc_attr( $cand_target ); ?>" style="margin-right:6px;"<?php checked( in_array( $cand_slug, $kept_renames, true ) ); ?>>
-									<?php
-									printf(
-										/* translators: 1: current bare slug, 2: suggested rename target */
-										esc_html__( 'Rename %1$s to %2$s for visual symmetry. Existing %1$s URLs will 301-redirect to %2$s.', 'perflocale' ),
-										'<code>' . esc_html( $cand_slug ) . '</code>',
-										'<code>' . esc_html( $cand_target ) . '</code>'
-									);
-									?>
-								</label>
-								<p class="description" style="margin:6px 0 0 24px;font-size:11px;">
-									<?php
-									if ( ! empty( $cand_lang->is_default ) ) {
-										echo esc_html__( 'Optional. Skip if your default language is intentionally region-unspecified.', 'perflocale' );
-									} else {
-										echo esc_html__( 'Optional. Skip if this language is intentionally region-unspecified.', 'perflocale' );
-									}
-									?>
-								</p>
-							</div>
-						<?php endforeach; ?>
-						<?php
-						\PerfLocale\Admin\Assets::enqueue_script( 'perflocale-language-rename-hint', 'language-rename-hint.js' );
-						?>
-					<?php endif; ?>
-
-					<div class="perflocale-lang-form__actions">
-						<?php submit_button( $is_edit ? __( 'Save Changes', 'perflocale' ) : __( 'Add Language', 'perflocale' ), 'primary', 'submit', false ); ?>
-						<a href="<?php echo esc_url( admin_url( 'admin.php?page=perflocale-languages' ) ); ?>" class="button">
-							<?php echo esc_html__( 'Cancel', 'perflocale' ); ?>
-						</a>
-					</div>
-				</form>
-			</div>
-		</div>
-
-
-		<?php
+				<?php
 	}
 
 	/**
@@ -1106,7 +538,7 @@ final class LanguagesPage {
 	 * @param string $message Message key.
 	 * @return void
 	 */
-	private function render_admin_notice( string $message ): void {
+	public function render_admin_notice( string $message ): void {
 		// The user's own notices (UserNotice, flagged redirects only); a flagged slug refusal shows nothing else.
 		\PerfLocale\Admin\UserNotice::render();
 
@@ -1244,10 +676,10 @@ final class LanguagesPage {
 		// A delete refused because the language still has posts
 		// (LanguageRepository::delete_blockers()). The preview screen lists them.
 		if ( $message === 'delete_blocked' ) {
-			// phpcs:ignore WordPress.Security.NonceVerification.Recommended -- Read-only notice; the preview link carries its own nonce.
+			// phpcs:ignore WordPress.Security.NonceVerification.Recommended -- Read-only notice linking the read-only preview.
 			$language_id = isset( $_GET['language_id'] ) ? absint( $_GET['language_id'] ) : 0;
 			$preview_url = $language_id > 0
-				? wp_nonce_url( admin_url( 'admin.php?page=perflocale-languages&action=delete&language_id=' . $language_id ), 'perflocale_delete_language' )
+				? admin_url( 'admin.php?page=perflocale-languages&action=delete&language_id=' . $language_id )
 				: '';
 
 			echo '<div class="notice notice-error is-dismissible"><p>' . esc_html__(
@@ -1294,9 +726,15 @@ final class LanguagesPage {
 			return;
 		}
 
+		// Turn off / Turn on and the default's refusals name the language from the list's own read.
+		if ( in_array( $message, [ 'turned_off', 'turned_on', 'already_default', 'default_refused', 'toggle_failed' ], true ) ) {
+			echo self::toggle_notice( $message, $this->notice_language() ); // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped -- Escaped in toggle_notice().
+			return;
+		}
+
 		$text = match ( $message ) {
-			'added' => __( 'Language added successfully.', 'perflocale' ),
-			'added_renamed' => __( 'Language added. Default language slug was renamed for visual consistency; old URLs now 301 to the new slug.', 'perflocale' ),
+			// The renames are named in the user's own notices.
+			'added', 'added_renamed' => __( 'Language added successfully.', 'perflocale' ),
 			'updated' => __( 'Language updated successfully.', 'perflocale' ),
 			'deleted' => __( 'Language deleted successfully.', 'perflocale' ),
 			'default_changed' => __( 'Default language changed successfully.', 'perflocale' ),
@@ -1311,53 +749,38 @@ final class LanguagesPage {
 	}
 
 	/**
-	 * Shows a notice when a bare-language slug (`en`) sits next to a region-qualified one (`en-gb`).
+	 * The name of the language a notice is about (the redirect's language_id), or '' when it is gone.
 	 *
-	 * A UX nudge only: the output is valid BCP 47; the Add Language form offers the rename.
-	 *
-	 * @param array<int, object> $languages All active languages.
-	 * @return void
+	 * @return string
 	 */
-	private function render_bare_default_notice( array $languages ): void {
-		$candidates = LanguageForm::detect_bare_languages_with_region_siblings( $languages );
+	private function notice_language(): string {
+		$id   = (int) \PerfLocale\Util\Scalar::query_int( 'language_id' );
+		$lang = $id > 0 ? $this->repo->find( $id ) : null;
 
-		if ( empty( $candidates ) ) {
-			return;
-		}
+		return $lang ? \PerfLocale\Admin\LanguageLabel::get( $lang ) : '';
+	}
 
-		$add_url = admin_url( 'admin.php?page=perflocale-languages&action=add' );
-		?>
-		<div class="notice notice-info is-dismissible perflocale-bare-default-notice">
-			<p>
-				<strong><?php echo esc_html__( 'Heads up:', 'perflocale' ); ?></strong>
-				<?php echo esc_html__( 'Some active languages use bare slugs while others are region-qualified, which produces uneven badges and weaker hreflang. Consider renaming for visual symmetry:', 'perflocale' ); ?>
-			</p>
-			<ul style="margin:0 0 6px 22px;list-style:disc;">
-				<?php
-				foreach ( $candidates as $row ) :
-					$slug      = (string) $row['language']->slug;
-					$suggested = (string) $row['suggested'];
-					$is_def    = ! empty( $row['language']->is_default );
-					?>
-					<li>
-						<?php
-						printf(
-							/* translators: 1: current slug, 2: suggested slug */
-							esc_html__( '%1$s → %2$s', 'perflocale' ),
-							'<code>' . esc_html( $slug ) . '</code>',
-							'<code>' . esc_html( $suggested ) . '</code>'
-						);
-						if ( $is_def ) {
-							echo ' <em style="color:#646970;font-size:11px;">' . esc_html__( '(default)', 'perflocale' ) . '</em>';
-						}
-						?>
-					</li>
-				<?php endforeach; ?>
-			</ul>
-			<p>
-				<a href="<?php echo esc_url( $add_url ); ?>"><?php echo esc_html__( 'Renaming is offered when you next add a region-qualified language.', 'perflocale' ); ?></a>
-			</p>
-		</div>
-		<?php
+	/**
+	 * The notice of a Turn off / Turn on result or a refusal on the default language.
+	 *
+	 * @param string $message Notice code.
+	 * @param string $name    Language name, or ''.
+	 * @return string Escaped markup.
+	 */
+	public static function toggle_notice( string $message, string $name ): string {
+		$name = '' !== $name ? $name : __( 'The language', 'perflocale' );
+
+		[ $type, $text ] = match ( $message ) {
+			/* translators: %s: language name. */
+			'turned_off'      => [ 'success', sprintf( __( '%s is turned off. Its translations are kept, and you can turn it on again at any time.', 'perflocale' ), $name ) ],
+			/* translators: %s: language name. */
+			'turned_on'       => [ 'success', sprintf( __( '%s is turned on. Its addresses work now.', 'perflocale' ), $name ) ],
+			/* translators: %s: language name. */
+			'already_default' => [ 'info', sprintf( __( '%s is already the default language, so nothing was changed.', 'perflocale' ), $name ) ],
+			'default_refused' => [ 'error', __( 'The default language cannot be turned off or deleted. Set another language as default first.', 'perflocale' ) ],
+			default           => [ 'error', __( 'The language was not changed. It may have been deleted, or the database did not answer. Reload this list and try again.', 'perflocale' ) ],
+		};
+
+		return '<div class="notice notice-' . esc_attr( $type ) . ' is-dismissible"><p>' . esc_html( $text ) . '</p></div>';
 	}
 }

@@ -66,7 +66,7 @@ final class RunFinished {
 		try {
 			/**
 			 * Fires once when a Content ReSync run ends: finished, canceled, stopped early (monthly limit, provider
-			 * unavailable, an import) or refused at its start. An inline run, or the last slice of a background run; a press
+			 * unavailable or without credit, an import) or refused at its start. An inline run, or the last slice of a background run; a press
 			 * whose rest went to the background is reported there, with that part's counts.
 			 *
 			 * @hook perflocale/resync/finished
@@ -74,8 +74,9 @@ final class RunFinished {
 			 *
 			 * @param string               $run_id  The job id of a background run, the run id of an inline one.
 			 * @param array<string, mixed> $summary Counts (applied, held, failed, not_processed, ...), `stopped` ('', limit,
-			 *                                      provider_unavailable, budget, import, db_error, canceled), `run_failed`,
-			 *                                      `first_error`, `trigger` and `user_id` (who started it).
+			 *                                      provider_unavailable, provider_no_credit, provider_quota_used, budget, import, db_error,
+			 *                                      canceled), `run_failed`, `first_error`, `trigger` and `user_id` (who started
+			 *                                      it).
 			 * @param array<string, mixed> $args    The run's arguments (mode, language_ids, source_ids or query).
 			 */
 			do_action( 'perflocale/resync/finished', $run_id, $summary, $args );

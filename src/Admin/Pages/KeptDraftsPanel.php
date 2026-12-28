@@ -52,13 +52,15 @@ final class KeptDraftsPanel {
 			}
 		}
 
-		if ( [] === $reports && 0 === $next && 0 === $start ) {
-			return;
-		}
-
 		// phpcs:ignore WordPress.Security.NonceVerification.Recommended -- A result code the handler put in the redirect; only compared to fixed values.
 		$result = isset( $_GET['perflocale_kept'] ) && is_string( $_GET['perflocale_kept'] ) ? sanitize_key( wp_unslash( $_GET['perflocale_kept'] ) ) : '';
 		$notice = self::result_text( $result );
+
+		// Dismissing the last one still says so.
+		if ( [] === $reports && 0 === $next && 0 === $start ) {
+			echo '' !== $notice ? '<div class="notice notice-info inline"><p>' . esc_html( $notice ) . '</p></div>' : '';
+			return;
+		}
 		?>
 		<h2><?php esc_html_e( 'Kept drafts', 'perflocale' ); ?></h2>
 		<p class="description"><?php esc_html_e( 'Translation runs that stopped left these unlinked drafts. They are never deleted automatically: move a draft to the trash if you do not need it, or dismiss the entry.', 'perflocale' ); ?></p>
@@ -143,7 +145,7 @@ final class KeptDraftsPanel {
 			<input type="hidden" name="op" value="<?php echo esc_attr( $op ); ?>">
 			<input type="hidden" name="report" value="<?php echo esc_attr( $name ); ?>">
 			<input type="hidden" name="draft" value="<?php echo esc_attr( (string) $draft ); ?>">
-			<?php wp_nonce_field( self::ACTION ); ?>
+			<?php \PerfLocale\Admin\PostGate::field( 'kept_draft', $op, $name, $draft ); ?>
 			<button type="submit" class="button button-small<?php echo 'trash' === $op ? ' button-link-delete' : ''; ?>"><?php echo esc_html( $label ); ?></button>
 		</form>
 		<?php
@@ -155,15 +157,23 @@ final class KeptDraftsPanel {
 	 * @return void
 	 */
 	public static function handle(): void {
-		check_admin_referer( self::ACTION );
+		// phpcs:disable WordPress.Security.NonceVerification.Missing -- The target of the nonce PostGate verifies next; nothing acts before.
+		$op    = isset( $_POST['op'] ) && is_string( $_POST['op'] ) ? sanitize_key( wp_unslash( $_POST['op'] ) ) : '';
+		$name  = isset( $_POST['report'] ) && is_string( $_POST['report'] ) ? sanitize_text_field( wp_unslash( $_POST['report'] ) ) : '';
+		$draft = isset( $_POST['draft'] ) && is_string( $_POST['draft'] ) ? absint( $_POST['draft'] ) : 0;
+		// phpcs:enable WordPress.Security.NonceVerification.Missing
 
-		if ( ! current_user_can( 'perflocale_translate' ) ) {
+		// The draft's own right is checked after the nonce (trash_kept(), may_dismiss()): before it, a draft the user
+		// cannot delete would answer apart from a missing one and tell which post ids exist.
+		$can = current_user_can( 'perflocale_translate' );
+
+		if ( ! $can ) {
 			wp_die( esc_html__( 'You do not have permission to do this.', 'perflocale' ), '', [ 'response' => 403 ] );
 		}
 
-		$op     = isset( $_POST['op'] ) && is_string( $_POST['op'] ) ? sanitize_key( wp_unslash( $_POST['op'] ) ) : '';
-		$name   = isset( $_POST['report'] ) && is_string( $_POST['report'] ) ? sanitize_text_field( wp_unslash( $_POST['report'] ) ) : '';
-		$draft  = isset( $_POST['draft'] ) && is_string( $_POST['draft'] ) ? absint( $_POST['draft'] ) : 0;
+		// A form POST only (DR-6: no confirm page); a GET has no body nonce and is refused.
+		\PerfLocale\Admin\PostGate::require_body_nonce( 'kept_draft', $op, $name, $draft );
+
 		$report = CreationMark::report( $name );
 
 		if ( null === $report ) {
@@ -226,7 +236,7 @@ final class KeptDraftsPanel {
 				}
 			}
 
-			if ( ! current_user_can( 'edit_post', $post ) ) {
+			if ( ! \PerfLocale\Util\ObjectPermission::edit_narrowed( $post ) ) {
 				return false;
 			}
 		}

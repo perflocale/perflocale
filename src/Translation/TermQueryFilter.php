@@ -187,7 +187,7 @@ final class TermQueryFilter {
 		}
 
 		// 3. Frontend: use the current language from URL.
-		return $this->router->get_current_language_id();
+		return $this->router->get_list_language_id();
 	}
 
 	/**

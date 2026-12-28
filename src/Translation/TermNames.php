@@ -71,10 +71,28 @@ final class TermNames {
 	 * @param TranslationService               $service     MT service.
 	 * @param string                           $source_lang Source language slug.
 	 * @param (callable(): bool)|null          $admit       Asked before each call; false sends nothing more.
+	 * @param array<int, array<string, string>> $seen       New term id => TermWrite::read() when it was made; read here when missing.
+	 * @param int                              $kept        Raised by the names someone saved since, which stay.
+	 * @param int                              $failed      Raised by the names that could not be read or stored after the call.
 	 * @return bool Whether any name was machine-translated.
 	 */
-	public static function machine( array $pending, TranslationService $service, string $source_lang, ?callable $admit = null ): bool {
+	public static function machine( array $pending, TranslationService $service, string $source_lang, ?callable $admit = null, array $seen = [], int &$kept = 0, int &$failed = 0 ): bool {
 		$used = false;
+
+		// Before the first call, for every language: a term that cannot be read keeps its source name, unsent.
+		foreach ( $pending as $lang_slug => $by_taxonomy ) {
+			foreach ( $by_taxonomy as $taxonomy => $pending_terms ) {
+				foreach ( array_keys( $pending_terms ) as $new_id ) {
+					$row = $seen[ $new_id ] ?? TermWrite::read( $new_id, (string) $taxonomy );
+
+					if ( null === $row ) {
+						unset( $pending[ $lang_slug ][ $taxonomy ][ $new_id ] );
+					} else {
+						$seen[ $new_id ] = $row;
+					}
+				}
+			}
+		}
 
 		foreach ( $pending as $lang_slug => $by_taxonomy ) {
 			foreach ( $by_taxonomy as $taxonomy => $pending_terms ) {
@@ -118,15 +136,15 @@ final class TermNames {
 						continue;
 					}
 
-					$mt_result = wp_update_term( $new_id, (string) $taxonomy, [ 'name' => wp_slash( $name_map[ $source_name ] ) ] );
+					$mt_result = TermWrite::apply( $new_id, (string) $taxonomy, [ 'name' => $name_map[ $source_name ] ], $seen[ $new_id ] );
 
-					if ( is_wp_error( $mt_result ) ) {
-						if ( defined( 'WP_DEBUG' ) && WP_DEBUG ) {
-							// phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log -- Diagnostic; MT name not applied, term keeps its source name.
-							error_log( sprintf( 'PerfLocale migration: MT term-name update failed for term %d: %s', (int) $new_id, $mt_result->get_error_message() ) );
-						}
+					if ( null === $mt_result || is_wp_error( $mt_result ) || [] !== $mt_result['failed'] ) {
+						++$failed;
+						// phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log -- Diagnostic: a paid name is lost.
+						error_log( sprintf( 'PerfLocale: the translated name of term %d was not saved (%s); it keeps its name.', $new_id, is_wp_error( $mt_result ) ? $mt_result->get_error_message() : 'database error' ) );
 					} else {
-						$used = true;
+						$used  = $used || [] !== $mt_result['saved'];
+						$kept += count( $mt_result['kept'] );
 					}
 				}
 			}

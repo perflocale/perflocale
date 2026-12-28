@@ -19,7 +19,7 @@ if ( ! defined( 'ABSPATH' ) ) {
 
 /**
  * The characters a bulk machine translation will send, before any spend, for the confirm dialogs and the budget
- * gate: SQL length sums, never a get_post() loop. Approximate (masking, provider tag wrapping, unsent placeholder-only
+ * gate: SQL length sums (contents only with one of TranslationService::CONTENT_SIGNS, 20 at a time), never a get_post() loop. Approximate (masking, provider tag wrapping, unsent placeholder-only
  * values, a skip-existing count that reserves nothing); the monthly usage counter is what enforces.
  */
 final class CostEstimator {
@@ -42,6 +42,20 @@ final class CostEstimator {
 	private readonly Settings $settings;
 
 	/**
+	 * The provider's placeholder form, once resolved: [ form ] ({@see placeholder_form()}).
+	 *
+	 * @var array{0?: bool|null}
+	 */
+	private array $form = [];
+
+	/**
+	 * Call sizes and content piece size, once read ({@see post_calls()}).
+	 *
+	 * @var array{text: int, html: int, piece: int}|null
+	 */
+	private ?array $post_calls = null;
+
+	/**
 	 * Constructor.
 	 *
 	 * @param Settings $settings    Plugin settings.
@@ -53,10 +67,10 @@ final class CostEstimator {
 
 	/**
 	 * Estimate a posts bulk translation (BulkTranslateJob): pairs that already have a translation are skipped by the
-	 * job, so their characters are subtracted.
+	 * job, so their characters are subtracted, except one an earlier run left unfinished, which the job translates again.
 	 *
 	 * @param int[] $post_ids        Source post IDs.
-	 * @param int[] $target_lang_ids Target language IDs.
+	 * @param int[] $target_lang_ids Target language IDs; an inactive one counts nothing.
 	 * @param bool  $include_meta    Include MT-able meta characters (keys from
 	 *                               the perflocale/mt/translatable_meta_keys
 	 *                               registry, resolved per post type).
@@ -73,15 +87,23 @@ final class CostEstimator {
 			return $this->summarize( 0, 0, 0 ) + self::builder_fields( 0 );
 		}
 
-		if ( ! $wpdb instanceof \wpdb ) {
+		// Only the targets the job sends to.
+		$target_lang_ids = TargetLanguageGuard::sent_targets( $target_lang_ids );
+
+		if ( ! $wpdb instanceof \wpdb || null === $target_lang_ids ) {
 			return $this->unread() + self::builder_fields( 0 );
+		}
+
+		if ( $target_lang_ids === [] ) {
+			return $this->summarize( 0, 0, 0 ) + self::builder_fields( 0 );
 		}
 
 		$types         = [];
 		$chars_by_post = $this->chars_by_post( $post_ids, $include_meta, [], $types );
 		$ph            = implode( ',', array_fill( 0, count( $post_ids ), '%d' ) );
+		$lang_ph       = implode( ',', array_fill( 0, count( $target_lang_ids ), '%d' ) );
 
-		// Pairs that exist (the job skips them): one join over each source group's sibling languages.
+		// Pairs that exist (the job skips them), in the target languages only.
 		// phpcs:disable WordPress.DB.PreparedSQL.NotPrepared, WordPress.DB.PreparedSQL.InterpolatedNotPrepared, WordPress.DB.PreparedSQLPlaceholders.UnfinishedPrepare, WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, PluginCheck.Security.DirectDB.UnescapedDBParameter
 		$links_table  = Schema::table( 'translation_links' );
 		$groups_table = Schema::table( 'translation_groups' );
@@ -92,8 +114,8 @@ final class CostEstimator {
 				 FROM %i l1
 				 INNER JOIN %i g ON g.id = l1.group_id AND g.type = 'post'
 				 INNER JOIN %i l2 ON l2.group_id = l1.group_id
-				 WHERE l1.object_id IN ({$ph})",
-				array_merge( [ $links_table, $groups_table, $links_table ], $post_ids )
+				 WHERE l1.object_id IN ({$ph}) AND l2.language_id IN ({$lang_ph})",
+				array_merge( [ $links_table, $groups_table, $links_table ], $post_ids, $target_lang_ids )
 			)
 		);
 		// phpcs:enable
@@ -104,8 +126,18 @@ final class CostEstimator {
 
 		$existing = [];
 		$hidden   = $as_user ? self::hidden_translations( $pairs ) : [];
+		$order    = array_flip( $post_ids );
+
+		usort( $pairs, static fn( array $a, array $b ): int => ( $order[ self::to_int( $a['source_id'] ?? 0 ) ] ?? 0 ) <=> ( $order[ self::to_int( $b['source_id'] ?? 0 ) ] ?? 0 ) );
+
+		$redone = \PerfLocale\Background\Jobs\BulkTranslateJob::redone( $pairs );
+
+		if ( null === $redone ) {
+			return $this->unread() + self::builder_fields( 0 );
+		}
+
 		foreach ( $pairs as $p ) {
-			if ( ! isset( $hidden[ self::to_int( $p['translation_id'] ?? 0 ) ] ) ) {
+			if ( ! isset( $hidden[ self::to_int( $p['translation_id'] ?? 0 ) ] ) && ! isset( $redone[ self::to_int( $p['source_id'] ?? 0 ) . ':' . self::to_int( $p['language_id'] ?? 0 ) ] ) ) {
 				$existing[ self::to_int( $p['source_id'] ?? 0 ) ][ self::to_int( $p['language_id'] ?? 0 ) ] = true;
 			}
 		}
@@ -117,6 +149,7 @@ final class CostEstimator {
 		$builders = BuilderLayout::names_by_post( array_keys( $chars_by_post ) );
 
 		$missing  = [];
+		$kept     = \PerfLocale\Resync\UnitTranslator::listed_keys();
 
 		foreach ( $chars_by_post as $pid => $post_chars ) {
 			foreach ( $target_lang_ids as $lang_id ) {
@@ -124,9 +157,18 @@ final class CostEstimator {
 					++$skipped;
 					continue;
 				}
-				$chars += $post_chars;
+				// Stopped in the after action: only the add-ons' texts are left.
+				$after = $redone[ "$pid:$lang_id" ] ?? false;
+				// Less what the run takes over from a stopped fill; unread, the run waits.
+				$paid = null === $kept ? null : ( isset( $redone[ "$pid:$lang_id" ] ) || ! isset( $kept[ \PerfLocale\Resync\Filler::units_key( $pid, $lang_id, 'post' ) ] ) ? 0 : $this->left_paid( $pid, $lang_id ) );
+
+				if ( null === $paid ) {
+					return $this->unread() + self::builder_fields( 0 );
+				}
+
+				$chars += $after ? 0 : max( 0, $post_chars - $paid );
 				++$items;
-				$layouts        += isset( $builders[ $pid ] ) ? 1 : 0;
+				$layouts        += ! $after && isset( $builders[ $pid ] ) ? 1 : 0;
 				$missing[ $pid ] = ( $missing[ $pid ] ?? 0 ) + 1;
 			}
 		}
@@ -142,7 +184,21 @@ final class CostEstimator {
 			$chars += $n * ( $missing[ $pid ] ?? 0 );
 		}
 
-		return $this->summarize( $chars, $items, $skipped ) + self::builder_fields( $layouts );
+		return $this->summarize( $chars, $items, $skipped ) + self::builder_fields( $layouts ) + [ 'chars_note' => $this->chars_note( $chars ) ];
+	}
+
+	/**
+	 * The characters a stopped ReSync fill paid for a pair without a translation, as the run takes its answers over.
+	 *
+	 * @param int $post_id Source post.
+	 * @param int $lang_id Target language.
+	 * @return int|null Null when they could not be read.
+	 */
+	private function left_paid( int $post_id, int $lang_id ): ?int {
+		$plugin = \PerfLocale\Plugin::get_instance();
+		$post   = get_post( $post_id );
+
+		return $post instanceof \WP_Post ? ( \PerfLocale\Resync\Filler::left_answers( $post, \PerfLocale\Util\Scalar::str( \PerfLocale\Util\Scalar::prop( $plugin->lang_repo()->find( $lang_id ), 'slug' ) ), $lang_id, new TranslationService( $plugin->settings(), $plugin->cache() ) )['paid'] ?? null ) : 0;
 	}
 
 	/**
@@ -189,28 +245,38 @@ final class CostEstimator {
 	 * @param bool               $include_meta  Include MT-able meta characters.
 	 * @param int[]              $copy_not_sent Posts whose content is not sent either (their translation's builder holds the layout).
 	 * @param array<int, string> $types         Set to the post type by post ID (for extra_by_post()).
+	 * @param bool               $images        Count the alt texts of images in the content (false: the caller prices the content itself).
 	 * @return array<int, int>|null Characters by post ID; null when a read failed or did not run (unknown, never 0).
 	 */
-	public function chars_by_post( array $post_ids, bool $include_meta = false, array $copy_not_sent = [], array &$types = [] ): ?array {
+	public function chars_by_post( array $post_ids, bool $include_meta = false, array $copy_not_sent = [], array &$types = [], bool $images = true ): ?array {
 		global $wpdb;
 
 		if ( $post_ids === [] ) {
 			return [];
 		}
 
-		$ph = implode( ',', array_fill( 0, count( $post_ids ), '%d' ) );
+		if ( ! $wpdb instanceof \wpdb ) {
+			return null;
+		}
 
+		$ph    = implode( ',', array_fill( 0, count( $post_ids ), '%d' ) );
+		$likes = array_map( static fn( string $sign ): string => '%' . $wpdb->esc_like( $sign ) . '%', TranslationService::CONTENT_SIGNS );
+		$like  = implode( ' OR ', array_fill( 0, count( $likes ), 'post_content LIKE %s' ) );
+
+		// Contents read below: only one with a sign can be sent otherwise than it is stored.
 		// One aggregate query over title, content and excerpt, the fields translate_post() sends.
 		// phpcs:disable WordPress.DB.PreparedSQL.NotPrepared, WordPress.DB.PreparedSQL.InterpolatedNotPrepared, WordPress.DB.PreparedSQLPlaceholders.UnfinishedPrepare, WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, PluginCheck.Security.DirectDB.UnescapedDBParameter
 		$sql  = $wpdb->prepare(
 			"SELECT ID, post_type,
+			        CHAR_LENGTH(post_title) AS title_chars, CHAR_LENGTH(post_excerpt) AS excerpt_chars,
 			        ( CHAR_LENGTH(post_title) + CHAR_LENGTH(post_content) + CHAR_LENGTH(post_excerpt) ) AS chars,
-			        CHAR_LENGTH(post_content) AS content_chars
-			 FROM {$wpdb->posts}
+			        CHAR_LENGTH(post_content) AS content_chars,
+			        ( {$like} ) AS has_image
+			 FROM %i
 			 WHERE ID IN ({$ph})",
-			$post_ids
+			array_merge( $likes, [ $wpdb->posts ], $post_ids )
 		);
-		$rows = $wpdb instanceof \wpdb ? Readback::select( $wpdb, is_string( $sql ) ? $sql : null ) : null;
+		$rows = Readback::select( $wpdb, is_string( $sql ) ? $sql : null );
 
 		if ( null === $rows ) {
 			return null;
@@ -234,10 +300,23 @@ final class CostEstimator {
 			return null;
 		}
 
-		foreach ( $owners + array_fill_keys( $copy_not_sent, '' ) as $post_id => $builder ) {
+		$not_sent = $owners + array_fill_keys( $copy_not_sent, '' );
+
+		foreach ( $not_sent as $post_id => $builder ) {
 			if ( isset( $chars_by_post[ $post_id ] ) ) {
 				$chars_by_post[ $post_id ] -= \PerfLocale\Util\Scalar::int( $content[ $post_id ] ?? 0 );
 			}
+		}
+
+		$with_image = $images ? array_filter( array_column( $rows, 'has_image', 'ID' ), static fn( $has ): bool => self::to_int( $has ) > 0 ) : [];
+		$beyond     = $this->beyond_stored( array_keys( array_diff_key( $with_image, $not_sent ) ) );
+
+		if ( null === $beyond ) {
+			return null;
+		}
+
+		foreach ( $beyond as $post_id => $n ) {
+			$chars_by_post[ $post_id ] += $n;
 		}
 
 		// Meta as MetaTranslator sends it: its own key resolution, once per post type (per-post registry expansions are
@@ -258,7 +337,7 @@ final class CostEstimator {
 				if ( $ids_of_type === [] ) {
 					continue;
 				}
-				$meta = self::meta_chars( $ids_of_type, $keys );
+				$meta = self::meta_chars( $ids_of_type, $keys, $this->meta_calls( $keys, $ptype ) );
 
 				if ( null === $meta ) {
 					return null;
@@ -270,9 +349,46 @@ final class CostEstimator {
 			}
 		}
 
+		foreach ( $rows as $r ) {
+			$post_id = self::to_int( $r['ID'] );
+			$unsent  = isset( $owners[ $post_id ] ) || in_array( $post_id, $copy_not_sent, true );
+
+			$chars_by_post[ $post_id ] += $this->call_chars( self::to_int( $r['title_chars'] ?? 0 ), $unsent ? 0 : self::to_int( $r['content_chars'] ?? 0 ), self::to_int( $r['excerpt_chars'] ?? 0 ) );
+		}
+
 		// phpcs:enable
 
 		return $chars_by_post;
+	}
+
+	/**
+	 * What the contents read whole send beyond their stored length (placeholder_chars(): alt and attribute texts, placeholders),
+	 * a few contents at a time.
+	 *
+	 * @param int[] $post_ids Post IDs whose content is sent.
+	 * @return array<int, int>|null Characters by post ID; null when a read failed.
+	 */
+	private function beyond_stored( array $post_ids ): ?array {
+		/** @var \wpdb $wpdb */
+		global $wpdb;
+
+		$out = [];
+
+		foreach ( array_chunk( $post_ids, 20 ) as $page ) {
+			$ph = implode( ',', array_fill( 0, count( $page ), '%d' ) );
+			// phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared, WordPress.DB.PreparedSQLPlaceholders.UnfinishedPrepare, WordPress.DB.PreparedSQLPlaceholders.ReplacementsWrongNumber -- %d list built above.
+			$rows = self::rows( $wpdb->prepare( "SELECT ID, post_content FROM %i WHERE ID IN ({$ph})", array_merge( [ $wpdb->posts ], $page ) ) );
+
+			if ( null === $rows ) {
+				return null;
+			}
+
+			foreach ( $rows as $row ) {
+				$out[ self::to_int( $row['ID'] ?? 0 ) ] = $this->placeholder_chars( self::to_string( $row['post_content'] ?? '' ) );
+			}
+		}
+
+		return $out;
 	}
 
 	/**
@@ -292,7 +408,7 @@ final class CostEstimator {
 			return null;
 		}
 
-		$sql  = $wpdb->prepare( 'SELECT post_type, CHAR_LENGTH(post_title) AS title_chars, CHAR_LENGTH(post_content) AS content_chars, CHAR_LENGTH(post_excerpt) AS excerpt_chars FROM %i WHERE ID = %d', $wpdb->posts, $id );
+		$sql  = $wpdb->prepare( 'SELECT post_type, CHAR_LENGTH(post_title) AS title_chars, CHAR_LENGTH(post_content) AS content_chars, CHAR_LENGTH(post_excerpt) AS excerpt_chars, post_content FROM %i WHERE ID = %d', $wpdb->posts, $id );
 		$rows = Readback::select( $wpdb, $sql );
 		if ( null === $rows || 1 !== count( $rows ) ) {
 			return null;
@@ -302,20 +418,151 @@ final class CostEstimator {
 		$post = ( $keep_title ? 0 : self::to_int( $row['title_chars'] ) )
 			+ ( $owned ? 0 : self::to_int( $row['content_chars'] ) )
 			+ ( $keep_excerpt ? 0 : self::to_int( $row['excerpt_chars'] ) );
+		// 'post' stays the stored length translate_post() compares; the total adds what its placeholders send.
+		$masks = $owned ? 0 : $this->placeholder_chars( self::to_string( $row['post_content'] ) );
 		$keys = $fields ? $this->meta_translator()?->get_mt_meta_keys( self::to_string( $row['post_type'] ) ) : [];
 
 		if ( null === $keys ) {
 			return null;
 		}
 
-		$meta  = [] === $keys ? [] : self::meta_chars( [ $id ], $keys );
+		$meta  = [] === $keys ? [] : self::meta_chars( [ $id ], $keys, $this->meta_calls( $keys, self::to_string( $row['post_type'] ) ) );
 		$extra = null === $meta ? null : $this->extra_by_post( [ $id => self::to_string( $row['post_type'] ) ] );
+
+		// The calls' own characters count in the total only: translate_post() compares 'post' with the row's texts.
+		if ( null !== $meta ) {
+			$meta[ $id ] = ( $meta[ $id ] ?? 0 ) + $this->call_chars( $keep_title ? 0 : self::to_int( $row['title_chars'] ), $owned ? 0 : self::to_int( $row['content_chars'] ), $keep_excerpt ? 0 : self::to_int( $row['excerpt_chars'] ) );
+		}
 
 		return null === $meta || null === $extra ? null : [
 			'post'  => $post,
 			'extra' => $extra[ $id ],
-			'total' => $post + ( $meta[ $id ] ?? 0 ) + $extra[ $id ],
+			'total' => $post + $masks + $meta[ $id ] + $extra[ $id ],
 		];
+	}
+
+	/**
+	 * Characters $content sends beyond its stored length (placeholders, attribute and image alt texts), in the configured provider's form.
+	 *
+	 * @since 1.0.8.3
+	 * @param string $content Stored content (not a page builder's copy).
+	 * @return int
+	 */
+	public function placeholder_chars( string $content ): int {
+		try {
+			return TranslationService::content_send_chars( $content, $this->placeholder_form() ) - \PerfLocale\Util\Utf8::length( $content )
+				+ ( $this->counts_calls() ? TranslationService::content_extra_texts( $content ) * $this->post_calls()['html'] : 0 );
+		} catch ( \PerfLocale\Translation\KsesFailed ) {
+			// Masking runs kses: the send refuses such a text unsent, so it adds nothing.
+			return 0;
+		}
+	}
+
+	/**
+	 * Whether the provider sends placeholders as elements; null when it cannot be resolved (then both forms are priced).
+	 *
+	 * @return bool|null
+	 */
+	private function placeholder_form(): ?bool {
+		if ( [] !== $this->form ) {
+			return $this->form[0];
+		}
+
+		$cache = \PerfLocale\Plugin::get_instance()->get( 'cache' );
+
+		try {
+			$provider = $cache instanceof \PerfLocale\Cache\CacheManager ? ( new TranslationService( $this->settings, $cache ) )->get_provider( $this->provider_id ) : null;
+		} catch ( \RuntimeException ) {
+			$provider = null;
+		}
+
+		$this->form = [ null === $provider ? null : $provider instanceof AbstractProvider && $provider->placeholders_as_elements() ];
+
+		return $this->form[0];
+	}
+
+	/**
+	 * Characters the calls for a post send around its texts: one call per title and excerpt, and per started piece of
+	 * content. A size, not a bound: pieces end between blocks. The texts beside the content are placeholder_chars()'s.
+	 *
+	 * @param int $title   Title characters sent.
+	 * @param int $content Content characters sent.
+	 * @param int $excerpt Excerpt characters sent.
+	 * @return int
+	 */
+	private function call_chars( int $title, int $content, int $excerpt ): int {
+		$calls  = $this->post_calls();
+		$pieces = $content > 0 && $calls['piece'] > 0 ? (int) ceil( $content / $calls['piece'] ) : min( 1, $content );
+
+		return ( min( 1, $title ) + min( 1, $excerpt ) ) * $calls['text'] + $pieces * $calls['html'];
+	}
+
+	/**
+	 * Whether the provider's calls send characters of their own: a post's estimate is then approximate.
+	 *
+	 * @since 1.0.8.3
+	 * @return bool
+	 */
+	public function counts_calls(): bool {
+		return $this->post_calls()['text'] > 0;
+	}
+
+	/**
+	 * What a custom field's call sends around its value, by key, in the key's own format; and whether each keyword is a call.
+	 *
+	 * @param array<string> $keys Meta keys.
+	 * @param string        $type Post type.
+	 * @return array<string, array{int, bool}> Empty for a provider with none.
+	 */
+	private function meta_calls( array $keys, string $type ): array {
+		$meta = $this->counts_calls() ? $this->meta_translator() : null;
+		$out  = [];
+
+		if ( null === $meta ) {
+			return $out;
+		}
+
+		foreach ( $keys as $key ) {
+			$format      = $meta->meta_format( $key, $type, 0 );
+			$out[ $key ] = [ $this->post_calls()[ 'html' === $format ? 'html' : 'text' ], KeywordList::FORMAT === $format ];
+		}
+
+		return $out;
+	}
+
+	/**
+	 * The sentence for a posts figure that is a floor (counts_calls(): not every call is known here), as ReSync's; else ''.
+	 *
+	 * @since 1.0.8.3
+	 * @param int $chars Characters counted.
+	 * @return string
+	 */
+	public function chars_note( int $chars ): string {
+		/* translators: %s: characters. */
+		return $chars > 0 && $this->counts_calls() ? sprintf( __( 'Characters sent to machine translation: at least %s.', 'perflocale' ), number_format_i18n( $chars ) ) : '';
+	}
+
+	/**
+	 * What one call sends around a text per format, the most over the active languages, and the content's piece size.
+	 *
+	 * @return array{text: int, html: int, piece: int}
+	 */
+	private function post_calls(): array {
+		if ( null !== $this->post_calls ) {
+			return $this->post_calls;
+		}
+
+		$provider = $this->provider();
+		$html     = $this->overheads( null, [ 'html' ] );
+		$text     = $this->overheads( null, [ 'text' ] );
+
+		$this->post_calls = [
+			'text'  => [] === $text ? 0 : max( $text ),
+			'html'  => [] === $html ? 0 : max( $html ),
+			'piece' => null === $provider || [] === $html ? 0 : TranslationService::piece_chars( $provider ),
+		];
+
+		return $this->post_calls;
 	}
 
 	/**
@@ -333,7 +580,8 @@ final class CostEstimator {
 
 		$extra  = array_fill_keys( array_keys( $types ), 0 );
 		$unread = false;
-		$add    = static function ( $post_id, $chars ) use ( &$extra, &$unread ): void {
+		$call   = $this->post_calls()['text'];
+		$add    = static function ( $post_id, $chars, $texts = 0 ) use ( &$extra, &$unread, $call ): void {
 			$post_id = self::to_int( $post_id );
 
 			if ( ! isset( $extra[ $post_id ] ) ) {
@@ -345,7 +593,7 @@ final class CostEstimator {
 				return;
 			}
 
-			$extra[ $post_id ] += max( 0, self::to_int( $chars ) );
+			$extra[ $post_id ] += max( 0, self::to_int( $chars ) ) + max( 0, self::to_int( $texts ) ) * $call;
 		};
 
 		/**
@@ -356,8 +604,9 @@ final class CostEstimator {
 		 * @since 1.0.8.2
 		 *
 		 * @param array<int, string> $types Post type by source post ID (one page of posts).
-		 * @param callable           $add   add( int $post_id, ?int $chars ): adds the characters (below 0 adds 0);
-		 *                                  null means the texts could not be read, so the estimate is unknown.
+		 * @param callable           $add   add( int $post_id, ?int $chars, int $texts = 0 ): adds the characters (below 0 adds
+		 *                                  0); null means the texts could not be read, so the estimate is unknown. $texts (since
+		 *                                  1.0.8.3): how many texts they are, for a provider whose every call counts more.
 		 */
 		do_action( 'perflocale/mt/estimate_extra_chars', $types, $add );
 
@@ -402,26 +651,27 @@ final class CostEstimator {
 	 *
 	 * @param array<int, int> $ids_of_type Post IDs of the type.
 	 * @param array<string>   $keys        The type's MT meta keys.
+	 * @param array<string, array{int, bool}> $calls By key: what a call sends around its value, and whether it is a list (meta_calls()).
 	 * @return array<int, int>|null Post ID => characters (posts with 0 left out); null when the read failed or did not run.
 	 */
-	private static function meta_chars( array $ids_of_type, array $keys ): ?array {
+	private static function meta_chars( array $ids_of_type, array $keys, array $calls = [] ): ?array {
 		global $wpdb;
 
 		$idph  = implode( ',', array_fill( 0, count( $ids_of_type ), '%d' ) );
 		$keyph = implode( ',', array_fill( 0, count( $keys ), '%s' ) );
 
-		// The blank test mirrors PHP's trim() character set. Replacements: the five bounds, then the IDs, then the keys.
+		// The blank test mirrors PHP's trim() character set. Replacements: the five bounds, the table, the IDs, the keys.
 		// phpcs:disable WordPress.DB.PreparedSQL.NotPrepared, WordPress.DB.PreparedSQL.InterpolatedNotPrepared, WordPress.DB.PreparedSQLPlaceholders.UnfinishedPrepare, WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, PluginCheck.Security.DirectDB.UnescapedDBParameter, WordPress.DB.PreparedSQLPlaceholders.ReplacementsWrongNumber
 		$sql = $wpdb->prepare(
-			"SELECT post_id, meta_key, CHAR_LENGTH(meta_value) AS chars,
+			"SELECT post_id, meta_key, CHAR_LENGTH(meta_value) AS chars, CHAR_LENGTH(meta_value) - CHAR_LENGTH( REPLACE( meta_value, ',', '' ) ) AS commas,
 			        TRIM( REPLACE( REPLACE( REPLACE( REPLACE( REPLACE( meta_value, CHAR(9), '' ), CHAR(10), '' ), CHAR(13), '' ), CHAR(11), '' ), CHAR(0), '' ) ) = '' AS blank,
 			        CASE WHEN LEFT( meta_value, 2 ) IN ( 'a:', 'O:', 'C:', 'b:', 'i:', 'd:', 's:', 'S:', 'E:', 'N;' ) AND CHAR_LENGTH(meta_value) <= %d THEN meta_value ELSE NULL END AS raw,
 			        CASE WHEN LEFT( meta_value, 2 ) IN ( 'a:', 'O:', 'C:', 'b:', 'i:', 'd:', 's:', 'S:', 'E:', 'N;' ) AND CHAR_LENGTH(meta_value) > %d THEN LEFT( meta_value, %d ) ELSE NULL END AS head,
 			        CASE WHEN LEFT( meta_value, 2 ) IN ( 'a:', 'O:', 'C:', 'b:', 'i:', 'd:', 's:', 'S:', 'E:', 'N;' ) AND CHAR_LENGTH(meta_value) > %d THEN SUBSTR( meta_value, -%d ) ELSE NULL END AS tail
-			 FROM {$wpdb->postmeta}
+			 FROM %i
 			 WHERE post_id IN ({$idph}) AND meta_key IN ({$keyph})
 			 ORDER BY meta_id ASC",
-			array_merge( [ self::META_WHOLE_MAX, self::META_WHOLE_MAX, self::META_EDGE, self::META_WHOLE_MAX, self::META_EDGE ], $ids_of_type, $keys )
+			array_merge( [ self::META_WHOLE_MAX, self::META_WHOLE_MAX, self::META_EDGE, self::META_WHOLE_MAX, self::META_EDGE, $wpdb->postmeta ], $ids_of_type, $keys )
 		);
 		// phpcs:enable
 
@@ -455,7 +705,8 @@ final class CostEstimator {
 			}
 
 			if ( $chars > 0 ) {
-				$out[ $post_id ] = ( $out[ $post_id ] ?? 0 ) + $chars;
+				[ $call, $list ] = $calls[ self::to_string( $mr['meta_key'] ?? '' ) ] ?? [ 0, false ];
+				$out[ $post_id ] = ( $out[ $post_id ] ?? 0 ) + $chars + $call * ( $list ? 1 + self::to_int( $mr['commas'] ?? 0 ) : 1 );
 			}
 		}
 
@@ -574,7 +825,7 @@ final class CostEstimator {
 	 * a language are subtracted; a plural row counts every form sent for a language with three or more forms.
 	 *
 	 * @param int[]|null $string_ids      String row IDs resolved by the caller; null when that read failed (unknown).
-	 * @param int[]      $target_lang_ids Target language IDs.
+	 * @param int[]      $target_lang_ids Target language IDs; an inactive one counts nothing.
 	 * @param bool       $overwrite       Overwrite run (skip_existing=false).
 	 * @return array<string, mixed> As estimate_posts().
 	 */
@@ -592,8 +843,15 @@ final class CostEstimator {
 			return $this->summarize( 0, 0, 0 );
 		}
 
-		if ( ! $wpdb instanceof \wpdb ) {
+		// Only the targets the job sends to.
+		$target_lang_ids = TargetLanguageGuard::sent_targets( $target_lang_ids );
+
+		if ( ! $wpdb instanceof \wpdb || null === $target_lang_ids ) {
 			return $this->unread();
+		}
+
+		if ( $target_lang_ids === [] ) {
+			return $this->summarize( 0, 0, 0 );
 		}
 
 		$strings_table = Schema::table( 'strings' );
@@ -683,7 +941,8 @@ final class CostEstimator {
 		}
 
 		// Checked, not through the language cache: an unread language is unknown, a missing one sends no extra forms.
-		$locales = [];
+		$locales  = [];
+		$overhead = $this->overheads( $target_lang_ids );
 
 		if ( $plural_rows !== [] ) {
 			// phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared, WordPress.DB.PreparedSQL.InterpolatedNotPrepared, WordPress.DB.PreparedSQLPlaceholders.UnfinishedPrepare, WordPress.DB.PreparedSQLPlaceholders.ReplacementsWrongNumber -- Placeholders built above.
@@ -705,17 +964,14 @@ final class CostEstimator {
 				'cnt'   => 0,
 				'chars' => 0,
 			];
+			$calls    = max( 0, $total_cnt - $d['cnt'] );
 			$chars   += max( 0, $total_chars - $d['chars'] );
-			$items   += max( 0, $total_cnt - $d['cnt'] );
+			$items   += $calls;
 			$skipped += $d['cnt'];
 
 			$locale = $locales[ $lang_id ] ?? '';
 
-			if ( $locale === '' ) {
-				continue;
-			}
-
-			foreach ( $plural_rows as $row ) {
+			foreach ( '' === $locale ? [] : $plural_rows as $row ) {
 				if ( isset( $plural_done[ $lang_id ][ $row['id'] ] ) ) {
 					continue;
 				}
@@ -732,10 +988,57 @@ final class CostEstimator {
 				}
 
 				$chars += $sent - \PerfLocale\Util\Utf8::length( $row['original'] );
+				$calls += count( $forms ) - 1;
 			}
+
+			// One call per text sent (each plural form too).
+			$chars += $calls * ( $overhead[ $lang_id ] ?? 0 );
 		}
 
 		return $this->summarize( $chars, $items, $skipped );
+	}
+
+	/**
+	 * Characters each text's call sends around it, by target language id ({@see AbstractProvider::call_overhead()}):
+	 * the larger of the formats, from the default language; [] for a provider with none.
+	 *
+	 * @param int[]|null   $target_lang_ids Target language IDs; null for every active language.
+	 * @param non-empty-list<string> $formats 'html' and 'text', or one of them.
+	 * @return array<int, int>
+	 */
+	private function overheads( ?array $target_lang_ids, array $formats = [ 'html', 'text' ] ): array {
+		$provider = $this->provider();
+		$repo     = null === $provider ? null : \PerfLocale\Plugin::get_instance()->get( 'lang_repo' );
+
+		if ( null === $provider || ! $repo instanceof \PerfLocale\Database\Repository\LanguageRepository ) {
+			return [];
+		}
+
+		// An unread language only leaves its slug's characters out.
+		$source  = TargetLanguageGuard::slug_of( $repo->get_default() );
+		$targets = null === $target_lang_ids
+			? array_map( [ TargetLanguageGuard::class, 'slug_of' ], $repo->get_active() ) + [ -1 => '' ]
+			: array_map( static fn( int $id ): string => TargetLanguageGuard::slug_of( $repo->find( $id ) ), array_combine( $target_lang_ids, $target_lang_ids ) );
+
+		return array_filter( array_map( static fn( string $target ): int => max( array_map( static fn( string $format ): int => $provider->call_overhead( $source, $target, $format ), $formats ) ), $targets ) );
+	}
+
+	/**
+	 * The run's provider when it has call sizes of its own to count; null when none can be resolved (nothing is sent).
+	 *
+	 * @return AbstractProvider|null
+	 */
+	private function provider(): ?AbstractProvider {
+		try {
+			$cache    = \PerfLocale\Plugin::get_instance()->get( 'cache' );
+			$provider = $cache instanceof \PerfLocale\Cache\CacheManager ? ( new TranslationService( $this->settings, $cache ) )->get_provider( $this->provider_id ) : null;
+		} catch ( \RuntimeException $e ) {
+			unset( $e );
+
+			return null;
+		}
+
+		return $provider instanceof AbstractProvider ? $provider : null;
 	}
 
 	/**

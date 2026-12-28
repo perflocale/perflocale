@@ -16,7 +16,7 @@ if ( ! defined( 'ABSPATH' ) ) {
 }
 
 /**
- * Lets only one import (any source, CLI, inline or job) run at a time on a blog.
+ * Lets only one import (any source, CLI, inline or job) run at a time on a blog, and none beside a data import.
  *
  * Two imports at once split translation sets over several groups; the lock is per blog (options table).
  * Lifetimes, heartbeat and loss: docs-ai/11-code-rationale.md, "MigrationLock: lifetime and lost lock".
@@ -67,7 +67,7 @@ final class MigrationLock {
 	 * @param callable(callable():void):T $import    The import.
 	 * @param bool                        $heartbeat Whether `$import` calls the heartbeat.
 	 * @return T
-	 * @throws MigrationLockedException When another import holds the lock, or from the heartbeat when the import lost it.
+	 * @throws MigrationLockedException When another migration or a data import runs, or from the heartbeat when the import lost it.
 	 */
 	public static function run( callable $import, bool $heartbeat = false ): mixed {
 		$ttl = $heartbeat ? self::HEARTBEAT_TTL : self::DEFAULT_TTL;
@@ -101,6 +101,16 @@ final class MigrationLock {
 		};
 
 		try {
+			// A data import holds its own lock (an unread one counts as held); it asks for this one too, so never both
+			// run. A URL-slug write holds it briefly: three tries, a second apart.
+			for ( $try = 1; \PerfLocale\Admin\ImportLock::running(); ++$try ) {
+				if ( $try >= 3 ) {
+					throw new MigrationLockedException( esc_html( self::locked_message( \PerfLocale\Concurrency\Lock::remaining( \PerfLocale\Admin\ImportLock::OPTION_LOCK ) ?? 0 ) ) );
+				}
+
+				sleep( 1 );
+			}
+
 			return $import( $beat );
 		} finally {
 			JobLock::release_type( self::TYPE );
@@ -153,16 +163,17 @@ final class MigrationLock {
 	/**
 	 * The message shown when an import is refused because another one runs.
 	 *
+	 * @param int|null $seconds Seconds the other one's lock has left; null: this lock's.
 	 * @return string
 	 */
-	public static function locked_message(): string {
-		$minutes = max( 1, (int) ceil( self::seconds_remaining() / MINUTE_IN_SECONDS ) );
+	public static function locked_message( ?int $seconds = null ): string {
+		$minutes = max( 1, (int) ceil( ( $seconds ?? self::seconds_remaining() ) / MINUTE_IN_SECONDS ) );
 
 		return sprintf(
 			/* translators: %d: minutes until the lock of an import that stopped unexpectedly expires */
 			_n(
-				'Another import is already running. Try again when it has finished. If it stopped unexpectedly, it releases the lock within %d minute.',
-				'Another import is already running. Try again when it has finished. If it stopped unexpectedly, it releases the lock within %d minutes.',
+				'Another import is already running. Try again when it has finished. If it stopped unexpectedly, it is released within %d minute.',
+				'Another import is already running. Try again when it has finished. If it stopped unexpectedly, it is released within %d minutes.',
 				$minutes,
 				'perflocale'
 			),

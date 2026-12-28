@@ -148,3 +148,26 @@
 	background: #d4e4f5;
 	color: #135e96 !important;
 }
+
+/* Phones: a pill is tall enough to tap. */
+@media screen and (max-width: 782px) {
+	.perflocale-mb-pill {
+		box-sizing: border-box;
+		min-height: 36px;
+		padding-inline: 12px;
+	}
+
+	/* Pills that leave no room for the name go to a second line. */
+	.perflocale-mb-item {
+		flex-wrap: wrap;
+		justify-content: flex-end !important;
+	}
+
+	.perflocale-mb-footer label:has(input) {
+		text-transform: none;
+	}
+
+	.perflocale-mb-footer input {
+		flex-shrink: 0;
+	}
+}

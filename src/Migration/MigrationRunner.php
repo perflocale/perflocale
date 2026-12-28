@@ -271,9 +271,10 @@ final class MigrationRunner {
 	 */
 	public static function skipped_lines( string $source, array $result ): array {
 		return match ( $source ) {
-			'wpml'     => WpmlImporter::skipped_lines( $result ),
-			'polylang' => PolylangImporter::skipped_lines( $result ),
-			default    => [],
+			'wpml'           => WpmlImporter::skipped_lines( $result ),
+			'polylang'       => PolylangImporter::skipped_lines( $result ),
+			'translatepress' => TranslatePressImporter::skipped_lines( $result ),
+			default          => [],
 		};
 	}
 
