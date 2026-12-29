@@ -96,6 +96,10 @@ Support questions are better placed in the
 [WordPress.org support forum](https://wordpress.org/support/plugin/perflocale/), where the answer
 also helps the next person who searches for it.
 
+## Testing
+
+This project is tested with BrowserStack.
+
 ## License
 
 GPL-2.0-or-later. See [LICENSE](LICENSE).
